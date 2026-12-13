@@ -82,6 +82,7 @@ internal static partial class Service
         // If a live service times out while prefetching a large index,
         // force a native check instead of trusting a stale FSMN bitmap.
         output[0] = (byte)'/';
+        output[1] = 0;
         byte[] body = Encoding.UTF8.GetBytes(
             string.Join('\0', Context(), "0", "0", WriterRequest));
         byte[] request = new byte[body.Length + 4];
@@ -329,9 +330,10 @@ internal static partial class Service
                     .SequenceEqual(context.AsSpan(0, 64));
                 if (fields is [_, "0", "0", WriterRequest])
                 {
-                    bool matches = sameBuild && fields[0].AsSpan(64, 64)
-                        .SequenceEqual(context.AsSpan(64, 64));
-                    Respond(pipe, matches && Attached()
+                    // Writer probes never reuse a read result or run
+                    // Git. The same build, root and index suffice even
+                    // with a command-specific identity or editor.
+                    Respond(pipe, sameBuild && Attached()
                         ? repository.WriterHints() : null);
                     continue;
                 }

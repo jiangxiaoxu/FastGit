@@ -9,13 +9,23 @@ namespace FastGit;
 internal static unsafe class NativeClient
 {
     private static Route? prepared;
-    private static string? publication;
+    private static string? publication, writerRoot;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     private static string Argument(byte* value) =>
         Utf8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(value));
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_prepare_v1")]
+    // These switches are left on Git's argv. None can select a different
+    // repository, worktree or index. They never enter the read cache.
+    private static bool WriterConfig(string option) =>
+        option.Split('=', 2)[0].ToLowerInvariant() is
+            "user.name" or "user.email" or "user.useconfigonly" or
+            "core.editor" or "sequence.editor" or "commit.gpgsign" or
+            "core.hookspath" or "core.fsmonitor" or "core.fscache" or
+            "core.untrackedcache" or "core.quotepath" or
+            "safe.directory" or "safe.barerepository";
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_prepare_v2")]
     public static int Prepare(char* dllPath, int globalCount, byte** globals,
         int count, byte** command, int terminal)
     {
@@ -28,6 +38,7 @@ internal static unsafe class NativeClient
                 !File.Exists(Git.BuildFile)) return 0;
 
             List<string> args = new(globalCount + count);
+            bool writerOptions = true;
             for (int i = 0; i < globalCount; i++)
             {
                 switch (Argument(globals[i]))
@@ -37,7 +48,9 @@ internal static unsafe class NativeClient
                     case "--no-optional-locks": args.Add("--no-optional-locks"); break;
                     case "-c" when i + 1 < globalCount:
                         args.Add("-c");
-                        args.Add(Argument(globals[++i]));
+                        var setting = Argument(globals[++i]);
+                        args.Add(setting);
+                        writerOptions &= WriterConfig(setting);
                         break;
                     default: return 0;
                 }
@@ -47,13 +60,29 @@ internal static unsafe class NativeClient
             // Carry this invocation's -c switches with the query, not with
             // the long-lived process. Unknown overrides stay native.
             Git.CallerEnvironment.Remove("GIT_CONFIG_PARAMETERS");
-            bool management = Argument(command[0]) == "fastgit";
+            string name = Argument(command[0]);
+            bool management = name == "fastgit";
             if (management && args.Contains("-c")) return 0;
-            args.Add(management ? "self" : Argument(command[0]));
+            args.Add(management ? "self" : name);
             for (int i = 1; i < count; i++) args.Add(Argument(command[i]));
 
             var route = Route.Parse(args.ToArray(), terminal != 0);
-            if (route.Operation == Operation.Forward && route.Command.Length == 0) return 0;
+            if (route.Operation == Operation.Forward &&
+                !management && name != "status")
+            {
+                var native = new Route(Environment.CurrentDirectory,
+                    Operation.Forward, args.GetRange(args.Count - count + 1,
+                        count - 1).ToArray(), false, terminal != 0, name);
+                if (IndexLock.MayWrite(native))
+                {
+                    if (!writerOptions || Route.HasContextOverrides(true))
+                        return 0;
+                    prepared = native;
+                    return 2;
+                }
+            }
+            if (route.Operation == Operation.Forward &&
+                route.Command.Length == 0) return 0;
             prepared = route;
             return 1;
         }
@@ -64,15 +93,30 @@ internal static unsafe class NativeClient
         }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v2")]
-    public static int Execute(byte* hints, int capacity)
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v3")]
+    public static int Execute(byte* hints, int capacity, byte* worktree,
+        byte* indexFile)
     {
         var route = prepared;
         prepared = null;
         if (route == null) return -1;
+        string? index = null;
+        if (worktree != null)
+        {
+            try
+            {
+                string root = Path.TrimEndingDirectorySeparator(
+                    Path.GetFullPath(Argument(worktree)));
+                index = Path.GetFullPath(Argument(indexFile));
+                if (IndexLock.DefaultIndex(root) != index) return -1;
+                route = route with { Root = root };
+            }
+            catch (Exception) { return -1; }
+        }
+
         try
         {
-            if (Program.TryRun(route) is { } exit) return exit;
+            if (Program.TryRun(route, index) is { } exit) return exit;
         }
         catch (Exception error)
         {
@@ -81,18 +125,37 @@ internal static unsafe class NativeClient
             catch (Exception) { return 128; }
         }
 
-        // Fetch extra checks before the builtin takes its index lock.
-        // A busy or absent service must not delay or retry a writer.
+        if (index != null)
+        {
+            writerRoot = route.Root;
+            FetchHints(hints, capacity);
+        }
+        return -1;
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_recheck_v1")]
+    public static void Recheck(byte* hints, int capacity)
+    {
+        if (writerRoot == null || capacity < 2) return;
+        bool hadHints = publication != null || hints[0] != 0;
+        new Span<byte>(hints, capacity).Clear();
+        if (hadHints) hints[0] = (byte)'/';
+        FetchHints(hints, capacity);
+    }
+
+    private static void FetchHints(byte* hints, int capacity)
+    {
         try
         {
-            if (capacity >= 2 && route.Operation == Operation.Forward &&
-                IndexLock.MayWrite(route) &&
-                !Route.HasContextOverrides() && Route.IsRoot(route.Root))
-                publication = Service.WriterHints(route.Root,
-                    new Span<byte>(hints, capacity));
+            if (capacity < 2 || writerRoot == null) return;
+            var signal = Service.WriterHints(writerRoot,
+                new Span<byte>(hints, capacity));
+            if (signal != null)
+                publication = signal;
+            else if (publication != null)
+                hints[0] = (byte)'/';
         }
-        catch (Exception) { }
-        return -1;
+        catch (Exception) { } // Always leave execution to the builtin.
     }
 
     [UnmanagedCallersOnly(EntryPoint = "fastgit_published_v1")]
@@ -104,7 +167,7 @@ internal static unsafe class NativeClient
                 EventWaitHandle.TryOpenExisting(publication, out var signal))
                 using (signal) signal.Set();
         }
-        catch (Exception) { } // Publication succeeded regardless of the hint.
+        catch (Exception) { } // A reader always checks the actual index.
     }
 }
 #endif

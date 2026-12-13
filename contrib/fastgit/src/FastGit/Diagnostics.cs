@@ -10,7 +10,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     long WriterChecks, long IndexPrefetches, long Overflows, long IndexWrites,
     int ScannedDirectories, int UntrackedCandidates, string? ScanFallback,
     long Generation, long Forwarded, string? LastFallback, string? LastGap,
-    long GitCalls, double GitCpuSeconds,
+    string? LastInvalidation, long GitCalls, double GitCpuSeconds,
     double DaemonCpuSeconds, long WorkingSetBytes, long PrivateBytes, long AllocatedBytes,
     DateTime? ObservedAt, DateTime? VerifiedAt);
 internal sealed record IndexReport(int Version, string Hash, bool ChecksumPresent, int Entries, string[] Extensions);
@@ -121,7 +121,8 @@ internal sealed partial class Repository
             fullScans, nativeScans, incrementalScans, indexTransitions,
             writerChecks, indexPrefetches, overflows, indexWrites,
             scannedDirectories, untrackedCandidates, scanFallback, generation,
-            forwarded, lastFallback, lastGap, git.Calls, git.CpuSeconds,
+            forwarded, lastFallback, lastGap, lastInvalidation,
+            git.Calls, git.CpuSeconds,
             process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
             process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(), observedAt, verifiedAt);
         if (json) return Result.Text(JsonSerializer.Serialize(stats, Reports.Default.ServiceStats));
@@ -133,6 +134,7 @@ internal sealed partial class Repository
             Watching: {stats.Watching}
             USN cross-check: {stats.Journal}
             Last monitoring gap: {stats.LastGap ?? "-"}
+            Last invalidation: {stats.LastInvalidation ?? "-"}
             Generation: {generation}, hits: {hits}, misses: {misses}
             Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}
             Directories: {scannedDirectories}, untracked candidates: {untrackedCandidates}

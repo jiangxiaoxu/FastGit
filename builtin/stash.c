@@ -33,6 +33,10 @@
 #include "add-interactive.h"
 #include "oid-array.h"
 #include "commit.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#include "fsmonitor-settings.h"
+#endif
 
 #define INCLUDE_ALL_FILES 2
 
@@ -1238,7 +1242,8 @@ static int get_untracked_files(const struct pathspec *ps, int include_untracked,
  * = 0 if there are no changes.
  * > 0 if there are changes.
  */
-static int check_changes_tracked_files(const struct pathspec *ps)
+static int check_changes_tracked_files(const struct pathspec *ps,
+				       int preload)
 {
 	struct rev_info rev;
 	struct object_id dummy;
@@ -1267,6 +1272,16 @@ static int check_changes_tracked_files(const struct pathspec *ps)
 		goto done;
 	}
 
+	/*
+	 * "merge" asks a fresh "stash create" process to preserve local
+	 * edits. It cannot reuse its parent's CE_UPTODATE bits. Preload
+	 * the working tree here, after the cheap staged check.
+	 */
+	if (preload && !the_repository->index->fsmonitor_has_run_once) {
+		enable_fscache(0);
+		preload_index(the_repository->index, ps, 0);
+		disable_fscache();
+	}
 	run_diff_files(&rev, 0);
 	if (diff_result_code(&rev)) {
 		ret = 1;
@@ -1286,7 +1301,7 @@ static int check_changes(const struct pathspec *ps, int include_untracked,
 			 struct strbuf *untracked_files)
 {
 	int ret = 0;
-	if (check_changes_tracked_files(ps))
+	if (check_changes_tracked_files(ps, 0))
 		ret = 1;
 
 	if (include_untracked && get_untracked_files(ps, include_untracked,
@@ -1473,6 +1488,17 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 	run_diff_index(&rev, 0);
 
 	cp_upd_index.git_cmd = 1;
+#ifdef WITH_FASTGIT
+	/*
+	 * A partially staged path can be different in all three trees.
+	 * Verify the files selected by diff-index before reset, even if
+	 * the temporary index inherited stale FSMonitor bits.
+	 */
+	if (fastgit_active &&
+	    fsm_settings__get_mode(the_repository) > FSMONITOR_MODE_DISABLED)
+		strvec_pushl(&cp_upd_index.args, "-c",
+			     "core.fsmonitor=false", NULL);
+#endif
 	strvec_pushl(&cp_upd_index.args, "update-index",
 		     "--ignore-skip-worktree-entries",
 		     "-z", "--add", "--remove", "--stdin", NULL);
@@ -1650,12 +1676,16 @@ static int create_stash(int argc, const char **argv, const char *prefix UNUSED,
 	struct strbuf stash_msg_buf = STRBUF_INIT;
 	struct stash_info info = STASH_INFO_INIT;
 	struct pathspec ps;
+	int preload = 0;
 
+#ifdef WITH_FASTGIT
+	preload = fastgit_active;
+#endif
 	/* Starting with argv[1], since argv[0] is "create" */
 	strbuf_join_argv(&stash_msg_buf, argc - 1, ++argv, ' ');
 
 	memset(&ps, 0, sizeof(ps));
-	if (!check_changes_tracked_files(&ps))
+	if (!check_changes_tracked_files(&ps, preload))
 		return 0;
 
 	ret = do_create_stash(&ps, &stash_msg_buf, 0, 0, NULL, 0, &info,

@@ -1639,7 +1639,7 @@ struct repository *repo UNUSED)
 		die("invalid internal worktree status request");
 
 	if (!prefix) {
-		int result = fastgit_execute();
+		int result = fastgit_execute(the_repository, prefix);
 
 		if (result >= 0)
 			return result;

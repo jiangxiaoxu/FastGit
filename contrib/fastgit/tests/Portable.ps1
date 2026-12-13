@@ -244,6 +244,14 @@ try {
 	}
 	Assert-Hot $stage
 	Assert-Hot $codex $noLocks
+	# Touch only the existing parent. Real rule edits are tested below.
+	[IO.Directory]::SetLastWriteTimeUtc("$repo/.git/info", $stamp)
+	foreach ($value in 'false', 'true', 'keep') {
+		$flags = '-c', 'core.fsmonitor=false',
+			'-c', 'core.fscache=true',
+			'-c', "core.untrackedCache=$value"
+		Assert-Hot ($flags + $readOnly)
+	}
 	if ((Get-PortableStats).fullScans -ne $started.fullScans) {
 		throw 'Read-only branch formatting rescanned a clean native tree'
 	}
@@ -266,6 +274,12 @@ try {
 	[IO.File]::WriteAllText("$repo/dir/ignore.tmp", 'ignore')
 	Assert-Git $readOnly
 	Assert-Hot $editor
+	$exclude = "$repo/.git/info/exclude"
+	$oldRules = [IO.File]::ReadAllBytes($exclude)
+	[IO.File]::AppendAllText($exclude, "`ndir/new *`n")
+	Assert-Git $readOnly
+	[IO.File]::WriteAllBytes($exclude, $oldRules)
+	Assert-Git $readOnly
 	Assert-Git @('-c', 'alias.quick=status --short', 'quick')
 	Assert-Git @('-C', 'dir', 'status', '--short', '--', '.')
 	Assert-Git $stage -Directory "$repo/dir"

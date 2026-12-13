@@ -1,13 +1,17 @@
 #include "../../git-compat-util.h"
+#include "../../repository.h"
 #include "fastgit.h"
 #include "lazyload.h"
 
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
 				  int, const char **, int);
-typedef int (__cdecl *execute_fn)(char *, int);
+typedef int (__cdecl *execute_fn)(char *, int, const char *, const char *);
+typedef void (__cdecl *recheck_fn)(char *, int);
 typedef void (__cdecl *published_fn)(void);
 static execute_fn execute;
 static published_fn published;
+static recheck_fn recheck;
+static int writer;
 int fastgit_active;
 /* The last byte stays zero even when the client fills its buffer. */
 char fastgit_dirty_paths[16384 + 1];
@@ -17,7 +21,7 @@ static int is_candidate(const char *cmd)
 	/* Include the index writers gated by FastGit's IndexLock.MayWrite. */
 	static const char * const commands[] = {
 		"status", "ls-files", "diff", "diff-files", "diff-index",
-		"update-index", "fastgit", "add", "rm", "mv", "apply",
+		"update-index", "fastgit", "add", "stage", "rm", "mv", "apply",
 		"stash", "restore", "reset", "commit", "checkout", "switch",
 		"read-tree", "merge", "rebase", "cherry-pick", "revert",
 		"pull", "am"
@@ -71,11 +75,11 @@ static HMODULE load_client(wchar_t *path, DWORD capacity)
 }
 
 int fastgit_prepare(int global_argc, const char **global_argv,
-		    int argc, const char **argv)
+		    int argc, const char **argv, int allow_client)
 {
 	static wchar_t path[MAX_LONG_PATH];
 	const char *bypass;
-	int management;
+	int management, kind;
 	HMODULE module;
 	prepare_fn prepare;
 	execute_fn run;
@@ -87,6 +91,10 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	if (bypass && *bypass)
 		return -1;
 	fastgit_active = 1;
+	/* An inherited -c can disable IPC without disabling local
+	 * preload in child builtins such as "stash create". */
+	if (!allow_client)
+		return -1;
 	management = !strcmp(argv[0], "fastgit");
 	if (!management) {
 		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
@@ -101,34 +109,53 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	if (!module)
 		return -1;
 	prepare = (prepare_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_prepare_v1");
+		GetProcAddress(module, "fastgit_prepare_v2");
 	run = (execute_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_execute_v2");
+		GetProcAddress(module, "fastgit_execute_v3");
+	recheck = (recheck_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_recheck_v1");
 	published = (published_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_published_v1");
-	if (!prepare || !run || !published ||
-	    prepare(path, global_argc, global_argv, argc, argv,
-		    isatty(1)) != 1)
+	if (!prepare || !run || !published || !recheck)
+		return -1;
+	kind = prepare(path, global_argc, global_argv, argc, argv, isatty(1));
+	if (kind != 1 && kind != 2)
 		return -1;
 
+	writer = kind == 2;
 	execute = run;
-	return management ? fastgit_execute() : -1;
+	return management ? fastgit_execute(NULL, NULL) : -1;
 }
 
-int fastgit_execute(void)
+int fastgit_execute(struct repository *repo, const char *prefix)
 {
 	execute_fn run = execute;
+	const char *root = NULL, *index_path = NULL;
 	int result;
 
 	execute = NULL;
 	if (!run || getenv("GIT_PAGER_IN_USE"))
 		return -1;
-	result = run(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1);
+	if (writer) {
+		if (!repo || !(root = repo_get_work_tree(repo)))
+			return -1;
+		index_path = repo_get_index_file(repo);
+	} else if (prefix) {
+		return -1;
+	}
+	result = run(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1,
+		     root, index_path);
+	/*
+	 * A sequencer can publish conflicts before returning nonzero or
+	 * calling exit(). Check the final file, once, even in those cases.
+	 */
+	if (writer && result < 0)
+		atexit(published);
 	return result >= 0 && result <= 255 ? result : -1;
 }
 
-void fastgit_published(void)
+void fastgit_recheck(void)
 {
-	if (published)
-		published();
+	if (writer && recheck)
+		recheck(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1);
 }

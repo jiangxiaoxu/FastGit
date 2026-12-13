@@ -512,16 +512,11 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 	validate_cache_entries(repo->index);
 #ifdef WITH_FASTGIT
 	/* status validates its options and pathspec before trying FastGit. */
-	if (!help && !prefix && p->fn != cmd_status)
-		status = fastgit_execute();
+	if (!help && p->fn != cmd_status)
+		status = fastgit_execute(no_repo ? NULL : repo, prefix);
 #endif
-	if (status < 0) {
+	if (status < 0)
 		status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
-#ifdef WITH_FASTGIT
-		if (!status)
-			fastgit_published();
-#endif
-	}
 	validate_cache_entries(repo->index);
 
 	if (status)
@@ -995,9 +990,10 @@ int cmd_main(int argc, const char **argv)
 	cmd = argv[0];
 
 #ifdef WITH_FASTGIT
-	if (!inherited_config && use_pager != 1) {
+	{
+		int allow_client = !inherited_config && use_pager != 1;
 		int result = fastgit_prepare(argv - global_argv, global_argv,
-					     argc, argv);
+					     argc, argv, allow_client);
 		if (result >= 0)
 			return result;
 	}

@@ -49,6 +49,10 @@
 #include "rebase-interactive.h"
 #include "reset.h"
 #include "branch.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#include "editor.h"
+#endif
 
 #define GIT_REFLOG_ACTION "GIT_REFLOG_ACTION"
 
@@ -3936,6 +3940,10 @@ static int do_exec(struct repository *r, const char *command_line, int quiet)
 	strvec_push(&cmd.args, command_line);
 	strvec_push(&cmd.env, "GIT_CHERRY_PICK_HELP");
 	status = run_command(&cmd);
+#ifdef WITH_FASTGIT
+	/* The command can edit files without going through Git. */
+	fastgit_recheck();
+#endif
 
 	/* force re-reading of the cache */
 	discard_index(r->index);
@@ -4748,6 +4756,16 @@ static void create_autostash_internal(struct repository *r,
 		};
 		struct object_id oid;
 
+#ifdef WITH_FASTGIT
+		/*
+		 * A refresh can invalidate stale bits only in memory.
+		 * The child must verify what the hard reset will discard,
+		 * even when another, staged change alone needs a stash.
+		 */
+		if (fastgit_active && r->index->fsmonitor_has_run_once)
+			strvec_pushl(&stash.args, "-c",
+				     "core.fsmonitor=false", NULL);
+#endif
 		strvec_pushl(&stash.args,
 			     "stash", "create",
 			     message ? message : "autostash", NULL);
@@ -6728,6 +6746,14 @@ int complete_action(struct repository *r, struct replay_opts *opts, unsigned fla
 
 	res = edit_todo_list(r, opts, todo_list, &new_todo, shortrevisions,
 			     shortonto, flags);
+#ifdef WITH_FASTGIT
+	if (!res && fastgit_active) {
+		const char *editor = git_sequence_editor();
+
+		if (editor && strcmp(editor, ":"))
+			fastgit_recheck();
+	}
+#endif
 	if (res == -1)
 		return -1;
 	else if (res == -2) {

@@ -51,6 +51,9 @@
 #include "commit-reach.h"
 #include "wt-status.h"
 #include "commit-graph.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 #define DEFAULT_TWOHEAD (1<<0)
 #define DEFAULT_OCTOPUS (1<<1)
@@ -353,6 +356,12 @@ static int save_state(struct object_id *stash)
 		repo_update_index_if_able(the_repository, &lock_file);
 	rollback_lock_file(&lock_file);
 
+#ifdef WITH_FASTGIT
+	/* Do not lose the parent's invalidations on strategy rollback. */
+	if (*fastgit_dirty_paths &&
+	    the_repository->index->fsmonitor_has_run_once)
+		strvec_pushl(&cp.args, "-c", "core.fsmonitor=false", NULL);
+#endif
 	strvec_pushl(&cp.args, "stash", "create", NULL);
 	cp.out = -1;
 	cp.git_cmd = 1;

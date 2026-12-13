@@ -12,7 +12,7 @@ internal static partial class IndexLock
     private const int ObservationMs = 1000;
     private const int PollMs = 100;
 
-    public static Result? Before(Route route)
+    public static Result? Before(Route route, string? nativeIndex = null)
     {
         if (route.Operation == Operation.Self)
         {
@@ -24,9 +24,13 @@ internal static partial class IndexLock
                 : Wait(path, true);
         }
 
-        if (!MayWrite(route) || Route.HasContextOverrides() ||
+        if (!MayWrite(route) ||
+            Route.HasContextOverrides(route.Operation == Operation.Forward) ||
             Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
             return null;
+        if (nativeIndex != null)
+            return File.Exists(nativeIndex + ".lock")
+                ? Wait(nativeIndex, false) : null;
         string? root = FindLockedRoot(route.Root);
         if (root == null) return null;
         string? index = Resolve(root);
@@ -40,9 +44,12 @@ internal static partial class IndexLock
         return route.Command switch
         {
             "status" => route.OptionalLocks,
-            "add" or "rm" or "mv" => !options.Contains("-n"),
+            "add" or "stage" or "rm" or "mv" => !options.Contains("-n"),
             "apply" => options.Any(x => x is "--index" or "--cached" or "--3way" or "-3"),
-            "stash" => route.Args is [] or ["push" or "pop" or "apply" or "save" or "branch", ..],
+            // With options and no subcommand Git assumes "stash push".
+            "stash" => route.Args is [] or
+                ["push" or "pop" or "apply" or "save" or "branch", ..] ||
+                route.Args[0].StartsWith('-'),
             "update-index" => !options.Any(x => x is "--show-index-version" or "--test-untracked-cache"),
             "restore" or "reset" or "commit" or "checkout" or "switch" or "read-tree"
                 or "merge" or "rebase" or "cherry-pick" or "revert" or "pull" or "am" => true,
@@ -56,15 +63,23 @@ internal static partial class IndexLock
         for (DirectoryInfo? d = new(cwd); d != null; d = d.Parent)
         {
             string dotGit = Path.Combine(d.FullName, ".git");
-            if (Directory.Exists(dotGit))
-                return File.Exists(Path.Combine(dotGit, "index.lock")) ? d.FullName : null;
-            if (!File.Exists(dotGit)) continue;
-            string? line = File.ReadLines(dotGit).FirstOrDefault();
-            if (line == null || !line.StartsWith("gitdir: ", StringComparison.Ordinal)) return null;
-            string gitDir = Path.GetFullPath(line[8..], d.FullName);
-            return File.Exists(Path.Combine(gitDir, "index.lock")) ? d.FullName : null;
+            if (!Directory.Exists(dotGit) && !File.Exists(dotGit)) continue;
+            var path = DefaultIndex(d.FullName);
+            return path != null && File.Exists(path + ".lock")
+                ? d.FullName : null;
         }
         return null;
+    }
+
+    internal static string? DefaultIndex(string root)
+    {
+        string marker = Path.Combine(root, ".git");
+        if (Directory.Exists(marker)) return Path.Combine(marker, "index");
+        if (!File.Exists(marker)) return null;
+        string? line = File.ReadLines(marker).FirstOrDefault();
+        if (line == null || !line.StartsWith("gitdir: ",
+            StringComparison.Ordinal)) return null;
+        return Path.Combine(Path.GetFullPath(line[8..], root), "index");
     }
 
     private static string? Resolve(string root)

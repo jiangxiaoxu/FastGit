@@ -73,10 +73,13 @@ The root `git.exe` is an unstripped build product. Test the assembled
   pathspec validation. Other eligible builtins use the hook in
   `run_builtin()`. The management entry is `git fastgit`.
 - `src/FastGit/NativeClient.cs` exports the NativeAOT entry points for
-  preparation, execution and notification of a successful builtin.
-  `Commands/Route.cs` defines the supported invocations. Read-only status
-  accepts a small set of explicit configuration overrides. Other overrides
-  stay in Git. Exact snapshots are keyed by arguments and overrides.
+  preparation, execution, writer rechecks and exit notification.
+  `fastgit_prepare_v2` distinguishes readers from native writers.
+  `fastgit_execute_v3` checks Git's worktree root and default index
+  after setup, including linked worktrees and subdirectory writers.
+  `Commands/Route.cs` limits read-only status overrides. Exact snapshots
+  are keyed by arguments and overrides. The separate writer allowlist
+  leaves configuration and editors in the foreground process.
 - `Service.cs` manages the per-user, per-distribution worktree service.
   It compares release fingerprints before a new request can execute.
   The service image lives in a content-addressed user cache, leaving the
@@ -87,14 +90,25 @@ The root `git.exe` is an unstripped build product. Test the assembled
 - `WriterHints.cs` reports observed paths to writers before locking.
   `fsmonitor.c` uses them only to invalidate native cache entries.
   `unpack-trees.c` rechecks monitored files at risk of replacement.
-  A successful command can signal a hot daemon to read the new index.
-  Background prefetch never runs a Git command, hook or filter.
+  A writer has a 50 ms pipe I/O budget. A busy service can request
+  a full native check. `sequencer.c` rechecks after an external command
+  or a todo editor. An exit notification covers both success and
+  conflicts. Background prefetch checks the published file and never
+  runs a Git command, hook or filter.
+- `builtin/stash.c` preloads the working tree in parallel for
+  `stash create` when the staged check is clean and FSMonitor is off.
+  This includes the rollback snapshot for a two-parent merge. With
+  FSMonitor active, autostash checks the disk before its hard reset.
+  A merge also requests that check for rollback when the parent saw
+  invalidations. The child cannot rely on in-memory flag changes.
+  Stash also rechecks partially staged paths in its temporary index.
 - `IndexChanges.cs` reconciles a published index against the last
   observed snapshot. `Index/GitIndex.cs` verifies the complete encoding
   and rotates retired buffers. In the fork, a private read-only v2
   status request limits the worktree comparison to candidate paths.
   `wt-status.c` still compares the entire index to HEAD. The standalone
-  backend uses a separate cached diff when refs change.
+  backend uses a separate cached diff when refs change. Git interprets
+  ordinary file conflicts across stages 1, 2 and 3.
 - `read-cache.c` can reserve a whole v2 or v3 entry in the hash buffer.
   `sha1dc_git.c` prefers the accelerated collision-detecting SHA-1
   backend for eligible builtins. Explicit backend selection still wins.
@@ -109,6 +123,12 @@ The root `git.exe` is an unstripped build product. Test the assembled
   client checks the server process before sending a quit packet.
 - `Repository.cs` owns snapshots. Baselines disable Git's filesystem
   caches. The file watcher and optional USN journal invalidate stale data.
+  `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
+  With a continuous journal it checks for renewal after five minutes.
+  Only a quiet period with the same index identity, rule digests and
+  HEAD can renew. FSMonitor cookies under Git metadata are ignored.
+  A renewal reads up to 4 MiB of rule files in total. Unknown filters,
+  larger inputs or an unconfirmed HEAD require a new baseline.
   Uncertain or unsupported operations fall back to Git. A request that
   might have published an index write is never replayed after a lost reply.
 - `Index/IndexLock.cs` distinguishes callers waiting on a lock from active
@@ -135,6 +155,10 @@ cover lazy initialization, linked worktrees, nonstandard inherited handles,
 directory replacement, deletion and automatic shutdown. Index tests check
 complete bytes against the bypass path, staged and unstaged changes,
 external index replacement and writer behavior with a frozen FSMonitor.
+Writer route and sequencer tests cover subdirectories, temporary
+configuration, alternate indexes, interactive and apply-based rebase,
+local pull, am, partial staging, autostash, conflict recovery,
+cherry-pick and revert.
 
 `just test-setup` verifies both checksums and extracts the real installer
 with innounp. It compares executable files, DLLs, notices and sources,

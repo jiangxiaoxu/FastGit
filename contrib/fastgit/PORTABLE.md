@@ -26,7 +26,7 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.4.0)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.0)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
@@ -59,13 +59,22 @@ worktree data stays in process memory.
 Windows queues file notifications while the daemon waits. On the next
 query, it checks notifications, index and configuration changes, plus the
 USN journal where available. Gaps, overflow and expired snapshots can
-require a new scan. Check `overflows` and `lastGap` in the JSON report.
-A deleted directory in a journal batch can be excluded only if its
-surviving parent is confirmed to be outside the worktree. If the journal
-exceeds its read budget or a parent denies access, the service discards
-the snapshot and builds a new one using directory notifications. This
-mode expires after 30 seconds. The next baseline retries the journal.
-Files changing concurrently with a query can affect the result.
+require a new scan. The JSON report shows `overflows` and `lastGap` for
+watch failures. Check `lastInvalidation` for the last snapshot reset,
+including rule changes and expiry.
+If a deleted directory cannot be resolved, the service checks its
+surviving parent. A parent outside the worktree or inside its Git
+metadata can rule out a working file change. If the journal exceeds
+its read budget or a parent denies access, the service discards the
+snapshot and uses directory notifications for up to 30 seconds. The
+next baseline retries the journal.
+
+With a continuous journal, the first query after five minutes checks
+whether the worktree stayed quiet. To renew the snapshot it verifies
+the original index identity, configuration and rule files, and HEAD.
+Git's FSMonitor synchronization cookies do not count as edits. A period
+with worktree changes still expires. Files changing during a query
+can affect the result.
 Use `git fastgit verify --full` to check against a disk scan.
 
 `git --no-optional-locks status` leaves the index unchanged. Ordinary
@@ -77,19 +86,26 @@ busy lock. A stable, abandoned lock is saved as
 ## Index changes
 
 Git still owns the lock, filters, object database, hooks, conflict
-resolution and publication for commands such as `add`, `commit`,
-`checkout`, `switch` and `merge`. They can consult an existing, warm
-daemon at the worktree root. Running them by themselves does not start
-a daemon or populate an empty one. A reported edit can invalidate a
-stale FSMonitor result. The daemon cannot mark a file clean for a writer.
+resolution and publication. Commands including `add`, `stage`, `commit`,
+`checkout`, `switch`, `merge`, `rebase`, `pull`, `am`, `cherry-pick`, `revert`
+and `stash push` can consult a warm daemon from the root or a
+subdirectory. They do not start a daemon or populate an empty one.
+Common overrides such as `-c user.name=...`, `-c user.email=...` and
+`-c core.hooksPath=...` stay with the command. Explicit alternate indexes
+and unsupported overrides stay on the native path.
 
-After a successful command the service can read the published index
-ahead of the next query. The next status checks the actual index, HEAD
-and notifications, including changes made by other Git installations.
-For ordinary entries it can reuse unchanged paths, recheck changed files
-and compare the entire staging area with HEAD for rename detection.
-Special entries, lost events or changes beyond the bounded path list
-can still require a full scan. A scoped status may skip its optional
+Reported edits can invalidate stale FSMonitor results. The daemon
+cannot mark a file clean for a writer. Rebase can request fresh hints
+after a todo editor or an external `exec` command. The service can
+prefetch a published index at command exit, even after a conflict.
+It never retries a command that wrote an index.
+
+The next status checks the actual index, HEAD and notifications,
+including changes made by other Git installations. For ordinary files
+it can reuse unchanged paths and recheck changed files. Git compares
+the entire staging area with HEAD for rename detection and interprets
+unmerged stages. Special entries, lost events or changes beyond the
+bounded path list can require a full scan. A scoped status may skip its
 stat write. An explicit `git update-index --refresh` still verifies
 eligibility for a complete refresh.
 
@@ -104,7 +120,9 @@ Use `git fastgit stats --json` to see how much work was shared.
 
 The fork leaves `core.fsmonitor`, `core.fscache` and
 `core.untrackedCache` under Git's control. They can still help native
-commands. The service disables them for its disk comparisons.
+commands. Read-only porcelain status accepts the three cache options
+together via `-c`, including `core.untrackedCache=keep`. The service
+disables them for its own disk comparisons.
 If a repository's configured Git hides a change, use the diagnostics
 below before deciding whether to turn off FSMonitor in that repository.
 

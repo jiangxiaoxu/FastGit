@@ -783,7 +783,9 @@ void fscache_merge(struct fscache *dest)
 	 * cache to merge into.
 	 */
 	if (!dest) {
-		fscache_enable(0);
+		/* A preload worker has no parent cache to take ownership. */
+		if (cache)
+			fscache_disable();
 		return;
 	}
 	if (!cache)
