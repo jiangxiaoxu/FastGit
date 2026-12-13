@@ -113,7 +113,7 @@ try {
     Assert-Parity @('status', '--porcelain=v2', '-z', '--branch', '-uall')
     Assert-Parity @('status', '--short', '--ignored=matching', '--no-renames', '-unormal')
     Assert-Parity ($readOnly + @('--renames', '--', 'Script/'))
-    $queryHits = (Get-Stats).hits
+    $queryStart = Get-Stats
     Assert-Parity ($readOnly + @('--renames', '--', 'Script/'))
     $filesChanged = @('--no-optional-locks', 'diff', '--name-status', '--no-renames', '-z', '--')
     Assert-Parity $filesChanged
@@ -122,7 +122,11 @@ try {
     Assert-Parity @('diff-index', '--cached', 'HEAD', '--raw', '-z', '--no-renames', '--full-index', '--no-abbrev', '--diff-filter=ADMTU', '--ita-invisible-in-index')
     Assert-Parity @('diff-files', '--name-only', '-z', '--')
     Assert-Parity @('--no-optional-locks', 'diff', '--quiet') -ExpectFailure
-    if ((Get-Stats).hits -lt $queryHits + 2) { throw 'No cache reuse for scoped status and diff' }
+    $queryEnd = Get-Stats
+    if ($queryEnd.hits -lt $queryStart.hits + 2) {
+        $samples = @($queryStart, $queryEnd) | ConvertTo-Json -Compress
+        throw "No cache reuse for scoped status and diff. $samples"
+    }
     Assert-Parity @('-C', 'Script', 'status', '--short', '--', '.')
     Assert-Parity @('diff', '--quiet') -ExpectFailure
     Assert-Parity @('ls-files')

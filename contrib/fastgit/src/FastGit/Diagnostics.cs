@@ -8,7 +8,8 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     bool Watching, bool Journal, long Hits, long Misses, long FullScans,
     long NativeScans, long IncrementalScans, long Overflows, long IndexWrites,
     int ScannedDirectories, int UntrackedCandidates, string? ScanFallback,
-    long Generation, long Forwarded, string? LastFallback, long GitCalls, double GitCpuSeconds,
+    long Generation, long Forwarded, string? LastFallback, string? LastGap,
+    long GitCalls, double GitCpuSeconds,
     double DaemonCpuSeconds, long WorkingSetBytes, long PrivateBytes, long AllocatedBytes,
     DateTime? ObservedAt, DateTime? VerifiedAt);
 internal sealed record IndexReport(int Version, string Hash, bool ChecksumPresent, int Entries, string[] Extensions);
@@ -58,7 +59,7 @@ internal sealed partial class Repository
             ["verify", ..] => Verify(true, args.Contains("--full")),
             _ => Result.Failure("unknown service command.", 2)
         };
-        if (watch != null && watch.Drain().Any)
+        if (watch != null && DrainChanges().Any)
         {
             Reset();
             return Result.Failure("worktree changed during inspection. Try again.");
@@ -114,7 +115,8 @@ internal sealed partial class Repository
             watch != null, watch?.HasJournal ?? false, hits, misses,
             fullScans, nativeScans, incrementalScans, overflows, indexWrites,
             scannedDirectories, untrackedCandidates, scanFallback, generation,
-            forwarded, lastFallback, git.Calls, git.CpuSeconds, process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
+            forwarded, lastFallback, lastGap, git.Calls, git.CpuSeconds,
+            process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
             process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(), observedAt, verifiedAt);
         if (json) return Result.Text(JsonSerializer.Serialize(stats, Reports.Default.ServiceStats));
         return Result.Text($"""
@@ -124,6 +126,7 @@ internal sealed partial class Repository
             Index: {stats.IndexPath}
             Watching: {stats.Watching}
             USN cross-check: {stats.Journal}
+            Last monitoring gap: {stats.LastGap ?? "-"}
             Generation: {generation}, hits: {hits}, misses: {misses}
             Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}
             Directories: {scannedDirectories}, untracked candidates: {untrackedCandidates}
