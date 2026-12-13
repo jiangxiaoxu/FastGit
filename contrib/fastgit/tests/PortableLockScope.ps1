@@ -208,6 +208,29 @@ sleep 0.2 && cat
 	}
 }
 
+function Assert-ProbeRelease {
+	# This stock commit predates the probe and must prevent recovery.
+	# Give the helper only a short interval after the observation period.
+	$rootPath = [Path]::GetFullPath($sandbox)
+	$source = [Path]::GetFullPath("$rootPath/probe")
+	$dest = [Path]::GetFullPath("$rootPath/released")
+	if ([Path]::GetDirectoryName($source) -cne $rootPath -or
+		[Path]::GetDirectoryName($dest) -cne $rootPath) {
+		throw 'Unexpected probe paths'
+	}
+	[void][Directory]::CreateDirectory($source)
+	$null = Invoke-Program $Git @('init', '-q', '-b', 'main') $source
+	[File]::WriteAllText("$source/.git/index.lock", 'candidate')
+	[File]::WriteAllText("$source/file", 'new')
+	$limit = @{ FASTGIT_LOCK_TIMEOUT_MS = '1100' }
+	$null = Invoke-Program $portable @('add', '--', 'file') $source $limit `
+		-ExpectedExit 75
+	[Directory]::Move($source, $dest)
+	if ([File]::ReadAllText("$dest/.git/index.lock") -cne 'candidate') {
+		throw 'Timeout changed the candidate'
+	}
+}
+
 function Test-HeldCommit([string]$Client, [string]$Label,
 	[string]$Target = $repo, [switch]$Recover, [switch]$Crash,
 	[Diagnostics.Process]$EarlierWaiter, [switch]$Bypass, [switch]$Nested) {
@@ -266,6 +289,7 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 				}
 				$code = $EarlierWaiter.ExitCode
 				if ($code) { throw "Waiter exited $code" }
+				Assert-ProbeRelease
 			}
 
 			# Wait past the stable-file observation period.

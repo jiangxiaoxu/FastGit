@@ -264,7 +264,9 @@ internal static partial class IndexLock
         if (possibleOwners.Length == 0) return true;
 
         string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        // A timed-out ownership probe must not keep the worktree open.
         var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true,
+            WorkingDirectory = Environment.SystemDirectory,
             RedirectStandardOutput = true, RedirectStandardError = true };
 		Git.ApplyEnvironment(start);
         start.Environment["FASTGIT_LOCK_PIDS"] = possibleOwners;
@@ -331,10 +333,14 @@ internal static partial class IndexLock
 			""");
         try
         {
+            if (timeout >= 0 && timer.ElapsedMilliseconds >= timeout) return false;
             using var child = Process.Start(start)!;
             int remaining = timeout < 0 ? 5000 :
                 (int)Math.Clamp(timeout - timer.ElapsedMilliseconds, 0, 5000);
-            return child.WaitForExit(remaining) && child.ExitCode == 0;
+            if (child.WaitForExit(remaining)) return child.ExitCode == 0;
+            try { child.Kill(); }
+            catch (InvalidOperationException) { } // Exited at the deadline.
+            return false;
         }
         catch (Win32Exception) { return false; }
     }
