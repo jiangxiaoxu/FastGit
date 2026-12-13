@@ -858,6 +858,7 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 	struct merge_options o;
 	struct object_id c_tree;
 	struct object_id index_tree;
+	const struct object_id *base = &info->b_tree;
 	struct tree *head, *merge, *merge_base;
 	struct lock_file lock = LOCK_INIT;
 
@@ -872,9 +873,16 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 
 	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR);
 	if (index) {
-		if (oideq(&info->b_tree, &info->i_tree) ||
-		    oideq(&c_tree, &info->i_tree)) {
+		if (oideq(&info->b_tree, &info->i_tree)) {
 			has_index = 0;
+		} else if (oideq(&c_tree, &info->i_tree)) {
+			/*
+			 * After --keep-index the staged changes are already
+			 * present. Apply just the worktree delta from that
+			 * state, then put the same index back.
+			 */
+			base = &info->i_tree;
+			oidcpy(&index_tree, &c_tree);
 		} else {
 			struct strbuf out = STRBUF_INIT;
 
@@ -900,7 +908,7 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 	o.branch2 = label_theirs ? label_theirs : "Stashed changes";
 	o.ancestor = label_base ? label_base : "Stash base";
 
-	if (oideq(&info->b_tree, &c_tree))
+	if (oideq(base, &c_tree))
 		o.branch1 = "Version stash was based on";
 
 	if (quiet)
@@ -911,7 +919,7 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 
 	head = lookup_tree(o.repo, &c_tree);
 	merge = lookup_tree(o.repo, &info->w_tree);
-	merge_base = lookup_tree(o.repo, &info->b_tree);
+	merge_base = lookup_tree(o.repo, base);
 
 	clean = merge_ort_nonrecursive(&o, head, merge, merge_base);
 
@@ -1700,7 +1708,7 @@ static void collect_stash_paths(struct stash_paths *paths,
 }
 
 static int stash_working_tree(struct stash_info *info, const struct pathspec *ps,
-			      int include_untracked, int keep_index)
+			      int include_untracked)
 {
 	int ret = 0;
 	struct child_process cp_upd_index = CHILD_PROCESS_INIT;
@@ -1726,11 +1734,11 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 
 	collect_stash_paths(&paths, &info->b_commit);
 	/*
-	 * Newly staged paths can be missing on both sides of the first
-	 * comparison. Check for replacements that --keep-index will
-	 * overwrite or that -u will record in the untracked parent.
+	 * A staged addition replaced by a directory or hidden by a
+	 * file can be missing on both sides of the first comparison.
+	 * Leaving it in the worktree tree would block a later apply.
 	 */
-	if (!paths.error && (keep_index == 1 || include_untracked)) {
+	if (!paths.error && !oideq(&info->b_tree, &info->i_tree)) {
 		paths.staged_additions = 1;
 		collect_stash_paths(&paths, &info->b_commit);
 	}
@@ -1788,14 +1796,14 @@ done:
 static int do_create_stash(const struct pathspec *ps, struct strbuf *stash_msg_buf,
 			   int include_untracked, int patch_mode,
 			   struct interactive_options *interactive_opts,
-			   int only_staged, int keep_index,
-			   struct stash_info *info, struct strbuf *patch,
+			   int only_staged, struct stash_info *info, struct strbuf *patch,
 			   int quiet)
 {
 	int ret = 0;
 	int flags = 0;
 	int untracked_commit_option = 0;
 	const char *head_short_sha1 = NULL;
+	const struct object_id *head_tree;
 	const char *branch_ref = NULL;
 	const char *branch_name = "(no branch)";
 	char *branch_name_buf = NULL;
@@ -1820,9 +1828,14 @@ static int do_create_stash(const struct pathspec *ps, struct strbuf *stash_msg_b
 					     "the initial commit yet"));
 		ret = -1;
 		goto done;
-	} else {
-		head_commit = lookup_commit(the_repository, &info->b_commit);
 	}
+	head_commit = lookup_commit(the_repository, &info->b_commit);
+	if (!head_commit || repo_parse_commit(the_repository, head_commit) ||
+	    !(head_tree = get_commit_tree_oid(head_commit))) {
+		ret = error(_("cannot read HEAD tree"));
+		goto done;
+	}
+	oidcpy(&info->b_tree, head_tree);
 
 	if (!check_changes(ps, include_untracked, &untracked_files)) {
 		ret = 1;
@@ -1880,7 +1893,7 @@ static int do_create_stash(const struct pathspec *ps, struct strbuf *stash_msg_b
 			goto done;
 		}
 	} else {
-		if (stash_working_tree(info, ps, include_untracked, keep_index)) {
+		if (stash_working_tree(info, ps, include_untracked)) {
 			if (!quiet)
 				fprintf_ln(stderr, _("Cannot save the current "
 						     "worktree state"));
@@ -1951,7 +1964,7 @@ static int create_stash(int argc, const char **argv, const char *prefix UNUSED,
 	if (!check_changes_tracked_files(&ps, preload))
 		return 0;
 
-	ret = do_create_stash(&ps, &stash_msg_buf, 0, 0, NULL, 0, 0, &info,
+	ret = do_create_stash(&ps, &stash_msg_buf, 0, 0, NULL, 0, &info,
 			      NULL, 0);
 	if (!ret)
 		printf_ln("%s", oid_to_hex(&info.w_commit));
@@ -2081,8 +2094,7 @@ static int do_push_stash(const struct pathspec *ps, const char *stash_msg, int q
 	if (stash_msg)
 		strbuf_addstr(&stash_msg_buf, stash_msg);
 	if (do_create_stash(ps, &stash_msg_buf, include_untracked, patch_mode,
-			    interactive_opts, only_staged, keep_index,
-			    &info, &patch, quiet)) {
+			    interactive_opts, only_staged, &info, &patch, quiet)) {
 		ret = -1;
 		goto done;
 	}
