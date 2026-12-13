@@ -15,5 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="FastGit.Tests" />
+    <LinkerArg Include="/PDBALTPATH:$(AssemblyName).pdb"
+               Condition="'$(PublishAot)' == 'true'" />
   </ItemGroup>
 </Project>

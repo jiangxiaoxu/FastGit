@@ -78,10 +78,15 @@ $start = [Diagnostics.ProcessStartInfo]::new($bash)
 $start.WorkingDirectory = $root
 $start.UseShellExecute = $false
 $start.Environment['MSYSTEM'] = 'UCRT64'
+# Keep build-machine paths out of portable version and prefix strings.
+$start.Environment['MSYS2_ARG_CONV_EXCL'] =
+	'-DSHELL_PATH=;-DFALLBACK_RUNTIME_PREFIX='
 $start.Environment['PATH'] = "$bin;$usr;$env:PATH"
 $start.ArgumentList.Add('-c')
 $start.ArgumentList.Add(
-	"make -j$Jobs NO_RUST=1 FASTGIT=1 GIT_VERSION=$version git.exe")
+	# A fixed GIT_VERSION does not by itself refresh the source commit.
+	"make -j$Jobs -W version-def.h.in NO_RUST=1 " +
+	"FASTGIT=1 GIT_VERSION=$version git.exe")
 $process = [Diagnostics.Process]::Start($start)
 try {
 	$process.WaitForExit()
