@@ -65,6 +65,10 @@ internal static partial class Service
 
     public static string? WriterHints(string root, Span<byte> output)
     {
+        // A cold, idle or unavailable service has no worktree baseline.
+        // Only a complete reply can narrow Git's FSMonitor recheck.
+        output.Clear();
+        output[0] = (byte)'/';
         if (FileIdentity.At(root) is not { } identity) return null;
         string name = Id(root, identity);
 	// On Windows even Connect(0) can wait on a busy pipe. Check
@@ -74,10 +78,6 @@ internal static partial class Service
         using var client = new NamedPipeClientStream(".", name,
             PipeDirection.InOut,
             PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
-        // If a live service times out while prefetching a large index,
-        // force a native check instead of trusting a stale FSMN bitmap.
-        output[0] = (byte)'/';
-        output[1] = 0;
         byte[] body = Encoding.UTF8.GetBytes(
             string.Join('\0', Context(), "0", "0", WriterRequest));
         byte[] request = new byte[body.Length + 4];
@@ -94,7 +94,6 @@ internal static partial class Service
             .GetAwaiter().GetResult();
         int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
         int code = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (code == DelegateToGit) output[0] = 0;
         if (code != 0 || (uint)length > output.Length) return null;
         if (length == 0) output[0] = 0;
         else

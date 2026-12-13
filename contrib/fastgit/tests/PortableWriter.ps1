@@ -29,7 +29,7 @@ function Initialize-FrozenIndex {
 	}
 }
 
-function Initialize-StashEdits(
+function Initialize-FrozenEdits(
 	[string]$Branch, [string]$Staged, [switch]$StageOnly
 ) {
 	$start = 'checkout', '-qf', '-b', $Branch, $base.Trim()
@@ -64,7 +64,7 @@ function Initialize-StashEdits(
 	}
 }
 
-function Get-HotStatus([string[]]$Command, $Reference) {
+function Get-HotQuery([string[]]$Command, $Reference) {
 	Get-HotReadStats {
 		$actual = Invoke-Program $git $Command
 		Assert-ProgramEqual $actual $Reference "$Command"
@@ -86,7 +86,7 @@ function Assert-HotChanges([string]$Expected) {
 	if (($changes -join ', ') -cne $Expected) {
 		throw "Expected $Expected from uncached Git, got $changes"
 	}
-	Get-HotStatus $query $want
+	Get-HotQuery $query $want
 }
 
 function Assert-Writer($Before, [string]$Action, [switch]$Prefetch) {
@@ -116,7 +116,7 @@ function Get-StashWriterStats($Reference, [bool]$Cold) {
 		$null = Invoke-Program $git @('fastgit', 'stop')
 		return
 	}
-	Get-HotStatus $query $Reference
+	Get-HotQuery $query $Reference
 }
 
 function Invoke-StashPush([string[]]$Command, $Before) {
@@ -183,6 +183,28 @@ try {
 		'2')
 	Initialize-FrozenIndex
 
+	# Only f is selected. Keep the unrelated FSMN bit for g even when
+	# no service is available to supply a list of dirty files.
+	$null = Invoke-Program $git @('fastgit', 'stop')
+	$bits = 'ls-files', '-f', '--', 'f', 'g'
+	foreach ($flag in '--no-fsmonitor-valid', '--fsmonitor-valid') {
+		$null = Invoke-Program $git @('update-index', $flag, 'f')
+		$tag = if ($flag -eq '--fsmonitor-valid') { 'h' } else { 'H' }
+		if ((Get-NativeText $bits) -cne "$tag f`nh g`n") {
+			throw "Unexpected monitor flags after $flag"
+		}
+	}
+	[File]::WriteAllText("$repo/f", 'scoped edit')
+	if (Get-NativeText $query) { throw 'Expected a hidden edit to f' }
+	$null = Invoke-Program $git @('add', '--', 'f')
+	if ((Get-NativeText @('cat-file', 'blob', ':f')) -cne 'scoped edit' -or
+		(Get-NativeText @('ls-files', '-f', '--', 'g')) -cne "h g`n" -or
+		(Get-Stats).running) {
+		throw 'Scoped add missed f, cleared g or started a daemon'
+	}
+	$null = Get-NativeText ($scan + @('checkout', 'HEAD', '--', 'f'))
+	Initialize-FrozenIndex
+
 	# Warm only the exact output cache before the first writer.
 	$plain = '--no-optional-locks', 'status'
 	[File]::WriteAllText("$repo/only-exact", 'plain edit')
@@ -191,7 +213,7 @@ try {
 		!$utf8.GetString($want.Stdout).Contains('only-exact')) {
 		throw 'Expected only uncached Git to see the plain status edit'
 	}
-	$before = Get-HotStatus $plain $want
+	$before = Get-HotQuery $plain $want
 	$null = Invoke-Program $git $add
 	Assert-Writer $before 'add -u after plain status'
 	$blob = Get-NativeText @('cat-file', 'blob', ':only-exact')
@@ -291,7 +313,7 @@ try {
 	if (!$utf8.GetString($want.Stdout).StartsWith('1 M. ')) {
 		throw 'Expected only a staged change'
 	}
-	$before = Get-HotStatus $query $want
+	$before = Get-HotQuery $query $want
 	[File]::Move($previous, $path, $true)
 	if (Get-NativeText $query) { throw 'Old FSMN bits were not stale' }
 	$null = Invoke-Program $git $add
@@ -301,13 +323,65 @@ try {
 		throw 'External index replacement hid a worktree change'
 	}
 
+	$null = Get-NativeText @('config', 'core.untrackedCache', 'false')
+	# The first edit predates the watch. An index-only service can see
+	# the second edit but cannot infer a complete set of dirty paths.
+	$prefix = @{ f = 'unstaged'; g = 'staged'; 'late file' = 'late' }
+	foreach ($case in 'cold-commit', 'idle-add', 'listing-stash') {
+		Initialize-FrozenEdits $case 'g'
+		$null = Invoke-Program $git @('fastgit', 'stop')
+		if ($case -eq 'idle-add') {
+			$null = Invoke-Program $git @('fastgit', 'start')
+		} elseif ($case -eq 'listing-stash') {
+			$want = Invoke-Program $git $stage -Environment $bypass
+			$before = Get-HotQuery $stage $want
+			if ($before.observedAt -or $before.fullScans) {
+				throw 'Expected only the index to be cached'
+			}
+		}
+		[File]::WriteAllText("$repo/late file", "late $case")
+		if ((Get-NativeText $query) -cnotmatch "^1 M\. [^\0]+ g\0$") {
+			throw "Expected both edits to be hidden for $case"
+		}
+		switch ($case) {
+			'cold-commit' {
+				$null = Invoke-Program $git @('commit', '-qam', $case)
+				if ((Get-Stats).running) { throw 'Commit started a daemon' }
+				$tree = 'HEAD'
+			}
+			'idle-add' {
+				$null = Invoke-Program $git $add
+				$idle = Get-Stats
+				if (!$idle.running -or $idle.watching -or $idle.gitCalls) {
+					throw 'Add activated the empty service'
+				}
+				$tree = ''
+			}
+			'listing-stash' {
+				Invoke-StashPush @('stash', 'push') $before
+				if (Get-NativeText ($scan + $query)) {
+					throw 'Stash left a hidden edit behind'
+				}
+				$tree = 'stash'
+			}
+		}
+		foreach ($name in $prefix.Keys) {
+			$blob = Get-NativeText @('cat-file', 'blob', "${tree}:$name")
+			if ($blob -cne "$($prefix[$name]) $case") {
+				throw "$case missed an edit to $name"
+			}
+		}
+		if ($tree -eq 'stash') {
+			$null = Invoke-Program $git @('stash', 'pop', '--index')
+		}
+	}
+
 	# The stash child must save f before the parent resets the worktree.
 	# Staged g alone is enough to trigger autostash even if f was missed.
-	$null = Get-NativeText @('config', 'core.untrackedCache', 'false')
 	$tip = Get-NativeText @('rev-parse', 'other')
 	foreach ($verb in 'rebase', 'merge') {
 		$branch = "autostash-$verb"
-		Initialize-StashEdits $branch 'g'
+		Initialize-FrozenEdits $branch 'g'
 		$want = Invoke-Program $git ($scan + $query) `
 			-Environment $bypass
 		$records = $utf8.GetString($want.Stdout) -split "`0"
@@ -315,7 +389,7 @@ try {
 			$records[1] -cnotmatch '^1 M\. .* g$') {
 			throw "Missing unstaged f or staged g before $verb"
 		}
-		$before = Get-HotStatus $query $want
+		$before = Get-HotQuery $query $want
 		$cmd = '-c', 'user.name=Test', $verb, '--autostash', 'other'
 		$result = Invoke-Program $git $cmd
 		Assert-Writer $before "$cmd"
@@ -345,7 +419,7 @@ try {
 	# The worktree version of a partially staged file can differ from
 	# both HEAD and the index. Check the two stash trees separately.
 	foreach ($case in 'implicit', 'explicit', 'cold') {
-		Initialize-StashEdits $case 'f'
+		Initialize-FrozenEdits $case 'f'
 		$command = 'stash', 'push'
 		if ($case -eq 'implicit') {
 			$command = 'stash', '-u'
@@ -376,7 +450,7 @@ try {
 	# Staged g triggers the reset even when FSMonitor hides the
 	# replacement of f. Its child must survive without -u.
 	foreach ($case in 'df-hot', 'df-cold') {
-		Initialize-StashEdits $case 'g' -StageOnly
+		Initialize-FrozenEdits $case 'g' -StageOnly
 		$staged = Invoke-Program $git ($scan + $query) `
 			-Environment $bypass
 		$before = Get-StashWriterStats $staged ($case -eq 'df-cold')

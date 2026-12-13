@@ -26,6 +26,10 @@
 #include "add-interactive.h"
 #include "merge-ll.h"
 #include "apply.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#include "fsmonitor.h"
+#endif
 
 static const char * const builtin_add_usage[] = {
 	N_("git add [<options>] [--] <pathspec>..."),
@@ -457,6 +461,43 @@ static int add_resolved_files(struct repository *repo,
 	return exit_status;
 }
 
+static int read_index_for_add(struct repository *repo,
+			      const struct pathspec *pathspec)
+{
+#ifdef WITH_FASTGIT
+	if (pathspec->nr && !strcmp(fastgit_dirty_paths, "/")) {
+		struct index_state *istate;
+		int ret;
+
+		/*
+		 * Let Git process the monitor's own response for all paths.
+		 * A missing FastGit baseline only requires extra checks for
+		 * this add. Preserve valid bits outside the parsed pathspec.
+		 */
+		fastgit_dirty_paths[0] = '\0';
+		ret = repo_read_index(repo);
+		fastgit_dirty_paths[0] = '/';
+		if (ret < 0)
+			return ret;
+		istate = repo->index;
+		if (istate->fsmonitor_has_run_once) {
+			for (unsigned int i = 0; i < istate->cache_nr; i++) {
+				struct cache_entry *ce = istate->cache[i];
+
+				if ((ce->ce_flags & CE_FSMONITOR_VALID) &&
+				    ce_path_match(istate, ce, pathspec, NULL))
+					mark_fsmonitor_invalid(istate, ce);
+			}
+			if (istate->untracked)
+				istate->untracked->use_fsmonitor = 0;
+		}
+		preload_index(istate, pathspec, 0);
+		return ret;
+	}
+#endif
+	return repo_read_index_preload(repo, pathspec, 0);
+}
+
 int cmd_add(int argc,
 	    const char **argv,
 	    const char *prefix,
@@ -576,7 +617,7 @@ int cmd_add(int argc,
 		  ? ADD_CACHE_IGNORE_REMOVAL : 0));
 
 	enable_fscache(0);
-	if (repo_read_index_preload(repo, &pathspec, 0) < 0)
+	if (read_index_for_add(repo, &pathspec) < 0)
 		die(_("index file corrupt"));
 
 	die_in_unpopulated_submodule(repo->index, prefix);
