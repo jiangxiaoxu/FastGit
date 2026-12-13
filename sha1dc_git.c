@@ -5,6 +5,9 @@
 #include "config.h"
 #include "repository.h"
 #include "thread-utils.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 #if !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_NO_ACCEL)
 #include "sha1dc-accel/sha1.h"
@@ -116,6 +119,11 @@ static void sha1dc_choose(void)
 {
 	const struct sha1dc_backend *backend = &backends[0];
 
+#if defined(WITH_FASTGIT) && defined(USE_SHA1DC_ACCEL)
+	/* Keep collision detection and let explicit config win. */
+	if (fastgit_active)
+		backend = &backends[1]; /* accel */
+#endif
 	read_early_config(the_repository, sha1dc_config, &backend);
 #ifdef DC_SHA1_RS
 	if (backend->init == sha1dc_rs_init &&

@@ -6,6 +6,7 @@ typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
 				  int, const char **, int);
 typedef int (__cdecl *execute_fn)(void);
 static execute_fn execute;
+int fastgit_active;
 
 static int is_candidate(const char *cmd)
 {
@@ -81,6 +82,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	bypass = getenv("FASTGIT_BYPASS");
 	if (bypass && *bypass)
 		return -1;
+	fastgit_active = 1;
 	management = !strcmp(argv[0], "fastgit");
 	if (!management) {
 		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)

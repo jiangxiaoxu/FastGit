@@ -1,6 +1,9 @@
 #ifndef COMPAT_WIN32_FASTGIT_H
 #define COMPAT_WIN32_FASTGIT_H
 
+/* Eligible builtin in this process, with acceleration enabled. */
+extern int fastgit_active;
+
 /*
  * Prepare before repository setup changes the environment and directory.
  * Only "git fastgit" runs immediately. Both hooks return -1 to continue in
