@@ -96,12 +96,21 @@ try {
 	$null = Invoke-Native @('config', 'user.email', 'test@example.invalid')
 	$null = Invoke-Native @('config', 'core.autocrlf', 'false')
 	$null = Invoke-Native @('config', 'core.ignorecase', 'true')
+	$null = Invoke-Native @('config', 'core.symlinks', 'false')
 	[IO.File]::WriteAllText($tracked, "base`n")
 	[IO.File]::WriteAllText("$repo/old.txt", "rename me`n")
 	foreach ($i in 1..24) {
 		[IO.File]::WriteAllText("$repo/stable/$i.txt", "fixed $i`n")
 	}
 	$null = Invoke-Native @('add', '-A')
+	# Keep a tracked symlink across ordinary writes and ref changes.
+	# Git can store its target as text without Windows symlink privileges.
+	$link = "$repo/stable-link"
+	[IO.File]::WriteAllText($link, 'stable')
+	$blob = Invoke-Native @('hash-object', '-w', '--', 'stable-link')
+	$oid = $utf8.GetString($blob.Stdout).Trim()
+	$null = Invoke-Native @('update-index', '--add', '--cacheinfo',
+		"120000,$oid,stable-link")
 	$null = Invoke-Native @('commit', '-qm', 'base')
 	$null = Invoke-Native @('branch', 'old')
 	Assert-Query 'baseline listing' $stage
@@ -118,6 +127,10 @@ try {
 	$null = Invoke-Native @('checkout', 'HEAD', '--', 'tracked.txt')
 	Assert-Query 'baseline' $all '^$'
 	Assert-Query 'restored listing' $stage -AfterStatus
+	$before = Get-Stats
+	$null = Invoke-Native @('update-ref',
+		'refs/prefetch/remotes/origin/main', 'HEAD')
+	Assert-Query 'prefetch with a tracked symlink' $all '^$' $before
 
 	# No intervening status between publishing the index and editing again.
 	$before = Get-Stats
@@ -150,6 +163,24 @@ try {
 	$before = Get-Stats
 	$null = Invoke-Native @('update-ref', 'HEAD', 'main')
 	Assert-Query 'restore HEAD' $all '^$' $before
+
+	# Target text, mode and directory replacements must all follow Git.
+	[IO.File]::WriteAllText($link, 'absent')
+	[IO.File]::SetLastWriteTimeUtc($link, [DateTime]::UnixEpoch.AddYears(49))
+	Assert-Query 'changed link target' $all '^1 \.M .* stable-link\0$'
+	$before = Get-Stats
+	$null = Invoke-Native @('add', '--', 'stable-link')
+	Assert-Query 'staged link target' $all '^1 M\. .* stable-link\0$' $before
+	Assert-Query 'link mode' $stage '120000 [a-f0-9]{40} 0\tstable-link\0'
+	[IO.File]::Delete($link)
+	Assert-Query 'missing link' $all '^1 MD .* stable-link\0$'
+	[void][IO.Directory]::CreateDirectory($link)
+	[IO.File]::WriteAllText("$link/inside", 'replacement')
+	Assert-Query 'link replaced by directory' $all '\? stable-link/inside\0'
+	[IO.File]::Delete("$link/inside")
+	[IO.Directory]::Delete($link)
+	$null = Invoke-Native @('checkout', 'HEAD', '--', 'stable-link')
+	Assert-Query 'restored link' $all '^$'
 
 	# Equal-length index files, zero checksums and no worktree events.
 	foreach ($rev in 'main^', 'main') {

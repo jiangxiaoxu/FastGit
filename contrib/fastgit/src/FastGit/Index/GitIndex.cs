@@ -39,8 +39,12 @@ internal sealed class GitIndex
     public IndexEntry[] Entries { get; }
     public IndexExtension[] Extensions { get; }
     private bool? canScope;
+
+    // Git compares a stage-zero symlink as one tracked path. A gitlink
+    // still needs the submodule checks skipped by the scoped -uno query.
     public bool CanScopeStatus => canScope ??= Array.TrueForAll(Entries,
-        e => e.Mode is 0x81a4 or 0x81ed &&
+        e => (e.Mode is 0x81a4 or 0x81ed ||
+              (e.Mode == 0xa000 && e.Stage == 0)) &&
             !e.AssumeValid && !e.SkipWorktree && !e.IntentToAdd);
 
     private GitIndex(ArraySegment<byte> storage, int version, int hashLength,

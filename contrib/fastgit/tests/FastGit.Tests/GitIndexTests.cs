@@ -57,6 +57,21 @@ public sealed class GitIndexTests
     }
 
     [Fact]
+    public void ScopedStatusAdmitsUnflaggedStageZeroSymlinks()
+    {
+        static bool CanScope(byte[] entry) =>
+            GitIndex.Parse(Create(3, [Entry("file", 3), entry])).CanScopeStatus;
+
+        Assert.True(CanScope(Entry("link", 3, mode: 0xa000)));
+        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, stage: 2)));
+        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, assumeValid: true)));
+        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, extra: 0x4000)));
+        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, extra: 0x2000)));
+        Assert.False(CanScope(Entry("sub", 3, mode: 0xe000)));
+        Assert.True(CanScope(Entry("ordinary", 3, stage: 2)));
+    }
+
+    [Fact]
     public void SortsByOriginalBytesThenStage()
     {
         // UTF-16 序与 UTF-8 字节序在这两个码位相反.
