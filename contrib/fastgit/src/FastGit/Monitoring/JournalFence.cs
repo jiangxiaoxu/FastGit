@@ -24,7 +24,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
             Journal == previous.Journal && First <= previous.Next && previous.Next <= Next;
     }
 
-    internal readonly record struct ParentId(UInt128 Value, bool Extended);
+    internal readonly record struct ParentId(UInt128 Value, bool Extended)
+    {
+        public bool DeletedSubtree { get; init; }
+    }
 
     private JournalFence(SafeFileHandle volume, string root, Watermark cursor)
     {
@@ -58,15 +61,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     public void Dispose() => _volume.Dispose();
 
-    // 先固定本次边界. 返回 false 须由上层全量失效, 重新扫描期间的变化从新边界继续读.
-    public bool TryDrain(HashSet<string> directories)
+    // A non-null result requires a fresh baseline. Do not report the
+    // names or file IDs of other directories on the volume.
+    public string? Drain(HashSet<string> directories)
     {
         var previous = _cursor;
         _cursor = Query(_volume);
-        if (previous is not { } start || _cursor is not { } end || !end.Covers(start))
-            return false;
+        if (previous is not { } start || _cursor is not { } end ||
+            !end.Covers(start))
+            return "USN journal discontinuity";
         if (start.Next == end.Next)
-            return true;
+            return null;
 
         Span<ParentId> parents = stackalloc ParentId[128];
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
@@ -76,9 +81,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
             long position = start.Next;
             for (int page = 0; position < end.Next; page++)
             {
-                if (page == 4 || !ReadPage(_volume, start.Journal, position, buffer.AsSpan(0, PageSize), out int size)
-                    || !ParsePage(buffer.AsSpan(0, size), ref position, parents, ref count))
-                    return false;
+                if (page == 4) return "USN page limit";
+                if (!ReadPage(_volume, start.Journal, position,
+                    buffer.AsSpan(0, PageSize), out int size))
+                    return "USN read failed";
+                if (!ParsePage(buffer.AsSpan(0, size), ref position,
+                    parents, ref count))
+                    return "USN invalid or over-budget page";
             }
 
             // USN 无文件名. 仅在批内按父 ID 去重, 目录可能随时改名或被删除.
@@ -87,12 +96,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
             foreach (ParentId id in parents[..count])
             {
                 using var directory = OpenParent(id);
+                if (directory.IsInvalid)
+                    return "USN parent open failed: " +
+                        Marshal.GetLastPInvokeError();
                 int length = ReadPath(directory, path);
-                if (length == 0 || !CollectDirectory(_root, path[..length], changed))
-                    return false;
+                if (length == 0) return "USN parent path unavailable";
+                if (!CollectDirectory(_root, path[..length], changed,
+                    id.DeletedSubtree))
+                    return "USN ambiguous or deleted worktree directory";
             }
             directories.UnionWith(changed);
-            return true;
+            return null;
         }
         finally
         {
@@ -153,18 +167,51 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (usn < previous || usn >= next)
                 return false;
             previous = usn;
-            UInt128 value = extended ? ReadUInt128LittleEndian(data[24..]) : ReadUInt64LittleEndian(data[16..]);
-            var id = new ParentId(value, extended);
-            if (!parents[..count].Contains(id))
+            var id = ReadId(data[(extended ? 24 : 16)..], extended);
+            int parent = FindId(parents[..count], id);
+            if (parent < 0)
             {
-                if (count == parents.Length || value == 0)
+                if (count == parents.Length || id.Value == 0)
                     return false;
-                parents[count++] = id;
+                parent = count++;
+                parents[parent] = id;
+            }
+
+            // A directory removed in this batch cannot be opened by ID.
+            // Its deletion reports the surviving parent. Carry the need
+            // to prove it is outside the worktree up the deletion chain.
+            const uint fileDelete = 0x200;
+            int reason = extended ? 56 : 40;
+            if ((ReadUInt32LittleEndian(data[reason..]) & fileDelete) != 0 &&
+                (ReadUInt32LittleEndian(data[(reason + 12)..]) &
+                    (uint)FileAttributes.Directory) != 0)
+            {
+                var deleted = ReadId(data[8..], extended);
+                int old = FindId(parents[..count], deleted);
+                if (old == parent) return false;
+                if (old >= 0)
+                {
+                    parents[parent] = id with { DeletedSubtree = true };
+                    parents[old] = parents[--count];
+                }
             }
             data = data[size..];
         }
         position = next;
         return true;
+    }
+
+    private static ParentId ReadId(ReadOnlySpan<byte> data, bool extended) =>
+        new(extended ? ReadUInt128LittleEndian(data) :
+            ReadUInt64LittleEndian(data), extended);
+
+    private static int FindId(ReadOnlySpan<ParentId> parents, ParentId id)
+    {
+        for (int i = 0; i < parents.Length; i++)
+            if (parents[i].Extended == id.Extended &&
+                parents[i].Value == id.Value)
+                return i;
+        return -1;
     }
 
     private SafeFileHandle OpenParent(ParentId id)
@@ -189,14 +236,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
     }
 
-    internal static bool CollectDirectory(string root, ReadOnlySpan<char> path, List<string> changed)
+    internal static bool CollectDirectory(string root, ReadOnlySpan<char> path,
+        List<string> changed, bool deletedSubtree)
     {
         path = path.TrimEnd('\\');
         if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
             (path.Length > root.Length && path[root.Length] != '\\'))
             return true;
         // 无法区分根目录大小写变化和同名的大小写敏感目录时, 不发布路径.
-        if (!path.StartsWith(root, StringComparison.Ordinal))
+        if (deletedSubtree || !path.StartsWith(root, StringComparison.Ordinal))
             return false;
         changed.Add(path.Length == root.Length ? "" : path[(root.Length + 1)..].ToString().Replace('\\', '/'));
         return true;
@@ -209,7 +257,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private static partial SafeFileHandle CreateFileW(string path, int access, FileShare share, nint security,
         FileMode mode, int flags, nint template);
 
-    [LibraryImport("kernel32.dll")]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial SafeFileHandle OpenFileById(SafeFileHandle volume, byte* id, int access, FileShare share,
         nint security, int flags);
 

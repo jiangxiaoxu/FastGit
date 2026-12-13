@@ -59,8 +59,8 @@ internal sealed class Observation : IDisposable
             Stamp.Read(layout.IndexPath) != index || layout.HasChanged ||
             Environment.TickCount64 - created > (HasJournal ? 300_000 : 30_000);
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        bool lost = journal?.TryDrain(parents) == false;
-        string? reason = lost ? "USN gap" : metadata ? "index, config or snapshot expired" : null;
+        string? reason = journal?.Drain(parents);
+        bool lost = reason != null;
         List<PathChange> events = [];
         lost |= !worktree.Drain(events);
         List<PathChange> paths = [];

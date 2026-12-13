@@ -59,7 +59,10 @@ worktree data stays in process memory.
 Windows queues file notifications while the daemon waits. On the next
 query, it checks notifications, index and configuration changes, plus the
 USN journal where available. Gaps, overflow and expired snapshots can
-require a new scan. Files changing concurrently with a query can affect
+require a new scan. Check `overflows` and `lastGap` in the JSON report.
+A deleted directory in a journal batch can be excluded only if its
+surviving parent is confirmed to be outside the worktree.
+Files changing concurrently with a query can affect
 the result. Use `git fastgit verify --full` to check against a disk scan.
 
 `git --no-optional-locks status` leaves the index unchanged. Ordinary

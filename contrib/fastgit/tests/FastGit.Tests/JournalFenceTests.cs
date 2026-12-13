@@ -35,6 +35,58 @@ public sealed class JournalFenceTests
         Assert.Equal(new ParentId(high + 1, true), parents[2]);
     }
 
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void ResolvesDeletedParentsOnlyOutsideTheWorktree(int format)
+    {
+        ushort version = (ushort)format;
+        UInt128 high = version == 3 ? (UInt128)1 << 96 : 0;
+        UInt128 parent = high + 8, child = high + 7;
+        ParentId[] ids = new ParentId[3];
+        int count = 0;
+        long position = 100;
+        var changes = Page(100, 200, (version, child), (version, parent));
+        Assert.True(ParsePage(changes, ref position, ids, ref count));
+        var removal = DeletePage(200, version, child, parent);
+        Assert.True(ParsePage(removal, ref position, ids, ref count));
+        Assert.Equal(1, count);
+        Assert.Equal(parent, ids[0].Value);
+        Assert.True(ids[0].DeletedSubtree);
+
+        // The remaining parent can itself be deleted in another page.
+        var next = DeletePage(300, version, parent, high + 9);
+        Assert.True(ParsePage(next, ref position, ids, ref count));
+        Assert.Equal(1, count);
+        Assert.Equal(high + 9, ids[0].Value);
+        Assert.True(ids[0].DeletedSubtree);
+
+        const string root = @"\\?\E:\Repo";
+        List<string> changed = [];
+        Assert.True(CollectDirectory(root, root + @"-other\Temp", changed,
+            ids[0].DeletedSubtree));
+        Assert.False(CollectDirectory(root, root, changed,
+            ids[0].DeletedSubtree));
+        Assert.False(CollectDirectory(root, root + @"\Src", changed,
+            ids[0].DeletedSubtree));
+        Assert.Empty(changed);
+    }
+
+    private static byte[] DeletePage(long start, ushort version,
+        UInt128 child, UInt128 parent)
+    {
+        byte[] page = Page(start, start + 100, (version, parent));
+        var record = page.AsSpan(8);
+        if (version == 2)
+            WriteUInt64LittleEndian(record[8..], (ulong)child);
+        else
+            WriteUInt128LittleEndian(record[8..], child);
+        int reason = version == 2 ? 40 : 56;
+        WriteUInt32LittleEndian(record[reason..], 0x80000200);
+        WriteUInt32LittleEndian(record[(reason + 12)..], 0x10);
+        return page;
+    }
+
     [Fact]
     public void InvalidAndOversizedPagesRequireFullValidation()
     {
@@ -67,12 +119,15 @@ public sealed class JournalFenceTests
     {
         const string root = @"\\?\E:\Work\Repo";
         List<string> changed = [];
-        Assert.True(CollectDirectory(root, root + @"\", changed));
-        Assert.True(CollectDirectory(root, root + @"\Code\脚本", changed));
-        Assert.True(CollectDirectory(root, root + @"-2\Other", changed));
-        Assert.True(CollectDirectory(root, @"\\?\E:\Work", changed));
-        Assert.True(CollectDirectory(root, @"\\?\D:\Work\Repo\Other", changed));
-        Assert.False(CollectDirectory(root, @"\\?\E:\Work\repo\Other", changed));
+        Assert.True(CollectDirectory(root, root + @"\", changed, false));
+        Assert.True(CollectDirectory(root, root + "\\Code\\\u811a\u672c",
+            changed, false));
+        Assert.True(CollectDirectory(root, root + @"-2\Other", changed, false));
+        Assert.True(CollectDirectory(root, @"\\?\E:\Work", changed, false));
+        Assert.True(CollectDirectory(root, @"\\?\D:\Work\Repo\Other",
+            changed, false));
+        Assert.False(CollectDirectory(root, @"\\?\E:\Work\repo\Other",
+            changed, false));
         Assert.Equal(new[] { "", "Code/脚本" }, changed);
     }
 
@@ -93,10 +148,14 @@ public sealed class JournalFenceTests
             // 测试进程共享整卷日志, 别处删除目录可让一次读取合法地失效.
             for (int attempt = 0; attempt < 8; attempt++)
             {
+                var scratch = Directory.CreateDirectory(
+                    Path.Combine(sibling, "scratch"));
+                File.AppendAllText(Path.Combine(scratch.FullName, "x"), "a");
+                scratch.Delete(recursive: true);
                 File.AppendAllText(Path.Combine(sibling, "ignored"), "a");
                 File.AppendAllText(Path.Combine(root, "a"), "a");
                 File.AppendAllText(Path.Combine(nested, "b"), "b");
-                if (!fence.TryDrain(changed))
+                if (fence.Drain(changed) != null)
                 {
                     Assert.Empty(changed);
                     continue;

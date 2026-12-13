@@ -21,6 +21,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private int scannedDirectories, untrackedCandidates;
     private DateTime? observedAt, verifiedAt;
     private string? lastFallback;
+    private string? lastGap;
     private bool writing;
 
     public bool IsAttached(FileIdentity rootId) => watch == null
@@ -44,7 +45,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (route.Terminal && layout.HasPager) return Fallback("configured pager");
                 var result = Query(route);
                 if (result == null) return Fallback("unsupported output or arguments");
-                var concurrent = watch!.Drain();
+                var concurrent = DrainChanges();
                 if (!concurrent.Any)
                 {
                     if (route.Operation == Operation.Status && route.OptionalLocks && !route.Args.Contains("--") ||
@@ -52,7 +53,6 @@ internal sealed partial class Repository(string root) : IDisposable
                         return Refresh(route, result);
                     return result;
                 }
-                if (concurrent.Lost) overflows++;
                 Reset();
                 if (attempt != 0) return Fallback("working tree changed during query: " + concurrent.Reason);
             }
@@ -74,12 +74,22 @@ internal sealed partial class Repository(string root) : IDisposable
         return null;
     }
 
+    private Changes DrainChanges()
+    {
+        var changes = watch!.Drain();
+        if (changes.Lost)
+        {
+            overflows++;
+            lastGap = changes.Reason;
+        }
+        return changes;
+    }
+
     private void EnsureFresh()
     {
         if (watch != null)
         {
-            var changes = watch.Drain();
-            if (changes.Lost) overflows++;
+            var changes = DrainChanges();
             if (changes.Metadata || changes.Lost)
                 Reset();
             else if (changes.Paths.Count > 0)
@@ -307,7 +317,7 @@ internal sealed partial class Repository(string root) : IDisposable
         }
         Result reply = optional ? status : refresh.Report(route.Args.Contains("-q"));
         var updates = refresh.Updates;
-        if (watch!.Drain().Any || !refresh.StillValid(root))
+        if (DrainChanges().Any || !refresh.StillValid(root))
         {
             Reset();
             return Fallback("refresh baseline changed");
@@ -316,14 +326,14 @@ internal sealed partial class Repository(string root) : IDisposable
 
         writing = true;
         var outcome = IndexWriter.Commit(layout.IndexPath, Index, out var data, updates,
-            () => !watch.Drain().Any && refresh.StillValid(root));
+            () => !DrainChanges().Any && refresh.StillValid(root));
         if (outcome == WriteResult.Written)
         {
             indexWrites++;
             // 核对自写后继续使用同一工作树基线. 已成功发布, 即便缓存不能沿用也不能重放写入.
             try
             {
-                if (watch.AcceptPublishedIndex(data!))
+                if (watch!.AcceptPublishedIndex(data!))
                 {
                     var updated = GitIndex.Parse(data!, Index.HashLength);
                     files = Files.AfterRefresh(updated, watch.IndexStamp);
