@@ -1,0 +1,122 @@
+#requires -Version 7.2
+param([string]$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe")
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Commands.ps1"
+$Exe = (Get-Item -LiteralPath $Exe).FullName
+$git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+$sandbox = New-TestSandbox
+$repo = "$sandbox/discovery"
+$stamp = [DateTime]::UnixEpoch.AddYears(51)
+$deep = 'Content/地图 [01]/World/Level'
+$newFolder = 'Content/Maps/Group-3/New Assets'
+$scan = @('--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-c', 'core.fscache=false')
+
+function Set-FixtureFiles([hashtable]$Files) {
+    foreach ($item in $Files.GetEnumerator()) {
+        $path = "$repo/$($item.Key)"
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        [IO.File]::WriteAllText($path, $item.Value)
+        [IO.File]::SetLastWriteTimeUtc($path, $stamp)
+    }
+}
+
+function Assert-Discovery([string]$Mode, [switch]$Cold) {
+    $status = @('status', '--porcelain=v2', '-z', "--untracked-files=$Mode")
+    $request = @('--no-optional-locks') + $status
+    if ($Cold) {
+        $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+        $before = Get-Stats
+    }
+    $actual = Invoke-Program $Exe $request
+    $expected = Invoke-Program $git ($scan + $status)
+    Assert-ProgramEqual $actual $expected "discovery $Mode, cold=$Cold"
+    if (!$Cold) { return }
+
+    $first = Get-Stats
+    if ($first.nativeScans -le $before.nativeScans) {
+        throw "No native $Mode scan. Fallback $($first.scanFallback) / $($first.lastFallback). Stats $($first | ConvertTo-Json -Compress)"
+    }
+    Assert-ProgramEqual (Invoke-Program $Exe $request) $expected "warm $Mode status"
+    foreach ($display in 'default','-sb','--branch') {
+        $options = @('status', "--untracked-files=$Mode")
+        if ($display -ne 'default') { $options += $display }
+        $human = Invoke-Program $Exe (@('--no-optional-locks') + $options)
+        Assert-ProgramEqual $human (Invoke-Program $git ($scan + $options)) "render $display $Mode"
+    }
+    $after = Get-Stats
+    if ($after.hits -le $first.hits) {
+        throw "No warm cache hit for $Mode. Before $($first | ConvertTo-Json -Compress), after $($after | ConvertTo-Json -Compress)"
+    }
+
+    # 验证样本确实覆盖同长改写, 删除, 以及新目录展开和折叠的差异.
+    $text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
+    if (!$text.Contains('1 .M ') -or !$text.Contains('1 .D ')) { throw "Missing tracked changes for $Mode" }
+    if (($Mode -eq 'all' -and !$text.Contains("? $newFolder/地图 [02].uasset`0")) -or
+        ($Mode -eq 'normal' -and !$text.Contains("? $newFolder/`0")) -or
+        ($Mode -eq 'no' -and $text.Contains('? '))) { throw "Unexpected untracked fixture for $Mode" }
+}
+
+try {
+    [void][IO.Directory]::CreateDirectory($repo)
+    $null = Invoke-Program $git @('init', '-q', '-b', 'main')
+    # 4608 个普通文件横跨 96 个叶子目录, 共享 blob, mtime 早于索引.
+    foreach ($tree in 'Script', 'Source/Systems', 'Content/Maps') {
+        for ($group = 0; $group -lt 32; $group++) {
+            $dir = "$repo/$tree/Group-$group"
+            [void][IO.Directory]::CreateDirectory($dir)
+            for ($i = 0; $i -lt 48; $i++) {
+                $path = "$dir/file-$i.dat"
+                [IO.File]::WriteAllText($path, 'shared')
+                [IO.File]::SetLastWriteTimeUtc($path, $stamp)
+            }
+        }
+    }
+    Set-FixtureFiles @{
+        '.gitignore' = "*.tmp`n!keep.tmp`n"
+        'Content/.gitignore' = "Cache/`n"
+        "$deep/.gitignore" = "*.uasset`n!selected.uasset`ndiscard/`n"
+        "$deep/empty.bin" = ''
+        'Script/empty.as' = ''
+        'Script/old.as' = 'rename me'
+    }
+    $null = Invoke-Program $git @('add', '-A')
+    $null = Invoke-Program $git @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+
+    # 路径级输出不能把干净工作树渲染成 pathspec 诊断.
+    foreach ($options in @('status', '-sb'), @('status', '-uall')) {
+        $clean = Invoke-Program $Exe (@('--no-optional-locks') + $options)
+        Assert-ProgramEqual $clean (Invoke-Program $git ($scan + $options)) "render clean $options"
+    }
+
+    $changed = "$repo/Script/Group-1/file-1.dat"
+    [IO.File]::WriteAllText($changed, 'edited')
+    [IO.File]::SetLastWriteTimeUtc($changed, $stamp.AddMinutes(1))
+    [IO.File]::Delete("$repo/Content/Maps/Group-2/file-2.dat")
+    [void][IO.Directory]::CreateDirectory("$repo/Source/Systems/Group-0/empty")
+    Set-FixtureFiles @{
+        'new.txt' = 'new'
+        'Script/Group-4/新 [脚本].as' = 'example'
+        'Content/Maps/Group-3/keep.tmp' = 'included'
+        'Content/Maps/Group-3/hidden.tmp' = 'ignored'
+        'Content/Cache/ignored.uasset' = 'ignored'
+        'Source/Systems/Group-0/hidden-only/drop.tmp' = 'ignored'
+        "$newFolder/地图 [02].uasset" = 'asset'
+        "$newFolder/sub/other.uasset" = 'asset'
+        "$newFolder/sub/ignored.tmp" = 'ignored'
+        "$deep/selected.uasset" = 'included'
+        "$deep/child/selected.uasset" = 'included'
+        "$deep/child/hidden.uasset" = 'ignored'
+        "$deep/discard/hidden.bin" = 'ignored'
+    }
+
+    $null = Invoke-Program $Exe @('self', 'start')
+    foreach ($mode in 'all', 'normal', 'no') { Assert-Discovery $mode -Cold }
+    # 外部暂存重命名后不手工失效. 可以交给 Git 重算, 结果必须与直接扫描一致.
+    $null = Invoke-Program $git @('mv', 'Script/old.as', 'Script/改名 [01].as')
+    foreach ($mode in 'all', 'normal', 'no') { Assert-Discovery $mode }
+    Write-Host 'Discovery passed. Native scans, warm hits and staged rename matched uncached Git.'
+} finally {
+    Remove-TestSandbox @($repo)
+}

@@ -1,0 +1,123 @@
+# FastGit
+
+Windows x64 上的 Git 命令行加速器. 在常用的 Git 命令中把可执行文件名换成 `fastgit` 即可. FastGit 在工作树中按需启动当前用户的后台服务, 直接解析 Git index, 维护状态快照, 并对安全的 stat 变更自行写回. 其余命令或参数组合交给 PATH 中的 `git.exe`.
+
+## 快速开始
+
+使用已发布的 `fastgit.exe` 需要 Windows x64 和 Git for Windows. 使用 Git LFS 的仓库仍需本机的 Git LFS. 源码构建需要 .NET 10 SDK, PowerShell 7.2+ 和 just. NativeAOT 发布还需要 Visual Studio C++ 桌面开发工具和 Windows SDK.
+
+```powershell
+# 在本仓库根目录
+just --list
+just build
+just test
+just test-publish
+just install
+```
+
+默认安装位置为 `%LOCALAPPDATA%\FastGit\bin\fastgit.exe`. 安装脚本把目录加入当前用户的 PATH. 打开新终端后即可调用. 也可直接运行 `artifacts\publish\fastgit.exe`, 不必安装. 安装不更改 Git 配置, 不替换 git.exe, 不注册开机服务.
+
+```powershell
+# 在目标工作树根目录
+fastgit status
+fastgit status -sb
+fastgit --no-optional-locks status --porcelain=v2 -z -uall
+fastgit ls-files --stage -z -- Script/
+fastgit diff --cached --name-status
+fastgit update-index --refresh
+fastgit add -- "path with spaces.txt"
+fastgit --help
+fastgit self --help
+```
+
+从其他目录调用可加 `-C <工作树根目录>`. `-z` 是 NUL 分隔的原始字节输出, 使用程序的二进制标准输出流读取. 原生帮助使用 `fastgit status -h` 或 `fastgit help status`. `fastgit --version` 显示 Git 版本, `fastgit self version` 显示 FastGit 版本.
+
+## 状态与索引
+
+| 调用 | 行为 |
+| --- | --- |
+| `fastgit --no-optional-locks status` | 不写 Git index, 也不处理其它进程的锁. 同样支持 `GIT_OPTIONAL_LOCKS=0`. |
+| `fastgit status` | 检查状态, 必要时允许刷新文件 stat. 默认遵循仓库的 `status.showUntrackedFiles`. |
+| `fastgit status -uall` | 列出新目录里的文件. `-unormal` 可折叠目录, `-uno` 不查新增文件. |
+| `fastgit ls-files` | 从内存索引输出常用的路径, stage, 冲突和标志组合. 支持 `--others --exclude-standard` 常用形式. |
+| `fastgit update-index --refresh` | 显式写入. 只刷新匹配的 stat, 保留暂存内容及 Git 的 needs update 语义. `--no-optional-locks` 不会禁止此命令写入. |
+| `fastgit diff --cached --name-only` | 可复用只读路径清单. 还支持部分 `diff-files`, `diff-index` 和 `--no-optional-locks diff` 组合. |
+| `fastgit add`, `commit`, `push`, `lfs` 等 | 由 Git 实际执行, 继承调用者的工作目录, 环境和标准流. |
+
+`fastgit self explain -- <Git 参数>` 只预览静态路由. 加速器对工作树根目录和常见选项做优化. 在子目录调用, 替代索引, 复杂全局参数, 特殊路径规则或不支持的 Git 布局下可直接透传. 透传保留原生副作用. 脚本只想刷新元数据时不要把文件名追加在 `update-index --refresh` 后面, Git 会把后续路径作为索引更新操作处理.
+
+### 文件变化如何变为可见
+
+- 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 服务空闲时等待 Named Pipe 连接, 不因空闲退出. 快照只保存在内存中, 长时间空闲后的首次查询可能需要重建基线.
+- 大型索引的常用机器状态由 FastGit 直接扫描. Git 确认 HEAD 与暂存区一致后, FastGit 枚举所有含已跟踪文件的目录, 匹配索引 stat, 复核内容和缺失项. 对未跟踪子树, 交给 Git 应用忽略规则并列出文件, 保留 normal 折叠语义. `-uno` 使用已跟踪文件属性扫描.
+- 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. FastGit 的磁盘核验只对相应只读子进程关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`, 避免把旧有效位或目录结果当作干净状态. 首次扫描和失效后的重建可能慢于启用缓存的 Git. 直接透传的其它命令保留用户配置.
+- 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项保留对应的关闭缓存的 Git 输出. 热查询在可信状态下不再启动 Git.
+- Windows `ReadDirectoryChangesW` 监听工作树和 Git 元数据. 条件允许时还用只读 USN 水位交叉检查, 不启用系统日志, 不要求管理员权限. 监听溢出, 目录归属不明或索引变更时重新建立基线. 服务不会在空闲时循环扫盘.
+- 普通文件内容变化按路径检查. 文件属性由 Git 解释, 涉及 CRLF, LFS 或 clean filter 时交给 Git 复核. 纯未跟踪子树由 Git 重新列举, 替换旧结果. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
+- 文件系统通知存在延迟, 快照不保证与并发写入严格同步. 查询期间又有变化会尝试重新建立一次基线, 持续变化交给 Git. 有 USN 时最长约 5 分钟, 无 USN 时约 30 秒, 下一次查询重新建立基线. 重要操作前可以执行 `fastgit self verify --full`, 直接核验时也应区分有无 Git 缓存的结果.
+
+### 写入与锁
+
+索引支持 V2/V3/V4, SHA-1/SHA-256 和跳过尾部校验的格式. 自主刷新只在已确认的普通条目上修改 stat. 取得独占的 `index.lock` 后复核原始索引, 时间和工作树变化, 写入候选, 刷盘并用同一文件句柄原子发布或回滚. 保留对象 ID, mode, stage 和路径. 保留 TREE, REUC, IEOT, 重算 EOIE 和必要的校验和. 写入时清空旧 UNTR 树并移除 FSMN, 下次原生 Git 重建缓存可能变慢. 对 racy 条目, 特殊 hook, split/sparse index 和未支持的扩展等使用原生 Git.
+
+常规 `status`, 显式刷新及常见写命令如 `add`, `commit` 在启动前遇到已有锁会自动等待, 无需参数. 只读查询仍可读取已发布的索引. 等待可用 Ctrl+C 取消. 自动化可用进程环境变量 `FASTGIT_LOCK_TIMEOUT_MS` 设置上限, 超时退出 75. 设为 0 时普通 Git 命令沿用 Git 原本的锁竞争行为.
+
+- Windows 文件共享检查能识别仍被持有的写句柄. Git 也允许关闭句柄后等待编辑器或 hook, 因此一次探测没有写者不足以证明锁已遗留.
+- 只对经 Git 确认的本地固定盘工作树索引自动恢复. 连续观察至少 1 秒, 要求文件身份, 大小, 时间, 现有索引及 PID 记录稳定. 若 `index~pid.lock` 指向活进程或无法判定, 继续等待. 必要时用 Windows PowerShell 和 CIM 排除仍在运行的前台 Git. 其他仓库的长时间 Git 命令也可能使恢复推迟.
+- 确认无人占用后用独占句柄再次核实同一个文件, 在 Git 目录中将原锁保存为 `index.fastgit-stale-*.bak`, 原 PID 文件附加 `.pid`. 备份是未发布的候选, 不能直接当成有效索引. 不删除其它进程持有的锁.
+- 自动回收无法证明未遵守 Git 锁协议的外部程序已退出. 非标准环境, 替代索引和未知命令不做自动接管. 透传后新出现的竞争由 Git 报告, 已开始的写命令不会被自动重放.
+
+## 服务与诊断
+
+`self status`, `self stats` 和 `self stop` 都不会启动服务. 可用 `self stats --json` 查看进程的 `pid` 和 `workingSetBytes`. 大型工作树会各自保留索引和状态快照, 不再使用时可执行 `fastgit self stop` 释放内存. 工作树已移动或删除时, 仍可用原来的根路径查询和停止旧进程, 例如 `fastgit -C "D:\Repos\OldRoot" self stop`.
+
+```powershell
+fastgit self status
+fastgit self start
+fastgit self stats --json
+fastgit self doctor
+fastgit self capabilities --json
+fastgit self explain -- --no-optional-locks status -uall
+fastgit self index inspect --json
+fastgit self index plan
+fastgit self index verify
+fastgit self verify --full
+fastgit self check -- "path/to/file.txt"
+fastgit self lock status
+fastgit self lock wait
+fastgit self cache invalidate
+fastgit self cache rebuild
+fastgit self snapshot
+fastgit self restart
+fastgit self stop
+```
+
+- `stats --json` 中 `nativeScans` 是 FastGit 独立建立状态的次数, `scanFallback` 记录转为完整核验的原因. `incrementalScans` 表示按路径更新, `indexWrites` 仅统计 FastGit 自主写入.
+- `index plan` 只读预览当前索引的自主刷新条件. 大型索引通过 Windows 文件属性扫描筛选待核对项, 不信任 Git 的 FSMonitor 有效位. `index verify` 与 Git 的 `ls-files --stage -z` 做字节比较.
+- `verify` 另查默认状态. 与禁用缓存的 Git 不一致时清除快照并返回非零码. `verify --full` 强制 all 模式, 同时与当前配置的 Git 比较. 仅当前配置的 Git 与磁盘基线不同时, 打印警告和两边各自独有的前 10 行, 验收仍以磁盘基线为准.
+- `check -- <文件>` 只读比对指定文件的索引对象, Windows 文件打开, 父目录枚举以及两种 Git 状态. 输出当前工作树的完整路径, 便于辨别同名仓库. 有分歧时退出 1. 它不自动还原文件, 不改变索引或配置.
+- `snapshot` 直接读取最近的默认模式机器快照, 输出 porcelain v2 -z, **可能已过期**. 需要最新状态时用 `status`.
+
+需要单独复查 Git 结果时, 可在同一工作树根目录使用下列两条命令.
+
+```powershell
+git --no-optional-locks status --porcelain=v2 -uall
+git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false -c core.fscache=false status --porcelain=v2 -uall
+```
+
+升级或卸载前, 在各活动工作树执行 `fastgit self stop`. 切换执行环境, 配置来源或版本时, 可用 `self restart` 重建服务. `just uninstall` 只移除安装脚本管理的程序及它加入的用户 PATH 项.
+
+## 验收与性能
+
+```powershell
+just test
+just test-publish
+just benchmark D:\Repos\LargeWorktree 30
+just benchmark-edit 30 2000
+just benchmark-refresh 30 20000
+pwsh -NoProfile -File benchmarks/Measure.ps1 -Repository D:\Repos\LargeWorktree -Exe artifacts/publish/fastgit.exe -Iterations 30 -IdleSeconds 60 -Trace -DiskReference
+```
+
+功能和写入测试在临时仓库中执行. 基准脚本对指定工作树仅做只读 Git 查询, 比较 stdout, stderr, 退出码和索引前后摘要. `-DiskReference` 在计时前后另跑禁用缓存的 Git, 按两次独立结果验收, 默认 Git 与 FastGit 的差异仍计入 `mismatchedPairs`. 结果不同时不计算加速比. 首次, 预热和正式样本分开, 结果在 `artifacts/`. 计时轮用 Windows Job Object 统计 CLI 进程树, 既有 daemon 的计数另列. `Edit.ps1` 在合成仓库中测量变更后紧接着查询的时间. `Refresh.ps1` 在临时仓库用同一份原始索引的两份副本比较 `update-index --refresh`, 包括真实刷新写入. [本机验证结果](docs/Validation.md).
+
+实现依据包括 [Git index 格式](https://git-scm.com/docs/gitformat-index), [status 刷新语义](https://git-scm.com/docs/git-status#_background_refresh), [racy Git](https://git-scm.com/docs/racy-git), [Git 锁协议](https://github.com/git/git/blob/v2.56.1/lockfile.h) 和 [Windows 目录通知](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-readdirectorychangesw).
