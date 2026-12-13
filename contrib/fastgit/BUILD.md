@@ -124,6 +124,9 @@ The root `git.exe` is an unstripped build product. Test the assembled
   before accepting a deletion caused by a file and directory swap.
   `StatusRecords.cs` records replacement directories so a move can
   invalidate the cached children even without per-file events.
+  A stage-zero symlink can participate in scoped status. Git checks
+  its target text. The daemon only refreshes stat data for regular
+  files. Gitlinks still need a full submodule check.
 - `Repository.cs` discards a query result when notifications arrive
   during the read. If only refs or sequencer state changed, it can
   keep the worktree watch and compare against HEAD again. Object
