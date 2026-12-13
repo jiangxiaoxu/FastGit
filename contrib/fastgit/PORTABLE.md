@@ -31,10 +31,14 @@ git fastgit --help
 
 ## Updating an existing copy
 
-Close active commands and shells that are using files in the destination.
+Close active Git commands and shells using files in the destination.
+Git's own FSMonitor daemon also runs from that directory. If it is using
+the files, run `git fsmonitor--daemon stop` from each affected repository
+with the old Git before updating. An idle FastGit daemon runs from a private
+copy of its executable and can stay running.
+
 For a full update of an unmodified portable deployment, extract the newer
-portable ZIP over its root. An idle FastGit daemon uses a private copy of
-its executable and can stay running.
+portable ZIP over its root.
 
 The smaller overlay ZIP is for an existing Windows x64 Git for Windows
 **2.56.1.windows.2** installation with the same `ucrt64` layout. Back up
