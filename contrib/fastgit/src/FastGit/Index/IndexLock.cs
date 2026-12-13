@@ -266,15 +266,17 @@ internal static partial class IndexLock
         new(FileIdentity.Read(file), RandomAccess.GetLength(file),
             File.GetCreationTimeUtc(file), File.GetLastWriteTimeUtc(file));
 
-    internal static SafeFileHandle? TryCreate(string lockPath)
+    internal static SafeFileHandle? TryCreate(string path, out bool busy)
     {
         const uint write = 0x40000000, delete = 0x10000;
-        var file = CreateFileW(lockPath, write | delete, FileShare.None, 0, FileMode.CreateNew, 0, 0);
-        int error = Marshal.GetLastPInvokeError();
+        var file = CreateFileW(path, write | delete, FileShare.None,
+            0, FileMode.CreateNew, 0, 0);
+        busy = false;
         if (!file.IsInvalid) return file;
+        int error = Marshal.GetLastPInvokeError();
         file.Dispose();
-        if (error is 80 or 183 or 32 or 33) return null;
-        throw new IOException($"cannot create {lockPath}", new Win32Exception(error));
+        busy = error is 80 or 183 or 32 or 33;
+        return null;
     }
 
     internal static unsafe void Discard(SafeFileHandle file)

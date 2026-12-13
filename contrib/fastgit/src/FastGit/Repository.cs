@@ -371,6 +371,9 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             return reply;
         }
+        // Git permits status on a readable worktree with a read-only
+        // Git directory. Explicit refresh still needs the native error.
+        if (outcome == WriteResult.Unavailable && optional) return status;
         if (outcome == WriteResult.Busy) return new(Service.WaitForIndex, [], []);
         Reset();
         // 尚未提交任何字节. 由 Git 保留原生锁错误或基于新索引重新判断.
