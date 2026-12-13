@@ -1,3 +1,4 @@
+/artifacts/
 /fuzz_corpora
 /target/
 /Cargo.lock
