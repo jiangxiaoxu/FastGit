@@ -1937,6 +1937,19 @@ static int do_push_stash(const struct pathspec *ps, const char *stash_msg, int q
 		goto done;
 	}
 
+#ifdef WITH_FASTGIT
+	/*
+	 * An idle or absent service may have no paths to invalidate. A
+	 * staged change alone can trigger a reset, so an old FSMN bitmap
+	 * must not hide another file replaced by a directory (or vice versa).
+	 */
+	if (fastgit_active && !patch_mode && !only_staged &&
+	    !fastgit_dirty_paths[0]) {
+		fastgit_dirty_paths[0] = '/';
+		fastgit_dirty_paths[1] = '\0';
+	}
+#endif
+
 	repo_read_index_preload(the_repository, NULL, 0);
 	if (!include_untracked && ps->nr) {
 		char *ps_matched = xcalloc(ps->nr, 1);

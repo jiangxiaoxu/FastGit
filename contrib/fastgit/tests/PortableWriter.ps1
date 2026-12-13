@@ -29,7 +29,9 @@ function Initialize-FrozenIndex {
 	}
 }
 
-function Initialize-StashEdits([string]$Branch, [string]$Staged) {
+function Initialize-StashEdits(
+	[string]$Branch, [string]$Staged, [switch]$StageOnly
+) {
 	$start = 'checkout', '-qf', '-b', $Branch, $base.Trim()
 	$null = Get-NativeText ($scan + $start)
 	[File]::WriteAllText("$repo/$Staged", "staged $Branch")
@@ -55,6 +57,7 @@ function Initialize-StashEdits([string]$Branch, [string]$Staged) {
 		"h f`n") {
 		throw "Expected old timestamps and a clean FSMN bit for f"
 	}
+	if ($StageOnly) { return }
 	[File]::WriteAllText("$repo/f", "unstaged $Branch")
 	if ((Get-NativeText $query) -cnotmatch "^1 M\. [^\0]+ $Staged\0$") {
 		throw "Frozen FSMonitor did not hide f from $Branch"
@@ -106,6 +109,23 @@ function Assert-Writer($Before, [string]$Action, [switch]$Prefetch) {
 	} while ($timer.Elapsed.TotalSeconds -lt 5)
 	$stats = @($Before, $after) | ConvertTo-Json -Compress
 	throw "No index prefetch after $Action. $stats"
+}
+
+function Get-StashWriterStats($Reference, [bool]$Cold) {
+	if ($Cold) {
+		$null = Invoke-Program $git @('fastgit', 'stop')
+		return
+	}
+	Get-HotStatus $query $Reference
+}
+
+function Invoke-StashPush([string[]]$Command, $Before) {
+	$null = Invoke-Program $git $Command
+	if ($Before) {
+		Assert-Writer $Before "$Command"
+	} elseif ((Get-Stats).running) {
+		throw 'Stash started a cold daemon'
+	}
 }
 
 function Assert-Rejected([string[]]$Command, $Before) {
@@ -336,17 +356,8 @@ try {
 		if (!$utf8.GetString($want.Stdout).StartsWith('1 MM ')) {
 			throw 'Expected a partially staged file'
 		}
-		if ($case -eq 'cold') {
-			$null = Invoke-Program $git @('fastgit', 'stop')
-		} else {
-			$before = Get-HotStatus $query $want
-		}
-		$null = Invoke-Program $git $command
-		if ($case -ne 'cold') {
-			Assert-Writer $before "$command"
-		} elseif ((Get-Stats).running) {
-			throw 'Stash started a cold daemon'
-		}
+		$before = Get-StashWriterStats $want ($case -eq 'cold')
+		Invoke-StashPush $command $before
 		$work = Get-NativeText @('cat-file', 'blob', 'stash@{0}:f')
 		$saved = Get-NativeText @('cat-file', 'blob', 'stash@{0}^2:f')
 		if ($work -cne "unstaged $case" -or
@@ -359,6 +370,39 @@ try {
 		if ($case -eq 'implicit' -and
 			(Get-NativeText $draft) -cne 'untracked') {
 			throw 'Implicit stash -u lost an untracked file'
+		}
+	}
+
+	# Staged g triggers the reset even when FSMonitor hides the
+	# replacement of f. Its child must survive without -u.
+	foreach ($case in 'df-hot', 'df-cold') {
+		Initialize-StashEdits $case 'g' -StageOnly
+		$staged = Invoke-Program $git ($scan + $query) `
+			-Environment $bypass
+		$before = Get-StashWriterStats $staged ($case -eq 'df-cold')
+		[File]::Delete("$repo/f")
+		[void][Directory]::CreateDirectory("$repo/f")
+		[File]::WriteAllText("$repo/f/child", $case)
+		$frozen = Invoke-Program $git $query -Environment $bypass
+		Assert-ProgramEqual $frozen $staged "frozen status for $case"
+		$index = Get-NativeText $stage
+		$want = Invoke-Program $git ($scan + $query) `
+			-Environment $bypass
+		Invoke-StashPush @('stash', 'push') $before
+		$child = 'cat-file', 'blob', 'stash^3:f/child'
+		if ((Get-NativeText @('ls-tree', 'stash', '--', 'f')) -or
+			(Get-NativeText $child) -cne $case -or
+			[File]::ReadAllText("$repo/f") -cne 'base' -or
+			(Get-NativeText ($scan + $query))) {
+			throw "Incorrect stash contents or reset for $case"
+		}
+		$null = Invoke-Program $git @('stash', 'pop', '--index')
+		$got = Invoke-Program $git ($scan + $query) `
+			-Environment $bypass
+		Assert-ProgramEqual $got $want "pop --index for $case"
+		if ((Get-NativeText $stage) -cne $index -or
+			[File]::ReadAllText("$repo/f/child") -cne $case) {
+			throw "Incorrect index or child after pop for $case"
 		}
 	}
 
