@@ -73,7 +73,12 @@ fastgit self --help
 
 ## 服务与诊断
 
-`self status`, `self stats` 和 `self stop` 都不会启动服务. 可用 `self stats --json` 查看进程的 `pid` 和 `workingSetBytes`. 大型工作树会各自保留索引和状态快照, 不再使用时可执行 `fastgit self stop` 释放内存. 工作树已移动或删除时, 仍可用原来的根路径查询和停止旧进程, 例如 `fastgit -C "D:\Repos\OldRoot" self stop`.
+`self status`, `self stats` and `self stop` never start a service. Explicit
+`self start` does not build a snapshot. Use `self stats --json` to inspect
+`watching`, `pid`, `workingSetBytes` and `privateBytes`. The service keeps
+its snapshots until invalidated or stopped. Every two seconds while idle,
+it checks for a moved, deleted or replaced worktree and exits if the
+original directory is gone. Use `self stop` to free the memory earlier.
 
 ```powershell
 fastgit self status

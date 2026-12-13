@@ -13,15 +13,14 @@ internal sealed class Observation : IDisposable
     private readonly DirectoryWatch? common;
     private readonly JournalFence? journal;
     private Stamp index;
-    private readonly DateTime rootCreated;
     private readonly long created = Environment.TickCount64;
     public bool HasJournal => journal != null;
     public Stamp IndexStamp => index;
+    public FileIdentity RootIdentity => worktree.Identity;
 
     public Observation(RepositoryLayout layout)
     {
         this.layout = layout;
-        rootCreated = Directory.GetCreationTimeUtc(layout.Root);
         worktree = new DirectoryWatch(layout.Root, true);
         try
         {
@@ -34,6 +33,13 @@ internal sealed class Observation : IDisposable
         }
         catch { Dispose(); throw; }
     }
+
+    public bool StillWatchingOriginalPaths() =>
+        FileIdentity.At(layout.Root) == worktree.Identity &&
+        (repository == null ||
+            FileIdentity.At(layout.GitDir) == repository.Identity) &&
+        (common == null ||
+            FileIdentity.At(layout.CommonDir) == common.Identity);
 
     public bool AcceptPublishedIndex(byte[] published)
     {
@@ -49,7 +55,7 @@ internal sealed class Observation : IDisposable
         bool Relevant(string path) => !(publishing && path.Equals("index", StringComparison.OrdinalIgnoreCase))
             && Significant(path);
         // 查询时核对通知, 卷日志及元数据. 长时间空闲, 休眠或监听失效后重新建立基线.
-        bool metadata = Directory.GetCreationTimeUtc(layout.Root) != rootCreated ||
+        bool metadata = !StillWatchingOriginalPaths() ||
             Stamp.Read(layout.IndexPath) != index || layout.HasChanged ||
             Environment.TickCount64 - created > (HasJournal ? 300_000 : 30_000);
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

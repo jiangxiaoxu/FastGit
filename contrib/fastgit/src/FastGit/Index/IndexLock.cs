@@ -79,7 +79,8 @@ internal static partial class IndexLock
         return path;
     }
 
-    private readonly record struct Identity(ulong Volume, UInt128 FileId, long Size, DateTime Created, DateTime Modified);
+    private readonly record struct Identity(FileIdentity File, long Size,
+        DateTime Created, DateTime Modified);
     private readonly record struct Sample(Identity Lock, Stamp Index, Stamp Owner);
 
     private static string State(string index)
@@ -261,15 +262,9 @@ internal static partial class IndexLock
         return file;
     }
 
-    private static unsafe Identity Identify(SafeFileHandle file)
-    {
-        Span<byte> data = stackalloc byte[24]; // FILE_ID_INFO, 包含 ReFS 的 128 位文件 ID.
-        fixed (byte* pointer = data)
-            if (GetFileInformationByHandleEx(file, 18, pointer, data.Length) == 0)
-                throw new Win32Exception(Marshal.GetLastPInvokeError());
-        return new(BitConverter.ToUInt64(data), System.Buffers.Binary.BinaryPrimitives.ReadUInt128LittleEndian(data[8..]), RandomAccess.GetLength(file),
+    private static Identity Identify(SafeFileHandle file) =>
+        new(FileIdentity.Read(file), RandomAccess.GetLength(file),
             File.GetCreationTimeUtc(file), File.GetLastWriteTimeUtc(file));
-    }
 
     internal static SafeFileHandle? TryCreate(string lockPath)
     {
@@ -303,8 +298,6 @@ internal static partial class IndexLock
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial SafeFileHandle CreateFileW(string path, uint access, FileShare share,
         nint security, FileMode mode, int flags, nint template);
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static unsafe partial int GetFileInformationByHandleEx(SafeFileHandle file, int type, byte* buffer, int size);
     [LibraryImport("kernel32.dll", SetLastError = true)]
     private static unsafe partial int SetFileInformationByHandle(SafeFileHandle file, int type, byte* buffer, int size);
 }

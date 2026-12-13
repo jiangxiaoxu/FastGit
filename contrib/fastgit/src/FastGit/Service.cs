@@ -15,11 +15,17 @@ internal static partial class Service
     private const int ReplyLimit = 256 * 1024 * 1024;
     private const int DelegateToGit = -1;
     public const int WaitForIndex = -2;
-    private const int NewBuild = -3;
+    private const int Retire = -3;
+    private const int HealthIntervalMs = 2000;
 
-    private static string Id(string root) => "fastgit-v2-" + Digest(
-        Environment.UserDomainName + "\\" + Environment.UserName + "\0" +
-        Git.InstallRoot + "\0" + Path.TrimEndingDirectorySeparator(root));
+    // Two spellings of the same Windows path share the service. The file
+    // ID keeps distinct worktrees in case-sensitive directories isolated.
+    private static string Id(string root, FileIdentity identity) =>
+        "fastgit-v2-" + Digest(
+            Environment.UserDomainName + "\\" + Environment.UserName + "\0" +
+            Git.InstallRoot + "\0" +
+            Path.TrimEndingDirectorySeparator(root).ToUpperInvariant() +
+            $"\0{identity.Volume:X16}{identity.Id:X32}");
 
     private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
@@ -35,7 +41,7 @@ internal static partial class Service
         // ZIP timestamps have only two-second precision. Check the three
         // packaged binary digests as well, even for same-size updates.
         var release = Git.InstallRoot == null ? "" :
-            File.ReadAllText(Path.Combine(Git.InstallRoot, "cmd", "fastgit.build"));
+            File.ReadAllText(Git.BuildFile);
         string build = Digest($"{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
         var git = new StringBuilder(Git.Executable);
         var all = new StringBuilder();
@@ -54,7 +60,13 @@ internal static partial class Service
 
     public static int? Call(Route route, bool replaced = false)
     {
-        var name = Id(route.Root);
+        int Stopped() => Program.Print(Result.Text(
+            route.Args.Contains("--json") ? "{\"running\":false}" :
+                "FastGit is stopped."));
+
+        if (FileIdentity.At(route.Root) is not { } rootId)
+            return route.Passive ? Stopped() : null;
+        var name = Id(route.Root, rootId);
         bool self = route.Operation == Operation.Self;
         byte[] request = Encoding.UTF8.GetBytes(string.Join('\0', [Context(), route.Terminal ? "1" : "0",
             route.OptionalLocks ? "1" : "0", .. route.Config, route.Command, .. route.Args]));
@@ -70,9 +82,10 @@ internal static partial class Service
                 presence?.Dispose();
                 if (!running)
                 {
-                    if (route.Passive)
-                        return Program.Print(Result.Text(route.Args.Contains("--json") ? "{\"running\":false}" : "FastGit is stopped."));
-                    if (!Start(route.Root)) return null;
+                    if (route.Passive) return Stopped();
+                    string marker = Path.Combine(route.Root, ".git");
+                    if (FileIdentity.At(marker) == null || !Start(route.Root))
+                        return null;
                 }
                 client.Connect(running ? 60000 : 7000);
             }
@@ -92,10 +105,10 @@ internal static partial class Service
         client.ReadExactly(header);
         int code = BinaryPrimitives.ReadInt32LittleEndian(header);
         if (code == DelegateToGit) return null;
-        if (code == NewBuild)
+        if (code == Retire)
         {
-            // The previous build declined this request before executing it.
-            // Wait for it to release the worktree before starting our copy.
+            // The build or directory changed. The server declined the
+            // request before executing it. Wait for the old pipe to close.
             if (replaced) return null;
             using var retiring = ServerProcess(client);
             if (retiring != null && !retiring.WaitForExit(5000)) return null;
@@ -140,39 +153,6 @@ internal static partial class Service
         catch (ArgumentException) { return null; } // The server already exited.
     }
 
-    [LibraryImport("kernel32.dll")]
-    private static partial nint GetStdHandle(int id);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial int SetHandleInformation(nint handle, int mask, int flags);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial int GetHandleInformation(nint handle, out int flags);
-
-    private static bool Start(string root)
-    {
-        // PowerShell/Node 管道的原句柄也可能标为可继承. 仅重定向子进程的三个标准流
-        // 仍会让它持有调用方管道的副本, 令父进程在 CLI 已退出后收不到 EOF.
-        List<nint> restore = [];
-        try
-        {
-            for (int id = -10; id >= -12; id--)
-            {
-                var handle = GetStdHandle(id);
-                if (GetHandleInformation(handle, out int flags) != 0 && (flags & 1) != 0)
-                {
-                    if (SetHandleInformation(handle, 1, 0) == 0) return false;
-                    restore.Add(handle);
-                }
-            }
-            return Spawn(root);
-        }
-        finally
-        {
-            foreach (var handle in restore) SetHandleInformation(handle, 1, 1);
-        }
-    }
-
     // A live Windows image cannot be overwritten. Start a content-addressed
     // private copy so unzipping an update never needs to stop idle sessions.
     private static string ServiceImage()
@@ -183,7 +163,8 @@ internal static partial class Service
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(local)) throw new IOException("Local application data is unavailable.");
         string dir = Path.Combine(local, "FastGit", "runtime", Convert.ToHexString(hash));
-        string path = Path.Combine(dir, "fastgit.exe");
+        string path = Path.Combine(dir,
+            Path.GetFileName(Git.ServiceExecutable));
         if (!File.Exists(path))
         {
             Directory.CreateDirectory(dir);
@@ -202,16 +183,11 @@ internal static partial class Service
         return path;
     }
 
-    private static bool Spawn(string root)
+    private static bool Start(string root)
     {
         var start = new ProcessStartInfo(ServiceImage())
         {
-            WorkingDirectory = Environment.SystemDirectory,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
+            WorkingDirectory = Environment.SystemDirectory
         };
         if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(Environment.GetCommandLineArgs()[0]);
@@ -222,35 +198,53 @@ internal static partial class Service
         Git.ApplyEnvironment(start);
         start.Environment.Remove("GIT_OPTIONAL_LOCKS");
         start.Environment.Remove("FASTGIT_LOCK_TIMEOUT_MS");
-        using var process = Process.Start(start);
-        return process is not null;
+        return DaemonProcess.Start(start);
     }
 
     public static int Run(string root)
     {
-        if (!Route.IsRoot(root) || Route.HasContextOverrides()) return 1;
-        string name = Id(root);
+        string marker = Path.Combine(root, ".git");
+        if (Route.HasContextOverrides() ||
+            FileIdentity.At(root) is not { } rootId ||
+            FileIdentity.At(marker) is not { } gitId) return 1;
+        string name = Id(root, rootId);
         using var mutex = new Mutex(true, name, out bool created);
         if (!created) return 0;
 
         using var repository = new Repository(root);
+        using var stop = new EventWaitHandle(false,
+            EventResetMode.ManualReset, StopEventName());
         string context = Context();
+
+        // Directory notifications cover children, not a move of the root.
+        // Check identity without scanning the tree or keeping files open.
+        bool Attached() => FileIdentity.At(marker) == gitId &&
+            repository.IsAttached(rootId);
+
         // 快照发布后不再改变返回的字节数组. 大型 ls-files 的慢读方不阻塞后续状态查询.
         List<Task> transfers = [];
         while (true)
         {
+            if (stop.WaitOne(0)) break;
             transfers.RemoveAll(t => t.IsCompleted);
             if (transfers.Count == 8)
             {
-                Task.WaitAny(transfers.ToArray());
+                if (Task.WaitAny(transfers.ToArray(), HealthIntervalMs) < 0 &&
+                    !Attached()) break;
                 continue;
             }
             var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 9, PipeTransmissionMode.Byte,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous, 4096, 128 * 1024);
             try
             {
-                // 空闲时只等待连接. 客户端连上后才限制请求读取时间, 防止半包占用服务.
-                pipe.WaitForConnection();
+                var connected = pipe.WaitForConnectionAsync();
+                WaitHandle[] handles =
+                    [((IAsyncResult)connected).AsyncWaitHandle, stop];
+                while (WaitHandle.WaitAny(handles, HealthIntervalMs)
+                       == WaitHandle.WaitTimeout && Attached()) { }
+                if (!connected.IsCompleted) break;
+                connected.GetAwaiter().GetResult();
+                connected.Dispose();
                 using var readTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 var head = new byte[4];
                 pipe.ReadExactlyAsync(head, readTimeout.Token).AsTask().GetAwaiter().GetResult();
@@ -273,18 +267,21 @@ internal static partial class Service
 
                 Result? reply = null;
                 if (fields[0].Length != context.Length) continue;
-                if (!route.Passive && !fields[0].AsSpan(0, 64).SequenceEqual(context.AsSpan(0, 64)))
+                bool sameBuild = fields[0].AsSpan(0, 64)
+                    .SequenceEqual(context.AsSpan(0, 64));
+                if (!Attached() || (!route.Passive && !sameBuild))
                 {
                     repository.Dispose();
                     Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
-                    Respond(pipe, new Result(NewBuild, [], []));
+                    Respond(pipe, new Result(Retire, [], []));
                     return 0;
                 }
                 bool sameGit = fields[0].AsSpan(64, 64).SequenceEqual(context.AsSpan(64, 64));
                 if ((sameGit || self && route.Args is ["stats" or "status", ..]) && route.Root == root)
                     reply = repository.Execute(route, fields[0] == context);
                 else if (self)
-                    reply = Result.Failure("daemon environment or build changed. Run 'fastgit self restart'.");
+                    reply = Result.Failure("daemon environment changed. " +
+                        $"Run '{Help.Command} restart'.");
                 if (reply is { Output.Length: > 128 * 1024 })
                 {
                     var stream = pipe;
@@ -306,6 +303,21 @@ internal static partial class Service
             }
             finally { pipe?.Dispose(); }
         }
+
+        repository.Dispose();
+        Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
+        return 0;
+    }
+
+    // Setup can request a graceful stop without opening a repository or
+    // executing files from a previous installation. Match setup/Processes.iss.
+    private static string? StopEventName()
+    {
+        if (Git.InstallRoot == null) return null;
+        string path = Path.TrimEndingDirectorySeparator(Git.InstallRoot);
+        byte[] bytes = Encoding.Unicode.GetBytes(path.ToUpperInvariant());
+        string id = Convert.ToHexString(SHA256.HashData(bytes));
+        return $@"Global\FastGit.stop.{id}.{Environment.ProcessId}";
     }
 
     private static void Respond(Stream pipe, Result? result)

@@ -2,9 +2,12 @@ namespace FastGit;
 
 internal static class Help
 {
+    public static string Command =>
+        Git.InstallRoot == null ? "fastgit self" : "git fastgit";
+
     private static readonly Dictionary<string, string> Topics = new()
     {
-        ["start"] = "start                     Start on demand and stay running until stopped.",
+        ["start"] = "start                     Start without scanning.",
         ["stop"] = "stop                      Stop the service and release its in-memory snapshots.",
         ["restart"] = "restart                   Reload the executable, environment and configuration.",
         ["status"] = "status [--json]           Report whether the service is running, without starting it.",
@@ -18,7 +21,7 @@ internal static class Help
         ["snapshot"] = "snapshot                  Read last default status (porcelain v2 -z). May be stale.",
         ["explain"] = "explain -- <git args>     Preview command routing without executing the command.",
         ["capabilities"] = "capabilities [--json]     List acceleration candidates and service commands.",
-        ["version"] = "version                   Print the FastGit version (fastgit --version reports Git)."
+        ["version"] = "version                   Print the FastGit version."
     };
 
     public static Result Overview() => Result.Text("""
@@ -42,7 +45,7 @@ internal static class Help
     public static Result? Local(Route route)
     {
         string[] args = route.Args;
-        string tool = Git.InstallRoot == null ? "fastgit self" : "git fastgit";
+        string tool = Command;
         if (args is [] or ["-h"] or ["--help"] or ["help"])
             return Result.Text($"Usage: {tool} <command> [<args>]\n\n" + string.Join('\n', Topics.Values) +
                 "\n\nUse 'git status' for worktree changes. A nonempty FASTGIT_BYPASS runs native Git.");

@@ -20,7 +20,10 @@ internal sealed class Git(string root)
     public static string Executable => executable ??= InstallRoot == null
         ? FindGit() : Path.Combine(InstallRoot, "cmd", "git.exe");
     public static string ServiceExecutable => InstallRoot == null
-        ? Environment.ProcessPath! : Path.Combine(InstallRoot, "cmd", "fastgit.exe");
+        ? Environment.ProcessPath!
+        : Path.Combine(InstallRoot, "cmd", "fastgit.exe");
+    public static string BuildFile =>
+        Path.ChangeExtension(ServiceExecutable, ".build");
 
     // Git mutates PATH and sets GIT_PREFIX while setting up a builtin. Keep the
     // caller's view for the daemon, even when the builtin itself must fall back.

@@ -20,6 +20,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         NotifyFilters.CreationTime | NotifyFilters.Security;
 
     private readonly SafeFileHandle _directory;
+    public FileIdentity Identity { get; }
     private readonly bool _recursive;
     private readonly ManualResetEvent _ready = new(false);
     // 异步请求在 P/Invoke 返回后仍可写入这两块内存.
@@ -40,6 +41,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         {
             if (_directory.IsInvalid)
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
+            Identity = FileIdentity.Read(_directory);
             Arm();
         }
         catch
