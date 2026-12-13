@@ -35,7 +35,7 @@ internal static class Help
         Use --no-optional-locks status for a read-only index check.
         Index writers wait for busy locks. Stable, abandoned locks are backed up.
         FASTGIT_LOCK_TIMEOUT_MS limits the wait (0 keeps native lock behavior).
-        A nonempty FASTGIT_BYPASS disables the accelerator and lock handling.
+        A nonempty FASTGIT_BYPASS skips acceleration, lock waits and recovery.
 
         fastgit help <git-command>     Git manual
         fastgit self --help            Service, diagnostics and index tools

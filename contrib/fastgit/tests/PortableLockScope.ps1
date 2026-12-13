@@ -25,11 +25,12 @@ function Assert-Blob([string]$TreePath, [string]$Value,
 	}
 }
 
-function Assert-IndependentRecovery {
+function Assert-IndependentRecovery([string]$Label) {
 	$marker = [byte[]](0, 255, 65, 10, 13, 0, 128)
+	$existing = [Directory]::GetFiles("$other/.git", $backups)
 	$path = "$other/.git/index.lock"
 	[File]::WriteAllBytes($path, $marker)
-	[File]::WriteAllText("$other/sub/file.txt", 'unrelated edit')
+	[File]::WriteAllText("$other/sub/file.txt", "unrelated $Label")
 	$bounded = @{ FASTGIT_LOCK_TIMEOUT_MS = '8000' }
 	$add = 'add', '--', 'file.txt'
 	$result = Invoke-Program $portable $add "$other/sub" $bounded `
@@ -37,8 +38,9 @@ function Assert-IndependentRecovery {
 	if ($result.Stdout.Length -or $result.Stderr.Length) {
 		throw 'Unexpected output from add after recovery'
 	}
-	Assert-Blob ':sub/file.txt' 'unrelated edit' $other
-	$saved = [Directory]::GetFiles("$other/.git", $backups)
+	Assert-Blob ':sub/file.txt' "unrelated $Label" $other
+	$saved = @([Directory]::GetFiles("$other/.git", $backups) |
+		Where-Object { $_ -notin $existing })
 	if ([File]::Exists($path) -or $saved.Length -ne 1 -or
 		[Convert]::ToBase64String([File]::ReadAllBytes($saved[0])) -cne
 		[Convert]::ToBase64String($marker)) {
@@ -48,14 +50,21 @@ function Assert-IndependentRecovery {
 
 function Test-HeldCommit([string]$Client, [string]$Label,
 	[string]$Target = $repo, [switch]$Recover, [switch]$Crash,
-	[Diagnostics.Process]$EarlierWaiter) {
+	[Diagnostics.Process]$EarlierWaiter, [switch]$Bypass, [switch]$Nested) {
 	$parse = 'rev-parse', '--path-format=absolute', '--git-path', 'index'
 	$resolved = Invoke-Program $Git $parse $Target
 	$index = $utf8.GetString($resolved.Stdout).Trim()
 	$dir = [Path]::GetDirectoryName($index)
+	if ($Nested) {
+		# Model a hook still updating its parent's pending index.
+		[File]::Copy($index, "$index.lock")
+		$index = "$index.lock"
+		$outer = (Get-FileHash -LiteralPath $index).Hash
+	}
 	$lock = "$index.lock"
 	$context = @{}
-	if ($Target -ne $repo) { $context.GIT_INDEX_FILE = $index }
+	if ($Target -ne $repo -or $Nested) { $context.GIT_INDEX_FILE = $index }
+	if ($Bypass) { $context.FASTGIT_BYPASS = '1' }
 	[File]::Delete("$repo/.git/hook-active")
 	[File]::Delete("$repo/.git/hook-release")
 	[File]::WriteAllText("$repo/tracked.txt", $Label)
@@ -90,7 +99,7 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 				$commit.Kill($true)
 				return
 			}
-			if ($Recover) { Assert-IndependentRecovery }
+			if ($Recover) { Assert-IndependentRecovery $Label }
 			if ($EarlierWaiter) {
 				if (!$EarlierWaiter.WaitForExit(8500)) {
 					throw 'New Git blocked prior recovery'
@@ -111,6 +120,10 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 				throw "Invalid lock timeout for $Label"
 			}
 			$after = (Get-FileHash -LiteralPath $lock).Hash
+			if ($Nested -and
+				(Get-FileHash -LiteralPath $index).Hash -cne $outer) {
+				throw "Lost the parent index for $Label"
+			}
 			if ($commit.HasExited -or $after -cne $before -or
 				[Directory]::GetFiles($dir, $backups).Length) {
 				throw "Lost the active lock for $Label"
@@ -139,9 +152,10 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 	}
 	Assert-Blob 'HEAD:tracked.txt' $Label
 	Assert-Blob 'HEAD:hook.txt' "hook $Label"
-	Assert-Blob ':tracked.txt' $Label $Target
-	Assert-Blob ':hook.txt' "hook $Label" $Target
+	Assert-Blob ':tracked.txt' $Label $Target $context
+	Assert-Blob ':hook.txt' "hook $Label" $Target $context
 	if ([File]::Exists($lock)) { throw "$Label left a lock" }
+	if ($Nested) { [File]::Delete($index) }
 }
 
 $sandbox = New-TestSandbox
@@ -253,10 +267,12 @@ done
 		[Directory]::GetFiles("$other/.git", $backups).Length -ne 2) {
 		throw 'Expected a second backup in the unrelated repository'
 	}
+	Test-HeldCommit $portable 'bypass' -Bypass -Recover
 
 	# A linked worktree exposes the overridden index to a normal waiter.
 	$link = 'worktree', 'add', '-q', '--detach', $linked, 'HEAD'
 	$null = Invoke-Program $Git $link
+	Test-HeldCommit $portable 'pending index' $linked -Nested
 	Test-HeldCommit $portable 'native alternate' $linked
 	Test-HeldCommit $Git 'stock alternate' $linked
 

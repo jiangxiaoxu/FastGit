@@ -151,8 +151,10 @@ The root `git.exe` is an unstripped build product. Test the assembled
 - `tempfile.c` registers the lifetime of a new `index.lock` with
   `compat/win32/fastgit.c`. Two non-inherited Windows events identify
   participating Git processes and active index directories by volume and
-  file ID. The directory marker survives a closed descriptor or a hook
+  file ID. A bypassed Git also advertises ownership without loading the
+  client. The directory marker survives a closed descriptor or a hook
   replacing the lock file, until publication, rollback or process exit.
+  A hook editing `index.lock` holds its own marker for `index.lock.lock`.
   No new marker files or persistent directory handles are needed.
 - `Index/IndexLock.cs` records possible owners at the first observation
   of a stable candidate. CIM distinguishes participating clients and
