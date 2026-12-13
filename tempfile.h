@@ -84,6 +84,9 @@ struct tempfile {
 	volatile pid_t owner;
 	struct strbuf filename;
 	char *directory;
+#ifdef WITH_FASTGIT
+	HANDLE index_owner;
+#endif
 };
 
 /*

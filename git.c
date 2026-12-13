@@ -937,6 +937,8 @@ int cmd_main(int argc, const char **argv)
 #ifdef WITH_FASTGIT
 	const char **global_argv = argv + 1;
 	int inherited_config = !!getenv(CONFIG_DATA_ENVIRONMENT);
+
+	fastgit_start_index_protocol();
 #endif
 
 	cmd = argv[0];

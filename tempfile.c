@@ -47,6 +47,9 @@
 #include "path.h"
 #include "tempfile.h"
 #include "sigchain.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static VOLATILE_LIST_HEAD(tempfile_list);
 
@@ -106,6 +109,9 @@ static struct tempfile *new_tempfile(void)
 	INIT_LIST_HEAD(&tempfile->list);
 	strbuf_init(&tempfile->filename, 0);
 	tempfile->directory = NULL;
+#ifdef WITH_FASTGIT
+	tempfile->index_owner = NULL;
+#endif
 	return tempfile;
 }
 
@@ -121,11 +127,21 @@ static void activate_tempfile(struct tempfile *tempfile)
 
 	volatile_list_add(&tempfile->list, &tempfile_list);
 	tempfile->owner = getpid();
+#ifdef WITH_FASTGIT
+	/* Keep the marker across close_tempfile_gently() and reopen. */
+	if (tempfile->fd >= 0)
+		tempfile->index_owner =
+			fastgit_index_owner(tempfile->filename.buf);
+#endif
 }
 
 static void deactivate_tempfile(struct tempfile *tempfile)
 {
 	volatile_list_del(&tempfile->list);
+#ifdef WITH_FASTGIT
+	if (tempfile->index_owner)
+		CloseHandle(tempfile->index_owner);
+#endif
 	strbuf_release(&tempfile->filename);
 	free(tempfile->directory);
 	free(tempfile);
