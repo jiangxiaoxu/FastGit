@@ -223,6 +223,10 @@ try {
 		throw 'Bypassed query reached the warm daemon'
 	}
 	Assert-Hot $stage
+	Assert-Hot $codex $noLocks
+	if ((Get-PortableStats).fullScans -ne $started.fullScans) {
+		throw 'Read-only branch formatting rescanned a clean native tree'
+	}
 	Assert-Git @('help')
 	Assert-Git @('status', '-h')
 	Assert-Git @('status', '--unknown-fastgit-option') -ExpectedExit 129
