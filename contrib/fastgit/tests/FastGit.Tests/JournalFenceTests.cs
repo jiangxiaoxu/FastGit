@@ -25,9 +25,11 @@ public sealed class JournalFenceTests
         long position = 100;
         byte[] first = Page(100, 300, (3, high), (3, high), (2, 24));
         byte[] second = Page(300, 500, (3, high), (3, high + 1), (2, 24));
-        Assert.True(ParsePage(first, ref position, parents, ref count));
+        Assert.True(ParsePage(first, ref position, parents, ref count,
+            out _));
         Assert.Equal(300, position);
-        Assert.True(ParsePage(second, ref position, parents, ref count));
+        Assert.True(ParsePage(second, ref position, parents, ref count,
+            out _));
         Assert.Equal(500, position);
         Assert.Equal(3, count);
         Assert.Equal(new ParentId(high, true), parents[0]);
@@ -47,16 +49,19 @@ public sealed class JournalFenceTests
         int count = 0;
         long position = 100;
         var changes = Page(100, 200, (version, child), (version, parent));
-        Assert.True(ParsePage(changes, ref position, ids, ref count));
+        Assert.True(ParsePage(changes, ref position, ids, ref count,
+            out _));
         var removal = DeletePage(200, version, child, parent);
-        Assert.True(ParsePage(removal, ref position, ids, ref count));
+        Assert.True(ParsePage(removal, ref position, ids, ref count,
+            out _));
         Assert.Equal(1, count);
         Assert.Equal(parent, ids[0].Value);
         Assert.True(ids[0].DeletedSubtree);
 
         // The remaining parent can itself be deleted in another page.
         var next = DeletePage(300, version, parent, high + 9);
-        Assert.True(ParsePage(next, ref position, ids, ref count));
+        Assert.True(ParsePage(next, ref position, ids, ref count,
+            out _));
         Assert.Equal(1, count);
         Assert.Equal(high + 9, ids[0].Value);
         Assert.True(ids[0].DeletedSubtree);
@@ -103,13 +108,15 @@ public sealed class JournalFenceTests
         Reject(Page(99, 200, (3, 1)));
         Reject(Page(100, 200, (4, 1)));
         Reject(Page(100, 200, (2, 0)));
-        Reject(Page(100, 200, (3, 1), (3, 2)));
+        Reject(Page(100, 200, (3, 1), (3, 2)), true);
 
-        static void Reject(byte[] page)
+        static void Reject(byte[] page, bool budget = false)
         {
             long position = 100;
             int count = 0;
-            Assert.False(ParsePage(page, ref position, new ParentId[1], ref count));
+            Assert.False(ParsePage(page, ref position, new ParentId[1],
+                ref count, out bool full));
+            Assert.Equal(budget, full);
             Assert.Equal(100, position);
         }
     }

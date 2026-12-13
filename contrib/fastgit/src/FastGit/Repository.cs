@@ -22,6 +22,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private DateTime? observedAt, verifiedAt;
     private string? lastFallback;
     private string? lastGap;
+    private long retryJournalAt;
     private bool writing;
 
     public bool IsAttached(FileIdentity rootId) => watch == null
@@ -107,7 +108,8 @@ internal sealed partial class Repository(string root) : IDisposable
         }
         if (watch != null) return;
         layout = new RepositoryLayout(root, git);
-        watch = new Observation(layout);
+        watch = new Observation(layout,
+            Environment.TickCount64 >= retryJournalAt);
         generation++;
     }
 
@@ -361,6 +363,12 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private void Reset()
     {
+        // A busy volume or a protected parent can break every attempt
+        // to cross-check USN. Discard this baseline first. Rebuild from
+        // disk with a new directory watch and its shorter expiry.
+        if (watch?.JournalBlocked == true)
+            retryJournalAt = Environment.TickCount64 +
+                Observation.WatchOnlyLifetimeMs;
         watch?.Dispose();
         watch = null;
         files = null;
