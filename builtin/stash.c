@@ -2,6 +2,7 @@
 
 #include "builtin.h"
 #include "abspath.h"
+#include "branch.h"
 #include "config.h"
 #include "copy.h"
 #include "environment.h"
@@ -26,6 +27,7 @@
 #include "preload-index.h"
 #include "read-cache.h"
 #include "repository.h"
+#include "reset.h"
 #include "rerere.h"
 #include "revision.h"
 #include "setup.h"
@@ -523,6 +525,8 @@ struct stash_paths {
 	struct strbuf tracked;
 	struct strbuf *obstructions;
 	struct strset visited;
+	struct strset covered;
+	struct string_list directories;
 	struct dir_struct excludes;
 	const struct pathspec *ps;
 	int include_untracked;
@@ -543,12 +547,12 @@ static int save_obstruction(struct stash_paths *paths, const char *path,
 
 	if ((!S_ISREG(mode) && !S_ISLNK(mode)) || !verify_path(path, mode))
 		return error(_("cannot stash path '%s'"), path);
-	if (index_file_exists(istate, path, strlen(path),
-			      repo_ignore_case(the_repository)))
-		return 0;
 	if (!match_pathspec(istate, paths->ps, path, strlen(path), 0, NULL, 0))
 		return error(_("stash would overwrite '%s' outside the pathspec"),
 			     path);
+	if (index_file_exists(istate, path, strlen(path),
+			      repo_ignore_case(the_repository)))
+		return 0;
 	if (paths->include_untracked != INCLUDE_ALL_FILES) {
 		if (!paths->excludes.exclude_per_dir)
 			setup_standard_excludes(&paths->excludes);
@@ -561,36 +565,49 @@ static int save_obstruction(struct stash_paths *paths, const char *path,
 	return 0;
 }
 
-static int save_obstructing_file(struct stash_paths *paths, struct strbuf *path)
+/*
+ * A path being replaced can hide staged additions, including files
+ * missing on both sides of diff-index. Recheck all its indexed children
+ * once. Replacing the directory as a unit requires the whole subtree
+ * to be in scope, even if an excluded child is absent on disk.
+ */
+static int check_stash_children(const struct pathspec *ps, const char *name,
+				struct stash_paths *paths)
 {
 	struct index_state *istate = the_repository->index;
-	struct stat st;
-	int pos;
+	struct strbuf prefix = STRBUF_INIT;
+	int pos, ret = 0;
 
-	if (lstat(path->buf, &st))
-		return error_errno(_("cannot stat '%s'"), path->buf);
-	if (save_obstruction(paths, path->buf, st.st_mode))
-		return -1;
-
-	/*
-	 * The temporary index starts at the saved index, not HEAD. Also
-	 * remove staged additions hidden by this file: diff-index against
-	 * HEAD cannot report them when they are absent from the worktree.
-	 */
-	strbuf_addch(path, '/');
-	pos = index_name_pos(istate, path->buf, path->len);
+	strbuf_addf(&prefix, "%s/", name);
+	pos = index_name_pos(istate, prefix.buf, prefix.len);
 	if (pos < 0)
 		pos = -pos - 1;
 	for (; pos < istate->cache_nr; pos++) {
 		struct cache_entry *ce = istate->cache[pos];
 
-		if (!starts_with(ce->name, path->buf))
+		if (!starts_with(ce->name, prefix.buf))
 			break;
-		if (ce_skip_worktree(ce) || !ce_path_match(istate, ce, paths->ps, NULL))
-			return error(_("cannot stash part of '%s'"), path->buf);
-		strbuf_add(&paths->tracked, ce->name, ce_namelen(ce) + 1);
+		if (ce_skip_worktree(ce) || !ce_path_match(istate, ce, ps, NULL)) {
+			ret = error(_("stash would overwrite '%s' outside the pathspec"),
+				    ce->name);
+			break;
+		}
+		if (paths && strset_add(&paths->covered, ce->name))
+			strbuf_add(&paths->tracked, ce->name, ce_namelen(ce) + 1);
 	}
-	return 0;
+	strbuf_release(&prefix);
+	return ret;
+}
+
+static int save_obstructing_file(struct stash_paths *paths, const char *path)
+{
+	struct stat st;
+
+	if (lstat(path, &st))
+		return error_errno(_("cannot stat '%s'"), path);
+	if (save_obstruction(paths, path, st.st_mode))
+		return -1;
+	return check_stash_children(paths->ps, path, paths);
 }
 
 static int save_obstructing_directory(struct stash_paths *paths, const char *path)
@@ -630,6 +647,8 @@ static void add_diff_to_buf(struct diff_queue_struct *q,
 		int len = strlen(path);
 		int leading = 0;
 
+		if (strset_contains(&paths->covered, path))
+			continue;
 		if (paths->staged_additions || !DIFF_FILE_VALID(pair->two))
 			leading = check_leading_path(path, len, 0);
 		if (leading > 0) {
@@ -637,7 +656,7 @@ static void add_diff_to_buf(struct diff_queue_struct *q,
 			strbuf_reset(&blocker);
 			strbuf_add(&blocker, path, leading);
 			if (strset_add(&paths->visited, blocker.buf) &&
-			    save_obstructing_file(paths, &blocker)) {
+			    save_obstructing_file(paths, blocker.buf)) {
 				paths->error = -1;
 				break;
 			}
@@ -652,10 +671,11 @@ static void add_diff_to_buf(struct diff_queue_struct *q,
 				continue;
 			if (!strset_add(&paths->visited, path))
 				continue;
-			if (save_obstructing_directory(paths, path)) {
+			if (check_stash_children(paths->ps, path, paths)) {
 				paths->error = -1;
 				break;
 			}
+			string_list_append(&paths->directories, path);
 			/*
 			 * update-index --remove drops the original file if
 			 * it is still in the index. After git rm there is
@@ -1484,8 +1504,23 @@ static int check_changes(const struct pathspec *ps, int include_untracked,
 	return ret;
 }
 
+/* Overlaying an untracked child must not evict an unselected parent. */
+static int check_stash_scope(const struct pathspec *ps, const char *path)
+{
+	struct index_state *istate = the_repository->index;
+
+	for (const char *p = path; (p = strchr(p, '/')); p++) {
+		int pos = index_name_pos(istate, path, p - path);
+
+		if (pos >= 0 && !ce_path_match(istate, istate->cache[pos], ps, NULL))
+			return error(_("stash would overwrite '%s' outside the pathspec"),
+				     istate->cache[pos]->name);
+	}
+	return check_stash_children(ps, path, NULL);
+}
+
 static int save_untracked_files(struct stash_info *info, struct strbuf *msg,
-				struct strbuf *files)
+				struct strbuf *files, const struct pathspec *ps)
 {
 	int ret = 0;
 	struct strbuf untracked_msg = STRBUF_INIT;
@@ -1506,6 +1541,15 @@ static int save_untracked_files(struct stash_info *info, struct strbuf *msg,
 	if (stash_index_tree(&istate, &info->u_tree)) {
 		ret = -1;
 		goto done;
+	}
+
+	if (ps->nr) {
+		for (size_t i = 0; i < istate.cache_nr; i++) {
+			if (check_stash_scope(ps, istate.cache[i]->name)) {
+				ret = -1;
+				goto done;
+			}
+		}
 	}
 
 	/* Do not clear a path that update-index skipped or -u missed. */
@@ -1664,10 +1708,13 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 		.tracked = STRBUF_INIT,
 		.obstructions = &info->obstructions,
 		.visited = STRSET_INIT,
+		.covered = STRSET_INIT,
+		.directories = STRING_LIST_INIT_DUP,
 		.ps = ps,
 		.include_untracked = include_untracked,
 	};
 	struct index_state istate = INDEX_STATE_INIT(the_repository);
+	struct string_list_item *dir;
 
 	set_alternate_index_output(stash_index_path.buf);
 	ret = reset_tree(&info->i_tree, 0, 0);
@@ -1679,11 +1726,11 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 
 	collect_stash_paths(&paths, &info->b_commit);
 	/*
-	 * --keep-index checks out the saved index after resetting to HEAD.
-	 * A newly staged file can be missing on both sides of the first
-	 * comparison, yet still overwrite a replacement during checkout.
+	 * Newly staged paths can be missing on both sides of the first
+	 * comparison. Check for replacements that --keep-index will
+	 * overwrite or that -u will record in the untracked parent.
 	 */
-	if (!paths.error && keep_index == 1) {
+	if (!paths.error && (keep_index == 1 || include_untracked)) {
 		paths.staged_additions = 1;
 		collect_stash_paths(&paths, &info->b_commit);
 	}
@@ -1719,10 +1766,20 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 		goto done;
 	}
 
+	/* A clean filter for a tracked path may have added new children. */
+	for_each_string_list_item(dir, &paths.directories) {
+		if (save_obstructing_directory(&paths, dir->string)) {
+			ret = -1;
+			goto done;
+		}
+	}
+
 done:
 	release_index(&istate);
 	strbuf_release(&paths.tracked);
 	strset_clear(&paths.visited);
+	strset_clear(&paths.covered);
+	string_list_clear(&paths.directories, 0);
 	dir_clear(&paths.excludes);
 	remove_path(stash_index_path.buf);
 	return ret;
@@ -1834,7 +1891,7 @@ static int do_create_stash(const struct pathspec *ps, struct strbuf *stash_msg_b
 
 	if (include_untracked || info->obstructions.len) {
 		if (save_untracked_files(info, &msg, include_untracked ?
-					 &untracked_files : &info->obstructions)) {
+					 &untracked_files : &info->obstructions, ps)) {
 			if (!quiet)
 				fprintf_ln(stderr, _("Cannot save "
 						     "the untracked files"));
@@ -1902,6 +1959,39 @@ static int create_stash(int argc, const char **argv, const char *prefix UNUSED,
 	free_stash_info(&info);
 	strbuf_release(&stash_msg_buf);
 	return ret;
+}
+
+/*
+ * Avoid a forced clean or checkout after saving a replacement. A filter
+ * or another process could have changed it or added a sibling. Reset
+ * directly to the desired tree while protecting all unsaved paths.
+ */
+static int reset_with_replacements(struct stash_info *info, int keep_index,
+				   const struct pathspec *ps)
+{
+	struct reset_working_tree_options opts = {
+		.flags = RESET_WORKING_TREE_HARD,
+		.saved_untracked = lookup_tree(the_repository, &info->u_tree),
+		.paths = ps->nr ? ps : NULL,
+	};
+
+	if (!opts.saved_untracked)
+		return error(_("cannot read saved untracked tree"));
+	if (keep_index == 1) {
+		opts.oid = &info->i_commit;
+	} else if (!ps->nr) {
+		opts.flags |= RESET_WORKING_TREE_UPDATE_HEAD |
+			      RESET_WORKING_TREE_UPDATE_ORIG_HEAD;
+		opts.default_reflog_action = "reset";
+		if (!getenv(GIT_REFLOG_ACTION_ENVIRONMENT))
+			opts.head_msg = "reset: moving to HEAD";
+	}
+	discard_index(the_repository->index);
+	if (reset_working_tree(the_repository, &opts))
+		return -1;
+	if (!ps->nr)
+		remove_branch_state(the_repository, 0);
+	return 0;
 }
 
 static int do_push_stash(const struct pathspec *ps, const char *stash_msg, int quiet,
@@ -2009,6 +2099,10 @@ static int do_push_stash(const struct pathspec *ps, const char *stash_msg, int q
 			  stash_msg_buf.buf);
 
 	if (!(patch_mode || only_staged)) {
+		if (info.obstructions.len) {
+			ret = reset_with_replacements(&info, keep_index, ps);
+			goto done;
+		}
 		if (include_untracked && !ps->nr) {
 			struct child_process cp = CHILD_PROCESS_INIT;
 
@@ -2047,20 +2141,6 @@ static int do_push_stash(const struct pathspec *ps, const char *stash_msg, int q
 				goto done;
 			}
 
-			/* Include only the saved replacements in the reverse patch. */
-			if (!include_untracked && info.obstructions.len) {
-				struct child_process cp = CHILD_PROCESS_INIT;
-
-				cp.git_cmd = 1;
-				strvec_pushl(&cp.args, "update-index", "--add",
-					     "-z", "--stdin", NULL);
-				if (pipe_command(&cp, info.obstructions.buf,
-						 info.obstructions.len, NULL, 0, NULL, 0)) {
-					ret = -1;
-					goto done;
-				}
-			}
-
 			cp_diff.git_cmd = 1;
 			strvec_pushl(&cp_diff.args, "diff-index", "-p",
 				     "--no-color",
@@ -2083,7 +2163,6 @@ static int do_push_stash(const struct pathspec *ps, const char *stash_msg, int q
 		} else {
 			struct child_process cp = CHILD_PROCESS_INIT;
 			cp.git_cmd = 1;
-			/* The stash also holds files obstructing HEAD. */
 			strvec_pushl(&cp.args, "reset", "--hard", "-q",
 				     "--no-recurse-submodules", NULL);
 			if (run_command(&cp)) {

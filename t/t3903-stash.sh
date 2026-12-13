@@ -839,12 +839,18 @@ test_expect_success 'stash pathspec includes only matching replacements' '
 		mkdir file &&
 		echo child >file/leaf &&
 		echo unrelated >loose &&
+		echo independent >other &&
+		git add other &&
 		echo edited >other &&
+		before=$(git write-tree) &&
 		test_must_fail git stash push -u -- file ":(exclude)file/leaf" &&
 		test_must_fail git stash push -- dir/file &&
 		test_must_fail git rev-parse --verify refs/stash &&
-		git diff --cached --exit-code &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
 		git stash push -- dir file &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
 		test foo = "$(cat dir/file)" &&
 		test bar = "$(cat file)" &&
 		test edited = "$(cat other)" &&
@@ -853,7 +859,72 @@ test_expect_success 'stash pathspec includes only matching replacements' '
 		test saved = "$(cat dir)" &&
 		test child = "$(cat file/leaf)" &&
 		test edited = "$(cat other)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after"
+	)
+'
+
+test_expect_success 'stash leaves a replacement edited during the save in place' '
+	test_create_repo edited-during-save &&
+	(
+		cd edited-during-save &&
+		test_commit base file base &&
+		git rm file &&
+		mkdir file &&
+		echo before >file/child &&
+		echo "file/child filter=edit" >.git/info/attributes &&
+		git config filter.edit.clean "cat && echo latest >file/child" &&
+		before=$(git write-tree) &&
+		test_must_fail git stash push &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
+		test latest = "$(cat file/child)" &&
+		git show stash^3:file/child >actual &&
+		test before = "$(cat actual)"
+	)
+'
+
+test_expect_success 'stash -u protects a new sibling of a saved replacement' '
+	test_create_repo created-during-save &&
+	(
+		cd created-during-save &&
+		test_commit base file base &&
+		rm file &&
+		mkdir file &&
+		echo before >file/child &&
+		echo "file/child filter=edit" >.git/info/attributes &&
+		git config filter.edit.clean "cat && echo latest >file/late" &&
+		test_must_fail git stash push -u &&
+		test latest = "$(cat file/late)" &&
+		test before = "$(cat file/child)" &&
+		git show stash^3:file/child >actual &&
+		test before = "$(cat actual)" &&
 		git diff --cached --exit-code
+	)
+'
+
+test_expect_success 'scoped stash checks replacements before modifying the index' '
+	test_create_repo scoped-race &&
+	(
+		cd scoped-race &&
+		test_commit base file base &&
+		test_commit extra other base &&
+		echo independent >other &&
+		git add other &&
+		echo edited >other &&
+		before=$(git write-tree) &&
+		rm file &&
+		mkdir file &&
+		echo before >file/child &&
+		echo "file/child filter=edit" >.git/info/attributes &&
+		git config filter.edit.clean "cat && echo latest >file/child" &&
+		test_must_fail git stash push -- file &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
+		test latest = "$(cat file/child)" &&
+		test edited = "$(cat other)" &&
+		git show stash^3:file/child >actual &&
+		test before = "$(cat actual)"
 	)
 '
 
@@ -879,6 +950,112 @@ test_expect_success 'stash applies staged file and directory replacements as a u
 		git diff --exit-code &&
 		test saved = "$(cat dir)" &&
 		test child = "$(cat file/leaf)"
+	)
+'
+
+test_expect_success 'stash refuses to discard excluded staged children' '
+	test_create_repo exclude-child &&
+	(
+		cd exclude-child &&
+		test_commit base file base &&
+		rm file &&
+		mkdir file &&
+		echo staged >file/keep &&
+		git add file &&
+		echo working >file/keep &&
+		echo saved >file/new &&
+		before=$(git write-tree) &&
+		test_must_fail git stash push -u -- file ":(exclude)file/keep" &&
+		test working = "$(cat file/keep)" &&
+		test saved = "$(cat file/new)" &&
+		rm file/keep &&
+		test_must_fail git stash push -u -- file ":(exclude)file/keep" &&
+		test_path_is_missing file/keep &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
+		test_must_fail git rev-parse --verify refs/stash
+	)
+'
+
+test_expect_success 'stash -u does not replace an unselected indexed parent' '
+	test_create_repo exclude-parent &&
+	(
+		cd exclude-parent &&
+		test_commit first x first &&
+		test_commit second y second &&
+		rm x y &&
+		mkdir x y &&
+		echo child >x/a &&
+		echo other >y/b &&
+		test_must_fail git stash push -u -- x y/b &&
+		test child = "$(cat x/a)" &&
+		test other = "$(cat y/b)" &&
+		git diff --cached --exit-code &&
+		test_must_fail git rev-parse --verify refs/stash
+	)
+'
+
+test_expect_success 'stash round-trips a second replacement within a staged directory' '
+	test_create_repo nested-replacement &&
+	(
+		cd nested-replacement &&
+		test_commit base file base &&
+		rm file &&
+		mkdir file &&
+		echo staged >file/child &&
+		git add file &&
+		before=$(git write-tree) &&
+		rm file/child &&
+		mkdir file/child &&
+		echo saved >file/child/leaf &&
+		git stash push &&
+		git stash show -u &&
+		test base = "$(cat file)" &&
+		git stash pop --index &&
+		test saved = "$(cat file/child/leaf)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after"
+	)
+'
+
+test_expect_success 'stash -u handles a replacement of a new staged path' '
+	test_create_repo added-replacement &&
+	(
+		cd added-replacement &&
+		test_commit base &&
+		echo staged >file &&
+		git add file &&
+		before=$(git write-tree) &&
+		rm file &&
+		mkdir file &&
+		echo saved >file/child &&
+		git stash push -u &&
+		git stash show -u &&
+		test_path_is_missing file &&
+		git stash pop --index &&
+		test saved = "$(cat file/child)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after"
+	)
+'
+
+test_expect_success 'stash notices ignored children created by a tracked filter' '
+	test_create_repo late-ignored &&
+	(
+		cd late-ignored &&
+		test_commit first file base &&
+		test_commit second z base &&
+		rm file &&
+		mkdir file &&
+		echo secret >.git/info/exclude &&
+		echo "z filter=edit" >.git/info/attributes &&
+		git config filter.edit.clean "cat && echo latest >file/secret" &&
+		echo changed >z &&
+		test_must_fail git stash push &&
+		test latest = "$(cat file/secret)" &&
+		test changed = "$(cat z)" &&
+		git diff --cached --exit-code &&
+		test_must_fail git rev-parse --verify refs/stash
 	)
 '
 
