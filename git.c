@@ -17,6 +17,9 @@
 #include "shallow.h"
 #include "trace.h"
 #include "trace2.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 #define RUN_SETUP		(1<<0)
 #define RUN_SETUP_GENTLY	(1<<1)
@@ -469,7 +472,7 @@ static int handle_alias(struct strvec *args, struct string_list *expanded_aliase
 
 static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct repository *repo)
 {
-	int status, help;
+	int status = -1, help;
 	int no_repo = 1;
 	struct stat st;
 	const char *prefix;
@@ -507,7 +510,13 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 	trace2_cmd_name(p->cmd);
 
 	validate_cache_entries(repo->index);
-	status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
+#ifdef WITH_FASTGIT
+	/* status validates its options and pathspec before trying FastGit. */
+	if (!help && !prefix && p->fn != cmd_status)
+		status = fastgit_execute();
+#endif
+	if (status < 0)
+		status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
 	validate_cache_entries(repo->index);
 
 	if (status)
@@ -925,6 +934,10 @@ int cmd_main(int argc, const char **argv)
 	struct strvec args = STRVEC_INIT;
 	const char *cmd;
 	int done_help = 0;
+#ifdef WITH_FASTGIT
+	const char **global_argv = argv + 1;
+	int inherited_config = !!getenv(CONFIG_DATA_ENVIRONMENT);
+#endif
 
 	cmd = argv[0];
 	if (!cmd)
@@ -975,6 +988,15 @@ int cmd_main(int argc, const char **argv)
 		argv[0] = "help";
 
 	cmd = argv[0];
+
+#ifdef WITH_FASTGIT
+	if (!inherited_config && use_pager != 1) {
+		int result = fastgit_prepare(argv - global_argv, global_argv,
+					     argc, argv);
+		if (result >= 0)
+			return result;
+	}
+#endif
 
 	/*
 	 * We use PATH to find git commands, but we prepend some higher

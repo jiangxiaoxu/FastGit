@@ -43,6 +43,9 @@
 #include "commit-graph.h"
 #include "pretty.h"
 #include "trailer.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static const char * const builtin_commit_usage[] = {
 	N_("git commit [-a | --interactive | --patch] [-s] [-v] [-u[<mode>]] [--amend]\n"
@@ -1622,6 +1625,15 @@ struct repository *repo UNUSED)
 	parse_pathspec(&s.pathspec, 0,
 		       PATHSPEC_PREFER_FULL,
 		       prefix, argv);
+
+#ifdef WITH_FASTGIT
+	if (!prefix) {
+		int result = fastgit_execute();
+
+		if (result >= 0)
+			return result;
+	}
+#endif
 
 	enable_fscache(0);
 	if (status_format != STATUS_FORMAT_PORCELAIN &&

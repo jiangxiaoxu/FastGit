@@ -7,12 +7,15 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
     // 工作树已经移动或删除时, 仍可用旧路径查询和停止其常驻服务.
     public bool Passive => Operation == Operation.Self && Args is ["stop" or "stats" or "status", ..];
 
+    public string[] Config { get; init; } = [];
+
     public static Route Parse(string[] args, bool terminal)
     {
         var cwd = Environment.CurrentDirectory;
         var locks = Environment.GetEnvironmentVariable("GIT_OPTIONAL_LOCKS")?.ToLowerInvariant();
         bool optional = locks is null or "1" or "true" or "on" or "yes";
         bool delegateOnly = false;
+        List<string>? config = null;
         int i = 0;
         while (i < args.Length)
         {
@@ -21,6 +24,14 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
             else if (args[i] is "--no-pager" or "--literal-pathspecs" or "--no-literal-pathspecs"
                 or "--glob-pathspecs" or "--noglob-pathspecs" or "--icase-pathspecs")
                 delegateOnly = true;
+            else if (args[i] == "-c" && i + 1 < args.Length && args[i + 1] is
+                "safe.bareRepository=explicit" or "core.hooksPath=NUL" or
+                "core.fsmonitor=false" or "core.fsmonitor=true")
+            {
+                config ??= [];
+                config.Add(args[i]);
+                config.Add(args[++i]);
+            }
             else if (args[i] == "-C" && i + 1 < args.Length)
             {
                 var dir = args[++i];
@@ -39,6 +50,11 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
         if (i == args.Length) return Forward();
         string name = args[i++];
         string[] tail = args[i..];
+        // Only read-only, machine-readable status can opt into the narrow
+        // override list. Never discard any caller-supplied configuration.
+        if (config != null && (optional || name != "status" ||
+            !tail.TakeWhile(x => x != "--").Any(x => x is "--porcelain" or "--porcelain=v1" or "--porcelain=v2" or "-z")))
+            return Forward();
         if (name == "self" && !delegateOnly)
             return new(cwd, Operation.Self, tail, false, terminal, name);
         if (delegateOnly || name is not ("ls-files" or "status" or "update-index" or "diff" or "diff-index" or "diff-files") ||
@@ -55,7 +71,7 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
             "update-index" when IsRefresh(tail) => Operation.Refresh,
             _ => Operation.Forward
         };
-        return new(cwd, operation, tail, optional, terminal, name);
+        return new(cwd, operation, tail, optional, terminal, name) { Config = config?.ToArray() ?? [] };
 
         Route Forward() => new(cwd, Operation.Forward, args, optional, terminal, "");
     }
@@ -66,7 +82,7 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
     // 不猜测特殊环境中的仓库, 索引, 路径解释和诊断行为.
     public static bool HasContextOverrides()
     {
-        foreach (string key in Environment.GetEnvironmentVariables().Keys)
+        foreach (string key in Git.CallerEnvironment.Keys)
         {
             if (key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase) &&
                 key.ToUpperInvariant() is not ("GIT_PAGER" or "GIT_OPTIONAL_LOCKS" or "GIT_CONFIG_NOSYSTEM"
@@ -81,6 +97,9 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
     {
         // 仅缓存可复用的路径清单和退出码. 工作区 diff 默认可能刷新 stat, 保持前台执行.
         var options = args.TakeWhile(x => x != "--").ToArray();
+        // Git can infer --no-index with two paths. The second input may
+        // be outside the worktree, or the command may need caller stdin.
+        if (command == "diff" && args.Length == options.Length + 3) return false;
         if (command == "diff" && optionalLocks && !options.Any(x => x is "--cached" or "--staged")) return false;
         return options.Any(x => x is "--name-only" or "--name-status" or "--raw" or "--quiet") &&
             options.All(x => x is "--name-only" or "--name-status" or "--raw" or "--quiet" or "--exit-code"

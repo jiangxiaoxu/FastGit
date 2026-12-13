@@ -15,9 +15,11 @@ internal static partial class Service
     private const int ReplyLimit = 256 * 1024 * 1024;
     private const int DelegateToGit = -1;
     public const int WaitForIndex = -2;
+    private const int NewBuild = -3;
 
-    private static string Id(string root) => "fastgit-v1-" + Digest(
-        Environment.UserDomainName + "\\" + Environment.UserName + "\0" + Path.TrimEndingDirectorySeparator(root));
+    private static string Id(string root) => "fastgit-v2-" + Digest(
+        Environment.UserDomainName + "\\" + Environment.UserName + "\0" +
+        Git.InstallRoot + "\0" + Path.TrimEndingDirectorySeparator(root));
 
     private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
@@ -25,12 +27,17 @@ internal static partial class Service
     private static string Context()
     {
         // 外部 clean filter 可以依赖任意环境变量. 只比较本地摘要, 不传递或记录环境值.
-        var environment = Environment.GetEnvironmentVariables();
+        var environment = Git.CallerEnvironment;
         var keys = environment.Keys.Cast<string>().Where(x => !x.Equals("GIT_OPTIONAL_LOCKS",
             StringComparison.OrdinalIgnoreCase) && !x.Equals("FASTGIT_LOCK_TIMEOUT_MS", StringComparison.OrdinalIgnoreCase))
             .Order(StringComparer.Ordinal);
-        var file = new FileInfo(Environment.ProcessPath!);
-        var git = new StringBuilder(file.FullName).Append('\0').Append(file.LastWriteTimeUtc.Ticks);
+        var file = new FileInfo(Git.ServiceExecutable);
+        // ZIP timestamps have only two-second precision. Check the three
+        // packaged binary digests as well, even for same-size updates.
+        var release = Git.InstallRoot == null ? "" :
+            File.ReadAllText(Path.Combine(Git.InstallRoot, "cmd", "fastgit.build"));
+        string build = Digest($"{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
+        var git = new StringBuilder(Git.Executable);
         var all = new StringBuilder();
         foreach (var key in keys)
         {
@@ -42,15 +49,15 @@ internal static partial class Service
                 git.Append('\0').Append(name).Append('=').Append(environment[key]);
             all.Append('\0').Append(key).Append('=').Append(environment[key]);
         }
-        return Digest(git.ToString()) + Digest(all.ToString());
+        return build + Digest(git.ToString()) + Digest(all.ToString());
     }
 
-    public static int? Call(Route route)
+    public static int? Call(Route route, bool replaced = false)
     {
         var name = Id(route.Root);
         bool self = route.Operation == Operation.Self;
         byte[] request = Encoding.UTF8.GetBytes(string.Join('\0', [Context(), route.Terminal ? "1" : "0",
-            route.OptionalLocks ? "1" : "0", route.Command, .. route.Args]));
+            route.OptionalLocks ? "1" : "0", .. route.Config, route.Command, .. route.Args]));
         if (request.Length > RequestLimit) return null;
 
         using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.CurrentUserOnly);
@@ -85,6 +92,15 @@ internal static partial class Service
         client.ReadExactly(header);
         int code = BinaryPrimitives.ReadInt32LittleEndian(header);
         if (code == DelegateToGit) return null;
+        if (code == NewBuild)
+        {
+            // The previous build declined this request before executing it.
+            // Wait for it to release the worktree before starting our copy.
+            if (replaced) return null;
+            using var retiring = ServerProcess(client);
+            if (retiring != null && !retiring.WaitForExit(5000)) return null;
+            return Call(route, true);
+        }
         if (code == WaitForIndex && Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
             return null;
         int stdout = BinaryPrimitives.ReadInt32LittleEndian(header[4..]);
@@ -120,7 +136,8 @@ internal static partial class Service
     private static Process? ServerProcess(NamedPipeClientStream pipe)
     {
         if (GetNamedPipeServerProcessId(pipe.SafePipeHandle, out int pid) == 0) return null;
-        return Process.GetProcessById(pid);
+        try { return Process.GetProcessById(pid); }
+        catch (ArgumentException) { return null; } // The server already exited.
     }
 
     [LibraryImport("kernel32.dll")]
@@ -156,9 +173,38 @@ internal static partial class Service
         }
     }
 
+    // A live Windows image cannot be overwritten. Start a content-addressed
+    // private copy so unzipping an update never needs to stop idle sessions.
+    private static string ServiceImage()
+    {
+        if (Git.InstallRoot == null) return Git.ServiceExecutable;
+        byte[] bytes = File.ReadAllBytes(Git.ServiceExecutable);
+        byte[] hash = SHA256.HashData(bytes);
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(local)) throw new IOException("Local application data is unavailable.");
+        string dir = Path.Combine(local, "FastGit", "runtime", Convert.ToHexString(hash));
+        string path = Path.Combine(dir, "fastgit.exe");
+        if (!File.Exists(path))
+        {
+            Directory.CreateDirectory(dir);
+            string temp = Path.Combine(dir, Path.GetRandomFileName());
+            try
+            {
+                File.WriteAllBytes(temp, bytes);
+                try { File.Move(temp, path); }
+                catch (IOException) when (File.Exists(path)) { }
+            }
+            finally { File.Delete(temp); }
+        }
+        using var image = File.OpenRead(path);
+        if (!SHA256.HashData(image).AsSpan().SequenceEqual(hash))
+            throw new IOException("FastGit runtime copy does not match the portable application.");
+        return path;
+    }
+
     private static bool Spawn(string root)
     {
-        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        var start = new ProcessStartInfo(ServiceImage())
         {
             WorkingDirectory = Environment.SystemDirectory,
             UseShellExecute = false,
@@ -172,6 +218,8 @@ internal static partial class Service
         start.ArgumentList.Add("self");
         start.ArgumentList.Add("__serve");
         start.ArgumentList.Add(root);
+        if (Git.InstallRoot != null) start.ArgumentList.Add(Git.InstallRoot);
+        Git.ApplyEnvironment(start);
         start.Environment.Remove("GIT_OPTIONAL_LOCKS");
         start.Environment.Remove("FASTGIT_LOCK_TIMEOUT_MS");
         using var process = Process.Start(start);
@@ -224,7 +272,15 @@ internal static partial class Service
                 }
 
                 Result? reply = null;
-                bool sameGit = fields[0].Length == context.Length && fields[0].AsSpan(0, 64).SequenceEqual(context.AsSpan(0, 64));
+                if (fields[0].Length != context.Length) continue;
+                if (!route.Passive && !fields[0].AsSpan(0, 64).SequenceEqual(context.AsSpan(0, 64)))
+                {
+                    repository.Dispose();
+                    Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
+                    Respond(pipe, new Result(NewBuild, [], []));
+                    return 0;
+                }
+                bool sameGit = fields[0].AsSpan(64, 64).SequenceEqual(context.AsSpan(64, 64));
                 if ((sameGit || self && route.Args is ["stats" or "status", ..]) && route.Root == root)
                     reply = repository.Execute(route, fields[0] == context);
                 else if (self)

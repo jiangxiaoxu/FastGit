@@ -32,6 +32,7 @@ internal static class Help
         Use --no-optional-locks status for a read-only index check.
         Index writers wait for busy locks. Stable, abandoned locks are backed up.
         FASTGIT_LOCK_TIMEOUT_MS limits the wait (0 keeps native lock behavior).
+        A nonempty FASTGIT_BYPASS disables the accelerator and lock handling.
 
         fastgit help <git-command>     Git manual
         fastgit self --help            Service, diagnostics and index tools
@@ -41,13 +42,15 @@ internal static class Help
     public static Result? Local(Route route)
     {
         string[] args = route.Args;
+        string tool = Git.InstallRoot == null ? "fastgit self" : "git fastgit";
         if (args is [] or ["-h"] or ["--help"] or ["help"])
-            return Result.Text("Usage: fastgit self <command> [<args>]\n\n" + string.Join('\n', Topics.Values));
+            return Result.Text($"Usage: {tool} <command> [<args>]\n\n" + string.Join('\n', Topics.Values) +
+                "\n\nUse 'git status' for worktree changes. A nonempty FASTGIT_BYPASS runs native Git.");
         if (args[^1] is "--help" or "-h" && args[0] != "explain" ||
             args is ["help", _] or ["explain", "--help"] or ["explain", "-h"])
         {
             var topic = args[0] == "help" ? args[1] : args[0];
-            if (Topics.TryGetValue(topic, out var help)) return Result.Text("Usage: fastgit self " + help);
+            if (Topics.TryGetValue(topic, out var help)) return Result.Text($"Usage: {tool} " + help);
         }
         if (args is ["version"]) return Result.Text($"FastGit {typeof(Program).Assembly.GetName().Version!.ToString(3)}");
         if (args is ["capabilities"] or ["capabilities", "--json"])
@@ -63,7 +66,7 @@ internal static class Help
             var target = Route.Parse(["-C", route.Root, .. args[2..]], route.Terminal);
             string mode = target.Operation switch
             {
-                Operation.Forward => "Git passthrough",
+                Operation.Forward => Git.InstallRoot == null ? "Git passthrough" : "Native Git",
                 Operation.Self => "FastGit management",
                 _ => $"FastGit {target.Operation} candidate (runtime checks may delegate to Git)"
             };
@@ -81,6 +84,8 @@ internal static class Help
             or ["index", "inspect" or "verify" or "plan"] or ["index", "inspect", "--json"]
             or ["cache", "rebuild" or "invalidate"] or ["lock", "status" or "wait"])
             return null;
-        return Result.Failure("unknown self command or option. See 'fastgit self --help'.", 2);
+        if (args[0] == "status")
+            return Result.Failure($"'{tool} status' reports the service. Use 'git status' for worktree changes.", 2);
+        return Result.Failure($"unknown management command or option. See '{tool} --help'.", 2);
     }
 }

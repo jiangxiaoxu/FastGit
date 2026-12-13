@@ -3,9 +3,15 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>fastgit</AssemblyName>
     <RootNamespace>FastGit</RootNamespace>
-    <Version>0.1.1</Version>
+    <Version>0.3.0</Version>
     <IsAotCompatible>true</IsAotCompatible>
     <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(FastGitClient)' == 'true'">
+    <OutputType>Library</OutputType>
+    <NativeLib>Shared</NativeLib>
+    <AssemblyName>fastgit-client</AssemblyName>
+    <DefineConstants>$(DefineConstants);FASTGIT_CLIENT</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="FastGit.Tests" />

@@ -15,7 +15,25 @@ internal sealed class Git(string root)
 {
     public long Calls { get; private set; }
     public double CpuSeconds { get; private set; }
-    public static readonly string Executable = FindGit();
+    public static string? InstallRoot { get; set; }
+    private static string? executable;
+    public static string Executable => executable ??= InstallRoot == null
+        ? FindGit() : Path.Combine(InstallRoot, "cmd", "git.exe");
+    public static string ServiceExecutable => InstallRoot == null
+        ? Environment.ProcessPath! : Path.Combine(InstallRoot, "cmd", "fastgit.exe");
+
+    // Git mutates PATH and sets GIT_PREFIX while setting up a builtin. Keep the
+    // caller's view for the daemon, even when the builtin itself must fall back.
+    private static Dictionary<string, string?>? invocation;
+    public static IDictionary<string, string?> CallerEnvironment =>
+        invocation ??= new(new ProcessStartInfo().Environment, StringComparer.OrdinalIgnoreCase);
+
+    public static void ApplyEnvironment(ProcessStartInfo start)
+    {
+        if (invocation == null || InstallRoot == null) return;
+        start.Environment.Clear();
+        foreach (var item in invocation) start.Environment[item.Key] = item.Value;
+    }
 
     private static string FindGit()
     {
@@ -41,8 +59,9 @@ internal sealed class Git(string root)
 
     // FSMonitor 的有效位可能掩盖真实删除. 新基线, 局部核对和最终检查使用同一套磁盘语义.
     // 仅覆盖此次只读子进程, 不改仓库配置或磁盘 index.
-    public Result Worktree(params string[] args) => Read(["-c", "core.fsmonitor=false",
-        "-c", "core.untrackedCache=false", "-c", "core.fscache=false", .. args]);
+    internal static readonly string[] DiskOptions = ["-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false", "-c", "core.fscache=false"];
+    public Result Worktree(params string[] args) => Read([.. DiskOptions, .. args]);
 
     public Result Query(byte[]? input, params string[] args)
     {
@@ -55,6 +74,10 @@ internal sealed class Git(string root)
             RedirectStandardError = true,
             CreateNoWindow = true
         };
+        ApplyEnvironment(start);
+        // Internal queries must use Git's own implementation, including in
+        // hooks and filters that start Git below this process.
+        start.Environment["FASTGIT_BYPASS"] = "1";
         start.ArgumentList.Add("--no-optional-locks");
         foreach (var arg in args) start.ArgumentList.Add(arg);
         Calls++;
