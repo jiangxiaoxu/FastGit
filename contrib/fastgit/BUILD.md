@@ -1,10 +1,10 @@
-# Maintaining FastGit for Windows
+# Building Git for Windows with FastGit
 
 This fork starts at the
 [Git for Windows v2.56.1.windows.2 tag](https://github.com/git-for-windows/git/tree/v2.56.1.windows.2),
 commit `730154c22e58a84361cf27e1c3a7fdfaee756f69`. Git LFS stays at the
 version shipped by the matching x64 PortableGit release. See
-[PORTABLE.md](PORTABLE.md) for use, updates, bypass and rollback.
+[PORTABLE.md](PORTABLE.md) for installation, updates and diagnostics.
 
 ## Build
 
@@ -13,32 +13,46 @@ SDK and the Visual Studio C++ desktop toolchain with a Windows SDK for
 NativeAOT. Run these commands at the Git fork root.
 
 ```powershell
-just prepare
-just native
-just accelerator
 just package
 just test-portable
+just test-setup
 ```
 
-`just package` includes the first three steps. Build a release from a clean
-commit so each ZIP includes the source that produced it. When rebuilding
-an unmodified extracted source archive, pass that ZIP as the argument to
-`just package`. The source archive is under `usr/share/fastgit/source.zip`
-in both distributions. For a locally changed source archive, first create a
-Git repository and commit the sources.
+`just package` builds a complete installer and portable ZIP. It runs
+`just prepare`, `just native`, `just accelerator`, the ZIP assembler and
+`just setup`. Use `just portable` for the ZIP alone. The installer build
+reads the verified ZIP, extracts the uninitialized upstream PortableGit
+tree and adds the matching binaries, notices and source archive.
 
-The results go to `artifacts/dist`. The portable ZIP contains the complete
-environment. The overlay is for a matching Git for Windows x64 tree. Each
-contains the modified Git binaries, client DLL, service, source, notices
-and a release fingerprint. `SHA256SUMS` lists archive hashes.
+Build a release from a clean commit. Each package carries its source at
+`usr/share/fastgit/source.zip`. The same archive is available under
+`artifacts/source`. To rebuild unmodified extracted source, pass the
+original source ZIP path to `just package`. When changing the sources,
+commit them in a Git repository before creating a new release.
 
-The preparation script checks the official
-[PortableGit archive](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2)
-and [minimal UCRT64 SDK](https://github.com/git-for-windows/git-sdk-64/releases/tag/ci-artifacts)
-before extraction. Preserve the two downloads for offline rebuilds.
+Distribute either of the following files from `artifacts/dist`.
+`SHA256SUMS` lists both hashes. The local build is unsigned.
 
-- `artifacts/sdk/git-sdk-x86_64-minimal.tar.gz`
-- `artifacts/portable-base/PortableGit-2.56.1.2-64-bit.7z.exe`
+- `Git-2.56.1.2-64-bit.exe`
+- `PortableGit-2.56.1.2-64-bit.zip`
+
+## Build inputs
+
+The preparation scripts verify pinned downloads before extraction.
+Keep these inputs in the corresponding directories for offline builds.
+
+- `artifacts/sdk/git-sdk-x86_64-minimal.tar.gz`, the [UCRT64 SDK][sdk].
+- `artifacts/portable-base/PortableGit-2.56.1.2-64-bit.7z.exe`, from
+  the matching [Windows release][release].
+- `artifacts/gfw-installer`, populated by `scripts/Prepare-Setup.ps1`.
+  The [build-extra archive][extra] supplies the Git installer sources,
+  resources and Inno Setup 7 compiler. Other inputs include 7zr,
+  WinToast, Markdown and the release package list. The setup test also
+  caches a pinned copy of innounp here.
+
+[sdk]: https://github.com/git-for-windows/git-sdk-64/releases/tag/ci-artifacts
+[release]: https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2
+[extra]: https://github.com/git-for-windows/build-extra/tree/a648f79df5
 
 The SDK release is rolling. If it changes, review its provenance and update
 the archive and compiler hashes together in `scripts/Prepare-Portable.ps1`.
@@ -65,8 +79,18 @@ The root `git.exe` is an unstripped build product. Test the assembled
 - `Service.cs` manages the per-user, per-distribution worktree service.
   It compares release fingerprints before a new request can execute.
   The service image lives in a content-addressed user cache, leaving the
-  portable directory replaceable. Native child queries have
-  `FASTGIT_BYPASS=1` to prevent re-entry.
+  portable directory replaceable. `DaemonProcess.cs` launches the service
+  without inheriting caller handles. The server checks volume and file
+  identities at idle intervals and before handling requests. Native child
+  queries have `FASTGIT_BYPASS=1` to prevent re-entry.
+- `VERSION` supplies the internal version to Make and MSBuild.
+  `help.c` appends it to the Git version shown to users.
+- `scripts/Build-Setup.ps1` generates the release file list and defaults.
+  `scripts/Customize-Setup.ps1` checks and edits a temporary copy of
+  the upstream template. `setup/ProcessPage.iss` connects its installer
+  and uninstaller controls to `setup/Processes.iss`. The daemon's stop
+  event is scoped to the installation and PID. The native FSMonitor
+  client checks the server process before sending a quit packet.
 - `Repository.cs` owns snapshots. Baselines disable Git's filesystem
   caches. The file watcher and optional USN journal invalidate stale data.
   Uncertain or unsupported operations fall back to Git. A request that
@@ -81,6 +105,7 @@ The root `git.exe` is an unstripped build product. Test the assembled
 just test
 just test-publish
 just test-portable
+just test-setup
 just benchmark D:\Repos\Example 30
 ```
 
@@ -88,7 +113,18 @@ The first two commands exercise the development and published backends in
 isolated repositories. The packaged suite checks the Git entry point
 against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. It exercises LFS through a local bare
-remote and verifies both ZIP layouts with an isolated PATH.
+remote and tests a portable upgrade with a live daemon. Lifecycle tests
+cover lazy initialization, linked worktrees, nonstandard inherited handles,
+directory replacement, deletion and automatic shutdown.
+
+`just test-setup` verifies both checksums and extracts the real installer
+with innounp. It compares executable files, DLLs, notices and sources,
+checks the compiled script for Explorer commands and runs the extracted
+Git. A separate, unregistered Inno test program exercises the same
+process controls against two temporary installations. The release
+installer itself uses Git's registered application identity. A custom
+`/DIR` alone cannot isolate an upgrade from an existing installation.
+Use a disposable Windows VM for a full install and uninstall walkthrough.
 
 The benchmark compares the portable and stock Git launchers. It reads
 the index before and after, separates cold and warm queries, records
@@ -101,6 +137,7 @@ finished if you no longer need it.
 Fetch the next Git for Windows release tag from `upstream`. Merge it on
 a development branch, resolve changes around the entry points above,
 and refresh the matching PortableGit URL, digests, build version and
-archive names. Verify both layouts and the original Git test scripts
-before distributing. Preserve the stock command launchers and the
-LFS protocol tests when updating those components.
+archive names. Review changes to the installer template, process APIs
+and file list before repinning their digests. Verify both packages and
+the original Git test scripts before distributing. Preserve the stock
+launchers and LFS protocol tests when updating those components.

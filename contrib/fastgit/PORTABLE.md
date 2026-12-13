@@ -1,62 +1,43 @@
-# FastGit for Windows
+# Git for Windows
 
-Windows x64. Based on Git for Windows 2.56.1.windows.2. The native Git
-executable contains the FastGit integration. Git LFS 3.8.1 is included.
+This Windows x64 build includes the FastGit accelerator and Git LFS.
+Git runs directly from the installed or extracted directory. It needs
+neither a separate Git installation nor a .NET runtime.
 
-## Getting started
+## Choose a package
 
-Extract the full portable ZIP into a folder of your choice, keeping the
-directory structure. In PowerShell, from that folder, run the following.
+- **Installer**. Run `Git-2.56.1.2-64-bit.exe`. It uses the Git for Windows
+  setup wizard, the usual Git app identity, Git Bash, Git CMD and PATH
+  choices. Setup can upgrade a registered Git installation. It neither
+  offers nor adds Explorer context menu commands. Updates to this fork
+  are distributed as new packages. Setup does not schedule the upstream
+  updater.
+- **Portable ZIP**. Extract `PortableGit-2.56.1.2-64-bit.zip` into its own
+  directory and keep the layout intact. This does not register an
+  application or change PATH. Point clients at `cmd\git.exe`.
+
+In PowerShell, from the installation or extracted root, check the version
+and run a read-only query in a local working tree.
 
 ```powershell
-.\cmd\git.exe version --build-options
-.\cmd\git.exe -C D:\Repos\Example status -sb
+.\cmd\git.exe --version
+.\cmd\git.exe lfs version
+.\cmd\git.exe -C D:\Repos\Example --no-optional-locks status -sb
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The build options include `fastgit: native v1`. The normal Git version string
-is unchanged. A client that lets you choose a Git executable can use this
-folder's `cmd\git.exe`. The ZIP does not register a service, change PATH,
-or require a separate .NET installation.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.3.0)`.
+Use `git version --build-options` for build details. To use portable Git
+by name in just the current shell, run
+`$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
-To use this copy in a single PowerShell session, run the following from
-the extracted root. This is optional.
+## Worktree cache
 
-```powershell
-$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path
-git --version
-git lfs version
-git fastgit --help
-```
-
-## Updating an existing copy
-
-Close active Git commands and shells using files in the destination.
-Git's own FSMonitor daemon also runs from that directory. If it is using
-the files, run `git fsmonitor--daemon stop` from each affected repository
-with the old Git before updating. An idle FastGit daemon runs from a private
-copy of its executable and can stay running.
-
-For a full update of an unmodified portable deployment, extract the newer
-portable ZIP over its root.
-
-The smaller overlay ZIP is for an existing Windows x64 Git for Windows
-**2.56.1.windows.2** installation with the same `ucrt64` layout. Back up
-the existing directory. Extract into its root, where `cmd`, `bin` and
-`ucrt64` already exist, and allow replacement. The overlay keeps the
-existing launchers, configuration and LFS installation. It cannot run by
-itself. To revert, stop each affected worktree service and restore the
-backup. Do not apply this overlay to a different Git version.
-
-## Using the accelerator
-
-Run commands at a worktree root or use Git's `-C` option. The first eligible
-request starts a per-user, per-worktree daemon. It stays alive while idle.
-The next query checks for filesystem changes and may rebuild an expired
-snapshot. Use `git --no-optional-locks status` for a read-only index query.
-Ordinary `status` may refresh file metadata. Eligible index writers wait for
-a busy lock and back up a stable, abandoned lock before recovering it.
-Set `FASTGIT_LOCK_TIMEOUT_MS=0` to use native lock behavior.
+Run queries at a worktree root or supply `-C <root>`. A supported query
+starts `fastgit-daemon.exe` on demand. Processes using the same Windows
+user, distribution and worktree share the daemon. Linked worktrees have
+independent processes. Merely launching Git or querying service statistics
+does not populate the cache.
 
 ```powershell
 git fastgit status
@@ -66,37 +47,63 @@ git fastgit restart
 git fastgit stop
 ```
 
-`git fastgit status` and `git fastgit stats` do not start a daemon. Check
-`hits`, `misses`, `gitCalls`, `indexWrites` and `workingSetBytes` in the
-JSON report. `cmd\fastgit.exe self` also provides the management commands.
-Runtime copies are stored under `%LOCALAPPDATA%\FastGit\runtime`. Worktree
-snapshots remain in memory. No repository files store the cache.
+`start` starts an empty daemon. The first eligible query sets up monitoring
+and builds the requested data. Statistics include `watching`, `hits`,
+`misses`, `gitCalls`, `indexWrites`, `workingSetBytes` and `privateBytes`.
+Use `stop` to reclaim a worktree's memory. Idle daemons have no timeout.
+They check directory identity every two seconds and before serving requests.
+Moving, deleting or replacing a worktree retires the old process. The
+private executable lives under `%LOCALAPPDATA%\FastGit\runtime`. Cached
+worktree data stays in process memory.
 
-## Diagnosing a difference
+Windows queues file notifications while the daemon waits. On the next
+query, it checks notifications, index and configuration changes, plus the
+USN journal where available. Gaps, overflow and expired snapshots can
+require a new scan. Files changing concurrently with a query can affect
+the result. Use `git fastgit verify --full` to check against a disk scan.
 
-Set a nonempty `FASTGIT_BYPASS` to run Git's original code without
-loading the accelerator, waiting for locks, or starting a FastGit daemon.
-Clear the variable to enable acceleration and management commands again.
+`git --no-optional-locks status` leaves the index unchanged. Ordinary
+`status` can refresh file metadata. Supported index writers wait for a
+busy lock. A stable, abandoned lock is saved as
+`index.fastgit-stale-*.bak` before recovery. Set
+`FASTGIT_LOCK_TIMEOUT_MS=0` for Git's original lock behavior.
+
+## Update
+
+Close active Git commands before replacing files. For an installed copy,
+use the new installer. On the in-use files page, **Stop daemons** asks
+the cache and built-in FSMonitor services of that installation to exit.
+**End selected Git process** requires confirmation. Interrupting a Git
+command can leave a lock or unfinished work. Silent setup does not force
+an active Git command to exit.
+
+For the portable edition, extract the full new ZIP over the old portable
+directory. Keep local configuration outside the distribution directory.
+An idle cache daemon runs from a private copy and can stay up during
+extraction. The next query detects a changed build and starts a new
+process. A running Git shell or Git's own FSMonitor can still have files
+in use. Stop FSMonitor with `git fsmonitor--daemon stop` in its worktree.
+
+## Diagnostics
+
+Set `FASTGIT_BYPASS` to any nonempty value to run the original Git code
+in this executable, skipping the accelerator and its lock handling.
+Remove the variable to enable acceleration and management commands again.
+Git's own caches still apply in bypass mode. The second query below
+also disables them for comparison.
 
 ```powershell
 $env:FASTGIT_BYPASS = '1'
 try {
     git --no-optional-locks status --porcelain=v2 -uall
+    git --no-optional-locks -c core.fsmonitor=false `
+        -c core.untrackedCache=false -c core.fscache=false `
+        status --porcelain=v2 -uall
 } finally {
     Remove-Item Env:FASTGIT_BYPASS
 }
 ```
 
-Git's own FSMonitor and untracked caches still apply in bypass mode.
-FastGit verifies worktree baselines with those caches disabled. To compare
-the filesystem view directly, also run the following in bypass mode.
-
-```powershell
-git --no-optional-locks -c core.fsmonitor=false -c core.untrackedCache=false -c core.fscache=false status --porcelain=v2 -uall
-```
-
-Both packages carry the corresponding source in
-`usr/share/fastgit/source.zip`. It includes Git, the changes in this fork,
-FastGit and the build scripts. See `usr/share/fastgit/COPYING` and the
-.NET notices under `usr/share/fastgit/dotnet`. The complete portable
-package also includes the original Git for Windows license files.
+Both packages include the corresponding Git and accelerator sources,
+build scripts and notices under `usr/share/fastgit`. See `source.zip`,
+`COPYING`, the .NET notices in `dotnet` and Git's included licenses.

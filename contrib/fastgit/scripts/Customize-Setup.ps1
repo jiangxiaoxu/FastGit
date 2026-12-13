@@ -1,0 +1,105 @@
+#Requires -Version 7.0
+using namespace System.IO
+
+[CmdletBinding()]
+param([Parameter(Mandatory)][string] $InstallerRoot)
+
+# Patch only the staging copy from the pinned build-extra archive.
+$ErrorActionPreference = 'Stop'
+$target = Join-Path $InstallerRoot 'install.iss'
+$hash = '408347E3676180950DFC14C64423462F62D6F8B7634F333CCC5BC8674B10F18B'
+if ((Get-FileHash -LiteralPath $target).Hash -ne $hash) {
+	throw 'Review installer changes before updating build-extra.'
+}
+$iss = [File]::ReadAllText($target).ReplaceLineEndings("`n")
+function Replace-Block([string] $Begin, [string] $End,
+		[string] $With = '') {
+	$first = $script:iss.IndexOf($Begin, [StringComparison]::Ordinal)
+	if ($first -lt 0) { throw "Missing installer anchor: $Begin" }
+	$last = $script:iss.IndexOf($End, $first + $Begin.Length,
+		[StringComparison]::Ordinal)
+	if ($last -lt 0) { throw "Missing installer anchor: $End" }
+	$script:iss = $script:iss.Remove($first, $last - $first).
+		Insert($first, $With)
+}
+
+# No Explorer commands, including upgrades with remembered components
+# or unattended installs which explicitly request the old component IDs.
+Replace-Block 'Name: ext;' 'Name: gitlfs;'
+Replace-Block "    {`n        Create the Windows Explorer integrations" `
+	"    {`n        Optionally disable Git LFS"
+Replace-Block "    {`n        Delete the Windows Explorer integrations" `
+	"`nend;"
+$iss = $iss.Replace('FileName,Cmd,Msg,Ico:String;', 'FileName,Cmd:String;').
+	Replace("    RootKey:Integer;`n", '').
+	Replace('AppPublisher=The Git Development Community',
+		'AppPublisher=Git for Windows (custom build)')
+
+# Upstream's scheduled task would replace this build with a stock release.
+Replace-Block 'Name: autoupdate;' 'Name: windowsterminal;'
+Replace-Block 'procedure InstallAutoUpdater;' `
+	'procedure InstallWindowsTerminalFragment;'
+Replace-Block "    {`n        Install a scheduled task" `
+	"    {`n        Run post-install scripts"
+Replace-Block "    {`n        Remove the scheduled task" `
+	"    {`n        Modify the environment"
+
+# Use the same controls at install and uninstall time. Do not use the
+# upstream unscoped FSMonitor/GPG shutdown or automatic termination loop.
+foreach ($name in 'ProcessPage.iss','Processes.iss','StopFSMonitor.iss') {
+	[File]::Copy("$PSScriptRoot/../setup/$name", "$InstallerRoot/$name")
+}
+Replace-Block 'procedure DeleteContextMenuEntries;' `
+	'procedure SetAndMarkEnvString(' "#include `"ProcessPage.iss`"`n`n"
+$refresh = '    ProcessesRefresh:=TNewButton.Create(WizardForm);'
+$iss = $iss.Replace("    SessionHandle:DWORD;`n", '').
+	Replace($refresh, "    AddProcessButtons();`n$refresh")
+Replace-Block 'function NextButtonClick(CurPageID:Integer):Boolean;' `
+	"begin`n    // On a silent install" `
+	"function NextButtonClick(CurPageID:Integer):Boolean;`n"
+Replace-Block "        RefreshProcessList(NIL);`n        // It would" `
+	'// Procedure to create hardlinks for builtins.' `
+	"        Result:=ReadyToInstall();`n    end;`nend;`n`n"
+Replace-Block '        // Shutdown locking processes' `
+	'        CleanupWhenUpgrading();' @'
+        if not ReadyToInstall() then
+            RaiseException('Git files are still in use.');
+
+'@
+# Stop an upgrade when the registered uninstaller reports failure.
+Replace-Block '        if not ExecAndCaptureOutput(RemoveQuotes(Uninstall' `
+	"`n    end;`nend;" @'
+        if not ExecAndCaptureOutput(RemoveQuotes(UninstallString),
+            '/VERYSILENT /SILENT /NORESTART /SUPPRESSMSGBOXES',
+            '', SW_HIDE, ewWaitUntilTerminated, ErrorCode, Output)
+            or (ErrorCode <> 0) then
+            RaiseException('Could not remove the previous Git version (' +
+                IntToStr(ErrorCode) + '). Close active commands and retry.');
+'@
+Replace-Block "    {`n        Restart any processes" `
+	"`nend;`n`nprocedure RegisterPreviousData("
+Replace-Block '        Form.ActiveControl:=ContinueButton;' `
+	"    finally`n        Form.free;" @'
+        AddProcessButtons();
+        if UninstallSilent() then begin
+            Result:=ReadyToReplace(True);
+            Exit;
+        end;
+        RefreshProcessList(nil);
+        if GetArrayLength(Processes)>0 then
+            Result:=(Form.ShowModal()=mrOk) and ReadyToReplace(False);
+
+'@
+if ($iss -match 'git_shell|git_gui|ext\\(guihere|shellhere)|autoupdate' -or
+	$iss -match 'TerminateProcessByID|ShutdownGPGDaemons|RmShutdown') {
+	throw 'Unexpected shell integration or process action in installer.'
+}
+[File]::WriteAllText($target, $iss, [Text.UTF8Encoding]::new($true))
+
+# Even a refresh with no matches creates a Restart Manager session.
+# Return its handle so the caller can close it after each enumeration.
+$modules = Join-Path $InstallerRoot 'modules.inc.iss'
+$content = [File]::ReadAllText($modules)
+$anchor = '    if RmRegisterResources(Handle,'
+$content = $content.Replace($anchor, "    Result:=Handle;`n" + $anchor)
+[File]::WriteAllText($modules, $content, [Text.UTF8Encoding]::new($true))

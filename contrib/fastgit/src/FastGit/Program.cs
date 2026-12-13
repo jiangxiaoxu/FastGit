@@ -19,7 +19,8 @@ internal static class Program
 
             // In the portable build, enter the same Git for Windows launcher
             // as "git" so that either spelling sees the same PATH and HOME.
-            string parent = Path.GetFullPath("..", AppContext.BaseDirectory);
+            string parent = Path.GetFullPath(@"..\..\..",
+                AppContext.BaseDirectory);
             if (File.Exists(Path.Combine(parent, "ucrt64", "bin", "fastgit-client.dll")) &&
                 File.Exists(Path.Combine(parent, "cmd", "git.exe")))
                 Git.InstallRoot = parent;
@@ -55,9 +56,11 @@ internal static class Program
         {
             if (Help.Local(route) is { } local) return Print(local);
             if (!route.Passive && !Route.IsRoot(route.Root))
-                return Print(Result.Failure("run self commands at the worktree root or use -C <root>."));
+                return Print(Result.Failure($"run '{Help.Command}' at " +
+                    "the worktree root or use -C <root>."));
             if (Route.HasContextOverrides())
-                return Print(Result.Failure("custom Git environment detected. Use a standard worktree environment for self commands."));
+                return Print(Result.Failure("custom Git environment " +
+                    "detected. Use a standard worktree environment."));
             if (route.Args is ["restart"])
             {
                 int? stopped = Service.Call(route with { Args = ["stop"] });
@@ -75,7 +78,8 @@ internal static class Program
         } while (exit == Service.WaitForIndex);
         if (exit.HasValue) return exit.Value;
         if (route.Operation == Operation.Self)
-            return Print(Result.Failure("the service could not handle this request. Check 'fastgit self doctor'."));
+            return Print(Result.Failure("the service declined this request. " +
+                $"Check '{Help.Command} doctor'."));
         return IndexLock.Before(route) is { } gate ? Print(gate) : null;
     }
 

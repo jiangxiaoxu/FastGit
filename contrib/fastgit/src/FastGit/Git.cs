@@ -21,7 +21,8 @@ internal sealed class Git(string root)
         ? FindGit() : Path.Combine(InstallRoot, "cmd", "git.exe");
     public static string ServiceExecutable => InstallRoot == null
         ? Environment.ProcessPath!
-        : Path.Combine(InstallRoot, "cmd", "fastgit.exe");
+        : Path.Combine(InstallRoot, "ucrt64", "libexec", "fastgit",
+            "fastgit-daemon.exe");
     public static string BuildFile =>
         Path.ChangeExtension(ServiceExecutable, ".build");
 

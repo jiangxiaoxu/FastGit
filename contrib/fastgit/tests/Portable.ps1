@@ -11,7 +11,8 @@ $ErrorActionPreference = 'Stop'
 $Root = (Get-Item -LiteralPath $Root).FullName
 $Git = (Get-Item -LiteralPath $Git).FullName
 $portable = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
-$Exe = (Get-Item -LiteralPath "$Root/cmd/fastgit.exe").FullName
+$service = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+$Exe = (Get-Item -LiteralPath $service).FullName
 if ($Git -eq $portable) { throw 'Use the official Git as the reference' }
 
 $status = @('status', '--porcelain=v2', '-z', '-uall')
@@ -179,10 +180,28 @@ try {
 	$version = Invoke-Program $portable $build
 	$official = Invoke-Program $Git $build
 	$utf8 = [Text.Encoding]::UTF8
-	$marker = '(?m)^fastgit: native v1\r?$'
+	$marker = '(?m)^feature: worktree-accelerator\r?$'
 	if ($utf8.GetString($version.Stdout) -notmatch $marker -or
 		$utf8.GetString($official.Stdout) -match $marker) {
 		throw 'Expected native FastGit and an official reference'
+	}
+	$internal = 'FastGit ' + [IO.File]::ReadAllText(
+		"$PSScriptRoot/../VERSION").Trim()
+	$baseVersion = (Invoke-Program $Git @('--version')).Stdout
+	$expectedVersion = $utf8.GetString($baseVersion).TrimEnd() +
+		" ($internal)"
+	foreach ($command in '--version', 'version') {
+		$actual = Invoke-Program $portable @($command)
+		$line = $utf8.GetString($actual.Stdout).TrimEnd()
+		if ($actual.Stderr.Length -or $line -cne $expectedVersion) {
+			throw "Unexpected $command output"
+		}
+	}
+	$reported = Invoke-Program $portable @('fastgit', 'version')
+	if ($utf8.GetString($reported.Stdout).TrimEnd() -cne $internal -or
+		($utf8.GetString($version.Stdout) -split '\r?\n')[0] -cne
+			$expectedVersion) {
+		throw 'Inconsistent build versions'
 	}
 	if ((Get-PortableStats status).running) { throw 'Unexpected daemon' }
 	foreach ($value in '1', '0') {
@@ -210,8 +229,9 @@ try {
 	Assert-Hot $readOnly
 	$started = Get-PortableStats
 	$self = Get-Stats
+	$processName = (Get-Process -Id $started.pid).ProcessName
 	if (!$self.running -or $started.pid -ne $self.pid -or
-		(Get-Process -Id $started.pid).ProcessName -ne 'fastgit' -or
+		$processName -ne 'fastgit-daemon' -or
 		$started.git -ne $portable -or $started.nativeScans -lt 1) {
 		$details = $started | ConvertTo-Json -Compress
 		throw "Wrong daemon or no native scan. $details"
