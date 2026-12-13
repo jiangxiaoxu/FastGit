@@ -90,9 +90,10 @@ The root `git.exe` is an unstripped build product. Test the assembled
 - `WriterHints.cs` reports observed paths to writers before locking.
   `fsmonitor.c` uses them only to invalidate native cache entries.
   `unpack-trees.c` rechecks monitored files at risk of replacement.
-  A writer has a 50 ms pipe I/O budget. A busy service can request
-  a full native check. `sequencer.c` rechecks after an external command
-  or a todo editor. An exit notification covers both success and
+  Writers check for an existing daemon without starting one. Waiting
+  for a busy pipe and exchanging the request share a 50 ms budget.
+  A timeout forces a native check. `sequencer.c` rechecks after an
+  external command or a todo editor. Exit notifications cover success and
   conflicts. Background prefetch checks the published file and never
   runs a Git command, hook or filter.
 - `builtin/stash.c` preloads the working tree in parallel for
