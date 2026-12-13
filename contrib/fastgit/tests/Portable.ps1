@@ -50,12 +50,25 @@ function Get-PortableStats([string]$Command = 'stats') {
 	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }
 
+function Test-JournalFallback($Before, $After) {
+	$After.running -and $Before.pid -eq $After.pid -and
+		$Before.journal -and !$After.journal -and $After.watching -and
+		$After.overflows -gt $Before.overflows
+}
+
 function Assert-Hot([string[]]$Arguments, [hashtable]$Environment = @{}) {
 	Assert-Git $Arguments $Environment
 	$cold = Get-PortableStats
 	if (!$cold.running) { throw "No daemon after $Arguments" }
 	Assert-Git $Arguments $Environment
 	$hot = Get-PortableStats
+	if ($hot.running -and $hot.hits -le $cold.hits -and
+		(Test-JournalFallback $cold $hot)) {
+		# The second query had to establish a fresh baseline.
+		$cold = $hot
+		Assert-Git $Arguments $Environment
+		$hot = Get-PortableStats
+	}
 	if (!$hot.running -or $cold.pid -ne $hot.pid -or
 		$hot.hits -le $cold.hits) {
 		$details = $hot | ConvertTo-Json -Compress
@@ -242,18 +255,32 @@ try {
 		$started.misses -ne $bypassed.misses) {
 		throw 'Bypassed query reached the warm daemon'
 	}
-	Assert-Hot $stage
-	Assert-Hot $codex $noLocks
-	# Touch only the existing parent. Real rule edits are tested below.
-	[IO.Directory]::SetLastWriteTimeUtc("$repo/.git/info", $stamp)
-	foreach ($value in 'false', 'true', 'keep') {
-		$flags = '-c', 'core.fsmonitor=false',
-			'-c', 'core.fscache=true',
-			'-c', "core.untrackedCache=$value"
-		Assert-Hot ($flags + $readOnly)
-	}
-	if ((Get-PortableStats).fullScans -ne $started.fullScans) {
-		throw 'Read-only branch formatting rescanned a clean native tree'
+	$before = $started
+	foreach ($attempt in 0, 1) {
+		Assert-Hot $stage
+		Assert-Hot $codex $noLocks
+		# Keep the same directory. Real rule edits follow below.
+		[IO.Directory]::SetLastWriteTimeUtc("$repo/.git/info",
+			$stamp.AddSeconds($attempt))
+		foreach ($value in 'false', 'true', 'keep') {
+			$flags = '-c', 'core.fsmonitor=false',
+				'-c', 'core.fscache=true',
+				'-c', "core.untrackedCache=$value"
+			Assert-Hot ($flags + $readOnly)
+		}
+		$after = Get-PortableStats
+		if ($after.fullScans -eq $before.fullScans) { break }
+		if ($attempt -or !(Test-JournalFallback $before $after)) {
+			$stats = @($before, $after) | ConvertTo-Json -Compress
+			throw "Formatting rescanned a clean tree. $stats"
+		}
+		# A volume gap discards the -uall snapshot. Clear exact
+		# replies too, so the next pass tests first use again.
+		Write-Host "Rebuilding after $($after.lastGap)"
+		$clear = 'fastgit', 'cache', 'invalidate'
+		$null = Invoke-Program $portable $clear
+		Assert-Hot $readOnly
+		$before = Get-PortableStats
 	}
 	Assert-Git @('help')
 	Assert-Git @('status', '-h')
