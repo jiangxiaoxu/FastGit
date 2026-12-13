@@ -62,6 +62,14 @@ COMMANDS
 For quickly making a snapshot, you can omit "push".  In this mode,
 pathspec elements are only allowed after a double hyphen `--`
 to prevent a misspelled subcommand from making an unwanted stash entry.
++
+If a tracked file was replaced with a directory, or a directory of
+tracked files was replaced with a file, restoring `HEAD` may require
+removing untracked files. A full stash saves these replacements in
+the untracked parent even without `-u`. Other untracked files stay in
+place. Use `git stash show -u` to inspect the replacements. An ignored
+file in the way requires `--all`. A nested repository or a replacement
+outside the requested pathspec prevents the stash.
 
 `save [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-u | --include-untracked] [-a | --all] [-q | --quiet] [<message>]`::
 

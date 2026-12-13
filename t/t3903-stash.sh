@@ -573,33 +573,210 @@ test_expect_success 'unstash must re-create the file' '
 	test bar = "$(cat file)"
 '
 
-test_expect_failure 'stash directory to file' '
+test_expect_success 'stash directory to file' '
 	git reset --hard &&
-	mkdir dir &&
-	echo foo >dir/file &&
-	git add dir/file &&
-	git commit -m "Add file in dir" &&
-	rm -fr dir &&
-	echo bar >dir &&
-	git stash save "directory to file" &&
-	test_path_is_dir dir &&
-	test foo = "$(cat dir/file)" &&
-	test_must_fail git stash apply &&
-	test bar = "$(cat dir)" &&
-	git reset --soft HEAD^
+	test_create_repo dir-to-file &&
+	(
+		cd dir-to-file &&
+		mkdir -p dir/deep &&
+		echo foo >dir/file &&
+		echo more >dir/deep/file &&
+		echo tracked >dir-peer &&
+		git add dir dir-peer &&
+		git commit -m base &&
+		rm -rf dir &&
+		echo bar >dir &&
+		echo other >untracked &&
+		git stash save "directory to file" &&
+		test_path_is_dir dir &&
+		test foo = "$(cat dir/file)" &&
+		test more = "$(cat dir/deep/file)" &&
+		test other = "$(cat untracked)" &&
+		echo dir >expect &&
+		git ls-tree -r --name-only stash^3 >actual &&
+		test_cmp expect actual &&
+		git stash show -u &&
+		git stash apply &&
+		test bar = "$(cat dir)" &&
+		test tracked = "$(cat dir-peer)" &&
+		git diff --cached --exit-code
+	)
 '
 
-test_expect_failure 'stash file to directory' '
-	git reset --hard &&
-	rm file &&
-	mkdir file &&
-	echo foo >file/file &&
-	git stash save "file to directory" &&
-	test_path_is_file file &&
-	test bar = "$(cat file)" &&
-	git stash apply &&
-	test_path_is_file file/file &&
-	test foo = "$(cat file/file)"
+test_expect_success 'stash file to directory' '
+	test_create_repo file-to-dir &&
+	(
+		cd file-to-dir &&
+		test_commit base file bar &&
+		rm file &&
+		mkdir -p file/deep &&
+		echo foo >file/file &&
+		echo more >file/deep/other &&
+		echo unrelated >file-other &&
+		git stash save "file to directory" &&
+		test_path_is_file file &&
+		test bar = "$(cat file)" &&
+		test unrelated = "$(cat file-other)" &&
+		test_write_lines file/deep/other file/file >expect &&
+		git ls-tree -r --name-only stash^3 >actual &&
+		test_cmp expect actual &&
+		git stash show -u &&
+		git stash apply &&
+		test foo = "$(cat file/file)" &&
+		test more = "$(cat file/deep/other)" &&
+		git diff --cached --exit-code
+	)
+'
+
+test_expect_success 'stash pop keeps a directory that blocks the saved file' '
+	test_create_repo dir-in-way &&
+	(
+		cd dir-in-way &&
+		mkdir dir &&
+		test_commit base dir/file foo &&
+		rm -rf dir &&
+		echo saved >dir &&
+		git stash push &&
+		saved=$(git rev-parse refs/stash) &&
+		echo local >dir/local &&
+		test_must_fail git stash pop &&
+		test local = "$(cat dir/local)" &&
+		test_cmp_rev "$saved" refs/stash &&
+		git show stash^3:dir >actual &&
+		test saved = "$(cat actual)"
+	)
+'
+
+test_expect_success 'stash protects ignored files blocking a tracked path' '
+	test_create_repo ignored-in-way &&
+	(
+		cd ignored-in-way &&
+		test_commit base file base &&
+		echo secret >.git/info/exclude &&
+		rm file &&
+		mkdir file &&
+		echo keep >file/secret &&
+		test_must_fail git stash push &&
+		test_must_fail git stash push -u &&
+		test keep = "$(cat file/secret)" &&
+		test_must_fail git rev-parse --verify refs/stash &&
+		git diff --cached --exit-code &&
+		git stash push -a &&
+		test base = "$(cat file)" &&
+		git stash pop &&
+		test keep = "$(cat file/secret)"
+	)
+'
+
+test_expect_success 'stash does not replace a nested repository with a file' '
+	test_create_repo repo-in-way &&
+	(
+		cd repo-in-way &&
+		test_commit base file base &&
+		rm file &&
+		git init file &&
+		test_commit -C file nested &&
+		test_must_fail git stash push &&
+		test_must_fail git rev-parse --verify refs/stash &&
+		git -C file rev-parse --verify HEAD &&
+		test_path_is_file file/nested.t
+	)
+'
+
+test_expect_success 'stash refuses to drop an unrepresentable replacement' '
+	test_create_repo invalid-replacement &&
+	(
+		cd invalid-replacement &&
+		test_commit base file base &&
+		rm file &&
+		mkdir file &&
+		echo keep >file/long-path-name &&
+		test_must_fail git -c index.maxPathLen=10 stash push &&
+		test keep = "$(cat file/long-path-name)" &&
+		test_must_fail git rev-parse --verify refs/stash &&
+		git diff --cached --exit-code
+	)
+'
+
+test_expect_success 'stash covers staged children hidden by a replacement' '
+	test_create_repo hidden-additions &&
+	(
+		cd hidden-additions &&
+		mkdir dir &&
+		test_commit base dir/file foo &&
+		echo staged >dir/new &&
+		git add dir/new &&
+		before=$(git write-tree) &&
+		rm -rf dir &&
+		echo saved >dir &&
+		git stash push &&
+		git stash show -u &&
+		test foo = "$(cat dir/file)" &&
+		test_path_is_missing dir/new &&
+		git stash pop --index &&
+		test saved = "$(cat dir)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after"
+	)
+'
+
+test_expect_success 'stash --keep-index protects replacements of new entries' '
+	test_create_repo keep-new &&
+	(
+		cd keep-new &&
+		test_commit base &&
+		mkdir dir &&
+		echo staged >dir/file &&
+		echo other >file &&
+		git add dir file &&
+		before=$(git write-tree) &&
+		rm -rf dir file &&
+		echo saved >dir &&
+		mkdir file &&
+		echo leaf >file/child &&
+		git stash push --keep-index &&
+		test staged = "$(cat dir/file)" &&
+		test other = "$(cat file)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
+		git reset --hard &&
+		git stash pop --index &&
+		test saved = "$(cat dir)" &&
+		test leaf = "$(cat file/child)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after"
+	)
+'
+
+test_expect_success 'stash pathspec includes only matching replacements' '
+	test_create_repo scoped-replacements &&
+	(
+		cd scoped-replacements &&
+		mkdir dir &&
+		test_commit first dir/file foo &&
+		test_commit second file bar &&
+		test_commit third other original &&
+		rm -rf dir file &&
+		echo saved >dir &&
+		mkdir file &&
+		echo child >file/leaf &&
+		echo unrelated >loose &&
+		echo edited >other &&
+		test_must_fail git stash push -u -- file ":(exclude)file/leaf" &&
+		test_must_fail git stash push -- dir/file &&
+		test_must_fail git rev-parse --verify refs/stash &&
+		git diff --cached --exit-code &&
+		git stash push -- dir file &&
+		test foo = "$(cat dir/file)" &&
+		test bar = "$(cat file)" &&
+		test edited = "$(cat other)" &&
+		test unrelated = "$(cat loose)" &&
+		git stash pop &&
+		test saved = "$(cat dir)" &&
+		test child = "$(cat file/leaf)" &&
+		test edited = "$(cat other)" &&
+		git diff --cached --exit-code
+	)
 '
 
 test_expect_success 'giving too many ref arguments does not modify files' '
@@ -1615,7 +1792,12 @@ test_expect_success 'git stash succeeds despite directory/file change' '
 		git rm filler &&
 		mkdir filler &&
 		echo contents >filler/file &&
-		git stash push
+		git stash push &&
+		test_path_is_file filler &&
+		git stash pop --index &&
+		test contents = "$(cat filler/file)" &&
+		git ls-files -- filler >actual &&
+		test_must_be_empty actual
 	)
 '
 
