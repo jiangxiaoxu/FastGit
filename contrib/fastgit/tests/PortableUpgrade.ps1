@@ -33,16 +33,6 @@ function Get-StatusStats {
 	$stats
 }
 
-function Assert-Hot {
-	$cold = Get-StatusStats
-	$hot = Get-StatusStats
-	if ($hot.pid -ne $cold.pid -or $hot.hits -le $cold.hits) {
-		$details = $hot | ConvertTo-Json -Compress
-		throw "No cache hit in $root. $details"
-	}
-	$hot.pid
-}
-
 function Test-LiveUpgrade([int]$OldId) {
 	$old = Get-Process -Id $OldId
 	try {
@@ -63,7 +53,7 @@ function Test-LiveUpgrade([int]$OldId) {
 			throw "Daemon $OldId exited during extraction"
 		}
 		# The first command after extraction must handle the change.
-		$newId = Assert-Hot
+		$newId = (Get-HotReadStats { Get-StatusStats }).pid
 		if ($newId -eq $OldId -or !$old.WaitForExit(5000)) {
 			throw "Daemon did not retire. Old $OldId, new $newId"
 		}
@@ -143,7 +133,7 @@ try {
 	$buildStamp = [File]::ReadAllText($buildFile)
 	[File]::WriteAllText($buildFile, 'prior build')
 	try {
-		$first = Assert-Hot
+		$first = (Get-HotReadStats { Get-StatusStats }).pid
 		Test-LiveUpgrade $first
 	} finally {
 		$null = Invoke-GitText @('fastgit', 'stop')

@@ -31,13 +31,9 @@ function Assert-Read([string[]]$Command, [hashtable]$Environment = @{}) {
 }
 
 function Assert-HotView {
-	Assert-Read $status
-	$first = Get-Stats
-	Assert-Read $status
-	$hot = Get-Stats
-	if (!$hot.running -or !$hot.watching -or $hot.pid -ne $first.pid -or
-		$hot.hits -le $first.hits) {
-		throw 'No hot status at the worktree root'
+	$null = Get-HotReadStats {
+		Assert-Read $status
+		Get-Stats
 	}
 	Assert-Read $stage
 }

@@ -84,12 +84,9 @@ try {
 		throw 'LFS smudge did not restore the original bytes'
 	}
 
-	Assert-CloneStatus ''
-	$before = Get-CloneStats
-	Assert-CloneStatus ''
-	$after = Get-CloneStats
-	if ($after.pid -ne $before.pid -or $after.hits -le $before.hits) {
-		throw 'Repeated LFS worktree status did not hit the cache'
+	$null = Get-HotReadStats {
+		Assert-CloneStatus ''
+		Get-CloneStats
 	}
 	[IO.File]::AppendAllText($file, 'changed')
 	Assert-CloneStatus " M sample.bin`0"

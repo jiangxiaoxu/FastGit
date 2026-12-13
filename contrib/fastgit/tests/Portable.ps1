@@ -50,29 +50,10 @@ function Get-PortableStats([string]$Command = 'stats') {
 	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }
 
-function Test-JournalFallback($Before, $After) {
-	$After.running -and $Before.pid -eq $After.pid -and
-		$Before.journal -and !$After.journal -and $After.watching -and
-		$After.overflows -gt $Before.overflows
-}
-
 function Assert-Hot([string[]]$Arguments, [hashtable]$Environment = @{}) {
-	Assert-Git $Arguments $Environment
-	$cold = Get-PortableStats
-	if (!$cold.running) { throw "No daemon after $Arguments" }
-	Assert-Git $Arguments $Environment
-	$hot = Get-PortableStats
-	if ($hot.running -and $hot.hits -le $cold.hits -and
-		(Test-JournalFallback $cold $hot)) {
-		# The second query had to establish a fresh baseline.
-		$cold = $hot
+	$null = Get-HotReadStats {
 		Assert-Git $Arguments $Environment
-		$hot = Get-PortableStats
-	}
-	if (!$hot.running -or $cold.pid -ne $hot.pid -or
-		$hot.hits -le $cold.hits) {
-		$details = $hot | ConvertTo-Json -Compress
-		throw "No cache hit for $Arguments. $details"
+		Get-PortableStats
 	}
 }
 
@@ -300,7 +281,8 @@ try {
 	[IO.File]::WriteAllText("$repo/dir/new `u{4e2d}.txt", 'new')
 	[IO.File]::WriteAllText("$repo/dir/ignore.tmp", 'ignore')
 	Assert-Git $readOnly
-	Assert-Hot $editor
+	Assert-Git $editor
+	Assert-Hot $editor $noLocks
 	$exclude = "$repo/.git/info/exclude"
 	$oldRules = [IO.File]::ReadAllBytes($exclude)
 	[IO.File]::AppendAllText($exclude, "`ndir/new *`n")
