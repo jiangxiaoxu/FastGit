@@ -1,0 +1,86 @@
+namespace FastGit;
+
+internal static class Help
+{
+    private static readonly Dictionary<string, string> Topics = new()
+    {
+        ["start"] = "start                     Start on demand and stay running until stopped.",
+        ["stop"] = "stop                      Stop the service and release its in-memory snapshots.",
+        ["restart"] = "restart                   Reload the executable, environment and configuration.",
+        ["status"] = "status [--json]           Report whether the service is running, without starting it.",
+        ["stats"] = "stats [--json]            Query counters, working set, CPU and last fallback.",
+        ["doctor"] = "doctor [--json]           Check worktree, index location and monitoring support.",
+        ["index"] = "index inspect [--json]    Read version, object format, checksum and extensions.\nindex plan                Preview stat refresh eligibility without writing.\nindex verify              Compare index entries against git ls-files --stage -z.",
+        ["verify"] = "verify [--full]            Compare cached status and index to Git, optionally bypass Git caches.",
+        ["lock"] = "lock status               Probe index.lock without taking it over.\nlock wait                 Wait or preserve an abandoned lock, as for index writers.",
+        ["cache"] = "cache invalidate          Forget all in-memory results.\ncache rebuild             Refresh the default machine-readable status, read-only.",
+        ["check"] = "check -- <file>            Compare index, Windows open/list and Git status with/without caches.",
+        ["snapshot"] = "snapshot                  Read last default status (porcelain v2 -z). May be stale.",
+        ["explain"] = "explain -- <git args>     Preview command routing without executing the command.",
+        ["capabilities"] = "capabilities [--json]     List acceleration candidates and service commands.",
+        ["version"] = "version                   Print the FastGit version (fastgit --version reports Git)."
+    };
+
+    public static Result Overview() => Result.Text("""
+        FastGit - Windows worktree and index accelerator
+
+        Usage: fastgit [<git-options>] <command> [<args>]
+               fastgit [-C <root>] self <command> [<args>]
+
+        Git commands keep their native arguments. Eligible status, ls-files,
+        diff queries and index refreshes use the local service. Other calls run Git.
+        Use --no-optional-locks status for a read-only index check.
+        Index writers wait for busy locks. Stable, abandoned locks are backed up.
+        FASTGIT_LOCK_TIMEOUT_MS limits the wait (0 keeps native lock behavior).
+
+        fastgit help <git-command>     Git manual
+        fastgit self --help            Service, diagnostics and index tools
+        fastgit self explain -- <args> Preview routing, without executing Git
+        """);
+
+    public static Result? Local(Route route)
+    {
+        string[] args = route.Args;
+        if (args is [] or ["-h"] or ["--help"] or ["help"])
+            return Result.Text("Usage: fastgit self <command> [<args>]\n\n" + string.Join('\n', Topics.Values));
+        if (args[^1] is "--help" or "-h" && args[0] != "explain" ||
+            args is ["help", _] or ["explain", "--help"] or ["explain", "-h"])
+        {
+            var topic = args[0] == "help" ? args[1] : args[0];
+            if (Topics.TryGetValue(topic, out var help)) return Result.Text("Usage: fastgit self " + help);
+        }
+        if (args is ["version"]) return Result.Text($"FastGit {typeof(Program).Assembly.GetName().Version!.ToString(3)}");
+        if (args is ["capabilities"] or ["capabilities", "--json"])
+        {
+            string[] commands = ["status", "ls-files", "diff", "diff-files", "diff-index",
+                "update-index --refresh", "update-index --really-refresh"];
+            if (args.Length == 1) return Result.Text("Candidates: " + string.Join(", ", commands) + "\nSelf: " + string.Join(", ", Topics.Keys));
+            return Result.Text(System.Text.Json.JsonSerializer.Serialize(
+                new Capabilities("win-x64", "git", commands, Topics.Keys.ToArray()), Reports.Default.Capabilities));
+        }
+        if (args is ["explain", "--", _, ..])
+        {
+            var target = Route.Parse(["-C", route.Root, .. args[2..]], route.Terminal);
+            string mode = target.Operation switch
+            {
+                Operation.Forward => "Git passthrough",
+                Operation.Self => "FastGit management",
+                _ => $"FastGit {target.Operation} candidate (runtime checks may delegate to Git)"
+            };
+            string write = target.Operation switch
+            {
+                Operation.Refresh => "explicit refresh",
+                Operation.Status when target.OptionalLocks => "optional stat refresh",
+                Operation.Forward => "determined by Git",
+                _ => "none"
+            };
+            return Result.Text($"Route: {mode}\nIndex writes: {write}");
+        }
+        if (args is ["start" or "restart" or "stop" or "snapshot" or "verify"] or ["verify", "--full"]
+            or ["check", "--", _] or ["doctor" or "stats" or "status"] or ["doctor" or "stats" or "status", "--json"]
+            or ["index", "inspect" or "verify" or "plan"] or ["index", "inspect", "--json"]
+            or ["cache", "rebuild" or "invalidate"] or ["lock", "status" or "wait"])
+            return null;
+        return Result.Failure("unknown self command or option. See 'fastgit self --help'.", 2);
+    }
+}

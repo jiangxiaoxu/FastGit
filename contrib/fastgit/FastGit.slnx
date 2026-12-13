@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/FastGit/FastGit.csproj" />
+  <Project Path="tests/FastGit.Tests/FastGit.Tests.csproj" />
+</Solution>

@@ -1,0 +1,205 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace FastGit;
+
+internal sealed record ServiceStats(bool Running, int Pid, string Root, string Git, string? IndexPath,
+    bool Journal, long Hits, long Misses, long FullScans, long NativeScans, long IncrementalScans, long Overflows, long IndexWrites,
+    int ScannedDirectories, int UntrackedCandidates, string? ScanFallback,
+    long Generation, long Forwarded, string? LastFallback, long GitCalls, double GitCpuSeconds,
+    double DaemonCpuSeconds, long WorkingSetBytes, long PrivateBytes, long AllocatedBytes,
+    DateTime? ObservedAt, DateTime? VerifiedAt);
+internal sealed record IndexReport(int Version, string Hash, bool ChecksumPresent, int Entries, string[] Extensions);
+
+internal sealed record Capabilities(string Platform, string Fallback, string[] Candidates, string[] Self);
+
+[JsonSerializable(typeof(Capabilities))]
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(ServiceStats))]
+[JsonSerializable(typeof(IndexReport))]
+internal sealed partial class Reports : JsonSerializerContext;
+
+internal sealed partial class Repository
+{
+    private Result Self(string[] args, bool sameEnvironment)
+    {
+        if (args is ["stats" or "status", ..]) return Stats(args.Contains("--json"));
+        if (args is ["snapshot"])
+        {
+            if (layout is null || !records.TryGetValue(layout.Untracked, out var last))
+                return Result.Failure("no default snapshot. Run 'fastgit self cache rebuild'.");
+            return Result.Ok(last.Render(StatusFormat.V2, true, layout.QuotePath));
+        }
+        if (args is ["cache", "invalidate"])
+        {
+            Reset();
+            return Result.Text("Cache cleared.");
+        }
+        if (args is ["cache", "rebuild"]) Reset();
+        EnsureFresh();
+        if (!sameEnvironment && layout.NeedsExactEnvironment && args[0] is not ("doctor" or "start"))
+            return Result.Failure("filter environment changed. Run 'fastgit self restart'.");
+        var result = args switch
+        {
+            ["start"] => Result.Text($"FastGit running (PID {Environment.ProcessId})."),
+            ["doctor", ..] => Stats(args.Contains("--json")),
+            ["cache", "rebuild"] => Rebuild(),
+            ["check", "--", var file] => CheckFile(file),
+            ["index", "inspect", ..] => Inspect(args.Contains("--json")),
+            ["index", "verify"] => Verify(false, false),
+            ["index", "plan"] => Plan(),
+            ["verify", ..] => Verify(true, args.Contains("--full")),
+            _ => Result.Failure("unknown service command.", 2)
+        };
+        if (watch != null && watch.Drain().Any)
+        {
+            Reset();
+            return Result.Failure("worktree changed during inspection. Try again.");
+        }
+        return result;
+    }
+
+    private Result CheckFile(string file)
+    {
+        string full = Path.GetFullPath(file, root);
+        string path = Path.GetRelativePath(root, full).Replace('\\', '/');
+        if (path is "." or ".." || path.StartsWith("../", StringComparison.Ordinal) || Path.IsPathRooted(path) ||
+            path.Split('/').Contains(".git", StringComparer.OrdinalIgnoreCase) || path.Contains(':'))
+            return Result.Failure("specify a single worktree file.", 2);
+        var probe = PathProbe.Read(full);
+        bool tracked = Files.TryFind(path, out var e);
+        string indexState = tracked ? Convert.ToHexStringLower(Index.ObjectId(e)) : "no stage-zero entry";
+        string[] args = ["--literal-pathspecs", "status", "--porcelain=v1", "-uall", "--", path];
+        var native = git.Read(args);
+        var disk = git.Worktree(args);
+        if (native.Code != 0 || disk.Code != 0 || native.Error.Length != 0 || disk.Error.Length != 0)
+            return Result.Failure("cannot complete both Git checks.");
+        string open = probe.Opened ? $"present ({probe.Bytes} bytes)" : "missing";
+        string listing = probe.Listed ? "present" : "missing";
+        bool reportedMissing = disk.Output.Length > 1 && disk.Output[1] == 'D';
+        bool fileConflict = tracked && e.Mode is 0x81a4 or 0x81ed && !e.SkipWorktree && !e.AssumeValid &&
+            probe.Opened == reportedMissing;
+        bool disagree = fileConflict || !native.Output.AsSpan().SequenceEqual(disk.Output) || probe.Opened != probe.Listed;
+        return Result.Text($"""
+            Worktree: {root}
+            Path: {GitPath.Quote(path, false)}
+            Index: {indexState}
+            Direct open: {open}
+            Directory listing: {listing}
+            Configured Git: {Display(native)}
+            Uncached Git: {Display(disk)}
+            Comparison: {(disagree ? "disagreement" : "consistent")}
+            """, disagree ? 1 : 0);
+
+        static string Display(Result r) => r.Output.Length == 0 ? "(no change reported)" : r.Utf8.TrimEnd('\n');
+    }
+
+    private Result Rebuild()
+    {
+        _ = Records(layout.Untracked);
+        return Result.Text("Snapshot rebuilt.");
+    }
+
+    private Result Stats(bool json)
+    {
+        using var process = Process.GetCurrentProcess();
+        var stats = new ServiceStats(true, Environment.ProcessId, root, Git.Executable, layout?.IndexPath,
+            watch?.HasJournal ?? false, hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites,
+            scannedDirectories, untrackedCandidates, scanFallback, generation,
+            forwarded, lastFallback, git.Calls, git.CpuSeconds, process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
+            process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(), observedAt, verifiedAt);
+        if (json) return Result.Text(JsonSerializer.Serialize(stats, Reports.Default.ServiceStats));
+        return Result.Text($"""
+            FastGit running (PID {stats.Pid})
+            Worktree: {root}
+            Git: {stats.Git}
+            Index: {stats.IndexPath}
+            USN cross-check: {stats.Journal}
+            Generation: {generation}, hits: {hits}, misses: {misses}
+            Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}
+            Directories: {scannedDirectories}, untracked candidates: {untrackedCandidates}
+            Last scan fallback: {scanFallback ?? "-"}
+            Index writes: {indexWrites}, Git calls: {git.Calls}, delegated: {forwarded}
+            Last fallback: {lastFallback ?? "-"}
+            Worktree observed (UTC): {observedAt:O}
+            Last verification (UTC): {verifiedAt:O}
+            Working set: {stats.WorkingSetBytes / 1048576.0:F1} MiB
+            """);
+    }
+
+    private Result Inspect(bool json)
+    {
+        var info = new IndexReport(Index.Version, Index.HashLength == 20 ? "sha1" : "sha256", Index.ChecksumPresent,
+            Index.Entries.Length, Index.Extensions.Select(e => e.Signature).ToArray());
+        if (json) return Result.Text(JsonSerializer.Serialize(info, Reports.Default.IndexReport));
+        return Result.Text($"""
+            Index: {layout.IndexPath}
+            Version: {info.Version}
+            Entries: {info.Entries}
+            Hash: {info.Hash}
+            Checksum: {(info.ChecksumPresent ? "verified" : "skipped by Git")}
+            Extensions: {string.Join(", ", info.Extensions)}
+            """);
+    }
+
+    private Result Plan()
+    {
+        try
+        {
+            var plan = Files.Prepare();
+            return Result.Text($"Stat refresh eligible. Updates: {plan.Updates.Length}, dirty: {plan.DirtyCount}. No index written.");
+        }
+        catch (NotSupportedException e)
+        {
+            return Result.Text($"Git delegation required: {e.Message}. No index written.");
+        }
+    }
+
+    private static string DescribeDifference(byte[] disk, byte[] configured)
+    {
+        static string[] Lines(byte[] bytes) => System.Text.Encoding.UTF8.GetString(
+            StatusRecords.Parse(bytes).Render(StatusFormat.V1, false, false)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var observed = Lines(disk);
+        var normal = Lines(configured);
+        var lines = new List<string> { "Warning: configured Git status disagrees with the disk check." };
+        lines.AddRange(observed.Except(normal).Take(10).Select(x => $"Disk only: {x}"));
+        lines.AddRange(normal.Except(observed).Take(10).Select(x => $"Configured Git only: {x}"));
+        return "\n" + string.Join('\n', lines);
+    }
+
+    private Result Verify(bool status, bool full)
+    {
+        byte[] expected = LsFiles.Render(Index, ["--stage", "-z"])!;
+        var reference = git.Read("ls-files", "--stage", "-z");
+        if (reference.Code != 0 || reference.Error.Length != 0 || !expected.AsSpan().SequenceEqual(reference.Output))
+            return Mismatch("index");
+        string note = "";
+        if (status)
+        {
+            string mode = full ? "all" : layout.Untracked;
+            var snapshot = Records(mode);
+            snapshot.ConfirmDeletions(root);
+            var cached = snapshot.Render(StatusFormat.V2, true, layout.QuotePath);
+            var official = git.Worktree("status", "--porcelain=v2", "-z", $"--untracked-files={mode}");
+            if (official.Code != 0 || official.Error.Length != 0 || !cached.AsSpan().SequenceEqual(official.Output))
+                return Mismatch("status");
+            if (full)
+            {
+                var configured = git.Read("status", "--porcelain=v2", "-z", "--untracked-files=all");
+                if (configured.Code != 0 || configured.Error.Length > 0)
+                    return Result.Failure("configured Git failed while checking the disk result.");
+                if (!cached.AsSpan().SequenceEqual(configured.Output))
+                    note = DescribeDifference(cached, configured.Output);
+            }
+        }
+        verifiedAt = DateTime.UtcNow;
+        return Result.Text($"Verified {Index.Entries.Length} index entries" + (status ? $" and {(full ? "all" : layout.Untracked)} status against uncached Git." : ".") + note);
+
+        Result Mismatch(string target)
+        {
+            Reset();
+            return Result.Failure($"Git {target} comparison failed. Cache cleared.");
+        }
+    }
+}

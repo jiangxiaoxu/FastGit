@@ -1,0 +1,201 @@
+#requires -Version 7.2
+param(
+    [string]$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Commands.ps1"
+$Exe = (Get-Item -LiteralPath $Exe).FullName
+$git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+$status = @('status', '--porcelain=v2', '-z', '--untracked-files=all')
+$readOnly = @('--no-optional-locks') + $status
+$uncached = @('--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false')
+$refresh = @('update-index', '--refresh')
+$stage = @('ls-files', '--stage', '-z')
+$debugEntries = @('-c', 'core.fsmonitor=false', 'ls-files', '--debug')
+# 整秒且早于 index 写入, 不依赖 Sleep 跨越文件系统的时间精度.
+$baseTime = [DateTimeOffset]::FromUnixTimeSeconds([DateTimeOffset]::UtcNow.AddHours(-1).ToUnixTimeSeconds()).UtcDateTime
+
+function Write-FixtureFile([string]$Name, [string]$Content, [int]$Minute = 0) {
+    [IO.File]::WriteAllText("$repo/$Name", $Content)
+    [IO.File]::SetLastWriteTimeUtc("$repo/$Name", $baseTime.AddMinutes($Minute))
+}
+
+function Assert-NoWrite([string[]]$Arguments, [int]$ExitCode = 0, [hashtable]$Environment = @{}) {
+    $original = [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))
+    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
+    $before = Get-Stats
+    $actual = Invoke-Program $Exe $Arguments -ExpectedExit $ExitCode -Environment $Environment
+    $after = Get-Stats
+    if ($before.pid -ne $after.pid -or $before.indexWrites -ne $after.indexWrites -or
+        $mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+        $original -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))) {
+        throw "Unexpected index write or daemon restart for $Arguments"
+    }
+    $expected = Invoke-Program $git $Arguments -ExpectedExit $ExitCode
+    Assert-ProgramEqual $actual $expected "$variant $Arguments"
+}
+
+function Assert-Refresh([string[]]$Arguments, [int]$ExitCode = 0, [switch]$RequireWriter) {
+    # 在同一工作树中给原生 Git 一份保留原 mtime 的独立索引, 确保 racy 判定也用同一基线.
+    $reference = @{ GIT_INDEX_FILE = "$sandbox/reference.index" }
+    [IO.File]::Copy($index, $reference.GIT_INDEX_FILE, $true)
+    $beforeEntries = Invoke-Program $git $debugEntries
+    $expected = Invoke-Program $git $Arguments -Environment $reference -ExpectedExit $ExitCode
+    $expectedEntries = Invoke-Program $git $debugEntries -Environment $reference
+    $expectedStatus = Invoke-Program $git ($uncached + $status) -Environment $reference
+    if ([Convert]::ToBase64String($beforeEntries.Stdout) -ceq [Convert]::ToBase64String($expectedEntries.Stdout)) {
+        throw "Invalid $variant fixture, Git did not refresh any entry for $Arguments"
+    }
+
+    $before = Get-Stats
+    $actual = Invoke-Program $Exe $Arguments -ExpectedExit $ExitCode
+    $after = Get-Stats
+    $context = "$variant $Arguments"
+    Assert-ProgramEqual $actual $expected $context
+    if ($RequireWriter -and ($before.pid -ne $after.pid -or $after.indexWrites -ne ($before.indexWrites + 1))) {
+        throw "Expected one autonomous index write for $context, got $($before.indexWrites) -> $($after.indexWrites)"
+    }
+    if ([IO.File]::Exists("$index.lock")) { throw "Leaked index.lock after $context" }
+    # Git 自己回读每项 stat, 暂存 OID 和工作区状态. 不要求 Git 重建的扩展逐字节相同.
+    Assert-ProgramEqual (Invoke-Program $git $debugEntries) $expectedEntries "$context stat"
+    Assert-ProgramEqual (Invoke-Program $git $stage) $staged "$context staged entries"
+    Assert-ProgramEqual (Invoke-Program $git $readOnly) $expectedStatus "$context worktree"
+    $null = Invoke-Program $Exe @('self', 'index', 'verify')
+}
+
+function Assert-Extensions([switch]$WithMonitor) {
+    $result = Invoke-Program $Exe @('self', 'index', 'inspect', '--json')
+    $info = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+    $raw = [IO.File]::ReadAllBytes($index)
+    if ($info.version -ne 4 -or $info.hash -ne 'sha1' -or $info.checksumPresent -or
+        [Convert]::ToHexString([byte[]]$raw[-20..-1]) -ne ('0' * 40)) {
+        throw 'Expected a v4 SHA-1 index with index.skipHash=true'
+    }
+    $required = @('IEOT', 'TREE', 'UNTR', 'EOIE')
+    if ($WithMonitor) { $required += 'FSMN' }
+    foreach ($name in $required) {
+        if ($name -cnotin $info.extensions) { throw "Missing index extension $name" }
+    }
+}
+
+$sandbox = New-TestSandbox
+$directories = @()
+try {
+    foreach ($variant in 'plain', 'extensions', 'lfs') {
+        $repo = "$sandbox/$variant"
+        $index = "$repo/.git/index"
+        $directories += $repo
+        [void][IO.Directory]::CreateDirectory($repo)
+        $null = Invoke-Program $git @('init', '-q', '--object-format=sha1', '-b', 'main')
+        $config = @{
+            'user.name' = 'FastGit Test'
+            'user.email' = 'test@example.invalid'
+            'core.autocrlf' = 'false'
+            'core.filemode' = 'false'
+            'core.fsmonitor' = 'false'
+            'core.untrackedCache' = 'false'
+        }
+        if ($variant -eq 'extensions') {
+            $config['index.version'] = '4'
+            $config['index.skipHash'] = 'true'
+            $config['index.threads'] = '2'
+            $config['index.recordEndOfIndexEntries'] = 'true'
+            $config['core.untrackedCache'] = 'true'
+            $config['core.fsmonitor'] = 'true'
+        }
+        foreach ($item in $config.GetEnumerator()) {
+            $null = Invoke-Program $git @('config', $item.Key, $item.Value)
+        }
+        if ($variant -eq 'lfs') {
+            if ((Invoke-Program $git @('lfs', 'version') -ExpectedExit -1).ExitCode -ne 0) {
+                Write-Warning 'Git LFS not available, skipping LFS refresh checks.'
+                continue
+            }
+            $null = Invoke-Program $git @('lfs', 'install', '--local', '--skip-repo')
+            Write-FixtureFile .gitattributes '*.asset filter=lfs diff=lfs merge=lfs -text'
+            Write-FixtureFile map.asset 'data-'
+        }
+        Write-FixtureFile refresh.txt clean
+        Write-FixtureFile dirty.txt clean
+        Write-FixtureFile partial.txt base1
+        $null = Invoke-Program $git @('add', '-A')
+        $null = Invoke-Program $git @('commit', '-qm', 'initial')
+        Write-FixtureFile partial.txt stage 1
+        $null = Invoke-Program $git @('add', '--', 'partial.txt')
+        $staged = Invoke-Program $git $stage
+        $null = Invoke-Program $Exe @('self', 'start')
+        if ($variant -eq 'extensions') {
+            $null = Invoke-Program $git @('status', '--porcelain=v2', '-unormal')
+            Assert-Extensions -WithMonitor
+        }
+        Write-FixtureFile partial.txt dirty 2
+        Write-FixtureFile dirty.txt dirty 2
+        Write-FixtureFile untracked.txt new 2
+        [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(2))
+
+        if ($variant -eq 'plain') {
+            Assert-NoWrite $readOnly
+            [IO.File]::WriteAllText("$index.lock", 'other writer')
+            try {
+                # 零超时保留原生 Git 的即时锁冲突行为. 默认等待与自动回收另见 Lock.ps1.
+                $noWait = @{ FASTGIT_LOCK_TIMEOUT_MS = '0' }
+                Assert-NoWrite $status -Environment $noWait
+                Assert-NoWrite $refresh -ExitCode 128 -Environment $noWait
+                if ([IO.File]::ReadAllText("$index.lock") -cne 'other writer') { throw 'External index.lock changed' }
+            } finally {
+                [IO.File]::Delete("$index.lock")
+            }
+            Assert-Refresh $status -RequireWriter
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(3))
+            Assert-Refresh $refresh -ExitCode 1 -RequireWriter
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(4))
+            Assert-Refresh @('update-index', '-q', '--refresh')
+
+            # 显式刷新不受 --no-optional-locks 抑制. --really-refresh 还会清除已改文件的 assume-valid.
+            $null = Invoke-Program $git @('update-index', '--assume-unchanged', '--', 'dirty.txt')
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(5))
+            Assert-Refresh (@('--no-optional-locks') + $refresh) -ExitCode 1
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(6))
+            Assert-Refresh @('update-index', '--really-refresh') -ExitCode 1
+
+            # 同长改写后, 令 dirty.txt 的时间同时匹配旧条目和 index. 刷新别的文件不能掩盖它.
+            [IO.File]::SetLastWriteTimeUtc("$repo/dirty.txt", $baseTime)
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(7))
+            [IO.File]::SetLastWriteTimeUtc($index, $baseTime)
+            Assert-Refresh $status
+        } elseif ($variant -eq 'extensions') {
+            Assert-Refresh $status
+            Assert-Extensions
+            # 写入器可令 FSMN 失效. 后续原生 Git 重建时应能看见新目录, 也应丢掉已删除的路径.
+            [IO.File]::Delete("$repo/untracked.txt")
+            [void][IO.Directory]::CreateDirectory("$repo/added")
+            Write-FixtureFile added/new.txt new 3
+            $normal = @('status', '--porcelain=v2', '-z', '-unormal')
+            $expected = Invoke-Program $git ($uncached + $normal)
+            Assert-ProgramEqual (Invoke-Program $git $normal) $expected 'Git rebuilding UNTR and FSMN'
+            Assert-Extensions -WithMonitor
+        } else {
+            $blob = Invoke-Program $git @('cat-file', 'blob', ':map.asset')
+            if (![Text.Encoding]::UTF8.GetString($blob.Stdout).StartsWith('version https://git-lfs.github.com/spec/v1')) {
+                throw 'LFS fixture did not stage a pointer'
+            }
+            [IO.File]::SetLastWriteTimeUtc("$repo/map.asset", $baseTime.AddMinutes(2))
+            Assert-Refresh $status
+            Write-FixtureFile map.asset 'data+' 3
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(3))
+            Assert-Refresh $status
+            if ([IO.File]::ReadAllText("$repo/map.asset") -cne 'data+') { throw 'LFS worktree content changed' }
+        }
+        Write-Host "Refresh passed ($variant). Daemon index writes: $((Get-Stats).indexWrites)"
+    }
+} finally {
+    try {
+        if (Test-Path -LiteralPath "$sandbox/extensions/.git") {
+            $null = Invoke-Program $git @('fsmonitor--daemon', 'stop') "$sandbox/extensions" -ExpectedExit -1
+        }
+    } finally {
+        Remove-TestSandbox $directories
+    }
+}

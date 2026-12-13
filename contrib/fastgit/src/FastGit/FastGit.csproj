@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>fastgit</AssemblyName>
+    <RootNamespace>FastGit</RootNamespace>
+    <Version>0.1.1</Version>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="FastGit.Tests" />
+  </ItemGroup>
+</Project>

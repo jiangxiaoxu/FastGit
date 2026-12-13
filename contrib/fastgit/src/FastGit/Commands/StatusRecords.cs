@@ -1,0 +1,337 @@
+using System.Buffers;
+using System.Globalization;
+using System.Text;
+
+namespace FastGit;
+
+internal enum StatusFormat { V1, V2, Short }
+
+internal sealed class StatusRecords
+{
+    // Prefix 包括路径前最后一个空格. v2 的模式, 对象 ID 和相似度按原文输出.
+    private readonly record struct Change(string Prefix, string? Source);
+
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly SearchValues<char> Hex = SearchValues.Create("0123456789abcdef");
+    private static readonly IComparer<string> PathOrder = Comparer<string>.Create(GitPath.Compare);
+    private readonly SortedDictionary<string, Change> _changes = new(PathOrder);
+    private readonly HashSet<string> _renamePaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _others = [];
+    private bool _hasWorktreeDestination;
+    private int _hashWidth;
+    private byte[]? _v2Z;
+
+    public bool HasUntracked => _others.Count > 0;
+    public bool Native { get; private set; }
+
+    public string[]? FormattingPaths(GitIndex index)
+    {
+        if (!Native || _changes.Count + _others.Count > 128) return null;
+        // 只在 HEAD 与暂存区一致时缩小原生排版范围. 干净树也须传入实际路径,
+        // 空 pathspec 会使 Git 再次遍历整个目录树.
+        if (_changes.Count + _others.Count == 0) return [index.Entries[0].Path];
+        string[] paths = [.. _changes.Keys, .. _others];
+        return paths.Sum(x => x.Length + 3) <= 16000 ? paths : null;
+    }
+
+    public StatusRecords CopyTracked(bool quotePath)
+    {
+        if (HasUntracked) throw new InvalidOperationException("Snapshot has untracked entries.");
+        var copy = Parse(Render(StatusFormat.V2, true, quotePath));
+        copy.Native = Native;
+        return copy;
+    }
+
+    public void ConfirmDeletions(string root)
+    {
+        foreach (var (path, change) in _changes)
+        {
+            // 冲突记录的 D 是合并双方的状态, 并不表示工作树文件应当缺失.
+            if (change.Prefix[0] != 'u' && change.Prefix[3] == 'D')
+                PathProbe.RequireMissing(Path.Combine(root, path));
+        }
+    }
+    private StatusRecords() { }
+
+    // 仅在 Git 确认 HEAD 与 index 一致时使用. 冲突, 暂存差异及特殊模式另行完整计算.
+    public static StatusRecords FromWorktree(GitIndex index, WorktreeFiles files, RefreshPlan plan)
+    {
+        var result = new StatusRecords { Native = true };
+        foreach (var (path, check) in plan.Dirty)
+        {
+            if (!files.TryFind(path, out var entry) || !files.IsRegular(entry))
+                throw new NotSupportedException("non-regular worktree entry");
+            if (check.Stamp != default)
+            {
+                if (!result.TrySetModified(index, entry, true))
+                    throw new NotSupportedException("unsupported worktree change");
+                continue;
+            }
+            string mode = entry.Mode == 0x81a4 ? "100644" : "100755";
+            string oid = Convert.ToHexStringLower(index.ObjectId(entry));
+            result._changes.Add(path, new Change($"1 .D N... {mode} {mode} 000000 {oid} {oid} ", null));
+        }
+        return result;
+    }
+
+    // 输入和 Render 返回的快照均视为只读. 普通 v2 -z 查询直接复用原始字节.
+    public static StatusRecords Parse(byte[] porcelainV2Z)
+    {
+        var result = new StatusRecords { _v2Z = porcelainV2Z };
+        ReadOnlySpan<byte> data = porcelainV2Z;
+        while (!data.IsEmpty)
+        {
+            var line = Take(ref data);
+            if (line.StartsWith("? "u8))
+            {
+                string other = Decode(line[2..]);
+                if (result._others.Count != 0 && GitPath.Compare(result._others[^1], other) >= 0)
+                    throw new InvalidDataException("Unordered or duplicate untracked status path.");
+                result._others.Add(other);
+                continue;
+            }
+
+            string record = Decode(line);
+            int start = result.ValidateHeader(record);
+            string path = record[start..];
+            if (record[0] != 'u' && record[3] is 'A' or 'C' or 'R')
+                result._hasWorktreeDestination = true;
+            string? source = null;
+            if (record[0] == '2')
+            {
+                source = Decode(Take(ref data));
+                result._renamePaths.Add(source);
+                result._renamePaths.Add(path);
+            }
+
+            if (!result._changes.TryAdd(path, new Change(record[..start], source)))
+                throw new InvalidDataException("Duplicate tracked status path.");
+        }
+        return result;
+    }
+
+    private static ReadOnlySpan<byte> Take(ref ReadOnlySpan<byte> data)
+    {
+        int end = data.IndexOf((byte)0);
+        if (end < 0)
+            throw new InvalidDataException("Truncated porcelain v2 record.");
+        var field = data[..end];
+        data = data[(end + 1)..];
+        return field;
+    }
+
+    private static string Decode(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty)
+            throw new InvalidDataException("Empty porcelain v2 field.");
+        try
+        {
+            return Utf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException error)
+        {
+            throw new NotSupportedException("Non-UTF-8 status path.", error);
+        }
+    }
+
+    private int ValidateHeader(ReadOnlySpan<char> record)
+    {
+        int count = record[0] switch
+        {
+            '1' => 9,
+            '2' => 10,
+            'u' => 11,
+            _ => throw new NotSupportedException("Unsupported porcelain v2 record.")
+        };
+
+        // 仅切分固定字段. 路径可以有前导空格, 换行或制表符.
+        Span<Range> fields = stackalloc Range[11];
+        if (record.Split(fields[..count], ' ') != count || record[fields[0]].Length != 1 ||
+            record[fields[count - 1]].IsEmpty)
+            throw new InvalidDataException("Malformed porcelain v2 record.");
+
+        var xy = record[fields[1]];
+        var sub = record[fields[2]];
+        if (sub is not ("N..." or ['S', '.' or 'C', '.' or 'M', '.' or 'U']))
+            throw new InvalidDataException("Invalid porcelain v2 submodule state.");
+        bool conflict = record[0] == 'u';
+        if (conflict)
+        {
+            if (xy is not ("DD" or "AU" or "UD" or "UA" or "DU" or "AA" or "UU"))
+                throw new InvalidDataException("Invalid porcelain v2 conflict.");
+        }
+        else
+        {
+            if (xy.Length != 2 || xy is ".." || xy.ContainsAnyExcept(".MADTRC") ||
+                xy.ContainsAny('R', 'C') != (record[0] == '2'))
+                throw new InvalidDataException("Invalid porcelain v2 change.");
+            if (record[0] == '2')
+            {
+                var score = record[fields[8]];
+                if (score.Length is < 2 or > 4 || score[0] is not ('R' or 'C') || !xy.Contains(score[0]) ||
+                    !byte.TryParse(score[1..], NumberStyles.None, CultureInfo.InvariantCulture, out byte value) || value > 100)
+                    throw new InvalidDataException("Invalid porcelain v2 similarity.");
+            }
+        }
+
+        int firstHash = conflict ? 7 : 6;
+        for (int i = 3; i < firstHash; ++i)
+        {
+            var mode = record[fields[i]];
+            if (mode.Length != 6 || mode.ContainsAnyExceptInRange('0', '7'))
+                throw new InvalidDataException("Invalid porcelain v2 mode.");
+        }
+        for (int i = firstHash; i < firstHash + (conflict ? 3 : 2); ++i)
+        {
+            var hash = record[fields[i]];
+            if (_hashWidth == 0)
+                _hashWidth = hash.Length;
+            if (hash.Length is not (40 or 64) || hash.Length != _hashWidth || hash.ContainsAnyExcept(Hex))
+                throw new InvalidDataException("Invalid porcelain v2 object ID.");
+        }
+        return fields[count - 1].Start.Value;
+    }
+
+    public bool TrySetModified(GitIndex index, IndexEntry entry, bool modified)
+    {
+        // 不改动已暂存, 类型变化, 冲突, 复制或重命名涉及的任一端.
+        if (entry.Stage != 0 || entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd ||
+            entry.Mode is not (0x81a4 or 0x81ed) || (_hashWidth != 0 && _hashWidth != index.HashLength * 2) ||
+            _renamePaths.Contains(entry.Path) || _others.BinarySearch(entry.Path, PathOrder) >= 0)
+            return false;
+
+        bool present = _changes.TryGetValue(entry.Path, out var previous);
+        // status.renames=copies 时增减 .M 会改变候选源, 例如另一条 .A 可能变成 .C.
+        if (present != modified && _hasWorktreeDestination)
+            return false;
+        if (!present && !modified)
+            return true;
+
+        string mode = entry.Mode == 0x81a4 ? "100644" : "100755";
+        string oid = Convert.ToHexStringLower(index.ObjectId(entry));
+        string prefix = $"1 .M N... {mode} {mode} {mode} {oid} {oid} ";
+        if (present && previous.Prefix != prefix)
+            return false;
+        if (present == modified)
+            return true;
+
+        if (modified)
+        {
+            _hashWidth = index.HashLength * 2;
+            _changes.Add(entry.Path, new Change(prefix, null));
+        }
+        else
+            _changes.Remove(entry.Path);
+        _v2Z = null;
+        return true;
+    }
+
+    public byte[] Render(StatusFormat format, bool nul, bool quotePath)
+    {
+        if (format == StatusFormat.V2 && nul && _v2Z != null)
+            return _v2Z;
+
+        var output = new ArrayBufferWriter<byte>();
+        ReadOnlySpan<byte> end = nul ? "\0"u8 : "\n"u8;
+        if (format == StatusFormat.V2)
+        {
+            // v2 先输出普通变更再输出冲突. v1 和 short 则按路径混排.
+            for (int group = 0; group < 2; group++)
+            {
+                foreach (var (path, change) in _changes)
+                {
+                    if ((change.Prefix[0] == 'u') != (group == 1))
+                        continue;
+                    Utf8.GetBytes(change.Prefix, output);
+                    WritePath(output, path, nul, quotePath, false);
+                    if (change.Source is { } source)
+                    {
+                        output.Write(nul ? "\0"u8 : "\t"u8);
+                        WritePath(output, source, nul, quotePath, false);
+                    }
+                    output.Write(end);
+                }
+            }
+        }
+        else if (format is StatusFormat.V1 or StatusFormat.Short)
+        {
+            foreach (var (path, change) in _changes)
+            {
+                string prefix = change.Prefix;
+                char x = prefix[2], y = prefix[3];
+                if (format == StatusFormat.Short && prefix[0] != 'u' && prefix[5] == 'S')
+                    y = prefix[6] == 'C' ? 'M' : prefix[7] == 'M' ? 'm' : prefix[8] == 'U' ? '?' : y;
+                var status = output.GetSpan(3);
+                status[0] = (byte)(x == '.' ? ' ' : x);
+                status[1] = (byte)(y == '.' ? ' ' : y);
+                status[2] = (byte)' ';
+                output.Advance(3);
+
+                if (change.Source != null)
+                {
+                    WritePath(output, nul ? path : change.Source, nul, quotePath, true);
+                    output.Write(nul ? "\0"u8 : " -> "u8);
+                }
+                WritePath(output, nul && change.Source != null ? change.Source : path, nul, quotePath, true);
+                output.Write(end);
+            }
+        }
+        else
+            throw new NotSupportedException("Unsupported status format.");
+
+        WriteOthers(output, format, nul, quotePath);
+        var result = output.WrittenSpan.ToArray();
+        if (format == StatusFormat.V2 && nul)
+            _v2Z = result;
+        return result;
+    }
+
+    public bool ReplaceUntracked(HashSet<string> scopes, string[] found)
+    {
+        bool Selected(string path)
+        {
+            foreach (var prefix in scopes)
+                if (path.StartsWith(prefix, StringComparison.Ordinal) &&
+                    (path.Length == prefix.Length || path[prefix.Length] == '/')) return true;
+            return false;
+        }
+
+        if (!found.All(Selected)) return false;
+        if (_others.RemoveAll(Selected) == 0 && found.Length == 0) return true;
+        _others.AddRange(found);
+        _others.Sort(PathOrder);
+        _v2Z = null;
+        return true;
+    }
+
+    public byte[] Others(bool nul, bool quotePath)
+    {
+        var output = new ArrayBufferWriter<byte>();
+        WriteOthers(output, null, nul, quotePath);
+        return output.WrittenSpan.ToArray();
+    }
+
+    private void WriteOthers(ArrayBufferWriter<byte> output, StatusFormat? format, bool nul, bool quotePath)
+    {
+        foreach (string path in _others)
+        {
+            if (format != null)
+                output.Write(format == StatusFormat.V2 ? "? "u8 : "?? "u8);
+            else if (path.EndsWith('/'))
+                throw new NotSupportedException("An untracked directory needs git ls-files.");
+            WritePath(output, path, nul, quotePath, format is StatusFormat.V1 or StatusFormat.Short);
+            output.Write(nul ? "\0"u8 : "\n"u8);
+        }
+    }
+
+    private static void WritePath(ArrayBufferWriter<byte> output, string path, bool nul, bool quotePath, bool quoteSpaces)
+    {
+        string text = nul ? path : GitPath.Quote(path, quotePath);
+        bool wrap = !nul && quoteSpaces && text == path && path.Contains(' ');
+        if (wrap)
+            output.Write("\""u8);
+        Utf8.GetBytes(text, output);
+        if (wrap)
+            output.Write("\""u8);
+    }
+}

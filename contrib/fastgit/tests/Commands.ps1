@@ -1,0 +1,109 @@
+#requires -Version 7.2
+# 调用方使用独立的 $sandbox, $repo 和 $Exe.
+function New-TestSandbox {
+    $path = Join-Path ([IO.Path]::GetTempPath()) "FastGit-test-$([guid]::NewGuid())"
+    [void][IO.Directory]::CreateDirectory($path)
+    [IO.File]::WriteAllText("$path/empty.config", '')
+    $path
+}
+
+function Invoke-Program {
+    param(
+        [string]$Program, [string[]]$Arguments, [string]$Directory = $repo,
+        [hashtable]$Environment = @{}, [byte[]]$StdinBytes = @(), [int]$ExpectedExit = 0,
+        [scriptblock]$OnStarted, [int]$TimeoutMs = 30000
+    )
+    $start = [Diagnostics.ProcessStartInfo]::new($Program)
+    $start.WorkingDirectory = $Directory
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+
+    # 仅修改子进程的环境. 防止外部 GIT_DIR, GIT_INDEX_FILE 或 hooks 影响隔离仓库.
+    foreach ($key in @($start.Environment.Keys)) {
+        if ($key -match '^(FAST)?GIT_') { [void]$start.Environment.Remove($key) }
+    }
+    $start.Environment['HOME'] = $sandbox
+    $start.Environment['XDG_CONFIG_HOME'] = $sandbox
+    $start.Environment['GIT_CONFIG_GLOBAL'] = "$sandbox/empty.config"
+    $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
+    $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
+    $start.Environment['LC_ALL'] = 'C'
+    foreach ($pair in $Environment.GetEnumerator()) { $start.Environment[$pair.Key] = $pair.Value }
+
+    # 同时读取两个原始字节流. PowerShell 的文本管道会改写换行和二进制输出.
+    $stdout = [IO.MemoryStream]::new()
+    $stderr = [IO.MemoryStream]::new()
+    $p = [Diagnostics.Process]::Start($start)
+    try {
+        $outTask = $p.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $errTask = $p.StandardError.BaseStream.CopyToAsync($stderr)
+        if ($StdinBytes.Length) { $p.StandardInput.BaseStream.Write($StdinBytes, 0, $StdinBytes.Length) }
+        $p.StandardInput.Close()
+        if ($OnStarted) {
+            try { $null = & $OnStarted $p }
+            catch {
+                if (!$p.HasExited) {
+                    $p.Kill($true)
+                    [void]$p.WaitForExit(5000)
+                }
+                throw
+            }
+        }
+        if (!$p.WaitForExit($TimeoutMs)) {
+            $p.Kill($true)
+            throw "Timeout running $Program $Arguments"
+        }
+        if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 5000)) {
+            throw "Output stream still open after $Program $Arguments exited"
+        }
+        if ($ExpectedExit -ge 0 -and $p.ExitCode -ne $ExpectedExit) {
+            throw "$Program $Arguments exited $($p.ExitCode) in $Directory. $([Text.Encoding]::UTF8.GetString($stderr.ToArray()))"
+        }
+        [pscustomobject]@{ ExitCode = $p.ExitCode; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+    } finally {
+        $p.Dispose()
+        $stdout.Dispose()
+        $stderr.Dispose()
+    }
+}
+
+function Assert-ProgramEqual($actual, $expected, [string]$Context) {
+    foreach ($stream in 'Stdout', 'Stderr') {
+        if ([Convert]::ToBase64String($actual.$stream) -cne [Convert]::ToBase64String($expected.$stream)) {
+            $want = [Text.Encoding]::UTF8.GetString($expected.$stream).Replace("`0", '<NUL>')
+            $got = [Text.Encoding]::UTF8.GetString($actual.$stream).Replace("`0", '<NUL>')
+            throw "$stream differs for $Context. Git [$want] FastGit [$got]"
+        }
+    }
+    if ($actual.ExitCode -ne $expected.ExitCode) {
+        throw "Exit code differs for $Context. Git $($expected.ExitCode) FastGit $($actual.ExitCode)"
+    }
+}
+
+function Get-Stats([string]$Directory = $repo) {
+    $result = Invoke-Program $Exe @('self', 'stats', '--json') $Directory
+    [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+}
+
+function Remove-TestSandbox([string[]]$Directories) {
+    $path = [IO.Path]::GetFullPath($sandbox)
+    $temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
+    if ([IO.Path]::GetDirectoryName($path) -ne $temp -or [IO.Path]::GetFileName($path) -notmatch '^FastGit-test-[a-f0-9-]{36}$') {
+        throw "Unexpected test directory $path"
+    }
+    foreach ($dir in $Directories) {
+        if (Test-Path -LiteralPath "$dir/.git") {
+            try {
+                if ((Get-Stats $dir).running) { $null = Invoke-Program $Exe @('self', 'stop') $dir }
+            } catch { Write-Warning "Failed to stop test daemon in $dir. $_" }
+        }
+    }
+    # Windows 上的 Git 对象文件可能只读. 仅清理本次创建的目录.
+    foreach ($file in [IO.Directory]::EnumerateFiles($path, '*', [IO.SearchOption]::AllDirectories)) {
+        if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReadOnly) {
+            [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+        }
+    }
+    [IO.Directory]::Delete($path, $true)
+}
