@@ -167,7 +167,7 @@ test_expect_success 'git rebase fast forwarding and untracked files' '
 	)
 '
 
-test_expect_failure 'git rebase --autostash and untracked files' '
+test_expect_success 'git rebase --autostash and untracked files' '
 	test_setup_sequencing rebase_autostash_and_untracked &&
 	(
 		cd sequencing_rebase_autostash_and_untracked &&
@@ -176,12 +176,33 @@ test_expect_failure 'git rebase --autostash and untracked files' '
 		mkdir filler &&
 		echo precious >filler/file &&
 		cp filler/file expect &&
+		echo unrelated >loose &&
 		git rebase --autostash init &&
-		test_path_is_file filler/file
+		test_path_is_file filler/file &&
+		test_cmp expect filler/file &&
+		echo unrelated >expect &&
+		test_cmp expect loose &&
+		git diff --cached --exit-code &&
+		git stash list >actual &&
+		test_must_be_empty actual
+	) &&
+	test_setup_sequencing rebase_autostash_and_untracked_file &&
+	(
+		cd sequencing_rebase_autostash_and_untracked_file &&
+		rm foo/bar/baz.t &&
+		rmdir foo/bar foo &&
+		echo precious >foo &&
+		cp foo expect &&
+		git rebase --autostash init &&
+		test_path_is_file foo &&
+		test_cmp expect foo &&
+		git diff --cached --exit-code &&
+		git stash list >actual &&
+		test_must_be_empty actual
 	)
 '
 
-test_expect_failure 'git stash and untracked files' '
+test_expect_success 'git stash preserves an untracked directory blocking HEAD' '
 	test_setup_sequencing stash_and_untracked_files &&
 	(
 		cd sequencing_stash_and_untracked_files &&
@@ -192,8 +213,14 @@ test_expect_failure 'git stash and untracked files' '
 		cp filler/file expect &&
 		git status --porcelain &&
 		git stash push &&
-		git status --porcelain &&
-		test_path_is_file filler/file
+		test_path_is_file filler &&
+		git show stash^3:filler/file >actual &&
+		test_cmp expect actual &&
+		git stash pop --index &&
+		test_path_is_file filler/file &&
+		test_cmp expect filler/file &&
+		git ls-files -- filler >actual &&
+		test_must_be_empty actual
 	)
 '
 
