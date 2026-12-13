@@ -42,8 +42,8 @@ internal sealed partial class Repository
             generation++;
             return true;
         }
-        if (delta == null || !index.OrdinaryEntries ||
-            !next.OrdinaryEntries) return false;
+        if (delta == null || !index.CanScopeStatus ||
+            !next.CanScopeStatus) return false;
         var current = new WorktreeFiles(layout, next, git, watch!.IndexStamp);
         long previous = new DateTimeOffset(changes.PreviousIndex.Modified)
             .ToUnixTimeSeconds();
@@ -72,10 +72,10 @@ internal sealed partial class Repository
             if (Path.GetFileName(path).ToLowerInvariant() is ".gitignore" or
                 ".gitattributes" or ".gitmodules" or ".git") return false;
 
-            bool oldFile = Files.TryFind(path, out var old);
-            bool newFile = current.TryFind(path, out var entry);
-            if ((oldFile && !Files.IsRegular(old)) ||
-                (newFile && !current.IsRegular(entry))) return false;
+            // An unmerged name remains tracked through its stages.
+            // Only Git interprets the stages and conflict status.
+            bool oldFile = Files.TryFind(path, out _, includeUnmerged: true);
+            bool newFile = current.TryFind(path, out _, includeUnmerged: true);
             if (oldFile || newFile) paths.Add(path);
             if (oldFile != newFile)
             {

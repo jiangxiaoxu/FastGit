@@ -19,6 +19,7 @@ internal sealed class Observation : IDisposable
     private long checkedSince = Environment.TickCount64;
     private bool observedChanges;
     private readonly FileIdentity? initialIndex;
+    private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     private long LifetimeMs => HasJournal ? 300_000 : WatchOnlyLifetimeMs;
     public bool HasJournal => journal != null;
@@ -40,6 +41,8 @@ internal sealed class Observation : IDisposable
                 common = new DirectoryWatch(layout.CommonDir, true);
             if (useJournal) journal = JournalFence.TryOpen(layout.Root);
             index = Stamp.Read(layout.IndexPath);
+            infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
+                "info"));
             if (HasJournal) initialIndex = FileIdentity.At(layout.IndexPath);
             head = Stamp.Read(headPath);
             packed = Stamp.Read(packedPath);
@@ -81,15 +84,25 @@ internal sealed class Observation : IDisposable
 
     public Changes Drain(bool publishing = false)
     {
-        bool metadata = !StillWatchingOriginalPaths() || layout.HasChanged;
+        string? invalidation = !StillWatchingOriginalPaths()
+            ? "directory identity changed"
+            : layout.HasChanged ? "configuration or rule changed" : null;
+        bool metadata = invalidation != null;
         var previous = index;
         bool changedIndex = Changed(ref index, layout.IndexPath);
         bool refs = Changed(ref head, headPath);
         refs |= Changed(ref packed, packedPath);
 
-        void ObserveGitPath(string path)
+        void ObserveGitPath(string path, ChangeKind kind, string gitDir)
         {
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+            // ReFS can deliver a late timestamp change for the info
+            // directory after init. Keep checking the rule files above,
+            // all child events and any replacement of the directory.
+            if (kind == ChangeKind.Modified && path.Equals("info", cmp) &&
+                infoDirectory != null &&
+                FileIdentity.At(Path.Combine(gitDir, path)) == infoDirectory)
+                return;
             if (!observedChanges)
             {
                 int end = path.LastIndexOf('/');
@@ -116,6 +129,7 @@ internal sealed class Observation : IDisposable
                     "config.worktree" or "hooks" or "info" or "reftable" or
                     "shallow" or "modules" or "bisect_log":
                     metadata = true;
+                    invalidation ??= "Git metadata: " + top;
                     break;
                 case "logs" when path.Equals("logs/refs/stash", cmp):
                     refs = true;
@@ -136,7 +150,7 @@ internal sealed class Observation : IDisposable
         foreach (var item in events)
         {
             if (item.Path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
-                ObserveGitPath(item.Path[5..]);
+                ObserveGitPath(item.Path[5..], item.Kind, layout.GitDir);
             else if (item.Path.Equals(".git",
                 StringComparison.OrdinalIgnoreCase))
             {
@@ -161,20 +175,27 @@ internal sealed class Observation : IDisposable
         {
             events.Clear();
             lost |= !repository.Drain(events);
-            foreach (var item in events) ObserveGitPath(item.Path);
+            foreach (var item in events)
+                ObserveGitPath(item.Path, item.Kind, layout.GitDir);
         }
         if (common != null)
         {
             events.Clear();
             lost |= !common.Drain(events);
-            foreach (var item in events) ObserveGitPath(item.Path);
+            foreach (var item in events)
+                ObserveGitPath(item.Path, item.Kind, layout.CommonDir);
         }
         metadata |= refs && layout.RefDependentConfig;
         observedChanges |= changedIndex || refs || metadata || lost ||
             paths.Count != 0;
-        if (!HasJournal || observedChanges)
-            metadata |= Environment.TickCount64 - checkedSince > LifetimeMs;
-        reason ??= lost ? "watcher overflow" : metadata ? "Git metadata event" :
+        if ((!HasJournal || observedChanges) &&
+            Environment.TickCount64 - checkedSince > LifetimeMs)
+        {
+            metadata = true;
+            invalidation ??= "snapshot expired";
+        }
+        reason ??= lost ? "watcher overflow" : metadata
+            ? invalidation ?? "Git metadata event" :
             changedIndex || refs ? "index or reference update" :
             paths.Count > 0 ? $"{paths.Count} worktree events ({paths[0].Kind} {paths[0].Path})" : null;
         return new(metadata, lost, paths, reason, changedIndex, refs,

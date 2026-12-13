@@ -24,9 +24,13 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
             else if (args[i] is "--no-pager" or "--literal-pathspecs" or "--no-literal-pathspecs"
                 or "--glob-pathspecs" or "--noglob-pathspecs" or "--icase-pathspecs")
                 delegateOnly = true;
-            else if (args[i] == "-c" && i + 1 < args.Length && args[i + 1] is
-                "safe.bareRepository=explicit" or "core.hooksPath=NUL" or
-                "core.fsmonitor=false" or "core.fsmonitor=true")
+            else if (args[i] == "-c" && i + 1 < args.Length &&
+                (args[i + 1] is "safe.bareRepository=explicit" or
+                    "core.hooksPath=NUL" || args[i + 1].ToLowerInvariant() is
+                    "core.fsmonitor=false" or "core.fsmonitor=true" or
+                    "core.fscache=false" or "core.fscache=true" or
+                    "core.untrackedcache=false" or "core.untrackedcache=true"
+                    or "core.untrackedcache=keep"))
             {
                 config ??= [];
                 config.Add(args[i]);
@@ -80,10 +84,14 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
         Directory.Exists(Path.Combine(cwd, ".git")) || File.Exists(Path.Combine(cwd, ".git"));
 
     // 不猜测特殊环境中的仓库, 索引, 路径解释和诊断行为.
-    public static bool HasContextOverrides()
+    public static bool HasContextOverrides(bool writer = false)
     {
         foreach (string key in Git.CallerEnvironment.Keys)
         {
+            if (writer && key.ToUpperInvariant() is
+                "GIT_AUTHOR_NAME" or "GIT_AUTHOR_EMAIL" or "GIT_AUTHOR_DATE"
+                or "GIT_COMMITTER_NAME" or "GIT_COMMITTER_EMAIL"
+                or "GIT_COMMITTER_DATE") continue;
             if (key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase) &&
                 key.ToUpperInvariant() is not ("GIT_PAGER" or "GIT_OPTIONAL_LOCKS" or "GIT_CONFIG_NOSYSTEM"
                     or "GIT_CONFIG_GLOBAL" or "GIT_CONFIG_SYSTEM" or "GIT_TERMINAL_PROMPT" or "GIT_ASKPASS"

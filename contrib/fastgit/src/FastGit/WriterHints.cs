@@ -25,7 +25,6 @@ internal sealed partial class Repository
             pending = DrainChanges();
             if (pending.Lost || pending.Metadata)
                 return Result.Ok("/\0"u8.ToArray());
-            if (!layout.MonitorConfigured) return Result.Ok([]);
             // A formatted status has no machine-readable dirty list.
             // If an external writer replaced the index, no previous
             // worktree result can certify what the new index contains.
@@ -61,7 +60,7 @@ internal sealed partial class Repository
         }
     }
 
-    // A successful builtin signals once, after hooks and publication.
+    // A writer signals at exit. Conflicts can also publish an index.
     // Never start Git, filters or a directory scan on this idle path.
     public void Prefetch()
     {

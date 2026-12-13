@@ -11,7 +11,8 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
     private readonly long indexSeconds = new DateTimeOffset(baseline.Modified).ToUnixTimeSeconds();
     private readonly Dictionary<string, FileCheck> checkedPaths = new(StringComparer.Ordinal);
 
-    public bool TryFind(string path, out IndexEntry entry)
+    public bool TryFind(string path, out IndexEntry entry,
+        bool includeUnmerged = false)
     {
         int first = 0, last = index.Entries.Length - 1;
         while (first <= last)
@@ -21,7 +22,7 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
             int order = GitPath.Compare(entry.Path, path);
             if (order < 0) first = middle + 1;
             else if (order > 0) last = middle - 1;
-            else return entry.Stage == 0;
+            else return includeUnmerged || entry.Stage == 0;
         }
         entry = default;
         return false;

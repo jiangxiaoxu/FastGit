@@ -29,6 +29,38 @@ function Initialize-FrozenIndex {
 	}
 }
 
+function Initialize-StashEdits([string]$Branch, [string]$Staged) {
+	$start = 'checkout', '-qf', '-b', $Branch, $base.Trim()
+	$null = Get-NativeText ($scan + $start)
+	[File]::WriteAllText("$repo/$Staged", "staged $Branch")
+	# A single racy entry makes Git publish the parent's in-memory
+	# invalidations before it starts the stash child.
+	foreach ($name in $files) {
+		[File]::SetLastWriteTimeUtc("$repo/$name", $old)
+	}
+	$null = Get-NativeText ($scan + @('add', '--', $Staged))
+	foreach ($pass in 1, 2) {
+		if ((Get-NativeText @('status', '--short')) -cne
+			"M  $Staged`n") {
+			throw "Expected only staged $Staged before $Branch"
+		}
+	}
+	$debug = Get-NativeText @('ls-files', '--debug')
+	$times = [regex]::Matches($debug, '(?m)^\s+mtime: (\d+):')
+	$seconds = ([DateTimeOffset]$old).ToUnixTimeSeconds()
+	if ($times.Count -ne $files.Count -or
+		($times | Where-Object {
+			[long]$_.Groups[1].Value -gt $seconds
+		}) -or (Get-NativeText @('ls-files', '-f', '--', 'f')) -cne
+		"h f`n") {
+		throw "Expected old timestamps and a clean FSMN bit for f"
+	}
+	[File]::WriteAllText("$repo/f", "unstaged $Branch")
+	if ((Get-NativeText $query) -cnotmatch "^1 M\. [^\0]+ $Staged\0$") {
+		throw "Frozen FSMonitor did not hide f from $Branch"
+	}
+}
+
 function Get-HotStatus([string[]]$Command, $Reference) {
 	Assert-ProgramEqual (Invoke-Program $git $Command) $Reference "$Command"
 	$first = Get-Stats
@@ -76,7 +108,8 @@ function Assert-Writer($Before, [string]$Action, [switch]$Prefetch) {
 		}
 		Start-Sleep -Milliseconds 50
 	} while ($timer.Elapsed.TotalSeconds -lt 5)
-	throw "No index prefetch after $Action"
+	$stats = @($Before, $after) | ConvertTo-Json -Compress
+	throw "No index prefetch after $Action. $stats"
 }
 
 function Assert-Rejected([string[]]$Command, $Before) {
@@ -102,7 +135,7 @@ try {
 	$null = Invoke-Program $git @('config', 'user.name', 'Test')
 	$null = Invoke-Program $git @('config', 'user.email', 'a@test.invalid')
 	$files = 'conflict', 'edit', 'gone', 'keep', 'late file', 'tracked',
-		'only-exact'
+		'only-exact', 'f', 'g'
 	$old = [DateTime]::UtcNow.AddMinutes(-10)
 	foreach ($name in $files) {
 		[File]::WriteAllText("$repo/$name", 'base')
@@ -250,6 +283,87 @@ try {
 	if ((Get-NativeText @('cat-file', 'blob', ':edit')) -cne
 		'replacement') {
 		throw 'External index replacement hid a worktree change'
+	}
+
+	# The stash child must save f before the parent resets the worktree.
+	# Staged g alone is enough to trigger autostash even if f was missed.
+	$null = Get-NativeText @('config', 'core.untrackedCache', 'false')
+	$tip = Get-NativeText @('rev-parse', 'other')
+	foreach ($verb in 'rebase', 'merge') {
+		$branch = "autostash-$verb"
+		Initialize-StashEdits $branch 'g'
+		$want = Invoke-Program $git ($scan + $query) `
+			-Environment $bypass
+		$records = $utf8.GetString($want.Stdout) -split "`0"
+		if ($records[0] -cnotmatch '^1 \.M .* f$' -or
+			$records[1] -cnotmatch '^1 M\. .* g$') {
+			throw "Missing unstaged f or staged g before $verb"
+		}
+		$before = Get-HotStatus $query $want
+		$cmd = '-c', 'user.name=Test', $verb, '--autostash', 'other'
+		$result = Invoke-Program $git $cmd
+		Assert-Writer $before "$cmd"
+		if (!$utf8.GetString($result.Stdout).Contains(
+			'Created autostash:')) {
+			throw "$verb skipped autostash"
+		}
+		if ([File]::ReadAllText("$repo/f") -cne "unstaged $branch") {
+			throw "$verb --autostash lost the unstaged edit"
+		}
+		if ([File]::ReadAllText("$repo/g") -cne "staged $branch") {
+			throw "$verb --autostash lost the staged edit"
+		}
+		$current = Get-NativeText @('branch', '--show-current')
+		if ((Get-NativeText @('rev-parse', 'HEAD')) -cne $tip -or
+			$current -cne "$branch`n") {
+			throw "$verb --autostash left the wrong HEAD"
+		}
+		if ((Get-NativeText @('stash', 'list')) -or
+			[File]::Exists("$repo/.git/MERGE_AUTOSTASH") -or
+			[File]::Exists("$repo/.git/rebase-apply/autostash") -or
+			[File]::Exists("$repo/.git/rebase-merge/autostash")) {
+			throw "$verb left an unapplied autostash"
+		}
+	}
+
+	# The worktree version of a partially staged file can differ from
+	# both HEAD and the index. Check the two stash trees separately.
+	foreach ($case in 'implicit', 'explicit', 'cold') {
+		Initialize-StashEdits $case 'f'
+		$command = 'stash', 'push'
+		if ($case -eq 'implicit') {
+			$command = 'stash', '-u'
+			[File]::WriteAllText("$repo/draft", 'untracked')
+		}
+		$want = Invoke-Program $git ($scan + $query) `
+			-Environment $bypass
+		if (!$utf8.GetString($want.Stdout).StartsWith('1 MM ')) {
+			throw 'Expected a partially staged file'
+		}
+		if ($case -eq 'cold') {
+			$null = Invoke-Program $git @('fastgit', 'stop')
+		} else {
+			$before = Get-HotStatus $query $want
+		}
+		$null = Invoke-Program $git $command
+		if ($case -ne 'cold') {
+			Assert-Writer $before "$command"
+		} elseif ((Get-Stats).running) {
+			throw 'Stash started a cold daemon'
+		}
+		$work = Get-NativeText @('cat-file', 'blob', 'stash@{0}:f')
+		$saved = Get-NativeText @('cat-file', 'blob', 'stash@{0}^2:f')
+		if ($work -cne "unstaged $case" -or
+			$saved -cne "staged $case" -or
+			[File]::ReadAllText("$repo/f") -cne 'base' -or
+			(Get-NativeText ($scan + $query))) {
+			throw "Incorrect stash contents or reset for $case"
+		}
+		$draft = 'cat-file', 'blob', 'stash@{0}^3:draft'
+		if ($case -eq 'implicit' -and
+			(Get-NativeText $draft) -cne 'untracked') {
+			throw 'Implicit stash -u lost an untracked file'
+		}
 	}
 
 	Write-Host 'Portable writer checks passed with frozen FSMonitor.'

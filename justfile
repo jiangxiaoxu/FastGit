@@ -55,6 +55,10 @@ test-portable:
         -Exe {{portable}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableWriter.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableWriterRoutes.ps1 \
+        -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableSequencer.ps1 \
+        -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLifetime.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE

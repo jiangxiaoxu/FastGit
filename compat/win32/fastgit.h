@@ -4,7 +4,8 @@
 /* Eligible builtin in this process, with acceleration enabled. */
 extern int fastgit_active;
 extern char fastgit_dirty_paths[];
-void fastgit_published(void);
+struct repository;
+void fastgit_recheck(void);
 
 /*
  * Prepare before repository setup changes the environment and directory.
@@ -12,7 +13,7 @@ void fastgit_published(void);
  * Git, or an exit code when the client handled the command.
  */
 int fastgit_prepare(int global_argc, const char **global_argv,
-		    int argc, const char **argv);
-int fastgit_execute(void);
+		    int argc, const char **argv, int allow_client);
+int fastgit_execute(struct repository *repo, const char *prefix);
 
 #endif

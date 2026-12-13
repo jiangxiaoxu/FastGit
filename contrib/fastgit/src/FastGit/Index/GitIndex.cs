@@ -38,9 +38,9 @@ internal sealed class GitIndex
     public bool ChecksumPresent { get; }
     public IndexEntry[] Entries { get; }
     public IndexExtension[] Extensions { get; }
-    private bool? ordinary;
-    public bool OrdinaryEntries => ordinary ??= Array.TrueForAll(Entries,
-        e => e.Stage == 0 && e.Mode is 0x81a4 or 0x81ed &&
+    private bool? canScope;
+    public bool CanScopeStatus => canScope ??= Array.TrueForAll(Entries,
+        e => e.Mode is 0x81a4 or 0x81ed &&
             !e.AssumeValid && !e.SkipWorktree && !e.IntentToAdd);
 
     private GitIndex(ArraySegment<byte> storage, int version, int hashLength,

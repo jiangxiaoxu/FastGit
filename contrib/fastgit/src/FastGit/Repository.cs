@@ -24,6 +24,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private DateTime? observedAt, verifiedAt;
     private string? lastFallback;
     private string? lastGap;
+    private string? lastInvalidation;
     private long retryJournalAt;
     private bool writing;
 
@@ -60,8 +61,10 @@ internal sealed partial class Repository(string root) : IDisposable
                         return Refresh(route, result);
                     return result;
                 }
-                Reset();
-                if (attempt != 0) return Fallback("working tree changed during query: " + concurrent.Reason);
+                string reason = "working tree changed during query: " +
+                    concurrent.Reason;
+                Reset(reason);
+                if (attempt != 0) return Fallback(reason);
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or
@@ -114,13 +117,15 @@ internal sealed partial class Repository(string root) : IDisposable
         if (watch != null)
         {
             var changes = DrainChanges();
-            if (changes.Metadata || changes.Lost ||
-                !watch.WithinLifetime(git))
-                Reset();
+            if (changes.Metadata || changes.Lost)
+                Reset(changes.Reason);
+            else if (!watch.WithinLifetime(git))
+                Reset("snapshot renewal unavailable");
             else if (changes.Index || changes.Refs)
             {
                 exact.Clear();
-                if (!Advance(changes)) Reset();
+                if (!Advance(changes))
+                    Reset("index or reference needs full validation");
             }
             else if (changes.Paths.Count > 0)
             {
@@ -398,8 +403,9 @@ internal sealed partial class Repository(string root) : IDisposable
         return Fallback($"index {outcome}");
     }
 
-    private void Reset()
+    private void Reset(string? reason = null)
     {
+        if (watch != null) lastInvalidation = reason ?? "cache cleared";
         // A busy volume or a protected parent can break every attempt
         // to cross-check USN. Discard this baseline first. Rebuild from
         // disk with a new directory watch and its shorter expiry.
