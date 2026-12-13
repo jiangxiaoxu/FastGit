@@ -51,6 +51,8 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/Portable.ps1 -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableIndex.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/IndexChanges.ps1 \
+        -Exe {{portable}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLifetime.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE

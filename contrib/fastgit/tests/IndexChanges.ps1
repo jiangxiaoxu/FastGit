@@ -1,0 +1,231 @@
+#requires -Version 7.2
+param([string]$Exe, [string]$Git)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Commands.ps1"
+if (!$Exe) {
+	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
+}
+$client = $Exe = (Get-Item -LiteralPath $Exe).FullName
+if ([IO.Path]::GetFileName($client) -eq 'git.exe') {
+	# Commands.ps1 uses the independent manager for stats and cleanup.
+	$root = Split-Path (Split-Path $client)
+	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+	if (!$Git) { $Git = $client }
+}
+if (!$Git) {
+	$Git = (Get-Command git.exe -CommandType Application |
+		Select-Object -First 1).Source
+}
+$Git = (Get-Item -LiteralPath $Git).FullName
+$scan = @('-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
+	'-c', 'core.fscache=false')
+$status = @('status', '--porcelain=v2', '-z')
+$all = $status + '-uall'
+$normal = $status + '-unormal'
+$stage = @('ls-files', '--stage', '-z')
+
+function Invoke-Native([string[]]$Arguments) {
+	# The portable reference can be the same Git with no acceleration.
+	Invoke-Program $Git $Arguments -Environment @{ FASTGIT_BYPASS = '1' }
+}
+
+function Get-IndexState {
+	$ticks = [IO.File]::GetLastWriteTimeUtc($index).Ticks
+	"$ticks " + [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))
+}
+
+function Assert-Query(
+	[string]$Action, [string[]]$Command, [string]$Pattern, $Before
+) {
+	$state = Get-IndexState
+	$read = @('--no-optional-locks') + $Command
+	$actual = Invoke-Program $client $read -ExpectedExit -1
+	$expected = Invoke-Native ($scan + $read)
+	Assert-ProgramEqual $actual $expected "$Action ($Command)"
+	if ((Get-IndexState) -cne $state) {
+		throw "$Action changed the index during a read-only query"
+	}
+	$text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
+	if ($Pattern -and $text -cnotmatch $Pattern) {
+		throw "$Action did not reproduce /$Pattern/ in Git: $text"
+	}
+	if (!$Before) { return }
+	$after = Get-Stats
+	if (!$after.running -or $after.pid -ne $Before.pid) {
+		throw "$Action lost the daemon"
+	}
+	if ($after.overflows -gt $Before.overflows) {
+		Write-Host "$Action saw a notification gap: $($after.lastGap)"
+		return
+	}
+	if ($after.indexTransitions -le $Before.indexTransitions -or
+		$after.fullScans -ne $Before.fullScans -or
+		$after.forwarded -ne $Before.forwarded) {
+		$stats = @($Before, $after) | ConvertTo-Json -Compress
+		throw "Missing incremental transition for $Action. $stats"
+	}
+}
+
+$sandbox = New-TestSandbox
+$repo = "$sandbox/index changes"
+$index = "$repo/.git/index"
+$tracked = "$repo/tracked.txt"
+try {
+	[void][IO.Directory]::CreateDirectory("$repo/stable")
+	$version = Invoke-Program $client @('--version')
+	$reference = Invoke-Native @('--version')
+	$utf8 = [Text.Encoding]::UTF8
+	$current = $utf8.GetString($version.Stdout).Trim()
+	$native = $utf8.GetString($reference.Stdout).Trim()
+	$suffix = ' \(FastGit [^)]+\)$'
+	if (($current -replace $suffix) -cne ($native -replace $suffix)) {
+		throw "Expected matching Git versions: $current vs $native"
+	}
+	$null = Invoke-Native @('init', '-q', '-b', 'main',
+		'--object-format=sha1')
+	$null = Invoke-Native @('config', 'user.name', 'Test')
+	$null = Invoke-Native @('config', 'user.email', 'test@example.invalid')
+	$null = Invoke-Native @('config', 'core.autocrlf', 'false')
+	$null = Invoke-Native @('config', 'core.ignorecase', 'true')
+	[IO.File]::WriteAllText($tracked, "base`n")
+	[IO.File]::WriteAllText("$repo/old.txt", "rename me`n")
+	foreach ($i in 1..24) {
+		[IO.File]::WriteAllText("$repo/stable/$i.txt", "fixed $i`n")
+	}
+	$null = Invoke-Native @('add', '-A')
+	$null = Invoke-Native @('commit', '-qm', 'base')
+	$null = Invoke-Native @('branch', 'old')
+	Assert-Query 'baseline' $all '^$'
+	Assert-Query 'baseline listing' $stage
+
+	# No intervening status between publishing the index and editing again.
+	$before = Get-Stats
+	[IO.File]::WriteAllText($tracked, "staged`n")
+	$null = Invoke-Program $client @('add', '--', 'tracked.txt')
+	[IO.File]::WriteAllText($tracked, "worktree edit`n")
+	Assert-Query 'add then edit' $all '^1 MM ' $before
+	Assert-Query 'new staged object' $stage
+	$before = Get-Stats
+	$null = Invoke-Program $client @('commit', '-qm', 'staged')
+	Assert-Query 'commit' $all '^1 \.M ' $before
+	$null = Invoke-Program $client @('commit', '-qm', 'one', '--',
+		'tracked.txt')
+	Assert-Query 'path commit' $all '^$'
+	Assert-Query 'path commit listing' $stage
+	$before = Get-Stats
+	$null = Invoke-Program $client @('checkout', '-q', 'old')
+	Assert-Query 'checkout' $all '^$' $before
+	Assert-Query 'checkout listing' $stage
+	$null = Invoke-Program $client @('merge', '-q', '--ff-only', 'main')
+	Assert-Query 'fast-forward' $all '^$'
+	Assert-Query 'fast-forward listing' $stage
+
+	# The working tree and index stay put while the checked-out ref moves.
+	$state = Get-IndexState
+	$null = Invoke-Native @('update-ref', 'HEAD', 'main^')
+	if ($state -cne (Get-IndexState)) { throw 'update-ref changed index' }
+	Assert-Query 'external HEAD change' $all '^1 M\. '
+	$null = Invoke-Native @('update-ref', 'HEAD', 'main')
+	Assert-Query 'restore HEAD' $all '^$'
+
+	# Equal-length index files, zero checksums and no worktree events.
+	foreach ($rev in 'main^', 'main') {
+		$blob = Invoke-Native @('rev-parse', "${rev}:tracked.txt")
+		$oid = $utf8.GetString($blob.Stdout).Trim()
+		$null = Invoke-Native @('-c', 'index.skipHash=true',
+			'update-index', '--cacheinfo',
+			"100644,$oid,tracked.txt")
+		$data = [IO.File]::ReadAllBytes($index)
+		if ($data[-20..-1] -ne 0) { throw 'Expected a zero checksum' }
+		if ($rev -eq 'main^') {
+			$length = $data.Length
+			Assert-Query 'external skipHash stage' $all '^1 MM '
+		} else {
+			if ($data.Length -ne $length) {
+				throw 'skipHash index size changed'
+			}
+			Assert-Query 'external skipHash restore' $all '^$'
+		}
+	}
+	$null = Invoke-Native @('mv', 'old.txt', 'new name.txt')
+	$rename = '^2 R\. .* R100 new name\.txt\0old\.txt\0$'
+	Assert-Query 'staged rename' $all $rename
+	$null = Invoke-Native @('mv', 'new name.txt', 'old.txt')
+	Assert-Query 'undo rename' $all '^$'
+
+	# Only the index changes. The on-disk spelling stays Foo.txt.
+	[IO.File]::WriteAllText("$repo/Foo.txt", 'case')
+	$blob = Invoke-Native @('hash-object', '-w', '--', 'Foo.txt')
+	$oid = $utf8.GetString($blob.Stdout).Trim()
+	Assert-Query 'untracked case' $all '^\? Foo\.txt\0$'
+	$null = Invoke-Native @('update-index', '--add', '--cacheinfo',
+		"100644,$oid,foo.txt")
+	Assert-Query 'track alias' $all '^1 A\. .* foo\.txt\0$'
+	$null = Invoke-Native @('update-index', '--force-remove', '--',
+		'foo.txt')
+	Assert-Query 'untrack alias' $all '^\? Foo\.txt\0$'
+	[IO.File]::Delete("$repo/Foo.txt")
+
+	# The first and last tracked path change how normal folds the parent.
+	[void][IO.Directory]::CreateDirectory("$repo/loose/nested")
+	$file = 'loose/nested/first.txt'
+	[IO.File]::WriteAllText("$repo/$file", 'first')
+	[IO.File]::WriteAllText("$repo/loose/other.txt", 'other')
+	Assert-Query 'all loose' $all '\? loose/nested/first\.txt\0'
+	Assert-Query 'folded' $normal '^\? loose/\0$'
+	$null = Invoke-Native @('add', '--', $file)
+	Assert-Query 'first tracked' $normal '\? loose/other\.txt\0$'
+	Assert-Query 'first tracked all' $all '^1 A\. '
+	$null = Invoke-Native @('rm', '-q', '--cached', '--', $file)
+	Assert-Query 'last removed all' $all '\? loose/nested/first\.txt\0'
+	Assert-Query 'folded again' $normal '^\? loose/\0$'
+
+	# Switch to an equal tree where includeIf hides the same loose files.
+	[IO.File]::WriteAllText("$repo/.git/quiet.config",
+		"[status]`nshowUntrackedFiles = no`n")
+	$null = Invoke-Native @('config', 'includeIf.onbranch:quiet.path',
+		'quiet.config')
+	Assert-Query 'before include' $status '^\? loose/\0$'
+	$null = Invoke-Program $client @('switch', '-qc', 'quiet')
+	Assert-Query 'onbranch include' $status '^$'
+	[IO.File]::WriteAllText($tracked, "quiet branch`n")
+	$null = Invoke-Native @('commit', '-qam', 'quiet')
+	$null = Invoke-Program $client @('switch', '-q', 'main')
+	Assert-Query 'after include' $status '^\? loose/\0$'
+	[IO.File]::WriteAllText($tracked, "main branch`n")
+	$null = Invoke-Native @('commit', '-qam', 'main')
+	Assert-Query 'before conflict' $all '^\? '
+	$null = Invoke-Program $client @('merge', '--no-edit', 'quiet') `
+		-ExpectedExit 1
+	Assert-Query 'conflict' $all '^u UU '
+	Assert-Query 'unmerged stages' $stage
+	$null = Invoke-Native @('merge', '--abort')
+	Assert-Query 'abort merge' $all '^\? '
+
+	$null = Invoke-Native @('config', '--unset',
+		'includeIf.onbranch:quiet.path')
+
+	# A ref-only update must retain the submodule dirt visible to -uall.
+	$null = Invoke-Native @('init', '-q', '-b', 'main',
+		'--object-format=sha1', 'sub')
+	$null = Invoke-Native @('-C', 'sub', '-c', 'user.name=Test',
+		'-c', 'user.email=test@example.invalid',
+		'commit', '-qm', 'base', '--allow-empty')
+	$head = Invoke-Native @('-C', 'sub', 'rev-parse', 'HEAD')
+	$commit = $utf8.GetString($head.Stdout).Trim()
+	$null = Invoke-Native @('update-index', '--add', '--cacheinfo',
+		"160000,$commit,sub")
+	$null = Invoke-Native @('add', '--', 'loose')
+	$null = Invoke-Native @('commit', '-qm', 'gitlink')
+	Assert-Query 'clean gitlink' $all '^$'
+	[IO.File]::WriteAllText("$repo/sub/extra.txt", 'extra')
+	$dirty = '^1 \.M S\.\.U .* sub\0$'
+	Assert-Query 'untracked in submodule' $all $dirty
+	$null = Invoke-Native @('branch', 'another')
+	Assert-Query 'new ref with dirty submodule' $all $dirty
+	Write-Host 'Index change tests passed.'
+} finally {
+	Remove-TestSandbox @("$repo/sub", $repo)
+}

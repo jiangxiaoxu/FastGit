@@ -868,6 +868,17 @@ void wt_status_collect(struct wt_status *s)
 	wt_status_collect_changes_worktree(s);
 	trace2_region_leave("status", "worktrees", s->repo);
 
+#ifdef WITH_FASTGIT
+	/*
+	 * The daemon knows which files need a worktree check. Compare
+	 * the entire index with HEAD for staged changes and renames.
+	 */
+	if (s->worktree_paths_only) {
+		clear_pathspec(&s->pathspec);
+		memset(&s->pathspec, 0, sizeof(s->pathspec));
+	}
+#endif
+
 	if (s->is_initial) {
 		trace2_region_enter("status", "initial", s->repo);
 		wt_status_collect_changes_initial(s);

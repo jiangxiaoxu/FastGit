@@ -1550,6 +1550,11 @@ struct repository *repo UNUSED)
 	struct object_id oid;
 	static struct option builtin_status_options[] = {
 		OPT__VERBOSE(&verbose, N_("be verbose")),
+#ifdef WITH_FASTGIT
+		OPT_HIDDEN_BOOL(0, "internal-worktree-paths",
+				&s.worktree_paths_only,
+				N_("limit only the worktree comparison")),
+#endif
 		OPT_SET_INT('s', "short", &status_format,
 			    N_("show status concisely"), STATUS_FORMAT_SHORT),
 		OPT_BOOL('b', "branch", &s.show_branch,
@@ -1627,6 +1632,12 @@ struct repository *repo UNUSED)
 		       prefix, argv);
 
 #ifdef WITH_FASTGIT
+	if (s.worktree_paths_only &&
+	    (prefix || use_optional_locks() || !s.null_termination ||
+	     status_format != STATUS_FORMAT_PORCELAIN_V2 ||
+	     s.show_untracked_files != SHOW_NO_UNTRACKED_FILES))
+		die("invalid internal worktree status request");
+
 	if (!prefix) {
 		int result = fastgit_execute();
 

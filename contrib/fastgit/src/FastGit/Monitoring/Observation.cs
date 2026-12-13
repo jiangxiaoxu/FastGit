@@ -1,8 +1,10 @@
 namespace FastGit;
 
-internal sealed record Changes(bool Metadata, bool Lost, List<PathChange> Paths, string? Reason)
+internal sealed record Changes(bool Metadata, bool Lost,
+    List<PathChange> Paths, string? Reason, bool Index, bool Refs,
+    Stamp PreviousIndex)
 {
-    public bool Any => Metadata || Lost || Paths.Count != 0;
+    public bool Any => Metadata || Lost || Index || Refs || Paths.Count != 0;
 }
 
 internal sealed class Observation : IDisposable
@@ -12,7 +14,8 @@ internal sealed class Observation : IDisposable
     private readonly DirectoryWatch? repository;
     private readonly DirectoryWatch? common;
     private readonly JournalFence? journal;
-    private Stamp index;
+    private Stamp index, head, packed;
+    private readonly string headPath, packedPath;
     private readonly long created = Environment.TickCount64;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
@@ -23,6 +26,8 @@ internal sealed class Observation : IDisposable
     public Observation(RepositoryLayout layout, bool useJournal)
     {
         this.layout = layout;
+        headPath = Path.Combine(layout.GitDir, "HEAD");
+        packedPath = Path.Combine(layout.CommonDir, "packed-refs");
         worktree = new DirectoryWatch(layout.Root, true);
         try
         {
@@ -32,6 +37,8 @@ internal sealed class Observation : IDisposable
                 common = new DirectoryWatch(layout.CommonDir, true);
             if (useJournal) journal = JournalFence.TryOpen(layout.Root);
             index = Stamp.Read(layout.IndexPath);
+            head = Stamp.Read(headPath);
+            packed = Stamp.Read(packedPath);
         }
         catch { Dispose(); throw; }
     }
@@ -54,13 +61,33 @@ internal sealed class Observation : IDisposable
 
     public Changes Drain(bool publishing = false)
     {
-        bool Relevant(string path) => !(publishing && path.Equals("index", StringComparison.OrdinalIgnoreCase))
-            && Significant(path);
         // 查询时核对通知, 卷日志及元数据. 长时间空闲, 休眠或监听失效后重新建立基线.
         bool metadata = !StillWatchingOriginalPaths() ||
-            Stamp.Read(layout.IndexPath) != index || layout.HasChanged ||
+            layout.HasChanged ||
             Environment.TickCount64 - created >
                 (HasJournal ? 300_000 : WatchOnlyLifetimeMs);
+        var previous = index;
+        bool changedIndex = Changed(ref index, layout.IndexPath);
+        bool refs = Changed(ref head, headPath);
+        refs |= Changed(ref packed, packedPath);
+
+        void ObserveGitPath(string path)
+        {
+            const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+            if (path.EndsWith(".lock", cmp)) return;
+            if (path.Equals("index", cmp))
+                changedIndex |= !publishing;
+            else if (path.Equals("HEAD", cmp) ||
+                path.Equals("packed-refs", cmp) ||
+                path.Equals("refs", cmp) || path.StartsWith("refs/", cmp) ||
+                path.Equals("MERGE_HEAD", cmp) ||
+                path.Equals("MERGE_MSG", cmp) ||
+                path.Equals("MERGE_MODE", cmp))
+                refs = true;
+            else
+                metadata |= Significant(path);
+        }
+
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? reason = journal?.Drain(parents);
         bool lost = reason != null;
@@ -70,7 +97,7 @@ internal sealed class Observation : IDisposable
         foreach (var item in events)
         {
             if (item.Path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
-                metadata |= Relevant(item.Path[5..]);
+                ObserveGitPath(item.Path[5..]);
             else if (item.Path.Equals(".git", StringComparison.OrdinalIgnoreCase))
                 metadata |= repository != null;
             else
@@ -91,17 +118,28 @@ internal sealed class Observation : IDisposable
         {
             events.Clear();
             lost |= !repository.Drain(events);
-            metadata |= events.Any(e => Relevant(e.Path));
+            foreach (var item in events) ObserveGitPath(item.Path);
         }
         if (common != null)
         {
             events.Clear();
             lost |= !common.Drain(events);
-            metadata |= events.Any(e => Significant(e.Path));
+            foreach (var item in events) ObserveGitPath(item.Path);
         }
+        metadata |= refs && layout.RefDependentConfig;
         reason ??= lost ? "watcher overflow" : metadata ? "Git metadata event" :
+            changedIndex || refs ? "index or reference update" :
             paths.Count > 0 ? $"{paths.Count} worktree events ({paths[0].Kind} {paths[0].Path})" : null;
-        return new(metadata, lost, paths, reason);
+        return new(metadata, lost, paths, reason, changedIndex, refs,
+            previous);
+    }
+
+    private static bool Changed(ref Stamp before, string path)
+    {
+        Stamp current = Stamp.Read(path);
+        if (current == before) return false;
+        before = current;
+        return true;
     }
 
     private static bool Significant(string name)
@@ -110,9 +148,9 @@ internal sealed class Observation : IDisposable
         if (name.Equals("logs/refs/stash", StringComparison.OrdinalIgnoreCase)) return true;
         int slash = name.IndexOf('/');
         return (slash < 0 ? name : name[..slash]).ToLowerInvariant() is
-            "index" or "head" or "commondir" or "gitdir" or "config" or "config.worktree" or "hooks" or
-            "packed-refs" or "info" or "refs" or "reftable" or "shallow" or "modules" or
-            "merge_head" or "merge_msg" or "merge_mode" or "squash_msg" or "cherry_pick_head" or
+            "commondir" or "gitdir" or "config" or "config.worktree" or
+            "hooks" or "info" or "reftable" or "shallow" or "modules" or
+            "squash_msg" or "cherry_pick_head" or
             "revert_head" or "bisect_log" or "rebase-merge" or "rebase-apply" or "sequencer";
     }
 
