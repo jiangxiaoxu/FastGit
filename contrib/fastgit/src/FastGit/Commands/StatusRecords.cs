@@ -24,14 +24,40 @@ internal sealed class StatusRecords
     public bool HasUntracked => _others.Count > 0;
     public bool Native { get; private set; }
 
+    public IEnumerable<string> TrackedPaths(bool worktreeOnly = false)
+    {
+        foreach (var (path, change) in _changes)
+        {
+            if (worktreeOnly && change.Prefix[0] != 'u' &&
+                change.Prefix[3] == '.') continue;
+            yield return path;
+            if (change.Source != null) yield return change.Source;
+        }
+    }
+
     public string[]? FormattingPaths(GitIndex index)
     {
         if (!Native || _changes.Count + _others.Count > 128) return null;
-        // 只在 HEAD 与暂存区一致时缩小原生排版范围. 干净树也须传入实际路径,
-        // 空 pathspec 会使 Git 再次遍历整个目录树.
-        if (_changes.Count + _others.Count == 0) return [index.Entries[0].Path];
-        string[] paths = [.. _changes.Keys, .. _others];
+        if (_changes.Count + _others.Count == 0)
+            return index.Entries.Length == 0 ? null : [index.Entries[0].Path];
+        string[] paths = [.. TrackedPaths(), .. _others];
         return paths.Sum(x => x.Length + 3) <= 16000 ? paths : null;
+    }
+
+    // Keep each mode's own directory folding. A later event can mutate
+    // either snapshot, so only share the read-only porcelain bytes.
+    public StatusRecords WithTracked(byte[] porcelain)
+    {
+        var next = Parse(porcelain);
+        if (next.HasUntracked)
+            throw new InvalidDataException("Unexpected untracked record.");
+        if (HasUntracked)
+        {
+            next._others.AddRange(_others);
+            next._v2Z = null;
+        }
+        next.Native = true;
+        return next;
     }
 
     public StatusRecords CopyTracked(bool quotePath)

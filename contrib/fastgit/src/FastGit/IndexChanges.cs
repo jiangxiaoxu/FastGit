@@ -1,0 +1,164 @@
+namespace FastGit;
+
+internal sealed partial class Repository
+{
+    // Keep the continuous worktree observation across published indexes.
+    // No caller supplies the staged objects or a list of "clean" paths.
+    private bool Advance(Changes changes)
+    {
+        if (index == null || records.Count == 0 ||
+            changes.Paths.Count > 512) return false;
+
+        HashSet<string>? delta = new(StringComparer.Ordinal);
+        GitIndex next = changes.Index
+            ? index.ReadChanged(layout.IndexPath, out delta) : index;
+        if (delta == null || !index.OrdinaryEntries ||
+            !next.OrdinaryEntries) return false;
+        var current = new WorktreeFiles(layout, next, git, watch!.IndexStamp);
+        long previous = new DateTimeOffset(changes.PreviousIndex.Modified)
+            .ToUnixTimeSeconds();
+        if (changes.Index)
+        {
+            // A different index timestamp can move unchanged entries
+            // across Git's racy boundary, including after an index copy.
+            foreach (ref readonly var e in next.Entries.AsSpan())
+            {
+                if ((e.MTimeSeconds >= previous) !=
+                    current.IsRacy(e.MTimeSeconds))
+                {
+                    delta.Add(e.Path);
+                    if (delta.Count > 512) return false;
+                }
+            }
+        }
+
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        var scopes = new HashSet<string>(StringComparer.Ordinal);
+        UntrackedPaths? after = null;
+        bool moved = false;
+        foreach (string path in
+            delta.Concat(changes.Paths.Select(x => x.Path)))
+        {
+            if (Path.GetFileName(path).ToLowerInvariant() is ".gitignore" or
+                ".gitattributes" or ".gitmodules" or ".git") return false;
+
+            bool oldFile = Files.TryFind(path, out var old);
+            bool newFile = current.TryFind(path, out var entry);
+            if ((oldFile && !Files.IsRegular(old)) ||
+                (newFile && !current.IsRegular(entry))) return false;
+            if (oldFile || newFile) paths.Add(path);
+            if (oldFile != newFile)
+            {
+                if (!HasExactSpelling(path)) return false;
+                moved = true;
+            }
+            // The first or last tracked child changes normal mode's
+            // folding. Relist from the side where it was untracked.
+            if (oldFile && newFile)
+            {
+                if (Directory.Exists(Path.Combine(root, path))) return false;
+                continue;
+            }
+            if (!oldFile)
+            {
+                untracked ??= new UntrackedPaths(index);
+                if (untracked.Boundary(path) is not { } before) return false;
+                scopes.Add(before);
+            }
+            if (!newFile && changes.Index)
+            {
+                after ??= new UntrackedPaths(next);
+                if (after.Boundary(path) is not { } boundary) return false;
+                scopes.Add(boundary);
+            }
+        }
+
+        // Include both endpoints of earlier renames, and all staged paths
+        // relative to a new HEAD. The latter can move without index edits.
+        bool native = Git.InstallRoot != null;
+        foreach (var snapshot in records.Values)
+        {
+            foreach (string path in
+                snapshot.TrackedPaths(native || changes.Refs))
+            {
+                paths.Add(path);
+                if (paths.Count > 512) return false;
+            }
+        }
+        if (!native && changes.Refs)
+        {
+            var staged = git.Worktree("diff-index", "--cached", "-z",
+                "--no-renames", "--name-only", "--no-ext-diff",
+                "--no-textconv", "--ignore-submodules=none", "HEAD", "--");
+            if (staged.Code != 0 || staged.Error.Length != 0 ||
+                staged.Output.Length > 64 * 1024) return false;
+            paths.UnionWith(staged.Utf8.Split('\0',
+                StringSplitOptions.RemoveEmptyEntries));
+        }
+        // With no worktree candidates, give Git a real path to keep
+        // its preload from walking every tracked file.
+        if (native && paths.Count == 0)
+        {
+            if (next.Entries.Length == 0) return false;
+            paths.Add(next.Entries[0].Path);
+        }
+        if (paths.Count > 512 || paths.Sum(x => x.Length + 3) > 16000)
+            return false;
+
+        byte[] tracked = [];
+        if (paths.Count > 0)
+        {
+            // One pathspec preserves global rename/copy pairing.
+            string[] scope = native ? ["--internal-worktree-paths"] : [];
+            var status = git.Worktree(["--literal-pathspecs", "status",
+                .. scope, "--porcelain=v2", "-z", "-uno", "--", .. paths]);
+            if (status.Code != 0 || status.Error.Length != 0 ||
+                status.Output.Length > 16 * 1024 * 1024) return false;
+            tracked = status.Output;
+        }
+
+        foreach (var mode in records.Keys.ToArray())
+        {
+            var updated = records[mode].WithTracked(tracked);
+            updated.ConfirmDeletions(root);
+            if (scopes.Count > 0 &&
+                !UntrackedPaths.Refresh(git, updated, mode, scopes))
+                return false;
+            records[mode] = updated;
+        }
+
+        if (changes.Index)
+        {
+            listing = null;
+            if (moved) untracked = after;
+            index = next;
+        }
+        files = current;
+        refresh = null;
+        scopedStatus = true;
+        if (changes.Index || changes.Refs)
+        {
+            indexTransitions++;
+            generation++;
+        }
+        incrementalScans++;
+        observedAt = DateTime.UtcNow;
+        return true;
+    }
+
+    // A differently cased path can remain in a cached untracked listing
+    // after an external --cacheinfo add or reappear after rm --cached.
+    private bool HasExactSpelling(string path)
+    {
+        string parent = root;
+        foreach (string component in path.Split('/'))
+        {
+            if (!Directory.Exists(parent)) break;
+            foreach (string name in
+                Directory.EnumerateFileSystemEntries(parent, component))
+                if (Path.GetFileName(name) != component) return false;
+            parent = Path.Combine(parent, component);
+        }
+        return true;
+    }
+}

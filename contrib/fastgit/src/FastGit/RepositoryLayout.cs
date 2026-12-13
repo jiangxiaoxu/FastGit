@@ -13,6 +13,7 @@ internal sealed class RepositoryLayout
 {
     private readonly Dictionary<string, string> config = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
+    public bool RefDependentConfig { get; private set; }
     public string Root { get; }
     public string GitDir { get; }
     public string CommonDir { get; }
@@ -68,8 +69,6 @@ internal sealed class RepositoryLayout
         Observe(Path.Combine(Root, ".git"));
         Observe(Path.Combine(CommonDir, "config"));
         Observe(Path.Combine(GitDir, "config.worktree"));
-        Observe(Path.Combine(GitDir, "HEAD"));
-        Observe(Path.Combine(CommonDir, "packed-refs"));
         Observe(Path.Combine(CommonDir, "info", "attributes"));
         Observe(Path.Combine(CommonDir, "info", "exclude"));
         ReadConfig(git);
@@ -108,7 +107,12 @@ internal sealed class RepositoryLayout
     {
         // 只读取会影响本工具行为的配置, 不收集其他配置的值.
         var result = git.Read("config", "--null", "--show-origin", "--get-regexp",
-            @"^(core\.(quotepath|filemode|checkstat|trustctime|ignorestat|autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|filter\..*\.(clean|process)|status\.|extensions\.|hook\.|include(if)?\.|pager\.(status|ls-files))");
+            @"^(attr\.tree$|" +
+            @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|" +
+            @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
+            @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
+            @"filter\..*\.(clean|process)|status\.|extensions\.|hook\.|" +
+            @"include(if)?\.|pager\.(status|ls-files))");
         if (result.Code is not (0 or 1) || result.Error.Length > 0)
             throw new NotSupportedException("cannot resolve Git configuration");
         string[] fields = result.Utf8.Split('\0');
@@ -122,6 +126,9 @@ internal sealed class RepositoryLayout
             string value = parts.Length == 2 ? parts[1] : "true";
             if (parts[0].StartsWith("include", StringComparison.OrdinalIgnoreCase))
             {
+                if (parts[0].StartsWith("includeif.onbranch:",
+                    StringComparison.OrdinalIgnoreCase))
+                    RefDependentConfig = true;
                 if (value.StartsWith('~') || value.StartsWith('%'))
                     throw new NotSupportedException("expanded config include");
                 Observe(Path.GetFullPath(value, Path.GetDirectoryName(Path.GetFullPath(origin, Root))!));
@@ -132,6 +139,7 @@ internal sealed class RepositoryLayout
                         ("filter.lfs.process", "git-lfs filter-process"))) ||
                 (key == "core.fsmonitor" && value is not ("true" or "false")))
                 NeedsExactEnvironment = true;
+            if (key == "attr.tree") RefDependentConfig = true;
             config[key] = value;
         }
     }

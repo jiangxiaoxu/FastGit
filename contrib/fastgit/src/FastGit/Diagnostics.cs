@@ -6,7 +6,8 @@ namespace FastGit;
 
 internal sealed record ServiceStats(bool Running, int Pid, string Root, string Git, string? IndexPath,
     bool Watching, bool Journal, long Hits, long Misses, long FullScans,
-    long NativeScans, long IncrementalScans, long Overflows, long IndexWrites,
+    long NativeScans, long IncrementalScans, long IndexTransitions,
+    long Overflows, long IndexWrites,
     int ScannedDirectories, int UntrackedCandidates, string? ScanFallback,
     long Generation, long Forwarded, string? LastFallback, string? LastGap,
     long GitCalls, double GitCpuSeconds,
@@ -117,7 +118,8 @@ internal sealed partial class Repository
         using var process = Process.GetCurrentProcess();
         var stats = new ServiceStats(true, Environment.ProcessId, root, Git.Executable, layout?.IndexPath,
             watch != null, watch?.HasJournal ?? false, hits, misses,
-            fullScans, nativeScans, incrementalScans, overflows, indexWrites,
+            fullScans, nativeScans, incrementalScans, indexTransitions,
+            overflows, indexWrites,
             scannedDirectories, untrackedCandidates, scanFallback, generation,
             forwarded, lastFallback, lastGap, git.Calls, git.CpuSeconds,
             process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
@@ -135,6 +137,7 @@ internal sealed partial class Repository
             Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}
             Directories: {scannedDirectories}, untracked candidates: {untrackedCandidates}
             Last scan fallback: {scanFallback ?? "-"}
+            Index transitions: {indexTransitions}
             Index writes: {indexWrites}, Git calls: {git.Calls}, delegated: {forwarded}
             Last fallback: {lastFallback ?? "-"}
             Worktree observed (UTC): {observedAt:O}

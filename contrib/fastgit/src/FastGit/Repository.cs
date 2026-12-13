@@ -17,6 +17,8 @@ internal sealed partial class Repository(string root) : IDisposable
     private readonly Dictionary<string, Result> exact = new();
     private (string Key, byte[] Data)? listing;
     private long hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites, generation, forwarded;
+    private long indexTransitions;
+    private bool scopedStatus;
     private string? scanFallback;
     private int scannedDirectories, untrackedCandidates;
     private DateTime? observedAt, verifiedAt;
@@ -34,6 +36,10 @@ internal sealed partial class Repository(string root) : IDisposable
         writing = false;
         try
         {
+            if (watch != null && !sameEnvironment &&
+                layout.NeedsExactEnvironment &&
+                route.Operation != Operation.Self)
+                return Fallback("external filter environment changed");
             if (route.Operation == Operation.Self)
                 return Self(route.Args, sameEnvironment);
             if (route.Operation == Operation.Forward) return null;
@@ -93,15 +99,21 @@ internal sealed partial class Repository(string root) : IDisposable
             var changes = DrainChanges();
             if (changes.Metadata || changes.Lost)
                 Reset();
+            else if (changes.Index || changes.Refs)
+            {
+                exact.Clear();
+                if (!Advance(changes)) Reset();
+            }
             else if (changes.Paths.Count > 0)
             {
                 exact.Clear();
-                if (!Incremental(changes.Paths))
+                if (!Incremental(changes.Paths) && !Advance(changes))
                 {
                     records.Clear();
                     refresh = null;
                     files = null;
                     observedAt = null;
+                    scopedStatus = false;
                 }
                 generation++;
             }
@@ -148,6 +160,7 @@ internal sealed partial class Repository(string root) : IDisposable
             foreach (var snapshot in records.Values)
                 if (!snapshot.TrySetModified(Index, entry, state.Dirty)) return false;
             refresh?.Set(entry, state);
+            if (state.Update.HasValue) scopedStatus = false;
         }
         incrementalScans++;
         observedAt = DateTime.UtcNow;
@@ -309,6 +322,9 @@ internal sealed partial class Repository(string root) : IDisposable
     private Result? Refresh(Route route, Result status)
     {
         bool optional = route.Operation == Operation.Status;
+        // The scoped check did not create a complete stat plan. A later
+        // explicit refresh still prepares and verifies the whole index.
+        if (optional && scopedStatus && refresh == null) return status;
         if (!optional && File.Exists(layout.IndexPath + ".lock")) return new(Service.WaitForIndex, [], []);
         try { refresh ??= Files.Prepare(); }
         catch (NotSupportedException e) when (optional && layout.MonitorConfigured)
@@ -375,6 +391,7 @@ internal sealed partial class Repository(string root) : IDisposable
         untracked = null;
         index = null;
         listing = null;
+        scopedStatus = false;
         refresh = null;
         records.Clear();
         exact.Clear();
