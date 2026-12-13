@@ -32,12 +32,13 @@ function Get-CheckedRead([string]$Action, [string[]]$Command) {
 }
 
 function Assert-View([string]$Action, [string]$Tracked = '') {
-	$status = Get-CheckedRead $Action @('status', '--porcelain=v1',
-		'-uall', '-z')
+	$query = 'status', '--porcelain=v1', '-uall', '-z'
+	$status = Get-CheckedRead $Action $query
 	if (!$status.Equals($Tracked + "?? loose/draft`0") -or
 		[File]::ReadAllText("$repo/loose/draft") -cne 'mine') {
 		throw "Unexpected worktree after $Action [$status]"
 	}
+	$prior = Get-Stats
 	$stage = Get-CheckedRead $Action @('ls-files', '--stage', '-z')
 	$unmerged = ($stage -split "`0") -cmatch ' [123]\t'
 	$expected = if ($Tracked.Contains('UU shared')) {
@@ -48,6 +49,11 @@ function Assert-View([string]$Action, [string]$Tracked = '') {
 	}
 	if (($unmerged -join "`n") -cne ($expected -join "`n")) {
 		throw "Unexpected conflict stages after $Action [$stage]"
+	}
+	Assert-StatusAfterListing $prior {
+		if ((Get-CheckedRead $Action $query) -cne $status) {
+			throw "Status changed after listing the index for $Action"
+		}
 	}
 }
 
