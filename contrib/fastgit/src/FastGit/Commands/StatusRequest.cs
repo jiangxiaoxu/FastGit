@@ -6,6 +6,7 @@ internal sealed record StatusRequest(string Mode, StatusFormat? Format, bool Nul
     public static bool Supports(string[] args) =>
         args.TakeWhile(x => x != "--").All(x => x is
         "-s" or "--short" or "-b" or "--branch" or "-sb" or "-bs" or "--long" or "--show-stash" or
+        "--no-ahead-behind" or "--ignore-submodules=dirty" or
         "-z" or "--porcelain" or "--porcelain=v1" or "--porcelain=v2" or "--renames" or "--no-renames" or
         "--untracked-files" or "--untracked-files=all" or "--untracked-files=no" or "--untracked-files=normal" or
         "-u" or "-uall" or "-uno" or "-unormal" or "--ignored" or "--ignored=matching" or "--ignored=traditional");

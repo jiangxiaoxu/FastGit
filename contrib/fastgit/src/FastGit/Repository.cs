@@ -165,6 +165,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 return Result.Ok(Records("all").Others(args.Contains("-z"), layout.QuotePath));
             case Operation.Status:
             {
+                if (route.Config.Length != 0)
+                    return Exact(route, ["status", .. args]);
                 var request = StatusRequest.Parse(args, layout.Untracked, route.Terminal);
                 if (request.Format is { } format && layout.CanRender)
                     return Result.Ok(Records(request.Mode).Render(format, request.Nul, layout.QuotePath));
@@ -250,7 +252,8 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private Result? Exact(Route route, string[] command, StatusRequest? status = null)
     {
-        string key = (route.Terminal ? "tty" : "pipe") + "\0" + string.Join('\0', command);
+        string key = (route.Terminal ? "tty" : "pipe") + "\0" +
+            string.Join('\0', route.Config) + "\0" + string.Join('\0', command);
         if (exact.TryGetValue(key, out var output))
         {
             hits++;
@@ -271,7 +274,9 @@ internal sealed partial class Repository(string root) : IDisposable
                 narrowed = true;
             }
         }
-        var result = git.Worktree([.. color, .. command]);
+        // The final disk-validation options also disable stale FSMonitor
+        // bits for clients which explicitly enabled the built-in monitor.
+        var result = git.Read([.. route.Config, .. Git.DiskOptions, .. color, .. command]);
         bool difference = route.Operation == Operation.Diff && result.Code == 1 &&
             command.TakeWhile(x => x != "--").Any(x => x is "--quiet" or "--exit-code");
         if ((result.Code != 0 && !difference) || result.Error.Length > 0) return null;

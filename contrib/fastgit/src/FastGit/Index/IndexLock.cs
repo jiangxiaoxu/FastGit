@@ -88,7 +88,22 @@ internal static partial class IndexLock
         return missing ? "absent" : file.IsInvalid ? "occupied" : "unclaimed";
     }
 
-    private static Result? Wait(string index, bool explain)
+	private const string WaitPrefix = @"Local\FastGit.index-wait.";
+
+	private static Result? Wait(string index, bool explain)
+	{
+		// A native Git process may write as soon as this returns.
+		// Reset even if another probe still holds the event open.
+		using var marker = Git.InstallRoot == null ? null :
+			new EventWaitHandle(false,
+				EventResetMode.ManualReset,
+				WaitPrefix + Environment.ProcessId);
+		marker?.Set();
+		try { return WaitForRelease(index, explain); }
+		finally { marker?.Reset(); }
+	}
+
+    private static Result? WaitForRelease(string index, bool explain)
     {
         string path = index + ".lock";
         string owner = index + "~pid.lock";
@@ -152,8 +167,8 @@ internal static partial class IndexLock
         catch (Exception e) when (e is IOException or Win32Exception or UnauthorizedAccessException) { return true; }
     }
 
-    // 仅对无写句柄且身份稳定的遗留候选执行. 不读取其它进程命令行内容,
-    // 只请求排除 Git 常驻文件监视器后的进程 ID. 无法判定时继续等待.
+	// Exclude only marked waiters and their own Git for Windows
+	// launchers. CIM filters fsmonitor without returning command lines.
     private static bool NoForegroundGit()
     {
         var processes = Process.GetProcessesByName("git");
@@ -163,14 +178,47 @@ internal static partial class IndexLock
         string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
         var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true };
+		Git.ApplyEnvironment(start);
+		start.Environment["FASTGIT_LOCK_ROOT"] =
+			Git.InstallRoot ?? string.Empty;
         start.ArgumentList.Add("-NoProfile");
         start.ArgumentList.Add("-NonInteractive");
         start.ArgumentList.Add("-Command");
-        start.ArgumentList.Add("""
-            $ErrorActionPreference='Stop'
-            if (Get-CimInstance -OperationTimeoutSec 3 -Query "SELECT ProcessId FROM Win32_Process WHERE Name='git.exe' AND (CommandLine IS NULL OR NOT CommandLine LIKE 'git fsmonitor--daemon run --detach%')") { exit 1 }
-            exit 0
-            """);
+		start.ArgumentList.Add($$"""
+			$ErrorActionPreference = 'Stop'
+			$q = "SELECT ProcessId,ParentProcessId," +
+			    "ExecutablePath FROM Win32_Process " +
+			    "WHERE Name='git.exe' AND (" +
+			    "CommandLine IS NULL OR NOT CommandLine " +
+			    "LIKE 'git fsmonitor--daemon run --detach%')"
+			$git = Get-CimInstance -OperationTimeoutSec 3 -Query $q
+			$root = "$env:FASTGIT_LOCK_ROOT".TrimEnd('\')
+			$clients = "$root\ucrt64\bin\git.exe",
+			    "$root\ucrt64\libexec\git-core\git.exe"
+			$launchers = "$root\cmd\git.exe", "$root\bin\git.exe"
+			$parents = @()
+			$wrappers = @()
+			foreach ($p in $git) {
+			    if (!$root) { exit 1 }
+			    if ($p.ExecutablePath -in $launchers) {
+			        $wrappers += $p.ProcessId
+			        continue
+			    }
+			    if ($p.ExecutablePath -notin $clients) { exit 1 }
+			    $name = '{{WaitPrefix}}' + $p.ProcessId
+			    $marker = $null
+			    $open = [Threading.EventWaitHandle]::
+			        TryOpenExisting($name, [ref]$marker)
+			    if (!$open) { exit 1 }
+			    try { if (!$marker.WaitOne(0)) { exit 1 } }
+			    finally { $marker.Dispose() }
+			    $parents += $p.ParentProcessId
+			}
+			foreach ($id in $wrappers) {
+			    if ($id -notin $parents) { exit 1 }
+			}
+			exit 0
+			""");
         try
         {
             using var child = Process.Start(start)!;

@@ -1,0 +1,292 @@
+#requires -Version 7.2
+param(
+	[Parameter(Mandatory)][string]$Root,
+	[Parameter(Mandatory)][string]$Git,
+	[switch]$SkipLock
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Commands.ps1"
+$Root = (Get-Item -LiteralPath $Root).FullName
+$Git = (Get-Item -LiteralPath $Git).FullName
+$portable = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
+$Exe = (Get-Item -LiteralPath "$Root/cmd/fastgit.exe").FullName
+if ($Git -eq $portable) { throw 'Use the official Git as the reference' }
+
+$status = @('status', '--porcelain=v2', '-z', '-uall')
+$readOnly = @('--no-optional-locks') + $status
+$editor = @('status', '-z', '-uall')
+$codex = @(
+	'-c', 'safe.bareRepository=explicit',
+	'-c', 'core.hooksPath=NUL',
+	'-c', 'core.fsmonitor=false',
+	'status', '--porcelain=v2', '--branch', '--no-ahead-behind',
+	'--ignore-submodules=dirty'
+)
+$noLocks = @{ GIT_OPTIONAL_LOCKS = '0' }
+$stage = @('ls-files', '-s', '-z')
+$binary = [byte[]](0, 255, 10, 13, 10, 128, 0, 26)
+$stamp = [DateTime]::UnixEpoch.AddYears(50)
+$comparisons = 0
+
+function Assert-Git {
+	param(
+		[string[]]$Arguments, [hashtable]$Environment,
+		[string]$Directory = $repo, [byte[]]$StdinBytes,
+		[int]$ExpectedExit = 0
+	)
+	# Query the fork first so the reference cannot hide a stale result.
+	$actual = Invoke-Program $portable @PSBoundParameters
+	$expected = Invoke-Program $Git @PSBoundParameters
+	Assert-ProgramEqual $actual $expected "$Arguments in $Directory"
+	$script:comparisons++
+}
+
+function Get-PortableStats([string]$Command = 'stats') {
+	$query = @('fastgit', $Command, '--json')
+	$result = Invoke-Program $portable $query
+	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+}
+
+function Assert-Hot([string[]]$Arguments, [hashtable]$Environment = @{}) {
+	Assert-Git $Arguments $Environment
+	$cold = Get-PortableStats
+	if (!$cold.running) { throw "No daemon after $Arguments" }
+	Assert-Git $Arguments $Environment
+	$hot = Get-PortableStats
+	if (!$hot.running -or $cold.pid -ne $hot.pid -or
+		$hot.hits -le $cold.hits) {
+		$details = $hot | ConvertTo-Json -Compress
+		throw "No cache hit for $Arguments. $details"
+	}
+}
+
+function Assert-Refresh {
+	$refresh = @('update-index', '--refresh')
+	$debug = @('ls-files', '--debug', '--', 'clean.txt')
+	$staged = Invoke-Program $Git $stage
+	$old = Invoke-Program $Git $debug
+	# Give official Git the same index and timestamp as the fork.
+	$copy = @{ GIT_INDEX_FILE = "$sandbox/reference.index" }
+	[IO.File]::Copy($index, $copy.GIT_INDEX_FILE)
+	$expected = Invoke-Program $Git $refresh -Environment $copy `
+		-ExpectedExit 1
+	$stat = Invoke-Program $Git $debug -Environment $copy
+	if ([Convert]::ToBase64String($old.Stdout) -ceq
+		[Convert]::ToBase64String($stat.Stdout)) {
+		throw 'Official Git did not refresh the fixture'
+	}
+	$before = Get-PortableStats
+	$actual = Invoke-Program $portable $refresh -ExpectedExit 1
+	$after = Get-PortableStats
+	Assert-ProgramEqual $actual $expected 'update-index --refresh'
+	if ($before.pid -ne $after.pid -or
+		$after.indexWrites -ne $before.indexWrites + 1 -or
+		[IO.File]::Exists($lock)) {
+		throw 'Expected one daemon write and no remaining lock'
+	}
+	Assert-ProgramEqual (Invoke-Program $Git $debug) $stat 'stat'
+	Assert-ProgramEqual (Invoke-Program $Git $stage) $staged 'OIDs'
+}
+
+function Assert-Locks {
+	$short = @{ FASTGIT_LOCK_TIMEOUT_MS = '400' }
+	$bounded = @{ FASTGIT_LOCK_TIMEOUT_MS = '20000' }
+	$add = @('add', '--', 'pending.bin')
+	[IO.File]::WriteAllBytes("$repo/pending.bin", $binary)
+	$writer = [IO.File]::Open($lock, 'CreateNew', 'Write',
+		[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+	try {
+		$writer.Write($binary, 0, $binary.Length)
+		$writer.Flush()
+		$blocked = Invoke-Program $portable $add -Environment $short `
+			-ExpectedExit 75
+		if ($blocked.Stdout.Length -or !$blocked.Stderr.Length) {
+			throw 'Expected a timeout diagnostic only on stderr'
+		}
+		$null = Invoke-Program $portable $add -Environment $bounded `
+			-OnStarted {
+			param($pending)
+			Assert-Git $readOnly $short
+			Assert-Git $editor ($short + $noLocks)
+			Assert-Git $stage $short
+			if ($pending.WaitForExit(1200)) {
+				throw 'add ignored a live writer'
+			}
+			$writer.Dispose()
+			[IO.File]::Delete($lock)
+		}
+	} finally {
+		$writer.Dispose()
+	}
+	$blob = Invoke-Program $Git @('cat-file', 'blob', ':pending.bin')
+	if ([Convert]::ToBase64String($blob.Stdout) -cne
+		[Convert]::ToBase64String($binary)) {
+		throw 'add failed to stage the expected bytes'
+	}
+
+	# Both launchers must be able to wait without blocking each other.
+	[IO.File]::WriteAllBytes($lock, $binary)
+	$expected = Invoke-Program $Git $status
+	$first = Invoke-Program $portable $status -Environment $bounded `
+		-OnStarted {
+		$second = Invoke-Program "$Root/bin/git.exe" $status `
+			-Environment $bounded
+		Assert-ProgramEqual $second $expected 'bin/git stale lock'
+	}
+	Assert-ProgramEqual $first $expected 'cmd/git stale lock'
+	$backups = [IO.Directory]::GetFiles("$repo/.git",
+		'index.fastgit-stale-*.bak')
+	if ([IO.File]::Exists($lock) -or $backups.Length -ne 1) {
+		throw 'Expected one backup of the abandoned lock'
+	}
+	$saved = [IO.File]::ReadAllBytes($backups[0])
+	if ([Convert]::ToBase64String($saved) -cne
+		[Convert]::ToBase64String($binary)) {
+		throw 'Backup did not preserve the original lock'
+	}
+}
+
+$sandbox = New-TestSandbox
+$repo = "$sandbox/portable `u{6d4b}`u{8bd5}"
+$index = "$repo/.git/index"
+$lock = "$index.lock"
+try {
+	[void][IO.Directory]::CreateDirectory("$repo/dir")
+	[IO.File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
+	[IO.File]::WriteAllBytes("$repo/raw.bin", $binary)
+	foreach ($file in 'clean.txt', 'tracked.txt', 'dir/a b.txt') {
+		[IO.File]::WriteAllText("$repo/$file", 'base')
+	}
+	# Cross the native scan threshold and the large reply threshold.
+	for ($i = 0; $i -lt 4096; $i++) {
+		[IO.File]::WriteAllText("$repo/dir/file-$i.txt", 'shared')
+	}
+	$files = [IO.Directory]::EnumerateFiles($repo, '*', 'AllDirectories')
+	foreach ($file in $files) {
+		[IO.File]::SetLastWriteTimeUtc($file, $stamp)
+	}
+	$null = Invoke-Program $Git @('init', '-q', '-b', 'main')
+	foreach ($key in 'filemode', 'autocrlf', 'fsmonitor', 'lockFilePid') {
+		$null = Invoke-Program $Git @('config', "core.$key", 'false')
+	}
+	$null = Invoke-Program $Git @('add', '-A')
+	$null = Invoke-Program $Git @('-c', 'user.name=Test',
+		'-c', 'user.email=a@test.invalid', 'commit', '-qm', 'base')
+
+	$build = @('version', '--build-options')
+	$version = Invoke-Program $portable $build
+	$official = Invoke-Program $Git $build
+	$utf8 = [Text.Encoding]::UTF8
+	$marker = '(?m)^fastgit: native v1\r?$'
+	if ($utf8.GetString($version.Stdout) -notmatch $marker -or
+		$utf8.GetString($official.Stdout) -match $marker) {
+		throw 'Expected native FastGit and an official reference'
+	}
+	if ((Get-PortableStats status).running) { throw 'Unexpected daemon' }
+	foreach ($value in '1', '0') {
+		$bypass = @{
+			FASTGIT_BYPASS = $value
+			FASTGIT_LOCK_TIMEOUT_MS = '400'
+		}
+		Assert-Git $status $bypass
+		Assert-Git $stage $bypass
+		if (!$SkipLock) {
+			[IO.File]::WriteAllBytes($lock, $binary)
+			try {
+				Assert-Git $status $bypass
+				Assert-Git @('add', '--', 'clean.txt') $bypass `
+					-ExpectedExit 128
+			} finally {
+				[IO.File]::Delete($lock)
+			}
+		}
+		if ((Get-PortableStats).running) {
+			throw "FASTGIT_BYPASS=$value started the daemon"
+		}
+	}
+
+	Assert-Hot $readOnly
+	$started = Get-PortableStats
+	$self = Get-Stats
+	if (!$self.running -or $started.pid -ne $self.pid -or
+		(Get-Process -Id $started.pid).ProcessName -ne 'fastgit' -or
+		$started.git -ne $portable -or $started.nativeScans -lt 1) {
+		$details = $started | ConvertTo-Json -Compress
+		throw "Wrong daemon or no native scan. $details"
+	}
+	Assert-Git $readOnly @{ FASTGIT_BYPASS = 'debug' }
+	$bypassed = Get-PortableStats
+	if ($started.hits -ne $bypassed.hits -or
+		$started.misses -ne $bypassed.misses) {
+		throw 'Bypassed query reached the warm daemon'
+	}
+	Assert-Hot $stage
+	Assert-Git @('help')
+	Assert-Git @('status', '-h')
+	Assert-Git @('status', '--unknown-fastgit-option') -ExpectedExit 129
+	Assert-Git @('hash-object', '--stdin') -StdinBytes $binary
+	Assert-Git @('cat-file', 'blob', 'HEAD:raw.bin')
+	Assert-Git @('rev-parse', '--sq-quote', '', 'a "b"', 'two words\')
+
+	[IO.File]::WriteAllText("$repo/tracked.txt", 'edit')
+	[IO.File]::SetLastWriteTimeUtc("$repo/tracked.txt",
+		$stamp.AddMinutes(1))
+	Assert-Git $readOnly
+	$null = Invoke-Program $Git @('add', '--', 'tracked.txt')
+	Assert-Git $stage
+	[IO.File]::WriteAllText("$repo/tracked.txt", 'unstaged')
+	[IO.File]::Delete("$repo/dir/a b.txt")
+	[IO.File]::WriteAllText("$repo/dir/new `u{4e2d}.txt", 'new')
+	[IO.File]::WriteAllText("$repo/dir/ignore.tmp", 'ignore')
+	Assert-Git $readOnly
+	Assert-Hot $editor
+	Assert-Git @('-c', 'alias.quick=status --short', 'quick')
+	Assert-Git @('-C', 'dir', 'status', '--short', '--', '.')
+	Assert-Git $stage -Directory "$repo/dir"
+	Assert-Git @('diff', '--quiet') -ExpectedExit 1
+
+	# Implicit --no-index depends on data outside the watched tree.
+	$external = @('--no-optional-locks', 'diff', '--quiet', '--',
+		'clean.txt', '../outside.txt')
+	[IO.File]::WriteAllText("$sandbox/outside.txt", 'base')
+	Assert-Git $external
+	[IO.File]::WriteAllText("$sandbox/outside.txt", 'changed')
+	Assert-Git $external -ExpectedExit 1
+	$external[-2] = '-'
+	Assert-Git $external -StdinBytes ($utf8.GetBytes('changed'))
+	Assert-Git $external -StdinBytes $binary -ExpectedExit 1
+
+	# A clean file with a new stat lets a mistaken optional write show up.
+	[IO.File]::SetLastWriteTimeUtc("$repo/clean.txt", $stamp.AddMinutes(2))
+	$hash = (Get-FileHash -LiteralPath $index).Hash
+	$modified = [IO.File]::GetLastWriteTimeUtc($index)
+	Assert-Hot $readOnly
+	Assert-Hot $editor $noLocks
+	Assert-Hot $codex $noLocks
+	Assert-Git (@('-c', 'status.showUntrackedFiles=no') + $codex) $noLocks
+	if ((Get-FileHash -LiteralPath $index).Hash -ne $hash -or
+		[IO.File]::GetLastWriteTimeUtc($index) -ne $modified) {
+		throw 'Read-only status modified the index'
+	}
+	Assert-Refresh
+	if ($SkipLock) { Write-Host 'Skipped index.lock checks.' }
+	else { Assert-Locks }
+	$stats = Get-PortableStats status
+	if (!$stats.running -or $stats.pid -ne $started.pid) {
+		throw 'Daemon restarted during portable checks'
+	}
+	$null = Invoke-Program $portable @('fastgit', 'stop')
+	if ((Get-PortableStats status).running -or (Get-Stats).running) {
+		throw 'git fastgit stop did not stop the daemon'
+	}
+	Write-Host "Portable passed. $comparisons checks, $($stats.hits) hits."
+} finally {
+	# Stop through the independent manager even if the Git entry failed.
+	if ([IO.Directory]::Exists("$repo/.git")) {
+		$null = Invoke-Program $Exe @('self', 'stop')
+		if ((Get-Stats).running) { throw "Daemon active in $repo" }
+	}
+	Remove-TestSandbox
+}

@@ -2120,6 +2120,15 @@ else
 	LIB_OBJS += unix-stream-server.o
 endif
 
+# Opt in to the in-process FastGit client for portable Git for Windows.
+ifeq ($(FASTGIT),1)
+ifneq ($(uname_S),MINGW)
+	$(error FASTGIT=1 requires a MinGW build)
+endif
+	BASIC_CFLAGS += -DWITH_FASTGIT
+	LIB_OBJS += compat/win32/fastgit.o
+endif
+
 # Simple IPC requires threads and platform-specific IPC support.
 # Only platforms that have both should include these source files
 # in the build.

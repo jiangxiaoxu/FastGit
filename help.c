@@ -801,6 +801,9 @@ void get_version_info(struct strbuf *buf, int show_build_options)
 #else
 		strbuf_addstr(buf, "rust: disabled\n");
 #endif
+#ifdef WITH_FASTGIT
+		strbuf_addstr(buf, "fastgit: native v1\n");
+#endif
 
 		if (fsmonitor_ipc__is_supported())
 			strbuf_addstr(buf, "feature: fsmonitor--daemon\n");

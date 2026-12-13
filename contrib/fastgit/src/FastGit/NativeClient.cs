@@ -1,0 +1,81 @@
+#if FASTGIT_CLIENT
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace FastGit;
+
+// Loaded by Git itself. Preserve Git's UTF-8 argv before parse_options
+// consumes it, then commit to a request only after repository setup.
+internal static unsafe class NativeClient
+{
+    private static Route? prepared;
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+
+    private static string Argument(byte* value) =>
+        Utf8.GetString(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(value));
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_prepare_v1")]
+    public static int Prepare(char* dllPath, int globalCount, byte** globals,
+        int count, byte** command, int terminal)
+    {
+        try
+        {
+            if (count < 1) return 0;
+            string dir = Path.GetDirectoryName(new string(dllPath))!;
+            Git.InstallRoot = Path.GetFullPath(@"..\..", dir);
+            if (!File.Exists(Git.ServiceExecutable) || !File.Exists(Git.Executable) ||
+                !File.Exists(Path.Combine(Git.InstallRoot, "cmd", "fastgit.build"))) return 0;
+
+            List<string> args = new(globalCount + count);
+            for (int i = 0; i < globalCount; i++)
+            {
+                switch (Argument(globals[i]))
+                {
+                    case "-C": i++; break; // handle_options already changed directory
+                    case "-P": case "--no-pager": break;
+                    case "--no-optional-locks": args.Add("--no-optional-locks"); break;
+                    case "-c" when i + 1 < globalCount:
+                        args.Add("-c");
+                        args.Add(Argument(globals[++i]));
+                        break;
+                    default: return 0;
+                }
+            }
+
+            // Git already rejected an inherited GIT_CONFIG_PARAMETERS here.
+            // Carry this invocation's -c switches with the query, not with
+            // the long-lived process. Unknown overrides stay native.
+            Git.CallerEnvironment.Remove("GIT_CONFIG_PARAMETERS");
+            bool management = Argument(command[0]) == "fastgit";
+            if (management && args.Contains("-c")) return 0;
+            args.Add(management ? "self" : Argument(command[0]));
+            for (int i = 1; i < count; i++) args.Add(Argument(command[i]));
+
+            var route = Route.Parse(args.ToArray(), terminal != 0);
+            if (route.Operation == Operation.Forward && route.Command.Length == 0) return 0;
+            prepared = route;
+            return 1;
+        }
+        catch (Exception)
+        {
+            // No side effects yet. Git can execute normally.
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v1")]
+    public static int Execute()
+    {
+        var route = prepared;
+        prepared = null;
+        if (route == null) return -1;
+        try { return Program.TryRun(route) ?? -1; }
+        catch (Exception error)
+        {
+            // Never let a managed exception escape a native entry point.
+            try { return Program.Print(Result.Failure(error.Message, 128)); }
+            catch (Exception) { return 128; }
+        }
+    }
+}
+#endif

@@ -1,0 +1,120 @@
+#include "../../git-compat-util.h"
+#include "fastgit.h"
+#include "lazyload.h"
+
+typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
+				  int, const char **, int);
+typedef int (__cdecl *execute_fn)(void);
+static execute_fn execute;
+
+static int is_candidate(const char *cmd)
+{
+	/* Include the index writers gated by FastGit's IndexLock.MayWrite. */
+	static const char * const commands[] = {
+		"status", "ls-files", "diff", "diff-files", "diff-index",
+		"update-index", "fastgit", "add", "rm", "mv", "apply",
+		"stash", "restore", "reset", "commit", "checkout", "switch",
+		"read-tree", "merge", "rebase", "cherry-pick", "revert",
+		"pull", "am"
+	};
+
+	for (size_t i = 0; i < ARRAY_SIZE(commands); i++)
+		if (!strcmp(cmd, commands[i]))
+			return 1;
+	return 0;
+}
+
+static int supported_options(int argc, const char **argv)
+{
+	/* Git has already applied -C and -c. The client checks each key. */
+	for (int i = 0; i < argc; i++) {
+		if (!strcmp(argv[i], "-C") || !strcmp(argv[i], "-c"))
+			i++;
+		else if (strcmp(argv[i], "--no-optional-locks") &&
+			 strcmp(argv[i], "--no-pager") &&
+			 strcmp(argv[i], "-P"))
+			return 0;
+	}
+	return 1;
+}
+
+static HMODULE load_client(wchar_t *path, DWORD capacity)
+{
+	static const wchar_t * const programs[] = {
+		L"\\ucrt64\\bin\\git.exe",
+		L"\\ucrt64\\libexec\\git-core\\git.exe"
+	};
+	static const wchar_t dll[] = L"\\ucrt64\\bin\\fastgit-client.dll";
+	DWORD len = GetModuleFileNameW(NULL, path, capacity);
+
+	/* Never search PATH, the working tree or a custom GIT_EXEC_PATH. */
+	if (!len || len >= capacity)
+		return NULL;
+	for (size_t i = 0; i < ARRAY_SIZE(programs); i++) {
+		size_t n = wcslen(programs[i]);
+
+		if (len <= n || _wcsicmp(path + len - n, programs[i]))
+			continue;
+		if (len - n + ARRAY_SIZE(dll) > capacity)
+			return NULL;
+		memcpy(path + len - n, dll, sizeof(dll));
+		return LoadLibraryExW(path, NULL,
+				      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+				      LOAD_LIBRARY_SEARCH_SYSTEM32);
+	}
+	return NULL;
+}
+
+int fastgit_prepare(int global_argc, const char **global_argv,
+		    int argc, const char **argv)
+{
+	static wchar_t path[MAX_LONG_PATH];
+	const char *bypass;
+	int management;
+	HMODULE module;
+	prepare_fn prepare;
+	execute_fn run;
+
+	if (!is_candidate(argv[0]) ||
+	    !supported_options(global_argc, global_argv))
+		return -1;
+	bypass = getenv("FASTGIT_BYPASS");
+	if (bypass && *bypass)
+		return -1;
+	management = !strcmp(argv[0], "fastgit");
+	if (!management) {
+		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
+			if (!strcmp(argv[i], "-h") ||
+			    !strcmp(argv[i], "--help") ||
+			    !strcmp(argv[i], "--help-all"))
+				return -1;
+	}
+
+	/* A NativeAOT library must stay loaded for the process lifetime. */
+	module = load_client(path, ARRAY_SIZE(path));
+	if (!module)
+		return -1;
+	prepare = (prepare_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_prepare_v1");
+	run = (execute_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_execute_v1");
+	if (!prepare || !run ||
+	    prepare(path, global_argc, global_argv, argc, argv,
+		    isatty(1)) != 1)
+		return -1;
+
+	execute = run;
+	return management ? fastgit_execute() : -1;
+}
+
+int fastgit_execute(void)
+{
+	execute_fn run = execute;
+	int result;
+
+	execute = NULL;
+	if (!run || getenv("GIT_PAGER_IN_USE"))
+		return -1;
+	result = run();
+	return result >= 0 && result <= 255 ? result : -1;
+}

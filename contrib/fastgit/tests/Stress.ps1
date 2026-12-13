@@ -105,6 +105,12 @@ try {
     $null = Invoke-Program $Exe @('self', 'start')
     Assert-Status
     $cold = Get-Stats
+    if ($cold.overflows -gt 0) {
+        # A volume journal gap between the cold queries discards mode one.
+        # Establish both snapshots again before measuring the hot pair.
+        Assert-Status
+        $cold = Get-Stats
+    }
     Assert-Status
     $warm = Get-Stats
     if ($warm.pid -ne $cold.pid -or $warm.hits -lt $cold.hits + 2) { throw "Missing warm status hits. Cold $($cold | ConvertTo-Json -Compress) Warm $($warm | ConvertTo-Json -Compress)" }
