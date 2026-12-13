@@ -3,6 +3,7 @@
 #include "builtin.h"
 #include "abspath.h"
 #include "config.h"
+#include "copy.h"
 #include "environment.h"
 #include "gettext.h"
 #include "hash.h"
@@ -31,6 +32,7 @@
 #include "sparse-index.h"
 #include "strmap.h"
 #include "symlinks.h"
+#include "tempfile.h"
 #include "log-tree.h"
 #include "diffcore.h"
 #include "reflog.h"
@@ -451,32 +453,59 @@ static int diff_tree_binary(struct strbuf *out, struct object_id *w_commit)
 	return pipe_command(&cp, NULL, 0, out, 0, NULL, 0);
 }
 
-static int apply_cached(struct strbuf *out)
+static void use_stash_index(struct child_process *cp)
 {
-	struct child_process cp = CHILD_PROCESS_INIT;
-
-	/*
-	 * Apply currently only reads either from stdin or a file, thus
-	 * apply_all_patches would have to be updated to optionally take a
-	 * buffer.
-	 */
-	cp.git_cmd = 1;
-	strvec_pushl(&cp.args, "apply", "--cached", NULL);
-	return pipe_command(&cp, out->buf, out->len, NULL, 0, NULL, 0);
+	cp->git_cmd = 1;
+	/* A scratch index must not expire the real index's shared base. */
+	strvec_pushl(&cp->args, "-c", "core.splitIndex=false", NULL);
+	strvec_pushf(&cp->env, "GIT_INDEX_FILE=%s", stash_index_path.buf);
 }
 
-static int reset_head(void)
+/* A disposable index never needs its updated cache tree written back. */
+static int stash_index_tree(struct index_state *istate, struct object_id *oid)
+{
+	if (read_index_from(istate, stash_index_path.buf,
+			    repo_get_git_dir(the_repository)) < 0 ||
+	    (!cache_tree_fully_valid(istate) && cache_tree_update(istate, 0)))
+		return -1;
+	oidcpy(oid, &istate->cache_tree->oid);
+	return 0;
+}
+
+/*
+ * Apply to a private copy. The merge still needs the caller's original
+ * index, including its extensions and changes unrelated to the stash.
+ */
+static int apply_cached(struct strbuf *out, struct object_id *result)
 {
 	struct child_process cp = CHILD_PROCESS_INIT;
+	struct index_state istate = INDEX_STATE_INIT(the_repository);
+	struct tempfile *tmp;
+	int fd, ret = 0;
 
-	/*
-	 * Reset is overall quite simple, however there is no current public
-	 * API for resetting.
-	 */
-	cp.git_cmd = 1;
-	strvec_pushl(&cp.args, "reset", "--quiet", "--refresh", NULL);
+	tmp = repo_create_tempfile(the_repository, stash_index_path.buf);
+	if (!tmp)
+		return error_errno(_("could not create temporary index"));
+	fd = open(repo_get_index_file(the_repository), O_RDONLY);
+	if (fd < 0 || copy_fd(fd, get_tempfile_fd(tmp)) ||
+	    close_tempfile_gently(tmp))
+		ret = error_errno(_("could not copy index"));
+	if (fd >= 0)
+		close(fd);
+	if (ret)
+		goto done;
 
-	return run_command(&cp);
+	use_stash_index(&cp);
+	strvec_pushl(&cp.args, "apply", "--cached", NULL);
+	if (pipe_command(&cp, out->buf, out->len, NULL, 0, NULL, 0))
+		ret = error(_("conflicts in index. Try without --index."));
+	else if (stash_index_tree(&istate, result))
+		ret = error(_("could not save index tree"));
+
+done:
+	release_index(&istate);
+	delete_tempfile(&tmp);
+	return ret;
 }
 
 static int is_path_a_directory(const char *path)
@@ -769,15 +798,21 @@ static void unstage_changes_unless_new(struct object_id *orig_tree)
 			 * from that tree in order to "unstage" the changes.
 			 */
 			int option = ADD_CACHE_OK_TO_REPLACE;
+
+			/*
+			 * Keep a newly added file staged together with any
+			 * deletions needed to make room for it in the index.
+			 */
 			if (pos < 0)
-				option = ADD_CACHE_OK_TO_ADD;
+				option = ADD_CACHE_OK_TO_ADD | ADD_CACHE_KEEP_DF;
 
 			ce = make_cache_entry(the_repository->index,
 					      p->one->mode,
 					      &p->one->oid,
 					      p->one->path,
 					      0, 0);
-			add_index_entry(the_repository->index, ce, option);
+			if (!ce || add_index_entry(the_repository->index, ce, option))
+				die(_("could not restore index entry '%s'"), p->one->path);
 		}
 	}
 	diff_flush(&diff_opts);
@@ -815,6 +850,7 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 				repo_get_index_file(the_repository), 0, NULL))
 		return error(_("cannot apply a stash in the middle of a merge"));
 
+	repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR);
 	if (index) {
 		if (oideq(&info->b_tree, &info->i_tree) ||
 		    oideq(&c_tree, &info->i_tree)) {
@@ -824,25 +860,17 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 
 			if (diff_tree_binary(&out, &info->w_commit)) {
 				strbuf_release(&out);
+				rollback_lock_file(&lock);
 				return error(_("could not generate diff %s^!."),
 					     oid_to_hex(&info->w_commit));
 			}
 
-			ret = apply_cached(&out);
+			ret = apply_cached(&out, &index_tree);
 			strbuf_release(&out);
-			if (ret)
-				return error(_("conflicts in index. "
-					       "Try without --index."));
-
-			discard_index(the_repository->index);
-			repo_read_index(the_repository);
-			if (write_index_as_tree(&index_tree, the_repository->index,
-						repo_get_index_file(the_repository), 0, NULL))
-				return error(_("could not save index tree"));
-
-			reset_head();
-			discard_index(the_repository->index);
-			repo_read_index(the_repository);
+			if (ret) {
+				rollback_lock_file(&lock);
+				return -1;
+			}
 		}
 	}
 
@@ -865,7 +893,6 @@ static enum stash_apply_result do_apply_stash(const char *prefix,
 	merge = lookup_tree(o.repo, &info->w_tree);
 	merge_base = lookup_tree(o.repo, &info->b_tree);
 
-	repo_hold_locked_index(o.repo, &lock, LOCK_DIE_ON_ERROR);
 	clean = merge_ort_nonrecursive(&o, head, merge, merge_base);
 
 	/*
@@ -1465,11 +1492,9 @@ static int save_untracked_files(struct stash_info *info, struct strbuf *msg,
 	struct child_process cp_upd_index = CHILD_PROCESS_INIT;
 	struct index_state istate = INDEX_STATE_INIT(the_repository);
 
-	cp_upd_index.git_cmd = 1;
+	use_stash_index(&cp_upd_index);
 	strvec_pushl(&cp_upd_index.args, "update-index", "-z", "--add",
 		     "--remove", "--stdin", NULL);
-	strvec_pushf(&cp_upd_index.env, "GIT_INDEX_FILE=%s",
-			 stash_index_path.buf);
 
 	strbuf_addf(&untracked_msg, "untracked files on %s\n", msg->buf);
 	if (pipe_command(&cp_upd_index, files->buf, files->len, NULL, 0,
@@ -1478,8 +1503,7 @@ static int save_untracked_files(struct stash_info *info, struct strbuf *msg,
 		goto done;
 	}
 
-	if (write_index_as_tree(&info->u_tree, &istate, stash_index_path.buf, 0,
-				NULL)) {
+	if (stash_index_tree(&istate, &info->u_tree)) {
 		ret = -1;
 		goto done;
 	}
@@ -1587,8 +1611,7 @@ static int stash_patch(struct stash_info *info, const struct pathspec *ps,
 	FREE_AND_NULL(old_index_env);
 
 	/* State of the working tree. */
-	if (write_index_as_tree(&info->w_tree, &istate, stash_index_path.buf, 0,
-				NULL)) {
+	if (stash_index_tree(&istate, &info->w_tree)) {
 		ret = -1;
 		goto done;
 	}
@@ -1669,7 +1692,7 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 		goto done;
 	}
 
-	cp_upd_index.git_cmd = 1;
+	use_stash_index(&cp_upd_index);
 #ifdef WITH_FASTGIT
 	/*
 	 * A partially staged path can be different in all three trees.
@@ -1684,8 +1707,6 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 	strvec_pushl(&cp_upd_index.args, "update-index",
 		     "--ignore-skip-worktree-entries",
 		     "-z", "--add", "--remove", "--stdin", NULL);
-	strvec_pushf(&cp_upd_index.env, "GIT_INDEX_FILE=%s",
-		     stash_index_path.buf);
 
 	if (pipe_command(&cp_upd_index, paths.tracked.buf, paths.tracked.len,
 			 NULL, 0, NULL, 0)) {
@@ -1693,8 +1714,7 @@ static int stash_working_tree(struct stash_info *info, const struct pathspec *ps
 		goto done;
 	}
 
-	if (write_index_as_tree(&info->w_tree, &istate, stash_index_path.buf, 0,
-				NULL)) {
+	if (stash_index_tree(&istate, &info->w_tree)) {
 		ret = -1;
 		goto done;
 	}
