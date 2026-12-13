@@ -220,18 +220,14 @@ function Test-ExtractedGit {
 		[File]::WriteAllText("$repo/probe.txt", 'data')
 		$null = Invoke-GitText @('add', 'probe.txt')
 		$query = '--no-optional-locks', 'status', '--porcelain=v1', '-z'
-		$stats = foreach ($pass in 1, 2) {
+		$hot = Get-HotReadStats {
 			if ((Invoke-GitText $query) -cne "A  probe.txt`0") {
 				throw 'Incorrect status from installer payload'
 			}
 			$json = Invoke-GitText @('fastgit', 'stats', '--json')
 			$json | ConvertFrom-Json
 		}
-		$cold, $hot = $stats
-		if (!$hot.running -or $hot.git -ne $git -or
-			$cold.pid -ne $hot.pid -or $hot.hits -le $cold.hits) {
-			throw "No status cache hit from $git"
-		}
+		if ($hot.git -ne $git) { throw "Wrong daemon for $git" }
 		Write-Host "Extracted Git passed. $line"
 	} finally {
 		$stop = 'self', 'stop'

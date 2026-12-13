@@ -81,6 +81,36 @@ function Assert-ProgramEqual($actual, $expected, [string]$Context) {
     }
 }
 
+function Test-JournalFallback($Before, $After) {
+	$After.running -and $Before.pid -eq $After.pid -and
+		$Before.journal -and !$After.journal -and $After.watching -and
+		$After.overflows -gt $Before.overflows
+}
+
+# Each sample checks the read result and returns its daemon stats.
+# Never run a writer in this block.
+function Get-HotReadStats([scriptblock]$Sample) {
+	$cold = & $Sample
+	if (!$cold.running -or !$cold.watching) {
+		throw "No active watch after $Sample"
+	}
+	$hot = & $Sample
+	if (Test-JournalFallback $cold $hot) {
+		# A hit can be invalidated during the final event drain.
+		Write-Host "Checking reuse after $($hot.lastGap)"
+		$cold = $hot
+		$hot = & $Sample
+	}
+	if (!$hot.running -or !$hot.watching -or $hot.pid -ne $cold.pid -or
+		$hot.hits -le $cold.hits -or $hot.misses -ne $cold.misses -or
+		$hot.forwarded -ne $cold.forwarded -or
+		$hot.overflows -ne $cold.overflows) {
+		$stats = @($cold, $hot) | ConvertTo-Json -Compress
+		throw "No cache hit for $Sample. $stats"
+	}
+	$hot
+}
+
 function Get-Stats([string]$Directory = $repo) {
     $result = Invoke-Program $Exe @('self', 'stats', '--json') $Directory
     [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json

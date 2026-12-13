@@ -62,15 +62,11 @@ function Initialize-StashEdits([string]$Branch, [string]$Staged) {
 }
 
 function Get-HotStatus([string[]]$Command, $Reference) {
-	Assert-ProgramEqual (Invoke-Program $git $Command) $Reference "$Command"
-	$first = Get-Stats
-	Assert-ProgramEqual (Invoke-Program $git $Command) $Reference "$Command"
-	$hot = Get-Stats
-	if (!$hot.running -or !$hot.watching -or $hot.pid -ne $first.pid -or
-		$hot.hits -le $first.hits) {
-		throw "No hot snapshot for $Command"
+	Get-HotReadStats {
+		$actual = Invoke-Program $git $Command
+		Assert-ProgramEqual $actual $Reference "$Command"
+		Get-Stats
 	}
-	$hot
 }
 
 function Assert-HotChanges([string]$Expected) {
