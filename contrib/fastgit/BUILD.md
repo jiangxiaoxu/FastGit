@@ -43,8 +43,9 @@ before extraction. Preserve the two downloads for offline rebuilds.
 The SDK release is rolling. If it changes, review its provenance and update
 the archive and compiler hashes together in `scripts/Prepare-Portable.ps1`.
 The script does not install tools globally. The native build uses a
-non-login SDK shell, UCRT64, `NO_RUST=1` and `FASTGIT=1`. It checks the
-stripped executable's imported DLLs against the stock portable tree.
+non-login SDK shell, UCRT64, `NO_RUST=1` and `FASTGIT=1`. This selects the
+C SHA1_DC implementation instead of the optional Rust variant. It checks
+the stripped executable's imported DLLs against the stock portable tree.
 The root `git.exe` is an unstripped build product. Test the assembled
 `cmd/git.exe` to include the normal launcher and portable environment.
 
