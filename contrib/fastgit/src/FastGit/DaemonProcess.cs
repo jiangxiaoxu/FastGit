@@ -1,0 +1,75 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace FastGit;
+
+internal static unsafe partial class DaemonProcess
+{
+    private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const uint CreateNoWindow = 0x08000000;
+
+    public static bool Start(ProcessStartInfo start)
+    {
+        var command = new StringBuilder($"\"{start.FileName}\"");
+        foreach (string arg in start.ArgumentList)
+        {
+            // Only fixed words and paths. Double trailing backslashes
+            // before a closing quote so the CRT preserves them.
+            if (arg.Contains('"')) return false;
+            if (arg.Length != 0 && !arg.AsSpan().ContainsAny(' ', '\t'))
+                command.Append(' ').Append(arg);
+            else
+            {
+                int tail = arg.Length - arg.AsSpan().TrimEnd('\\').Length;
+                command.Append(" \"").Append(arg)
+                    .Append('\\', tail).Append('"');
+            }
+        }
+        var buffer = new char[command.Length + 1];
+        command.CopyTo(0, buffer, 0, command.Length);
+        string environment = string.Join('\0', start.Environment
+            .Where(pair => pair.Value != null)
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => $"{pair.Key}={pair.Value}")) + "\0\0";
+
+        // Git may hold inheritable files and pipes beyond its standard streams.
+        var startup = new StartupInfo { Size = sizeof(StartupInfo) };
+        fixed (char* line = buffer, block = environment)
+        {
+            if (CreateProcessW(start.FileName, line, 0, 0, inheritHandles: 0,
+                CreateUnicodeEnvironment | CreateNoWindow, block,
+                start.WorkingDirectory, &startup, out var info) == 0)
+                return false;
+            CloseHandle(info.Thread);
+            CloseHandle(info.Process);
+            return true;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfo
+    {
+        public int Size;
+        public nint Reserved, Desktop, Title;
+        public uint X, Y, XSize, YSize, XCount, YCount, FillAttribute, Flags;
+        public ushort ShowWindow, ReservedSize;
+        public nint ReservedData, StandardInput, StandardOutput, StandardError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public nint Process, Thread;
+        public uint ProcessId, ThreadId;
+    }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int CreateProcessW(string application, char* command,
+        nint processAttributes, nint threadAttributes, int inheritHandles,
+        uint flags, char* environment, string directory, StartupInfo* startup,
+        out ProcessInformation info);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int CloseHandle(nint handle);
+}

@@ -4,7 +4,7 @@ internal enum Operation { Forward, Status, Files, Others, Refresh, Diff, Self }
 
 internal sealed record Route(string Root, Operation Operation, string[] Args, bool OptionalLocks, bool Terminal, string Command)
 {
-    // 工作树已经移动或删除时, 仍可用旧路径查询和停止其常驻服务.
+    // Reporting a missing worktree must not start a new daemon.
     public bool Passive => Operation == Operation.Self && Args is ["stop" or "stats" or "status", ..];
 
     public string[] Config { get; init; } = [];

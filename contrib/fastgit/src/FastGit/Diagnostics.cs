@@ -5,7 +5,8 @@ using System.Text.Json.Serialization;
 namespace FastGit;
 
 internal sealed record ServiceStats(bool Running, int Pid, string Root, string Git, string? IndexPath,
-    bool Journal, long Hits, long Misses, long FullScans, long NativeScans, long IncrementalScans, long Overflows, long IndexWrites,
+    bool Watching, bool Journal, long Hits, long Misses, long FullScans,
+    long NativeScans, long IncrementalScans, long Overflows, long IndexWrites,
     int ScannedDirectories, int UntrackedCandidates, string? ScanFallback,
     long Generation, long Forwarded, string? LastFallback, long GitCalls, double GitCpuSeconds,
     double DaemonCpuSeconds, long WorkingSetBytes, long PrivateBytes, long AllocatedBytes,
@@ -25,10 +26,14 @@ internal sealed partial class Repository
     private Result Self(string[] args, bool sameEnvironment)
     {
         if (args is ["stats" or "status", ..]) return Stats(args.Contains("--json"));
+        if (args is ["start"])
+            return Result.Text(
+                $"FastGit running (PID {Environment.ProcessId}).");
         if (args is ["snapshot"])
         {
             if (layout is null || !records.TryGetValue(layout.Untracked, out var last))
-                return Result.Failure("no default snapshot. Run 'fastgit self cache rebuild'.");
+                return Result.Failure("no default snapshot. " +
+                    $"Run '{Help.Command} cache rebuild'.");
             return Result.Ok(last.Render(StatusFormat.V2, true, layout.QuotePath));
         }
         if (args is ["cache", "invalidate"])
@@ -38,11 +43,12 @@ internal sealed partial class Repository
         }
         if (args is ["cache", "rebuild"]) Reset();
         EnsureFresh();
-        if (!sameEnvironment && layout.NeedsExactEnvironment && args[0] is not ("doctor" or "start"))
-            return Result.Failure("filter environment changed. Run 'fastgit self restart'.");
+        if (!sameEnvironment && layout.NeedsExactEnvironment &&
+            args[0] != "doctor")
+            return Result.Failure("filter environment changed. " +
+                $"Run '{Help.Command} restart'.");
         var result = args switch
         {
-            ["start"] => Result.Text($"FastGit running (PID {Environment.ProcessId})."),
             ["doctor", ..] => Stats(args.Contains("--json")),
             ["cache", "rebuild"] => Rebuild(),
             ["check", "--", var file] => CheckFile(file),
@@ -105,7 +111,8 @@ internal sealed partial class Repository
     {
         using var process = Process.GetCurrentProcess();
         var stats = new ServiceStats(true, Environment.ProcessId, root, Git.Executable, layout?.IndexPath,
-            watch?.HasJournal ?? false, hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites,
+            watch != null, watch?.HasJournal ?? false, hits, misses,
+            fullScans, nativeScans, incrementalScans, overflows, indexWrites,
             scannedDirectories, untrackedCandidates, scanFallback, generation,
             forwarded, lastFallback, git.Calls, git.CpuSeconds, process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
             process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(), observedAt, verifiedAt);
@@ -115,6 +122,7 @@ internal sealed partial class Repository
             Worktree: {root}
             Git: {stats.Git}
             Index: {stats.IndexPath}
+            Watching: {stats.Watching}
             USN cross-check: {stats.Journal}
             Generation: {generation}, hits: {hits}, misses: {misses}
             Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}

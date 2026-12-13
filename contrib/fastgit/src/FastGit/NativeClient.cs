@@ -24,7 +24,7 @@ internal static unsafe class NativeClient
             string dir = Path.GetDirectoryName(new string(dllPath))!;
             Git.InstallRoot = Path.GetFullPath(@"..\..", dir);
             if (!File.Exists(Git.ServiceExecutable) || !File.Exists(Git.Executable) ||
-                !File.Exists(Path.Combine(Git.InstallRoot, "cmd", "fastgit.build"))) return 0;
+                !File.Exists(Git.BuildFile)) return 0;
 
             List<string> args = new(globalCount + count);
             for (int i = 0; i < globalCount; i++)

@@ -64,7 +64,10 @@ try {
     Assert-Parity $readOnly
     Assert-Parity $readOnly
     $after = Get-Stats
-    if (!$after.running -or $after.hits -le $before.hits) { throw 'No status cache hit' }
+    if (!$after.running -or $after.hits -le $before.hits) {
+        $samples = @($before, $after) | ConvertTo-Json -Compress
+        throw "No status cache hit. $samples"
+    }
     Assert-Parity $readOnly -Environment @{ CALLER_REQUEST_ID = 'another call' }
     if ((Get-Stats).hits -le $after.hits) { throw 'Unrelated request ID prevented cache reuse' }
 
@@ -168,19 +171,24 @@ try {
     $side = Get-Stats $linked
     if (!$side.running) { throw 'Linked worktree daemon unavailable' }
 
-    # 移动工作树后仍能按旧路径释放常驻进程. 普通 Git 查询保留原生报错.
-    $null = Invoke-Program $git @('worktree', 'move', $linked, "$sandbox/relocated")
+    # A move should release the watcher even without another request.
+    $process = Get-Process -Id $side.pid
     try {
+        $move = 'worktree', 'move', $linked, "$sandbox/relocated"
+        $null = Invoke-Program $git $move
+        if (!$process.WaitForExit(10000)) {
+            throw 'Moved worktree daemon did not retire'
+        }
         Assert-Parity @('-C', $linked, 'status') -ExpectFailure
-        $result = Invoke-Program $Exe @('-C', $linked, 'self', 'stats', '--json')
-        $moved = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
-        if (!$moved.running -or $moved.pid -ne $side.pid) { throw 'Lost daemon after worktree move' }
+        $check = '-C', $linked, 'self', 'status', '--json'
+        $result = Invoke-Program $Exe $check
+        $json = [Text.Encoding]::UTF8.GetString($result.Stdout)
+        if (($json | ConvertFrom-Json).running) {
+            throw 'Passive status revived a moved worktree'
+        }
     } finally {
+        $process.Dispose()
         $null = Invoke-Program $Exe @('-C', $linked, 'self', 'stop')
-    }
-    $result = Invoke-Program $Exe @('-C', $linked, 'self', 'status', '--json')
-    if (([Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json).running) {
-        throw 'Moved worktree daemon still running after self stop'
     }
     Write-Host "Integration passed. $comparisons Git comparisons."
 } finally {

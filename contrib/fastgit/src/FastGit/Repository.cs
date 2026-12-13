@@ -23,6 +23,10 @@ internal sealed partial class Repository(string root) : IDisposable
     private string? lastFallback;
     private bool writing;
 
+    public bool IsAttached(FileIdentity rootId) => watch == null
+        ? FileIdentity.At(root) == rootId
+        : watch.RootIdentity == rootId && watch.StillWatchingOriginalPaths();
+
     public Result? Execute(Route route, bool sameEnvironment)
     {
         writing = false;
