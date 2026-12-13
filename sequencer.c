@@ -4728,45 +4728,13 @@ static enum todo_command peek_command(struct todo_list *todo_list, int offset)
 	return -1;
 }
 
-static int add_autostash_obstruction(const struct object_id *oid,
-				     struct strbuf *base, const char *name,
-				     unsigned int mode, void *data)
-{
-	struct index_state *istate = data;
-	struct cache_entry *ce;
-	size_t len = base->len;
-
-	if (S_ISDIR(mode))
-		return READ_TREE_RECURSIVE;
-	if (!S_ISREG(mode) && !S_ISLNK(mode))
-		return error(_("unexpected entry in autostash: '%s%s'"),
-			     base->buf, name);
-
-	/* A fresh entry forces a content check, even with fsmonitor. */
-	strbuf_addstr(base, name);
-	ce = make_cache_entry(istate, mode, oid, base->buf, 0,
-			      CE_MATCH_REFRESH | CE_MATCH_IGNORE_FSMONITOR);
-	strbuf_setlen(base, len);
-	if (!ce)
-		return error(_("'%s%s' changed since it was autostashed"),
-			     base->buf, name);
-
-	return add_index_entry(istate, ce,
-			       ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE);
-}
-
-/*
- * Without -u, stash create saves only files obstructing HEAD in its
- * third parent. Treat those files as tracked in memory for the reset,
- * so unpack-trees still protects any other untracked files.
- */
+/* Without -u the third parent holds only files obstructing HEAD. */
 static int prepare_autostash_reset(struct repository *r,
-				   const struct object_id *oid)
+				   const struct object_id *oid,
+				   struct reset_working_tree_options *opts)
 {
 	struct commit *stash = lookup_commit(r, oid);
 	struct commit *untracked;
-	struct tree *tree;
-	struct pathspec all = { 0 };
 
 	if (!stash || repo_parse_commit(r, stash))
 		return -1;
@@ -4778,10 +4746,8 @@ static int prepare_autostash_reset(struct repository *r,
 	untracked = stash->parents->next->next->item;
 	if (repo_parse_commit(r, untracked))
 		return -1;
-	tree = repo_get_commit_tree(r, untracked);
-	if (!tree)
-		return -1;
-	return read_tree(r, tree, &all, add_autostash_obstruction, r->index);
+	opts->saved_untracked = repo_get_commit_tree(r, untracked);
+	return opts->saved_untracked ? 0 : -1;
 }
 
 static void create_autostash_internal(struct repository *r,
@@ -4849,7 +4815,7 @@ static void create_autostash_internal(struct repository *r,
 
 		if (!silent)
 			printf(_("Created autostash: %s\n"), buf.buf);
-		if (prepare_autostash_reset(r, &oid) < 0 ||
+		if (prepare_autostash_reset(r, &oid, &ropts) < 0 ||
 		    reset_working_tree(r, &ropts) < 0)
 			die(_("could not reset --hard"));
 		discard_index(r->index);

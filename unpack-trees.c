@@ -3083,6 +3083,17 @@ int oneway_merge(const struct cache_entry * const *src,
 	return merged_entry(a, old, o);
 }
 
+int oneway_merge_selected(const struct cache_entry * const *src,
+			  struct unpack_trees_options *o)
+{
+	const struct cache_entry *entry = src[0] ? src[0] : src[1];
+
+	/* Pruning just the incoming tree would delete other index entries. */
+	if (!ce_path_match(o->src_index, entry, o->unpack_data, NULL))
+		return src[0] ? keep_entry(src[0], o) : 0;
+	return oneway_merge(src, o);
+}
+
 /*
  * Merge worktree and untracked entries in a stash entry.
  *

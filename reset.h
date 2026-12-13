@@ -47,6 +47,14 @@ struct reset_working_tree_options {
 	 */
 	const struct object_id *orig_head;
 	/*
+	 * Files saved by a stash that can be removed by a hard reset
+	 * after verifying their contents. Other untracked files stay
+	 * protected, including ignored files.
+	 */
+	struct tree *saved_untracked;
+	/* Limit a hard reset of the index and worktree without moving HEAD. */
+	const struct pathspec *paths;
+	/*
 	 * Optional branch to switch to.
 	 */
 	const char *branch;

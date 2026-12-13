@@ -4,8 +4,10 @@
 #include "hex.h"
 #include "lockfile.h"
 #include "object-name.h"
+#include "read-cache.h"
 #include "refs.h"
 #include "reset.h"
+#include "sparse-index.h"
 #include "tree-walk.h"
 #include "tree.h"
 #include "unpack-trees.h"
@@ -85,6 +87,35 @@ static int update_refs(struct repository *repo,
 	return ret;
 }
 
+/*
+ * Treat a saved replacement as tracked only in memory for this reset.
+ * A fresh entry forces a content check, even with FSMonitor enabled.
+ */
+static int add_saved_file(const struct object_id *oid, struct strbuf *base,
+			  const char *name, unsigned int mode, void *data)
+{
+	struct index_state *istate = data;
+	struct cache_entry *ce;
+	size_t len = base->len;
+
+	if (S_ISDIR(mode))
+		return READ_TREE_RECURSIVE;
+	if (!S_ISREG(mode) && !S_ISLNK(mode))
+		return error(_("unexpected untracked entry in stash: '%s%s'"),
+			     base->buf, name);
+
+	strbuf_addstr(base, name);
+	ce = make_cache_entry(istate, mode, oid, base->buf, 0,
+			      CE_MATCH_REFRESH | CE_MATCH_IGNORE_FSMONITOR);
+	strbuf_setlen(base, len);
+	if (!ce)
+		return error(_("'%s%s' changed since it was stashed"),
+			     base->buf, name);
+
+	return add_index_entry(istate, ce,
+			       ADD_CACHE_OK_TO_ADD | ADD_CACHE_OK_TO_REPLACE);
+}
+
 int reset_working_tree(struct repository *r,
 		       const struct reset_working_tree_options *opts)
 {
@@ -102,6 +133,7 @@ int reset_working_tree(struct repository *r,
 	struct tree *tree;
 	struct index_state scratch_index = INDEX_STATE_INIT(r);
 	struct index_state *istate;
+	struct pathspec paths = { 0 };
 	const char *action;
 	int ret = 0, nr = 0;
 
@@ -116,6 +148,8 @@ int reset_working_tree(struct repository *r,
 
 	if (update_orig_head && !update_head)
 		BUG("cannot update ORIG_HEAD without updating HEAD");
+	if (opts->paths && (!reset_hard || update_head || refs_only))
+		BUG("path-limited reset cannot update refs");
 
 	if (!refs_only && !dry_run && repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR) < 0) {
 		ret = -1;
@@ -157,6 +191,20 @@ int reset_working_tree(struct repository *r,
 		istate = r->index;
 	}
 
+	if (opts->paths && pathspec_needs_expanded_index(istate, opts->paths))
+		ensure_full_index(istate);
+
+	if (opts->saved_untracked) {
+		struct pathspec all = { 0 };
+
+		if (!reset_hard)
+			BUG("saved untracked files require a hard reset");
+		if (read_tree(r, opts->saved_untracked, &all, add_saved_file, istate)) {
+			ret = -1;
+			goto leave_reset_head;
+		}
+	}
+
 	action = reset_hard ? "reset" : "checkout";
 	setup_unpack_trees_porcelain(&unpack_tree_opts, action);
 	unpack_tree_opts.head_idx = 1;
@@ -166,10 +214,16 @@ int reset_working_tree(struct repository *r,
 	unpack_tree_opts.update = !dry_run;
 	unpack_tree_opts.dry_run = dry_run;
 	unpack_tree_opts.merge = 1;
-	unpack_tree_opts.preserve_ignored = 0; /* FIXME: !overwrite_ignore */
+	unpack_tree_opts.preserve_ignored = !!opts->saved_untracked;
 	init_checkout_metadata(&unpack_tree_opts.meta, switch_to_branch, oid, NULL);
 	if (reset_hard) {
-		unpack_tree_opts.skip_cache_tree_update = 1;
+		if (opts->paths) {
+			paths = *opts->paths;
+			unpack_tree_opts.unpack_data = &paths;
+			unpack_tree_opts.fn = oneway_merge_selected;
+		} else {
+			unpack_tree_opts.skip_cache_tree_update = 1;
+		}
 		unpack_tree_opts.reset = UNPACK_RESET_PROTECT_UNTRACKED;
 	}
 
@@ -198,7 +252,7 @@ int reset_working_tree(struct repository *r,
 		goto leave_reset_head;
 	}
 
-	if (reset_hard)
+	if (reset_hard && !opts->paths)
 		prime_cache_tree(r, r->index, tree);
 
 	if (write_locked_index(r->index, &lock, COMMIT_LOCK) < 0) {
