@@ -37,10 +37,12 @@ void fastgit_start_index_protocol(void)
 	char name[64];
 
 	bypassed = bypass && *bypass;
-	if (bypassed)
-		return;
 
-	/* Cover aliases and native commands that never load the client. */
+	/*
+	 * A bypassed Git skips the client, including waiting and recovery.
+	 * Keep its index transactions visible to other processes, just as
+	 * for aliases and native commands that never load the client.
+	 */
 	snprintf(name, sizeof(name), "Local\\FastGit.index-protocol.v1.%lu",
 		 GetCurrentProcessId());
 	index_protocol = index_event(name);
@@ -88,7 +90,9 @@ HANDLE fastgit_index_owner(const char *path)
 	if (!index_protocol)
 		return NULL;
 	sep = find_last_dir_sep(path);
-	if (!sep || strcasecmp(sep + 1, "index.lock"))
+	/* A hook can edit the pending index even if its parent exits. */
+	if (!sep || (strcasecmp(sep + 1, "index.lock") &&
+		     strcasecmp(sep + 1, "index.lock.lock")))
 		return NULL;
 
 	/* A child can replace the lock file before the parent commits it. */

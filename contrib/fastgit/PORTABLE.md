@@ -87,8 +87,7 @@ the actual index. A commit waiting in a hook still protects its own
 index. Another worktree using this build can recover a stale lock
 independently. A Git process launched after the same lock was first
 observed cannot own it. An earlier Git process without ownership
-information, including an older or bypassed Git, may delay recovery
-until it exits.
+information, such as an older build, may delay recovery until it exits.
 
 Use `git fastgit lock status` to inspect the lock. An unclaimed handle
 alone does not prove that the transaction has ended. To bound waiting,
@@ -178,8 +177,9 @@ in use. Stop FSMonitor with `git fsmonitor--daemon stop` in its worktree.
 
 ## Diagnostics
 
-Set `FASTGIT_BYPASS` to any nonempty value to run the original Git code
-in this executable, skipping the accelerator and its lock handling.
+Set `FASTGIT_BYPASS` to any nonempty value to run native Git in this
+executable without acceleration, lock waiting or stale lock recovery.
+Other processes can still identify this Git's active index transactions.
 Remove the variable to enable acceleration and management commands again.
 Git's own caches still apply in bypass mode. The second query below
 also disables them for comparison.
