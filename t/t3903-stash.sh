@@ -817,7 +817,6 @@ test_expect_success 'stash --keep-index protects replacements of new entries' '
 		test other = "$(cat file)" &&
 		after=$(git write-tree) &&
 		test_cmp_rev "$before" "$after" &&
-		git reset --hard &&
 		git stash pop --index &&
 		test saved = "$(cat dir)" &&
 		test leaf = "$(cat file/child)" &&
@@ -1056,6 +1055,55 @@ test_expect_success 'stash notices ignored children created by a tracked filter'
 		test changed = "$(cat z)" &&
 		git diff --cached --exit-code &&
 		test_must_fail git rev-parse --verify refs/stash
+	)
+'
+
+test_expect_success 'pop --index applies from the index left by --keep-index' '
+	test_create_repo kept-index &&
+	(
+		cd kept-index &&
+		test_commit base file base &&
+		echo staged >file &&
+		git add file &&
+		before=$(git write-tree) &&
+		rm file &&
+		mkdir file &&
+		echo saved >file/child &&
+		git stash push -k &&
+		test staged = "$(cat file)" &&
+		git stash pop --index &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
+		test saved = "$(cat file/child)" &&
+		git stash list >actual &&
+		test_must_be_empty actual
+	)
+'
+
+test_expect_success 'stash protects replacements of staged additions without -u' '
+	test_create_repo staged-only-replacements &&
+	(
+		cd staged-only-replacements &&
+		test_commit base &&
+		mkdir dir &&
+		echo staged >dir/file &&
+		echo other >file &&
+		git add dir file &&
+		before=$(git write-tree) &&
+		rm -rf dir file &&
+		echo saved >dir &&
+		mkdir file &&
+		echo leaf >file/child &&
+		echo unrelated >loose &&
+		git stash push &&
+		test_path_is_missing dir &&
+		test_path_is_missing file &&
+		test unrelated = "$(cat loose)" &&
+		git stash pop --index &&
+		test saved = "$(cat dir)" &&
+		test leaf = "$(cat file/child)" &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after"
 	)
 '
 
