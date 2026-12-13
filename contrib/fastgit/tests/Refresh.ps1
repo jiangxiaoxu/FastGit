@@ -137,6 +137,23 @@ try {
 
         if ($variant -eq 'plain') {
             Assert-NoWrite $readOnly
+            # Deny file creation only on this temporary .git directory.
+            $dir = [IO.DirectoryInfo]::new("$repo/.git")
+            $test = [IO.FileSystemAclExtensions]::GetAccessControl($dir)
+            $access = [Security.AccessControl.AccessControlSections]::Access
+            $saved = $test.GetSecurityDescriptorSddlForm($access)
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, 'CreateFiles', 'None', 'None', 'Deny')
+            $test.AddAccessRule($rule)
+            try {
+                [IO.FileSystemAclExtensions]::SetAccessControl($dir, $test)
+                Assert-NoWrite $status
+                Assert-NoWrite $refresh -ExitCode 128
+            } finally {
+                $test.SetSecurityDescriptorSddlForm($saved, $access)
+                [IO.FileSystemAclExtensions]::SetAccessControl($dir, $test)
+            }
             [IO.File]::WriteAllText("$index.lock", 'other writer')
             try {
                 # 零超时保留原生 Git 的即时锁冲突行为. 默认等待与自动回收另见 Lock.ps1.

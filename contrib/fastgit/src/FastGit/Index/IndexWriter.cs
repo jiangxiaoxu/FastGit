@@ -4,7 +4,7 @@ using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
 
-internal enum WriteResult { Written, Busy, Changed }
+internal enum WriteResult { Written, Busy, Unavailable, Changed }
 
 internal readonly record struct StatUpdate(
     IndexEntry Entry,
@@ -28,9 +28,10 @@ internal static class IndexWriter
             throw new ArgumentException("An index refresh requires stat updates.", nameof(updates));
 
         indexPath = Path.GetFullPath(indexPath);
-        using var output = IndexLock.TryCreate(indexPath + ".lock");
+        using var output = IndexLock.TryCreate(indexPath + ".lock",
+            out bool busy);
         if (output == null)
-            return WriteResult.Busy;
+            return busy ? WriteResult.Busy : WriteResult.Unavailable;
 
         bool committed = false;
         try
