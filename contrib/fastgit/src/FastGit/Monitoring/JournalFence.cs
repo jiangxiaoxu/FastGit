@@ -18,6 +18,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly string _root;
     private Watermark? _cursor;
 
+    public bool RetryLater { get; private set; }
+
     internal readonly record struct Watermark(ulong Journal, long First, long Next)
     {
         public bool Covers(Watermark previous) =>
@@ -81,13 +83,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
             long position = start.Next;
             for (int page = 0; position < end.Next; page++)
             {
-                if (page == 4) return "USN page limit";
+                if (page == 4)
+                {
+                    RetryLater = true;
+                    return "USN page limit";
+                }
                 if (!ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size))
                     return "USN read failed";
                 if (!ParsePage(buffer.AsSpan(0, size), ref position,
-                    parents, ref count))
-                    return "USN invalid or over-budget page";
+                    parents, ref count, out bool full))
+                {
+                    RetryLater = full;
+                    return full ? "USN parent limit" : "USN invalid page";
+                }
             }
 
             // USN 无文件名. 仅在批内按父 ID 去重, 目录可能随时改名或被删除.
@@ -97,8 +106,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 using var directory = OpenParent(id);
                 if (directory.IsInvalid)
-                    return "USN parent open failed: " +
-                        Marshal.GetLastPInvokeError();
+                {
+                    const int accessDenied = 5;
+                    int error = Marshal.GetLastPInvokeError();
+                    RetryLater = error == accessDenied;
+                    return $"USN parent open failed: {error}";
+                }
                 int length = ReadPath(directory, path);
                 if (length == 0) return "USN parent path unavailable";
                 if (!CollectDirectory(_root, path[..length], changed,
@@ -145,8 +158,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 buffer.Length, out size, 0) != 0 && size >= 8 && size <= buffer.Length;
     }
 
-    internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position, Span<ParentId> parents, ref int count)
+    internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,
+        Span<ParentId> parents, ref int count, out bool full)
     {
+        full = false;
         if (data.Length <= 8)
             return false;
         long next = ReadInt64LittleEndian(data);
@@ -171,8 +186,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
             int parent = FindId(parents[..count], id);
             if (parent < 0)
             {
-                if (count == parents.Length || id.Value == 0)
+                if (id.Value == 0) return false;
+                if (count == parents.Length)
+                {
+                    full = true;
                     return false;
+                }
                 parent = count++;
                 parents[parent] = id;
             }

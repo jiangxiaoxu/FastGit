@@ -123,6 +123,18 @@ try {
     Assert-Parity @('diff-files', '--name-only', '-z', '--')
     Assert-Parity @('--no-optional-locks', 'diff', '--quiet') -ExpectFailure
     $queryEnd = Get-Stats
+    if ($queryEnd.hits -lt $queryStart.hits + 2 -and
+        $queryEnd.overflows -gt $queryStart.overflows) {
+        # A volume gap must evict both entries. Check reuse again on
+        # the replacement baseline, without relaxing output parity.
+        $scope = $readOnly + @('--renames', '--', 'Script/')
+        Assert-Parity $scope
+        Assert-Parity $filesChanged
+        $queryStart = Get-Stats
+        Assert-Parity $scope
+        Assert-Parity $filesChanged
+        $queryEnd = Get-Stats
+    }
     if ($queryEnd.hits -lt $queryStart.hits + 2) {
         $samples = @($queryStart, $queryEnd) | ConvertTo-Json -Compress
         throw "No cache reuse for scoped status and diff. $samples"

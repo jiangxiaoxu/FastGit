@@ -61,9 +61,12 @@ query, it checks notifications, index and configuration changes, plus the
 USN journal where available. Gaps, overflow and expired snapshots can
 require a new scan. Check `overflows` and `lastGap` in the JSON report.
 A deleted directory in a journal batch can be excluded only if its
-surviving parent is confirmed to be outside the worktree.
-Files changing concurrently with a query can affect
-the result. Use `git fastgit verify --full` to check against a disk scan.
+surviving parent is confirmed to be outside the worktree. If the journal
+exceeds its read budget or a parent denies access, the service discards
+the snapshot and builds a new one using directory notifications. This
+mode expires after 30 seconds. The next baseline retries the journal.
+Files changing concurrently with a query can affect the result.
+Use `git fastgit verify --full` to check against a disk scan.
 
 `git --no-optional-locks status` leaves the index unchanged. Ordinary
 `status` can refresh file metadata. Supported index writers wait for a

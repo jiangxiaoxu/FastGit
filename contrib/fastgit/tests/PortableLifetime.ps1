@@ -135,6 +135,39 @@ try {
 		}
 	}
 
+	# Unrelated volume activity must not make every lookup scan the tree.
+	$initial = Get-WorktreeStats $repo
+	if ($initial.journal) {
+		$noise = Get-TestWorktree 'outside'
+		foreach ($round in 1, 2) {
+			for ($i = 0; $i -lt 192; ++$i) {
+				$dir = "$noise/$i"
+				[void][Directory]::CreateDirectory($dir)
+				[File]::WriteAllText("$dir/temp", "$round")
+			}
+			$r = Invoke-Program $git $query $repo $isolated
+			Assert-ProgramEqual $r $result "busy volume $round"
+			$now = Get-WorktreeStats $repo
+			if ($round -eq 1) {
+				if (!$now.watching -or $now.journal -or
+					$now.fullScans -le $initial.fullScans) {
+					throw 'Expected new watch after USN gap'
+				}
+				$rebuilt = $now
+			} elseif ($now.hits -le $rebuilt.hits -or
+				$now.fullScans -ne $rebuilt.fullScans) {
+				throw 'Repeated rescan under volume load'
+			}
+		}
+		[File]::WriteAllText("$repo/live.txt", 'new')
+		$r = Invoke-Program $git $query $repo $isolated
+		$disk = Invoke-Program $git $query $repo $native
+		Assert-ProgramEqual $r $disk 'watch after USN gap'
+		if ($r.Stdout.Length -le $result.Stdout.Length) {
+			throw 'Watcher missed the in-tree change'
+		}
+	}
+
 	# Bypass the cmd launcher so the real Git inherits our extra handle.
 	$probe = Join-Path $sandbox 'inherited.bin'
 	$held = [File]::Open($probe, 'CreateNew', 'Write', 'Inheritable')

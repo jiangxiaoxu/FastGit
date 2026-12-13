@@ -14,11 +14,13 @@ internal sealed class Observation : IDisposable
     private readonly JournalFence? journal;
     private Stamp index;
     private readonly long created = Environment.TickCount64;
+    public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
+    public bool JournalBlocked => journal?.RetryLater == true;
     public Stamp IndexStamp => index;
     public FileIdentity RootIdentity => worktree.Identity;
 
-    public Observation(RepositoryLayout layout)
+    public Observation(RepositoryLayout layout, bool useJournal)
     {
         this.layout = layout;
         worktree = new DirectoryWatch(layout.Root, true);
@@ -28,7 +30,7 @@ internal sealed class Observation : IDisposable
                 repository = new DirectoryWatch(layout.GitDir, true);
             if (!layout.CommonDir.Equals(layout.GitDir, StringComparison.OrdinalIgnoreCase))
                 common = new DirectoryWatch(layout.CommonDir, true);
-            journal = JournalFence.TryOpen(layout.Root);
+            if (useJournal) journal = JournalFence.TryOpen(layout.Root);
             index = Stamp.Read(layout.IndexPath);
         }
         catch { Dispose(); throw; }
@@ -57,7 +59,8 @@ internal sealed class Observation : IDisposable
         // 查询时核对通知, 卷日志及元数据. 长时间空闲, 休眠或监听失效后重新建立基线.
         bool metadata = !StillWatchingOriginalPaths() ||
             Stamp.Read(layout.IndexPath) != index || layout.HasChanged ||
-            Environment.TickCount64 - created > (HasJournal ? 300_000 : 30_000);
+            Environment.TickCount64 - created >
+                (HasJournal ? 300_000 : WatchOnlyLifetimeMs);
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? reason = journal?.Drain(parents);
         bool lost = reason != null;

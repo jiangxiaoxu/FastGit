@@ -24,7 +24,8 @@ internal sealed partial class Reports : JsonSerializerContext;
 
 internal sealed partial class Repository
 {
-    private Result Self(string[] args, bool sameEnvironment)
+    private Result Self(string[] args, bool sameEnvironment,
+        bool retryGap = true)
     {
         if (args is ["stats" or "status", ..]) return Stats(args.Contains("--json"));
         if (args is ["start"])
@@ -59,9 +60,12 @@ internal sealed partial class Repository
             ["verify", ..] => Verify(true, args.Contains("--full")),
             _ => Result.Failure("unknown service command.", 2)
         };
-        if (watch != null && DrainChanges().Any)
+        if (watch != null && DrainChanges() is { Any: true } changes)
         {
+            bool retry = retryGap && changes.Lost &&
+                changes.Paths.Count == 0 && !changes.Metadata;
             Reset();
+            if (retry) return Self(args, sameEnvironment, false);
             return Result.Failure("worktree changed during inspection. Try again.");
         }
         return result;
