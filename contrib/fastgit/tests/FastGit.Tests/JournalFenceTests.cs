@@ -129,7 +129,7 @@ public sealed class JournalFenceTests
     [InlineData("refs/heads/fsmonitor--daemon/cookies", false)]
     [InlineData("fsmonitor--daemon/cookies-new", false)]
     [InlineData("fsmonitor--daemon", false)]
-    public void OnlyMonitorCookiesPermitQuietRenewal(string parent,
+    public void MatchesOnlyCookieDirectoriesUnderGitMetadata(string parent,
         bool expected)
     {
         Assert.Equal(expected, Observation.IsCookieDirectory(parent));

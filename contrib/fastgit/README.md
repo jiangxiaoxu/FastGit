@@ -66,8 +66,10 @@ fastgit self --help
   Watch-only snapshots expire after 30 seconds. With continuous USN
   coverage the first query after five minutes can renew a quiet snapshot
   after checking index identity, rule contents and HEAD. Git's own
-  FSMonitor cookies do not count as edits. Use `fastgit self verify --full`
-  for an independent disk comparison.
+  FSMonitor cookies and recognized prefetch activity can preserve a
+  quiet period. Pack and ref updates still invalidate cached command
+  output. Use `fastgit self verify --full` for an independent disk
+  comparison.
 
 ### 写入与锁
 

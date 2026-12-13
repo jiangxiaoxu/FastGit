@@ -72,9 +72,12 @@ next baseline retries the journal.
 With a continuous journal, the first query after five minutes checks
 whether the worktree stayed quiet. To renew the snapshot it verifies
 the original index identity, configuration and rule files, and HEAD.
-Git's FSMonitor synchronization cookies do not count as edits. A period
-with worktree changes still expires. Files changing during a query
-can affect the result.
+Git's FSMonitor synchronization cookies do not count as edits. A
+background `git maintenance` prefetch can also keep the worktree
+snapshot warm. New packs still invalidate cached command output,
+and ref updates trigger a fresh comparison against HEAD.
+Worktree edits, branch changes or unrecognized activity prevent
+renewal. Files changing during a query can affect the result.
 Use `git fastgit verify --full` to check against a disk scan.
 
 Git can lengthen abbreviated object names as more objects arrive.

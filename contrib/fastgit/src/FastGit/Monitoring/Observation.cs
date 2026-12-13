@@ -96,8 +96,12 @@ internal sealed class Observation : IDisposable
         bool objects = false;
         bool refs = Changed(ref head, headPath);
         refs |= Changed(ref packed, packedPath);
+        observedChanges |= refs;
+        PrefetchBatch? prefetch = null;
+        var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        void ObserveGitPath(string path, ChangeKind kind, string gitDir)
+        void ObserveGitPath(string path, ChangeKind kind, string gitDir,
+            string? worktreePath = null)
         {
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
             // ReFS can deliver a late timestamp change for the info
@@ -107,11 +111,17 @@ internal sealed class Observation : IDisposable
                 infoDirectory != null &&
                 FileIdentity.At(Path.Combine(gitDir, path)) == infoDirectory)
                 return;
-            if (!observedChanges)
+            if (HasJournal && !observedChanges)
             {
                 int end = path.LastIndexOf('/');
-                observedChanges = end < 0 ||
-                    !IsCookieDirectory(path.AsSpan(0, end));
+                if (end < 0 || !IsCookieDirectory(path.AsSpan(0, end)))
+                {
+                    if (!(prefetch ??= new()).Accept(path, kind))
+                        observedChanges = true;
+                    else if (worktreePath != null && parents.Count != 0)
+                        parents.Remove(worktreePath[
+                            ..worktreePath.LastIndexOf('/')]);
+                }
             }
             if (path.EndsWith(".lock", cmp)) return;
             int slash = path.IndexOf('/');
@@ -146,20 +156,16 @@ internal sealed class Observation : IDisposable
             }
         }
 
-        var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? reason = journal?.Drain(parents);
         bool lost = reason != null;
         List<PathChange> events = [];
         lost |= !worktree.Drain(events);
-        if (!observedChanges)
-            observedChanges = parents.Any(p =>
-                !p.StartsWith(".git/", StringComparison.Ordinal) ||
-                !IsCookieDirectory(p.AsSpan(5)));
         List<PathChange> paths = [];
         foreach (var item in events)
         {
             if (item.Path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
-                ObserveGitPath(item.Path[5..], item.Kind, layout.GitDir);
+                ObserveGitPath(item.Path[5..], item.Kind, layout.GitDir,
+                    item.Path);
             else if (item.Path.Equals(".git",
                 StringComparison.OrdinalIgnoreCase))
             {
@@ -173,6 +179,12 @@ internal sealed class Observation : IDisposable
                 parents.Remove(slash < 0 ? "" : item.Path[..slash]);
             }
         }
+        // USN records have no names. Only discount a metadata parent
+        // matched by a specific maintenance notification, or a cookie.
+        if (!observedChanges)
+            observedChanges = parents.Any(p =>
+                !p.StartsWith(".git/", StringComparison.Ordinal) ||
+                !IsCookieDirectory(p.AsSpan(5)));
         // 卷日志有变化而工作树通知没有覆盖对应目录时, 禁止复用原结果.
         if (parents.Any(p => !p.Equals(".git", StringComparison.OrdinalIgnoreCase) &&
             !p.StartsWith(".git/", StringComparison.OrdinalIgnoreCase)))
@@ -195,8 +207,8 @@ internal sealed class Observation : IDisposable
                 ObserveGitPath(item.Path, item.Kind, layout.CommonDir);
         }
         metadata |= (refs || objects) && layout.RefDependentConfig;
-        observedChanges |= changedIndex || refs || metadata || lost ||
-            paths.Count != 0;
+        observedChanges |= changedIndex || metadata || lost ||
+            paths.Count != 0 || prefetch is { Confirmed: false };
         if ((!HasJournal || observedChanges) &&
             Environment.TickCount64 - checkedSince > LifetimeMs)
         {
