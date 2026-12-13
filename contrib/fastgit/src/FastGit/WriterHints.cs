@@ -25,10 +25,11 @@ internal sealed partial class Repository
             pending = DrainChanges();
             if (pending.Lost || pending.Metadata)
                 return Result.Ok("/\0"u8.ToArray());
-            // A formatted status has no machine-readable dirty list.
+            // A listing or formatted reply alone has no dirty list.
+            // Later notifications cannot describe earlier edits.
             // If an external writer replaced the index, no previous
             // worktree result can certify what the new index contains.
-            if ((records.Count == 0 && exact.Count != 0) ||
+            if (records.Count == 0 ||
                 (pending.Index &&
                 (prefetched?.Delta == null ||
                  FileIdentity.At(layout.IndexPath) != prefetched.Identity)))

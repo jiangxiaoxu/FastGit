@@ -127,6 +127,12 @@ internal static unsafe class NativeClient
 
         if (index != null)
         {
+            // Explicit bitmap edits must preserve flags on other paths.
+            if (route.Command == "update-index" &&
+                route.Args.TakeWhile(arg => arg != "--").Any(arg =>
+                    arg is "--fsmonitor-valid" or "--no-fsmonitor-valid"
+                        or "--fsmonitor" or "--no-fsmonitor"))
+                return -1;
             writerRoot = route.Root;
             FetchHints(hints, capacity);
         }
@@ -134,14 +140,8 @@ internal static unsafe class NativeClient
     }
 
     [UnmanagedCallersOnly(EntryPoint = "fastgit_recheck_v1")]
-    public static void Recheck(byte* hints, int capacity)
-    {
-        if (writerRoot == null || capacity < 2) return;
-        bool hadHints = publication != null || hints[0] != 0;
-        new Span<byte>(hints, capacity).Clear();
-        if (hadHints) hints[0] = (byte)'/';
+    public static void Recheck(byte* hints, int capacity) =>
         FetchHints(hints, capacity);
-    }
 
     private static void FetchHints(byte* hints, int capacity)
     {
@@ -152,8 +152,6 @@ internal static unsafe class NativeClient
                 new Span<byte>(hints, capacity));
             if (signal != null)
                 publication = signal;
-            else if (publication != null)
-                hints[0] = (byte)'/';
         }
         catch (Exception) { } // Always leave execution to the builtin.
     }

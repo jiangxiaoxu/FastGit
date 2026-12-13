@@ -92,8 +92,12 @@ The root `git.exe` is an unstripped build product. Test the assembled
   `unpack-trees.c` rechecks monitored files at risk of replacement.
   Writers check for an existing daemon without starting one. Waiting
   for a busy pipe and exchanging the request share a 50 ms budget.
-  A timeout forces a native check. `sequencer.c` rechecks after an
-  external command or a todo editor. Exit notifications cover success and
+  A timeout, absent service or missing worktree snapshot requests a
+  native FSMonitor recheck. An index listing cannot describe changes
+  made before the watch began. `builtin/add.c` limits the extra checks
+  to Git's parsed pathspec. Explicit FSMonitor flag edits bypass hints.
+  `sequencer.c` rechecks after an external command or a todo editor.
+  Exit notifications cover success and
   conflicts. Background prefetch checks the published file and never
   runs a Git command, hook or filter.
 - `builtin/stash.c` preloads the working tree in parallel for

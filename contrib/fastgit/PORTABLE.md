@@ -107,10 +107,16 @@ Common overrides such as `-c user.name=...`, `-c user.email=...` and
 and unsupported overrides stay on the native path.
 
 Reported edits can invalidate stale FSMonitor results. The daemon
-cannot mark a file clean for a writer. Rebase can request fresh hints
-after a todo editor or an external `exec` command. The service can
-prefetch a published index at command exit, even after a conflict.
-It never retries a command that wrote an index.
+cannot mark a file clean for a writer. A cold or empty service and an
+index listing alone cannot account for edits made before the watch.
+In these cases supported writers recheck the working files they need.
+This can cost more on a large FSMonitor-enabled tree. Run a read-only
+porcelain status first to establish a worktree snapshot.
+
+Rebase can request fresh hints after a todo editor or an external
+`exec` command. The service can prefetch a published index at command
+exit, even after a conflict. It never retries a command that wrote an
+index.
 
 The next status checks the actual index, HEAD and notifications,
 including changes made by other Git installations. For ordinary files
