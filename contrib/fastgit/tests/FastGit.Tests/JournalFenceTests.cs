@@ -121,6 +121,36 @@ public sealed class JournalFenceTests
         }
     }
 
+    [Theory]
+    [InlineData("fsmonitor--daemon/cookies", true)]
+    [InlineData("worktrees/project one/fsmonitor--daemon/cookies", true)]
+    [InlineData("worktrees//fsmonitor--daemon/cookies", false)]
+    [InlineData("worktrees/one/fsmonitor--daemon/cookies/foo", false)]
+    [InlineData("refs/heads/fsmonitor--daemon/cookies", false)]
+    [InlineData("fsmonitor--daemon/cookies-new", false)]
+    [InlineData("fsmonitor--daemon", false)]
+    public void OnlyMonitorCookiesPermitQuietRenewal(string parent,
+        bool expected)
+    {
+        Assert.Equal(expected, Observation.IsCookieDirectory(parent));
+    }
+
+    [Fact]
+    public void DeletedSequencerDirectoriesStayInTheMetadataStream()
+    {
+        const string root = @"\\?\E:\Work\Repo";
+        List<string> changed = [];
+        Assert.True(CollectDirectory(root, root + @"\.git", changed, true));
+        Assert.True(CollectDirectory(root, root + @"\.git\refs",
+            changed, true));
+        Assert.False(CollectDirectory(root, root + @"\.github",
+            changed, true));
+        Assert.False(CollectDirectory(root, root + @"\src\.git",
+            changed, true));
+        Assert.False(CollectDirectory(root, root, changed, true));
+        Assert.Equal(new[] { ".git", ".git/refs" }, changed);
+    }
+
     [Fact]
     public void PublishesOnlyRelativeDirectoriesInsideThePhysicalRoot()
     {

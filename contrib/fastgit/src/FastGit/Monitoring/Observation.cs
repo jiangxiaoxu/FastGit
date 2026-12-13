@@ -16,8 +16,11 @@ internal sealed class Observation : IDisposable
     private readonly JournalFence? journal;
     private Stamp index, head, packed;
     private readonly string headPath, packedPath;
-    private readonly long created = Environment.TickCount64;
+    private long checkedSince = Environment.TickCount64;
+    private bool observedChanges;
+    private readonly FileIdentity? initialIndex;
     public const int WatchOnlyLifetimeMs = 30_000;
+    private long LifetimeMs => HasJournal ? 300_000 : WatchOnlyLifetimeMs;
     public bool HasJournal => journal != null;
     public bool JournalBlocked => journal?.RetryLater == true;
     public Stamp IndexStamp => index;
@@ -37,6 +40,7 @@ internal sealed class Observation : IDisposable
                 common = new DirectoryWatch(layout.CommonDir, true);
             if (useJournal) journal = JournalFence.TryOpen(layout.Root);
             index = Stamp.Read(layout.IndexPath);
+            if (HasJournal) initialIndex = FileIdentity.At(layout.IndexPath);
             head = Stamp.Read(headPath);
             packed = Stamp.Read(packedPath);
         }
@@ -59,13 +63,25 @@ internal sealed class Observation : IDisposable
             IndexWriter.Matches(layout.IndexPath, published);
     }
 
+    // Git's own FSMonitor touches a cookie for each synchronization.
+    // A linked worktree can report it through both metadata watches.
+    // Call only for paths relative to a confirmed Git directory.
+    internal static bool IsCookieDirectory(ReadOnlySpan<char> path)
+    {
+        const string linked = "worktrees/";
+        if (path.StartsWith(linked, StringComparison.Ordinal))
+        {
+            path = path[linked.Length..];
+            int slash = path.IndexOf('/');
+            if (slash <= 0) return false;
+            path = path[(slash + 1)..];
+        }
+        return path.SequenceEqual("fsmonitor--daemon/cookies");
+    }
+
     public Changes Drain(bool publishing = false)
     {
-        // 查询时核对通知, 卷日志及元数据. 长时间空闲, 休眠或监听失效后重新建立基线.
-        bool metadata = !StillWatchingOriginalPaths() ||
-            layout.HasChanged ||
-            Environment.TickCount64 - created >
-                (HasJournal ? 300_000 : WatchOnlyLifetimeMs);
+        bool metadata = !StillWatchingOriginalPaths() || layout.HasChanged;
         var previous = index;
         bool changedIndex = Changed(ref index, layout.IndexPath);
         bool refs = Changed(ref head, headPath);
@@ -74,18 +90,37 @@ internal sealed class Observation : IDisposable
         void ObserveGitPath(string path)
         {
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+            if (!observedChanges)
+            {
+                int end = path.LastIndexOf('/');
+                observedChanges = end < 0 ||
+                    !IsCookieDirectory(path.AsSpan(0, end));
+            }
             if (path.EndsWith(".lock", cmp)) return;
-            if (path.Equals("index", cmp))
-                changedIndex |= !publishing;
-            else if (path.Equals("HEAD", cmp) ||
-                path.Equals("packed-refs", cmp) ||
-                path.Equals("refs", cmp) || path.StartsWith("refs/", cmp) ||
-                path.Equals("MERGE_HEAD", cmp) ||
-                path.Equals("MERGE_MSG", cmp) ||
-                path.Equals("MERGE_MODE", cmp))
-                refs = true;
-            else
-                metadata |= Significant(path);
+            int slash = path.IndexOf('/');
+            string top = slash < 0 ? path : path[..slash];
+            switch (top.ToLowerInvariant())
+            {
+                case "index":
+                    changedIndex |= !publishing;
+                    break;
+                // Force a new HEAD comparison and fresh operation
+                // headers, retaining the continuous worktree watch.
+                case "head" or "packed-refs" or "refs" or "merge_head" or
+                    "merge_msg" or "merge_mode" or "squash_msg" or
+                    "cherry_pick_head" or "revert_head" or "rebase_head" or
+                    "rebase-merge" or "rebase-apply" or "sequencer":
+                    refs = true;
+                    break;
+                case "commondir" or "gitdir" or "config" or
+                    "config.worktree" or "hooks" or "info" or "reftable" or
+                    "shallow" or "modules" or "bisect_log":
+                    metadata = true;
+                    break;
+                case "logs" when path.Equals("logs/refs/stash", cmp):
+                    refs = true;
+                    break;
+            }
         }
 
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -93,13 +128,21 @@ internal sealed class Observation : IDisposable
         bool lost = reason != null;
         List<PathChange> events = [];
         lost |= !worktree.Drain(events);
+        if (!observedChanges)
+            observedChanges = parents.Any(p =>
+                !p.StartsWith(".git/", StringComparison.Ordinal) ||
+                !IsCookieDirectory(p.AsSpan(5)));
         List<PathChange> paths = [];
         foreach (var item in events)
         {
             if (item.Path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
                 ObserveGitPath(item.Path[5..]);
-            else if (item.Path.Equals(".git", StringComparison.OrdinalIgnoreCase))
+            else if (item.Path.Equals(".git",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                observedChanges = true;
                 metadata |= repository != null;
+            }
             else
             {
                 paths.Add(item);
@@ -127,11 +170,29 @@ internal sealed class Observation : IDisposable
             foreach (var item in events) ObserveGitPath(item.Path);
         }
         metadata |= refs && layout.RefDependentConfig;
+        observedChanges |= changedIndex || refs || metadata || lost ||
+            paths.Count != 0;
+        if (!HasJournal || observedChanges)
+            metadata |= Environment.TickCount64 - checkedSince > LifetimeMs;
         reason ??= lost ? "watcher overflow" : metadata ? "Git metadata event" :
             changedIndex || refs ? "index or reference update" :
             paths.Count > 0 ? $"{paths.Count} worktree events ({paths[0].Kind} {paths[0].Path})" : null;
         return new(metadata, lost, paths, reason, changedIndex, refs,
             previous);
+    }
+
+    // Only a foreground query can perform the periodic Git check.
+    // A writer probe may already have consumed events in this period.
+    public bool WithinLifetime(Git git)
+    {
+        long now = Environment.TickCount64;
+        if (now - checkedSince <= LifetimeMs)
+            return true;
+        if (observedChanges || !HasJournal || initialIndex == null ||
+            FileIdentity.At(layout.IndexPath) != initialIndex ||
+            !layout.ConfirmQuietBaseline(git)) return false;
+        checkedSince = now;
+        return true;
     }
 
     private static bool Changed(ref Stamp before, string path)
@@ -140,18 +201,6 @@ internal sealed class Observation : IDisposable
         if (current == before) return false;
         before = current;
         return true;
-    }
-
-    private static bool Significant(string name)
-    {
-        if (name.EndsWith(".lock", StringComparison.OrdinalIgnoreCase)) return false;
-        if (name.Equals("logs/refs/stash", StringComparison.OrdinalIgnoreCase)) return true;
-        int slash = name.IndexOf('/');
-        return (slash < 0 ? name : name[..slash]).ToLowerInvariant() is
-            "commondir" or "gitdir" or "config" or "config.worktree" or
-            "hooks" or "info" or "reftable" or "shallow" or "modules" or
-            "squash_msg" or "cherry_pick_head" or
-            "revert_head" or "bisect_log" or "rebase-merge" or "rebase-apply" or "sequencer";
     }
 
     public void Dispose()

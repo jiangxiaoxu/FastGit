@@ -114,7 +114,8 @@ internal sealed partial class Repository(string root) : IDisposable
         if (watch != null)
         {
             var changes = DrainChanges();
-            if (changes.Metadata || changes.Lost)
+            if (changes.Metadata || changes.Lost ||
+                !watch.WithinLifetime(git))
                 Reset();
             else if (changes.Index || changes.Refs)
             {

@@ -61,7 +61,13 @@ fastgit self --help
   can reuse a continuous observation. Lost events, changed rules and
   ambiguous paths trigger a fresh baseline. No idle directory scans.
 - 普通文件内容变化按路径检查. 文件属性由 Git 解释, 涉及 CRLF, LFS 或 clean filter 时交给 Git 复核. 纯未跟踪子树由 Git 重新列举, 替换旧结果. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
-- 文件系统通知存在延迟, 快照不保证与并发写入严格同步. 查询期间又有变化会尝试重新建立一次基线, 持续变化交给 Git. 有 USN 时最长约 5 分钟, 无 USN 时约 30 秒, 下一次查询重新建立基线. 重要操作前可以执行 `fastgit self verify --full`, 直接核验时也应区分有无 Git 缓存的结果.
+- Notifications can arrive late. A query retries once if its inputs
+  change during the scan. Continuing activity falls back to Git.
+  Watch-only snapshots expire after 30 seconds. With continuous USN
+  coverage the first query after five minutes can renew a quiet snapshot
+  after checking index identity, rule contents and HEAD. Git's own
+  FSMonitor cookies do not count as edits. Use `fastgit self verify --full`
+  for an independent disk comparison.
 
 ### 写入与锁
 

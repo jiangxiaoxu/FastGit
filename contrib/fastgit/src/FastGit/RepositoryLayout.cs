@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace FastGit;
 
 internal readonly record struct Stamp(long Length, DateTime Modified, DateTime Created)
@@ -13,6 +15,8 @@ internal sealed class RepositoryLayout
 {
     private readonly Dictionary<string, string> config = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly string? head;
+    private readonly byte[]? rules;
     public bool RefDependentConfig { get; private set; }
     public string Root { get; }
     public string GitDir { get; }
@@ -55,11 +59,15 @@ internal sealed class RepositoryLayout
     {
         Root = root;
         var layout = git.Read("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir",
-            "--git-common-dir", "--git-path", "index", "--show-object-format", "--git-path", "hooks/post-index-change");
+            "--git-common-dir", "--git-path", "index", "--show-object-format",
+            "--git-path", "hooks/post-index-change", "--verify", "--quiet",
+            "HEAD");
         string[] paths = layout.Utf8.TrimEnd('\n').Split('\n');
-        if (layout.Code != 0 || layout.Error.Length > 0 || paths.Length != 6 ||
+        if (layout.Error.Length > 0 ||
+            (layout.Code, paths.Length) is not ((0, 7) or (1, 6)) ||
             !Path.GetFullPath(paths[0]).Equals(root, StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException("Git did not confirm the worktree root.");
+        head = layout.Code == 0 ? paths[6] : null;
         GitDir = Path.GetFullPath(paths[1]);
         CommonDir = Path.GetFullPath(paths[2]);
         IndexPath = Path.GetFullPath(paths[3]);
@@ -92,8 +100,48 @@ internal sealed class RepositoryLayout
         Observe(Resolve(config.GetValueOrDefault("core.attributesfile", Path.Combine(xdg, "git", "attributes"))));
         Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitattributes"));
 
+        if (head != null && !NeedsExactEnvironment) rules = RuleSignature();
+
         string Resolve(string path) => path.StartsWith("~/", StringComparison.Ordinal)
             ? Path.Combine(home, path[2..]) : path;
+    }
+
+    // Global rules and a linked worktree's current branch can live
+    // outside the volume covered by the worktree journal. Recheck them
+    // only at the renewal boundary. Keep no configuration file contents.
+    public bool ConfirmQuietBaseline(Git git)
+    {
+        if (rules == null || RuleSignature() is not { } current ||
+            !rules.AsSpan().SequenceEqual(current)) return false;
+        var commit = git.Read("rev-parse", "--verify", "--quiet", "HEAD");
+        return commit.Code == 0 && commit.Error.Length == 0 &&
+            commit.Utf8.TrimEnd('\n') == head;
+    }
+
+    private byte[]? RuleSignature()
+    {
+        try
+        {
+            using var hash = IncrementalHash.CreateHash(
+                HashAlgorithmName.SHA256);
+            long remaining = 4 * 1024 * 1024;
+            foreach (var (path, stamp) in inputs)
+            {
+                if (stamp == default) continue;
+                if (stamp.Length > remaining) return null;
+                using var file = new FileStream(path, FileMode.Open,
+                    FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (file.Length != stamp.Length) return null;
+                hash.AppendData(SHA256.HashData(file));
+                remaining -= stamp.Length;
+            }
+            return hash.GetHashAndReset();
+        }
+        catch (Exception e) when (e is IOException or
+            UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     private void Observe(string? path)
