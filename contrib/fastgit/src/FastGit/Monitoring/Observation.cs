@@ -5,6 +5,8 @@ internal sealed record Changes(bool Metadata, bool Lost,
     Stamp PreviousIndex)
 {
     public bool Any => Metadata || Lost || Index || Refs || Paths.Count != 0;
+    public bool RefsOnly =>
+	Refs && !Index && !Metadata && !Lost && Paths.Count == 0;
 }
 
 internal sealed class Observation : IDisposable
@@ -196,8 +198,10 @@ internal sealed class Observation : IDisposable
         }
         reason ??= lost ? "watcher overflow" : metadata
             ? invalidation ?? "Git metadata event" :
-            changedIndex || refs ? "index or reference update" :
-            paths.Count > 0 ? $"{paths.Count} worktree events ({paths[0].Kind} {paths[0].Path})" : null;
+	    paths.Count > 0 ? $"{paths.Count} worktree events " +
+		$"({paths[0].Kind} {paths[0].Path})" :
+	    changedIndex ? "index update" :
+	    refs ? "reference or operation update" : null;
         return new(metadata, lost, paths, reason, changedIndex, refs,
             previous);
     }

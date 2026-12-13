@@ -136,11 +136,13 @@ try {
 
 	# The working tree and index stay put while the checked-out ref moves.
 	$state = Get-IndexState
+	$before = Get-Stats
 	$null = Invoke-Native @('update-ref', 'HEAD', 'main^')
 	if ($state -cne (Get-IndexState)) { throw 'update-ref changed index' }
-	Assert-Query 'external HEAD change' $all '^1 M\. '
+	Assert-Query 'external HEAD change' $all '^1 M\. ' $before
+	$before = Get-Stats
 	$null = Invoke-Native @('update-ref', 'HEAD', 'main')
-	Assert-Query 'restore HEAD' $all '^$'
+	Assert-Query 'restore HEAD' $all '^$' $before
 
 	# Equal-length index files, zero checksums and no worktree events.
 	foreach ($rev in 'main^', 'main') {

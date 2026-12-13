@@ -61,6 +61,15 @@ internal sealed partial class Repository(string root) : IDisposable
                         return Refresh(route, result);
                     return result;
                 }
+		// Recheck a late ref or sequencer event against HEAD.
+		// An intervening index can change which files count as
+		// untracked, even if its bytes are later restored.
+		if (attempt == 0 && concurrent.RefsOnly &&
+		    !layout.NeedsExactEnvironment)
+		{
+		    pending = concurrent;
+		    continue;
+		}
                 string reason = "working tree changed during query: " +
                     concurrent.Reason;
                 Reset(reason);

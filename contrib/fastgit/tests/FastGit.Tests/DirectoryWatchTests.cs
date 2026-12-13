@@ -9,6 +9,20 @@ public sealed class DirectoryWatchTests : IDisposable
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     [Fact]
+    public void OnlyIsolatedRefsAllowRecheckingWithoutADiskScan()
+    {
+	var refs = new Changes(false, false, [], null, false, true,
+	    default);
+	Assert.True(refs.RefsOnly);
+	Assert.False((refs with { Refs = false }).RefsOnly);
+	Assert.False((refs with { Index = true }).RefsOnly);
+	Assert.False((refs with { Lost = true }).RefsOnly);
+	Assert.False((refs with { Metadata = true }).RefsOnly);
+	var edit = new PathChange("tracked", ChangeKind.Modified);
+	Assert.False((refs with { Paths = [edit] }).RefsOnly);
+    }
+
+    [Fact]
     public async Task ReportsNestedWritesAndDeletesAcrossDrains()
     {
         string subtree = Directory.CreateDirectory(Path.Combine(_root, "Code")).FullName;
