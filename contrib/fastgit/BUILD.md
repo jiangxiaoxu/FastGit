@@ -103,6 +103,12 @@ The root `git.exe` is an unstripped build product. Test the assembled
   A merge also requests that check for rollback when the parent saw
   invalidations. The child cannot rely on in-memory flag changes.
   Stash also rechecks partially staged paths in its temporary index.
+  A push without writer hints invalidates the monitor bitmap before
+  collecting changes. A file and directory replacement can require a
+  third parent even without `-u`. The protected reset in `reset.c`
+  verifies saved contents before treating them as tracked in memory.
+  `stash apply --index` computes its staged result on a private copy.
+  Temporary indexes do not rotate the repository's split index base.
 - `IndexChanges.cs` reconciles a published index against the last
   observed snapshot. `Index/GitIndex.cs` verifies the complete encoding
   and rotates retired buffers. In the fork, a private read-only v2
@@ -110,6 +116,10 @@ The root `git.exe` is an unstripped build product. Test the assembled
   `wt-status.c` still compares the entire index to HEAD. The standalone
   backend uses a separate cached diff when refs change. Git interprets
   ordinary file conflicts across stages 1, 2 and 3.
+- `Monitoring/PathProbe.cs` checks the directory entry and path type
+  before accepting a deletion caused by a file and directory swap.
+  `StatusRecords.cs` records replacement directories so a move can
+  invalidate the cached children even without per-file events.
 - `Repository.cs` discards a query result when notifications arrive
   during the read. If only refs or sequencer state changed, it can
   keep the worktree watch and compare against HEAD again. An index
@@ -181,6 +191,15 @@ Writer route and sequencer tests cover subdirectories, temporary
 configuration, alternate indexes, interactive and apply-based rebase,
 local pull, am, partial staging, autostash, conflict recovery,
 cherry-pick and revert.
+
+Run the Git test harness against the packaged command for native stash
+changes. Set `GIT_TEST_INSTALLED` to the extracted `cmd` directory and
+use a short, isolated `TEST_OUTPUT_DIRECTORY` in the SDK shell. Cover
+`t2500-untracked-overwriting.sh`, `t3420-rebase-autostash.sh`,
+`t3903-stash.sh`, `t3904-stash-patch.sh` and
+`t3905-stash-include-untracked.sh`. These exercise both replacement
+directions, concurrent edits during a clean filter, path selections,
+unrelated staged changes and index extensions.
 
 `just test-setup` verifies both checksums and extracts the real installer
 with innounp. It compares executable files, DLLs, notices and sources,

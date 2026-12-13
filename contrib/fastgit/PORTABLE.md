@@ -26,7 +26,7 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.0)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.1)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
@@ -138,6 +138,27 @@ together via `-c`, including `core.untrackedCache=keep`. The service
 disables them for its own disk comparisons.
 If a repository's configured Git hides a change, use the diagnostics
 below before deciding whether to turn off FSMonitor in that repository.
+
+## File and directory replacements
+
+If a tracked file becomes a directory, status reports the missing
+tracked file and applies Git's normal ignore rules to the new children.
+The reverse change reports the missing tracked children. A directory
+move can invalidate their cached listing in one notification.
+
+For replacements of paths in HEAD or the index, `git stash push` saves
+the untracked replacement in the third parent even without `-u`.
+Unrelated untracked files stay in place. Inspect the replacement with
+`git stash show -u`. Use `git stash pop --index` to restore staged and
+unstaged versions, including immediately after `git stash push -k`.
+An ignored replacement requires `--all`, which also saves other ignored
+files in scope. An embedded repository or a replacement excluded by
+the pathspec stops the operation.
+
+If the saved replacement changes before cleanup, the command can stop
+after creating the stash. Check the worktree and `git stash list` before
+retrying. A conflicting pop keeps the stash. The native stash fixes
+also apply with `FASTGIT_BYPASS` set.
 
 ## Update
 
