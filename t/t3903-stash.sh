@@ -131,6 +131,84 @@ test_expect_success 'apply stashed changes (including index)' '
 	test 1 = $(git show HEAD:file)
 '
 
+test_expect_success 'stash apply --index preserves other staged and unstaged changes' '
+	test_create_repo independent-index &&
+	(
+		cd independent-index &&
+		test_commit first saved original &&
+		test_commit second other base &&
+		echo staged >saved &&
+		git add saved &&
+		echo edited >saved &&
+		git stash push &&
+		echo independent >other &&
+		git add other &&
+		echo worktree >other &&
+		git config core.untrackedCache keep &&
+		git update-index --force-untracked-cache &&
+		git stash apply -q --index &&
+		test-tool dump-untracked-cache >actual &&
+		test_grep "^info/exclude " actual &&
+		git show :saved >actual &&
+		test staged = "$(cat actual)" &&
+		test edited = "$(cat saved)" &&
+		git show :other >actual &&
+		test independent = "$(cat actual)" &&
+		test worktree = "$(cat other)"
+	)
+'
+
+test_expect_success 'a failed stash pop --index leaves an unrelated index intact' '
+	test_create_repo failed-index &&
+	(
+		cd failed-index &&
+		test_commit first saved original &&
+		test_commit second other base &&
+		echo staged >saved &&
+		git add saved &&
+		git stash push &&
+		saved=$(git rev-parse refs/stash) &&
+		echo independent >other &&
+		git add other &&
+		echo worktree >other &&
+		echo blocking >saved &&
+		git config core.splitIndex true &&
+		git config splitIndex.maxPercentChange 0 &&
+		git config splitIndex.sharedIndexExpire now &&
+		git update-index --split-index &&
+		before=$(git write-tree) &&
+		test_must_fail git stash pop -q --index &&
+		after=$(git write-tree) &&
+		shared=$(git rev-parse --shared-index-path) &&
+		test_path_is_file "$shared" &&
+		test_cmp_rev "$before" "$after" &&
+		test_cmp_rev "$saved" refs/stash &&
+		test blocking = "$(cat saved)" &&
+		test worktree = "$(cat other)"
+	)
+'
+
+test_expect_success 'stash apply --index merges a replacement with unrelated staged changes' '
+	test_create_repo replacement-index &&
+	(
+		cd replacement-index &&
+		test_commit first file original &&
+		test_commit second other base &&
+		git rm file &&
+		mkdir file &&
+		echo saved >file/child &&
+		git stash push -u &&
+		echo independent >other &&
+		git add other &&
+		git stash apply --index &&
+		test saved = "$(cat file/child)" &&
+		git ls-files -- file >actual &&
+		test_must_be_empty actual &&
+		git show :other >actual &&
+		test independent = "$(cat actual)"
+	)
+'
+
 test_expect_success 'unstashing in a subdirectory' '
 	git reset --hard HEAD &&
 	mkdir subdir &&
@@ -776,6 +854,31 @@ test_expect_success 'stash pathspec includes only matching replacements' '
 		test child = "$(cat file/leaf)" &&
 		test edited = "$(cat other)" &&
 		git diff --cached --exit-code
+	)
+'
+
+test_expect_success 'stash applies staged file and directory replacements as a unit' '
+	test_create_repo staged-replacements &&
+	(
+		cd staged-replacements &&
+		mkdir dir &&
+		test_commit first dir/one foo &&
+		test_commit second dir/two more &&
+		test_commit third file bar &&
+		rm -rf dir file &&
+		echo saved >dir &&
+		mkdir file &&
+		echo child >file/leaf &&
+		git add dir file &&
+		before=$(git write-tree) &&
+		git stash push &&
+		git stash apply -q 2>err &&
+		test_must_be_empty err &&
+		after=$(git write-tree) &&
+		test_cmp_rev "$before" "$after" &&
+		git diff --exit-code &&
+		test saved = "$(cat dir)" &&
+		test child = "$(cat file/leaf)"
 	)
 '
 

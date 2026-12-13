@@ -1319,6 +1319,8 @@ static int add_index_entry_with_check(struct index_state *istate, struct cache_e
 
 	if (!skip_df_check &&
 	    check_file_directory_conflict(istate, ce, pos, ok_to_replace)) {
+		if (!ok_to_replace && (option & ADD_CACHE_KEEP_DF))
+			return 0;
 		if (!ok_to_replace)
 			return error(_("'%s' appears as both a file and as a directory"),
 				     ce->name);
