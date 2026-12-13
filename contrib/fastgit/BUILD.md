@@ -153,6 +153,10 @@ The root `git.exe` is an unstripped build product. Test the assembled
   With a continuous journal it checks for renewal after five minutes.
   Only a quiet period with the same index identity, rule digests and
   HEAD can renew. FSMonitor cookies under Git metadata are ignored.
+  `Monitoring/PrefetchBatch.cs` recognizes prefetch notifications within
+  one drain. They can keep a quiet snapshot eligible for renewal.
+  A prefetch ref update still requests a new comparison against HEAD.
+  Unmatched metadata or USN parents prevent renewal.
   A renewal reads up to 4 MiB of rule files in total. Unknown filters,
   larger inputs or an unconfirmed HEAD require a new baseline.
   Uncertain or unsupported operations fall back to Git. A request that
