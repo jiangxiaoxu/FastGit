@@ -53,6 +53,8 @@ test-portable:
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/IndexChanges.ps1 \
         -Exe {{portable}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableWriter.ps1 \
+        -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLifetime.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE
@@ -66,6 +68,12 @@ test:
 # Test the backend's NativeAOT executable in isolated worktrees.
 test-publish:
     just --justfile {{backend}}/justfile test-publish; exit $LASTEXITCODE
+
+# Compare native writers and post-write reads in a temporary worktree.
+benchmark-writes $files="20000" $iterations="3":
+    pwsh -NoProfile -File {{backend}}/benchmarks/Writers.ps1 \
+        -Root {{portable}} -Files $env:files \
+        -Iterations $env:iterations; exit $LASTEXITCODE
 
 # Compare the real Git entry points without writing the target index.
 benchmark $repository iterations="30":

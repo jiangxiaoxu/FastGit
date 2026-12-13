@@ -6,12 +6,42 @@ internal sealed partial class Repository
     // No caller supplies the staged objects or a list of "clean" paths.
     private bool Advance(Changes changes)
     {
-        if (index == null || records.Count == 0 ||
-            changes.Paths.Count > 512) return false;
+        if (index == null || changes.Paths.Count > 512) return false;
+        if (records.Count == 0 && !changes.Index && !changes.Refs)
+            return false;
 
         HashSet<string>? delta = new(StringComparer.Ordinal);
-        GitIndex next = changes.Index
-            ? index.ReadChanged(layout.IndexPath, out delta) : index;
+        GitIndex next = index;
+        if (changes.Index)
+        {
+            if (prefetched is { } prepared &&
+                FileIdentity.At(layout.IndexPath) == prepared.Identity)
+            {
+                next = prepared.Index;
+                delta = prepared.Delta;
+            }
+            else next = index.ReadChanged(layout.IndexPath, out delta, spare);
+            prefetched = null;
+        }
+        // An index-only client has no worktree snapshot to reconcile.
+        // Keep the table current without starting a status or filter.
+        if (records.Count == 0)
+        {
+            if (changes.Index)
+            {
+                spare = index;
+                index = next;
+                listing = null;
+                untracked = null;
+                indexTransitions++;
+            }
+            files = null;
+            refresh = null;
+            observedAt = null;
+            scopedStatus = false;
+            generation++;
+            return true;
+        }
         if (delta == null || !index.OrdinaryEntries ||
             !next.OrdinaryEntries) return false;
         var current = new WorktreeFiles(layout, next, git, watch!.IndexStamp);
@@ -131,6 +161,9 @@ internal sealed partial class Repository
         {
             listing = null;
             if (moved) untracked = after;
+            // All dependent views now refer to the new table. No response
+            // exposes the old index buffer directly.
+            spare = index;
             index = next;
         }
         files = current;

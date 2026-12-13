@@ -103,7 +103,7 @@ internal static unsafe partial class StatScan
     internal static bool Matches(GitIndex index, in StatUpdate actual, bool trustCTime)
     {
         var entry = actual.Entry;
-        var stat = index.Data.AsSpan(entry.Offset, 40);
+        var stat = index.Data.Slice(entry.Offset, 40);
         return actual.Size == entry.Size && actual.MTimeSeconds == entry.MTimeSeconds &&
             actual.MTimeNanoseconds == entry.MTimeNanoseconds && !stat[16..24].ContainsAnyExcept((byte)0) &&
             !stat[28..36].ContainsAnyExcept((byte)0) && (!trustCTime ||

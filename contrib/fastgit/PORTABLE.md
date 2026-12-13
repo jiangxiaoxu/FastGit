@@ -26,7 +26,7 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.3.0)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.4.0)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
@@ -73,6 +73,40 @@ Use `git fastgit verify --full` to check against a disk scan.
 busy lock. A stable, abandoned lock is saved as
 `index.fastgit-stale-*.bak` before recovery. Set
 `FASTGIT_LOCK_TIMEOUT_MS=0` for Git's original lock behavior.
+
+## Index changes
+
+Git still owns the lock, filters, object database, hooks, conflict
+resolution and publication for commands such as `add`, `commit`,
+`checkout`, `switch` and `merge`. They can consult an existing, warm
+daemon at the worktree root. Running them by themselves does not start
+a daemon or populate an empty one. A reported edit can invalidate a
+stale FSMonitor result. The daemon cannot mark a file clean for a writer.
+
+After a successful command the service can read the published index
+ahead of the next query. The next status checks the actual index, HEAD
+and notifications, including changes made by other Git installations.
+For ordinary entries it can reuse unchanged paths, recheck changed files
+and compare the entire staging area with HEAD for rename detection.
+Special entries, lost events or changes beyond the bounded path list
+can still require a full scan. A scoped status may skip its optional
+stat write. An explicit `git update-index --refresh` still verifies
+eligibility for a complete refresh.
+
+Use `git fastgit stats --json` to see how much work was shared.
+
+- `writerChecks` counts writer requests handled by a warm daemon.
+- `indexPrefetches` counts completed background index reads.
+- `indexTransitions` counts index or ref updates reconciled without
+  a full worktree scan.
+- `indexWrites` counts the daemon's own stat updates. It excludes
+  index files published by Git.
+
+The fork leaves `core.fsmonitor`, `core.fscache` and
+`core.untrackedCache` under Git's control. They can still help native
+commands. The service disables them for its disk comparisons.
+If a repository's configured Git hides a change, use the diagnostics
+below before deciding whether to turn off FSMonitor in that repository.
 
 ## Update
 

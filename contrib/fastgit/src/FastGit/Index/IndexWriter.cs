@@ -94,7 +94,7 @@ internal static class IndexWriter
     public static byte[] Serialize(GitIndex index, IReadOnlyList<StatUpdate> updates)
     {
         if (updates.Count == 0)
-            return (byte[])index.Data.Clone();
+            return index.Data.ToArray();
 
         byte[] data = CopyForRefresh(index);
         foreach (var update in updates)
@@ -141,7 +141,8 @@ internal static class IndexWriter
                     break;
                 case "UNTR":
                     untracked = EmptyUntrackedCache(
-                        index.Data.AsSpan(extension.Offset + 8, extension.Length), index.HashLength);
+                        index.Data.Slice(extension.Offset + 8,
+                            extension.Length), index.HashLength);
                     length -= extension.Length - untracked.Length;
                     break;
                 case "FSMN":
@@ -154,11 +155,11 @@ internal static class IndexWriter
         }
 
         if (length == index.Data.Length && untracked.IsEmpty)
-            return (byte[])index.Data.Clone();
+            return index.Data.ToArray();
 
         byte[] data = new byte[length];
         int cursor = index.Extensions[0].Offset;
-        index.Data.AsSpan(0, cursor).CopyTo(data);
+        index.Data[..cursor].CopyTo(data);
         using var headers = IncrementalHash.CreateHash(index.HashLength == 20 ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
         foreach (var extension in index.Extensions)
         {
@@ -166,9 +167,9 @@ internal static class IndexWriter
                 continue;
 
             ReadOnlySpan<byte> payload = extension.Signature == "UNTR" ? untracked :
-                index.Data.AsSpan(extension.Offset + 8, extension.Length);
+                index.Data.Slice(extension.Offset + 8, extension.Length);
             var target = data.AsSpan(cursor, 8 + payload.Length);
-            index.Data.AsSpan(extension.Offset, 4).CopyTo(target);
+            index.Data.Slice(extension.Offset, 4).CopyTo(target);
             WriteInt32BigEndian(target[4..], payload.Length);
             payload.CopyTo(target[8..]);
             // 条目偏移不变. EOIE 仅对前面各扩展的 8 字节头求摘要, 与 index.skipHash 无关.

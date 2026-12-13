@@ -30,7 +30,9 @@ internal sealed class GitIndex
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly SearchValues<char> InvalidNameChars = SearchValues.Create("\\:<>\"|?*");
 
-    public byte[] Data { get; }
+    // Only the file prefix is valid. Capacity can outlive several reads.
+    private readonly ArraySegment<byte> storage;
+    public ReadOnlySpan<byte> Data => storage.AsSpan();
     public int Version { get; }
     public int HashLength { get; }
     public bool ChecksumPresent { get; }
@@ -41,10 +43,10 @@ internal sealed class GitIndex
         e => e.Stage == 0 && e.Mode is 0x81a4 or 0x81ed &&
             !e.AssumeValid && !e.SkipWorktree && !e.IntentToAdd);
 
-    private GitIndex(byte[] data, int version, int hashLength, bool checksumPresent,
-        IndexEntry[] entries, IndexExtension[] extensions)
+    private GitIndex(ArraySegment<byte> storage, int version, int hashLength,
+        bool checksumPresent, IndexEntry[] entries, IndexExtension[] extensions)
     {
-        Data = data;
+        this.storage = storage;
         Version = version;
         HashLength = hashLength;
         ChecksumPresent = checksumPresent;
@@ -52,18 +54,22 @@ internal sealed class GitIndex
         Extensions = extensions;
     }
 
-    public ReadOnlySpan<byte> ObjectId(IndexEntry entry) => Data.AsSpan(entry.Offset + StatLength, HashLength);
+    public ReadOnlySpan<byte> ObjectId(IndexEntry entry) =>
+        Data.Slice(entry.Offset + StatLength, HashLength);
 
     public static GitIndex Read(string indexPath, int hashLength = 20) =>
-        Read(indexPath, hashLength, null, out _);
+        Read(indexPath, hashLength, null, null, out _);
 
     // A null set requires a full refresh. A rename includes both paths.
+    // Passing a retired snapshot transfers its storage even on failure.
+    // No other reader may use it. The current snapshot stays immutable,
+    // including any arrays shared with the retired snapshot.
     public GitIndex ReadChanged(string indexPath,
-        out HashSet<string>? changed) => Read(indexPath, HashLength, this,
-            out changed);
+        out HashSet<string>? changed, GitIndex? spare = null) =>
+        Read(indexPath, HashLength, this, spare, out changed);
 
     private static GitIndex Read(string indexPath, int hashLength,
-        GitIndex? previous, out HashSet<string>? changed)
+        GitIndex? previous, GitIndex? spare, out HashSet<string>? changed)
     {
         using var file = new FileStream(indexPath, FileMode.Open,
             FileAccess.Read, FileShare.Read | FileShare.Delete, 1,
@@ -74,9 +80,20 @@ internal sealed class GitIndex
         if (length > Array.MaxLength)
             throw new NotSupportedException(
                 "Git index exceeds the maximum buffer size.");
-        var data = GC.AllocateUninitializedArray<byte>((int)length);
-        file.ReadExactly(data);
-        var result = Parse(data, hashLength, previous, out changed);
+        var bytes = spare?.storage.Array;
+        if (bytes == null || bytes == previous?.storage.Array ||
+            bytes.Length < length)
+        {
+            // Allow small extension changes without reallocating a
+            // multi-megabyte index on the next turn.
+            long capacity = length < 1024 * 1024 ? length :
+                Math.Min(length + 8192, Array.MaxLength);
+            bytes = GC.AllocateUninitializedArray<byte>((int)capacity);
+        }
+        var storage = new ArraySegment<byte>(bytes, 0, (int)length);
+        file.ReadExactly(storage.AsSpan());
+        var result = Parse(storage, hashLength, previous, spare?.Entries,
+            out changed);
 
         // Git may replace the file while the old handle is still readable.
         if (previous != null && FileIdentity.At(indexPath) != identity)
@@ -86,17 +103,19 @@ internal sealed class GitIndex
 
     // 保留原始缓冲区, 对象 ID 和扩展直接引用其中的字节. 调用方不得再改动 data.
     public static GitIndex Parse(byte[] data, int hashLength = 20) =>
-        Parse(data, hashLength, null, out _);
+        Parse(data, hashLength, null, null, out _);
 
-    private static GitIndex Parse(byte[] data, int hashLength,
-        GitIndex? previous, out HashSet<string>? changed)
+    private static GitIndex Parse(ArraySegment<byte> storage, int hashLength,
+        GitIndex? previous, IndexEntry[]? spare, out HashSet<string>? changed)
     {
+        ReadOnlySpan<byte> data = storage.AsSpan();
         if (hashLength is not (20 or 32))
             throw new NotSupportedException($"Unsupported Git object ID length {hashLength}.");
-        if (data.Length < HeaderLength + hashLength || !data.AsSpan(0, 4).SequenceEqual("DIRC"u8))
+        if (data.Length < HeaderLength + hashLength ||
+            !data[..4].SequenceEqual("DIRC"u8))
             throw new InvalidDataException("Invalid Git index header.");
 
-        ReadOnlySpan<byte> body = data.AsSpan(0, data.Length - hashLength);
+        var body = data[..^hashLength];
         uint version = ReadUInt32BigEndian(body[4..]);
         if (version is < 2 or > 4)
             throw new NotSupportedException($"Unsupported Git index version {version}.");
@@ -108,18 +127,20 @@ internal sealed class GitIndex
         if (count > (body.Length - HeaderLength) / minimum)
             throw new InvalidDataException("Git index entry count exceeds the file size.");
 
-        bool checksumPresent = VerifyChecksum(body, data.AsSpan(body.Length));
+        bool checksumPresent = VerifyChecksum(body, data[body.Length..]);
+        if (spare == previous?.Entries || spare?.Length != count)
+            spare = null;
         if (previous != null && version == previous.Version &&
             count == previous.Entries.Length &&
-            previous.TryReuseEntries(body, out var reused, out changed))
+            previous.TryReuseEntries(body, spare, out var reused, out changed))
         {
             var updated = ReadExtensions(body, previous.EntriesEnd,
                 hashLength, (int)version, reused);
-            return new GitIndex(data, (int)version, hashLength,
+            return new GitIndex(storage, (int)version, hashLength,
                 checksumPresent, reused, updated);
         }
 
-        var entries = new IndexEntry[(int)count];
+        var entries = spare ?? new IndexEntry[(int)count];
         int end = ReadEntries(body, (int)version, fixedLength, entries);
         var extensions = ReadExtensions(body, end, hashLength, (int)version, entries);
 
@@ -127,7 +148,7 @@ internal sealed class GitIndex
         if (entries.Length != 0 && entries[0].Path.Length == 0)
             throw new InvalidDataException("Empty Git index path without a split index.");
 
-        var index = new GitIndex(data, (int)version, hashLength,
+        var index = new GitIndex(storage, (int)version, hashLength,
             checksumPresent, entries, extensions);
         changed = previous?.ChangedPaths(index);
         return index;
@@ -136,7 +157,7 @@ internal sealed class GitIndex
     private int EntriesEnd => Extensions.Length == 0
         ? Data.Length - HashLength : Extensions[0].Offset;
 
-    private bool TryReuseEntries(ReadOnlySpan<byte> body,
+    private bool TryReuseEntries(ReadOnlySpan<byte> body, IndexEntry[]? spare,
         out IndexEntry[] entries, out HashSet<string> changed)
     {
         entries = Entries;
@@ -144,13 +165,21 @@ internal sealed class GitIndex
         int end = EntriesEnd;
         if (body.Length < end) return false;
 
+        // Keep both arrays in rotation across alternating stat-only and
+        // extension-only writes. Without a spare, copy lazily below.
+        if (spare != null)
+        {
+            Entries.CopyTo(spare, 0);
+            entries = spare;
+        }
+
         // Skip whole runs of identical entries. Only locate the entry
         // containing the first differing byte in each run.
         int first = 0, position = HeaderLength;
         while (position < end)
         {
             position += body[position..end].CommonPrefixLength(
-                Data.AsSpan(position, end - position));
+                Data[position..end]);
             if (position == end) break;
 
             int limit = Entries.Length;
@@ -167,7 +196,7 @@ internal sealed class GitIndex
             // Only stat and object ID may differ. This also proves that
             // every v4 path still has the same prefix and predecessor.
             if (position >= flags || !body[flags..next].SequenceEqual(
-                    Data.AsSpan(flags, next - flags)))
+                    Data[flags..next]))
                 return false;
 
             changed.Add(old.Path);
@@ -221,9 +250,9 @@ internal sealed class GitIndex
     private ReadOnlySpan<byte> Fields(IndexEntry entry)
     {
         int length = StatLength + HashLength;
-        int flags = ReadUInt16BigEndian(Data.AsSpan(entry.Offset + length));
+        int flags = ReadUInt16BigEndian(Data[(entry.Offset + length)..]);
         length += (flags & Extended) != 0 ? 4 : 2;
-        return Data.AsSpan(entry.Offset, length);
+        return Data.Slice(entry.Offset, length);
     }
 
     private static bool VerifyChecksum(ReadOnlySpan<byte> body, ReadOnlySpan<byte> expected)

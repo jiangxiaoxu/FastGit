@@ -4,9 +4,13 @@
 
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
 				  int, const char **, int);
-typedef int (__cdecl *execute_fn)(void);
+typedef int (__cdecl *execute_fn)(char *, int);
+typedef void (__cdecl *published_fn)(void);
 static execute_fn execute;
+static published_fn published;
 int fastgit_active;
+/* The last byte stays zero even when the client fills its buffer. */
+char fastgit_dirty_paths[16384 + 1];
 
 static int is_candidate(const char *cmd)
 {
@@ -99,8 +103,10 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	prepare = (prepare_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_prepare_v1");
 	run = (execute_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_execute_v1");
-	if (!prepare || !run ||
+		GetProcAddress(module, "fastgit_execute_v2");
+	published = (published_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_published_v1");
+	if (!prepare || !run || !published ||
 	    prepare(path, global_argc, global_argv, argc, argv,
 		    isatty(1)) != 1)
 		return -1;
@@ -117,6 +123,12 @@ int fastgit_execute(void)
 	execute = NULL;
 	if (!run || getenv("GIT_PAGER_IN_USE"))
 		return -1;
-	result = run();
+	result = run(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1);
 	return result >= 0 && result <= 255 ? result : -1;
+}
+
+void fastgit_published(void)
+{
+	if (published)
+		published();
 }

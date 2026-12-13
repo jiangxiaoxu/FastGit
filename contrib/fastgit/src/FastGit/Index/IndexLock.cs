@@ -33,7 +33,7 @@ internal static partial class IndexLock
         return index == null ? null : Wait(index, false);
     }
 
-    private static bool MayWrite(Route route)
+    internal static bool MayWrite(Route route)
     {
         var options = route.Args.TakeWhile(x => x != "--");
         if (options.Any(x => x is "-h" or "--help" or "--dry-run")) return false;

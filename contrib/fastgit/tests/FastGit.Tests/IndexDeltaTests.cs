@@ -24,7 +24,7 @@ public sealed class IndexDeltaTests : IDisposable
         Assert.Equal(parsed.ChecksumPresent, current.ChecksumPresent);
         Assert.Equal(parsed.Entries, current.Entries);
         Assert.Equal(parsed.Extensions, current.Extensions);
-        Assert.Equal(data, current.Data);
+        Assert.Equal(data.AsSpan(), current.Data);
         return current;
     }
 
@@ -74,6 +74,148 @@ public sealed class IndexDeltaTests : IDisposable
         Assert.Same(current.Entries, ReadDelta(current, after).Entries);
     }
 
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(32, false)]
+    [InlineData(32, true)]
+    public void RotatesBothBuffersAcrossStatAndExtensionWrites(
+        int hashLength, bool skipHash)
+    {
+        var file = Entry("a", hashLength: hashLength);
+        byte[] Image(int size) => Create(2, [file], hashLength,
+            Extension("TREE", new byte[size]), skipHash);
+
+        const int large = 1024 * 1024;
+        File.WriteAllBytes(_path, Image(large));
+        var first = GitIndex.Read(_path, hashLength);
+        var firstBytes = first.Data;
+        var firstEntries = first.Entries;
+
+        file[8] ^= 1;
+        byte[] secondImage = Image(large + 10);
+        File.WriteAllBytes(_path, secondImage);
+        var second = first.ReadChanged(_path, out var edits);
+        Assert.Equal("a", Assert.Single(edits!));
+        var secondBytes = second.Data;
+        var secondEntries = second.Entries;
+        Assert.NotSame(firstEntries, secondEntries);
+
+        // Only the extension grows. Keep the independent entry array
+        // available for the next write that changes a cached stat.
+        byte[] thirdImage = Image(large + 100);
+        File.WriteAllBytes(_path, thirdImage);
+        var third = second.ReadChanged(_path, out edits, first);
+        Assert.Empty(edits!);
+        Assert.True(firstBytes.Overlaps(third.Data));
+        Assert.Same(firstEntries, third.Entries);
+        Assert.Equal(secondEntries, third.Entries);
+        Assert.Equal(secondImage.AsSpan(), second.Data);
+        Assert.Equal(thirdImage.AsSpan(), third.Data);
+        var thirdEntry = Assert.Single(third.Entries);
+
+        file[36] ^= 1;
+        byte[] shortest = Create(2, [file], hashLength, skipHash: skipHash);
+        File.WriteAllBytes(_path, shortest);
+        var fourth = third.ReadChanged(_path, out edits, second);
+        Assert.Equal("a", Assert.Single(edits!));
+        Assert.True(secondBytes.Overlaps(fourth.Data));
+        Assert.Same(secondEntries, fourth.Entries);
+        Assert.Equal(thirdEntry, Assert.Single(third.Entries));
+        Assert.Equal(thirdImage.AsSpan(), third.Data);
+        Assert.Equal(shortest.AsSpan(), fourth.Data);
+        Assert.Empty(fourth.Extensions);
+        Assert.Equal(!skipHash, fourth.ChecksumPresent);
+        Assert.True(IndexWriter.Matches(_path, fourth.Data));
+        Assert.Equal(shortest, IndexWriter.Serialize(fourth, []));
+
+        var update = new StatUpdate(fourth.Entries[0], 1, 2, 3, 4, 5);
+        var refreshed = IndexWriter.Serialize(fourth, [update]);
+        Assert.Equal(shortest.Length, refreshed.Length);
+        var parsed = GitIndex.Parse(refreshed, hashLength);
+        Assert.True(StatScan.Matches(parsed,
+            update with { Entry = parsed.Entries[0] }, trustCTime: true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedEntriesStayImmutableOnBothParsingPaths(bool rename)
+    {
+        var file = Entry("a");
+        var first = GitIndex.Parse(Create(2, [file]));
+        var bytes = first.Data;
+        file[40] ^= 1;
+        var baseline = Create(2, [file]);
+        var current = ReadDelta(first, baseline, "a");
+        Assert.Same(first.Entries, current.Entries);
+        var original = current.Entries[0];
+
+        if (rename) file = Entry("b");
+        file[8] ^= 1;
+        var changed = Create(2, [file]);
+        File.WriteAllBytes(_path, changed);
+        var next = current.ReadChanged(_path, out var edits, first);
+        Assert.NotNull(edits);
+        Assert.Contains("a", edits);
+        if (rename) Assert.Contains("b", edits);
+        else Assert.DoesNotContain("b", edits);
+        Assert.NotSame(current.Entries, next.Entries);
+        Assert.True(bytes.Overlaps(next.Data));
+        Assert.Equal(changed.AsSpan(), next.Data);
+        Assert.Equal(GitIndex.Parse(changed).Entries, next.Entries);
+        Assert.Equal(baseline.AsSpan(), current.Data);
+        Assert.Equal(original, Assert.Single(current.Entries));
+    }
+
+    [Fact]
+    public void NeverReusesBytesSharedWithTheCurrentSnapshot()
+    {
+        var baseline = Create(2, [Entry("a")]);
+        var current = GitIndex.Parse(baseline);
+        var spare = GitIndex.Parse(baseline);
+        var nextData = Create(2, [Entry("b")]);
+        File.WriteAllBytes(_path, nextData);
+        var next = current.ReadChanged(_path, out _, spare);
+        Assert.False(current.Data.Overlaps(next.Data));
+        Assert.Equal(Create(2, [Entry("a")]).AsSpan(), current.Data);
+        Assert.Equal(nextData.AsSpan(), next.Data);
+    }
+
+    [Fact]
+    public void GrowsPastSpareCapacityAndRebuildsTheEntryArray()
+    {
+        var current = GitIndex.Parse(Create(2, [Entry("a")]));
+        var spare = GitIndex.Parse(Create(2, [Entry("z")]));
+        var bytes = spare.Data;
+        var entries = spare.Entries;
+        var image = Create(2, [Entry("a"), Entry("b")]);
+        File.WriteAllBytes(_path, image);
+        var next = current.ReadChanged(_path, out var edits, spare);
+        Assert.Equal("b", Assert.Single(edits!));
+        Assert.False(bytes.Overlaps(next.Data));
+        Assert.NotSame(entries, next.Entries);
+        Assert.Equal(image.AsSpan(), next.Data);
+        Assert.Equal(GitIndex.Parse(image).Entries, next.Entries);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectsBadShortReadsDespiteSpareCapacity(bool truncate)
+    {
+        byte[] data = Create(2, [Entry("a")]);
+        var current = GitIndex.Parse(data);
+        var spare = GitIndex.Parse(Create(2, [Entry("a")],
+            extensions: Extension("TREE", new byte[128])));
+        byte[] bad = truncate ? data[..16] : data.ToArray();
+        if (!truncate) bad[^1] ^= 1;
+        File.WriteAllBytes(_path, bad);
+        Assert.Throws<InvalidDataException>(() =>
+            current.ReadChanged(_path, out _, spare));
+        Assert.Equal(data.AsSpan(), current.Data);
+        Assert.Equal("a", Assert.Single(current.Entries).Path);
+    }
+
     [Fact]
     public void ReadsNewFileWithTheSameLengthAndTimestamp()
     {
@@ -93,7 +235,7 @@ public sealed class IndexDeltaTests : IDisposable
             Assert.NotEqual(id, FileIdentity.At(_path));
             var current = old.ReadChanged(_path, out var changed);
             Assert.Equal("a", Assert.Single(changed!));
-            Assert.Equal(data, current.Data);
+            Assert.Equal(data.AsSpan(), current.Data);
         }
         finally
         {
@@ -122,7 +264,7 @@ public sealed class IndexDeltaTests : IDisposable
             Entry("c", extra: 0x2000), Entry("d", assumeValid: true),
             Entry("\ue000"), Entry("\U00010000"), Entry("\U00010001")
         ]), "a", "b", "c", "d", "\ue000", "\U00010001");
-        ReadDelta(current, old.Data,
+        ReadDelta(current, old.Data.ToArray(),
             "a", "b", "c", "d", "\ue000", "\U00010001");
     }
 
@@ -149,7 +291,7 @@ public sealed class IndexDeltaTests : IDisposable
         var current = ReadDelta(old, Create(2, [entry],
             extensions: Extension("Xabc", [1, 2]), skipHash: true));
         Assert.Same(old.Entries, current.Entries);
-        ReadDelta(current, old.Data);
+        ReadDelta(current, old.Data.ToArray());
 
         File.WriteAllBytes(_path, Create(2, [entry],
             extensions: Extension("link", []), skipHash: true));
@@ -165,7 +307,7 @@ public sealed class IndexDeltaTests : IDisposable
     public void RejectsCorruptChecksumModePaddingAndFlags()
     {
         var old = GitIndex.Parse(Create(2, [Entry("name")]));
-        byte[] corrupt = (byte[])old.Data.Clone();
+        byte[] corrupt = old.Data.ToArray();
         corrupt[12] ^= 1;
         File.WriteAllBytes(_path, corrupt);
         Assert.Throws<InvalidDataException>(() =>
@@ -202,7 +344,7 @@ public sealed class IndexDeltaTests : IDisposable
         {
             var current = source.ReadChanged(_path, out var changed);
             Assert.Null(changed);
-            Assert.Equal(after, current.Data);
+            Assert.Equal(after.AsSpan(), current.Data);
         }
     }
 }

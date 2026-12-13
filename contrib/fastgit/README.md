@@ -56,7 +56,10 @@ fastgit self --help
 - 大型索引的常用机器状态由 FastGit 直接扫描. Git 确认 HEAD 与暂存区一致后, FastGit 枚举所有含已跟踪文件的目录, 匹配索引 stat, 复核内容和缺失项. 对未跟踪子树, 交给 Git 应用忽略规则并列出文件, 保留 normal 折叠语义. `-uno` 使用已跟踪文件属性扫描.
 - 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. FastGit 的磁盘核验只对相应只读子进程关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`, 避免把旧有效位或目录结果当作干净状态. 首次扫描和失效后的重建可能慢于启用缓存的 Git. 直接透传的其它命令保留用户配置.
 - 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项保留对应的关闭缓存的 Git 输出. 热查询在可信状态下不再启动 Git.
-- Windows `ReadDirectoryChangesW` 监听工作树和 Git 元数据. 条件允许时还用只读 USN 水位交叉检查, 不启用系统日志, 不要求管理员权限. 监听溢出, 目录归属不明或索引变更时重新建立基线. 服务不会在空闲时循环扫盘.
+- Windows `ReadDirectoryChangesW` watches the worktree and Git metadata.
+  The service checks the USN journal when available. Index and ref updates
+  can reuse a continuous observation. Lost events, changed rules and
+  ambiguous paths trigger a fresh baseline. No idle directory scans.
 - 普通文件内容变化按路径检查. 文件属性由 Git 解释, 涉及 CRLF, LFS 或 clean filter 时交给 Git 复核. 纯未跟踪子树由 Git 重新列举, 替换旧结果. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
 - 文件系统通知存在延迟, 快照不保证与并发写入严格同步. 查询期间又有变化会尝试重新建立一次基线, 持续变化交给 Git. 有 USN 时最长约 5 分钟, 无 USN 时约 30 秒, 下一次查询重新建立基线. 重要操作前可以执行 `fastgit self verify --full`, 直接核验时也应区分有无 Git 缓存的结果.
 

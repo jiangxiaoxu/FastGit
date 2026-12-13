@@ -40,7 +40,7 @@ public sealed class IndexWriterTests : IDisposable
 
         byte[] result = IndexWriter.Serialize(index, [update]);
         var parsed = GitIndex.Parse(result, hashLength);
-        Assert.Equal(original, index.Data);
+        Assert.Equal(original.AsSpan(), index.Data);
         Assert.Equal(!skipHash, parsed.ChecksumPresent);
         Assert.Equal(index.Entries[0] with
         {
@@ -107,7 +107,7 @@ public sealed class IndexWriterTests : IDisposable
         var index = GitIndex.Parse(Create(2, [entry], hashLength, extensions, skipHash), hashLength);
 
         var untouched = IndexWriter.Serialize(index, []);
-        Assert.NotSame(index.Data, untouched);
+        Assert.False(index.Data.Overlaps(untouched));
         Assert.Equal(index.Data, untouched);
         var result = IndexWriter.Serialize(index, [Refresh(index.Entries[0])]);
         var parsed = GitIndex.Parse(result, hashLength);
@@ -144,7 +144,8 @@ public sealed class IndexWriterTests : IDisposable
         Assert.Equal(2, validations);
         Assert.Equal(WriteResult.Written, result);
         Assert.Equal(published, File.ReadAllBytes(path));
-        Assert.Equal(IndexWriter.Serialize(index, updates), GitIndex.Read(path).Data);
+        Assert.Equal(IndexWriter.Serialize(index, updates).AsSpan(),
+            GitIndex.Read(path).Data);
         Assert.False(File.Exists(path + ".lock"));
     }
 
