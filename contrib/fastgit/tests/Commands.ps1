@@ -111,6 +111,31 @@ function Get-HotReadStats([scriptblock]$Sample) {
 	$hot
 }
 
+# A journal gap during ls-files can leave only the index cached. Verify
+# the status baseline again before measuring the next writer.
+function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
+	$listed = Get-Stats
+	if (!$Prior.running -or !$Prior.observedAt -or !$listed.running -or
+		!$listed.watching -or $listed.pid -ne $Prior.pid -or
+		$listed.forwarded -ne $Prior.forwarded) {
+		throw 'Expected a monitored status and an accelerated listing'
+	}
+	if ($listed.observedAt) { return }
+	if (!(Test-JournalFallback $Prior $listed)) {
+		throw 'An index listing unexpectedly lost the status snapshot'
+	}
+	Write-Host "Restoring status after ls-files hit $($listed.lastGap)"
+	$restored = Get-HotReadStats {
+		& $ReadStatus
+		Get-Stats
+	}
+	if ($restored.pid -ne $Prior.pid -or !$restored.observedAt -or
+		$restored.overflows -ne $listed.overflows -or
+		$restored.forwarded -ne $listed.forwarded) {
+		throw 'Failed to restore the status snapshot after ls-files'
+	}
+}
+
 function Get-Stats([string]$Directory = $repo) {
     $result = Invoke-Program $Exe @('self', 'stats', '--json') $Directory
     [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json

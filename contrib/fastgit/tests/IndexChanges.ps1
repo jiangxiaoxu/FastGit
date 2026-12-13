@@ -37,8 +37,10 @@ function Get-IndexState {
 }
 
 function Assert-Query(
-	[string]$Action, [string[]]$Command, [string]$Pattern, $Before
+	[string]$Action, [string[]]$Command, [string]$Pattern, $Before,
+	[switch]$AfterStatus
 ) {
+	if ($AfterStatus) { $prior = Get-Stats }
 	$state = Get-IndexState
 	$read = @('--no-optional-locks') + $Command
 	$actual = Invoke-Program $client $read -ExpectedExit -1
@@ -50,6 +52,11 @@ function Assert-Query(
 	$text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
 	if ($Pattern -and $text -cnotmatch $Pattern) {
 		throw "$Action did not reproduce /$Pattern/ in Git: $text"
+	}
+	if ($AfterStatus) {
+		Assert-StatusAfterListing $prior {
+			Assert-Query "$Action status" $all
+		}
 	}
 	if (!$Before) { return }
 	$after = Get-Stats
@@ -110,7 +117,7 @@ try {
 	}
 	$null = Invoke-Native @('checkout', 'HEAD', '--', 'tracked.txt')
 	Assert-Query 'baseline' $all '^$'
-	Assert-Query 'restored listing' $stage
+	Assert-Query 'restored listing' $stage -AfterStatus
 
 	# No intervening status between publishing the index and editing again.
 	$before = Get-Stats
@@ -118,21 +125,21 @@ try {
 	$null = Invoke-Program $client @('add', '--', 'tracked.txt')
 	[IO.File]::WriteAllText($tracked, "worktree edit`n")
 	Assert-Query 'add then edit' $all '^1 MM ' $before
-	Assert-Query 'new staged object' $stage
+	Assert-Query 'new staged object' $stage -AfterStatus
 	$before = Get-Stats
 	$null = Invoke-Program $client @('commit', '-qm', 'staged')
 	Assert-Query 'commit' $all '^1 \.M ' $before
 	$null = Invoke-Program $client @('commit', '-qm', 'one', '--',
 		'tracked.txt')
 	Assert-Query 'path commit' $all '^$'
-	Assert-Query 'path commit listing' $stage
+	Assert-Query 'path commit listing' $stage -AfterStatus
 	$before = Get-Stats
 	$null = Invoke-Program $client @('checkout', '-q', 'old')
 	Assert-Query 'checkout' $all '^$' $before
-	Assert-Query 'checkout listing' $stage
+	Assert-Query 'checkout listing' $stage -AfterStatus
 	$null = Invoke-Program $client @('merge', '-q', '--ff-only', 'main')
 	Assert-Query 'fast-forward' $all '^$'
-	Assert-Query 'fast-forward listing' $stage
+	Assert-Query 'fast-forward listing' $stage -AfterStatus
 
 	# The working tree and index stay put while the checked-out ref moves.
 	$state = Get-IndexState
