@@ -263,9 +263,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
             (path.Length > root.Length && path[root.Length] != '\\'))
             return true;
         // 无法区分根目录大小写变化和同名的大小写敏感目录时, 不发布路径.
-        if (deletedSubtree || !path.StartsWith(root, StringComparison.Ordinal))
+        if (!path.StartsWith(root, StringComparison.Ordinal)) return false;
+        string parent = path.Length == root.Length ? "" :
+            path[(root.Length + 1)..].ToString().Replace('\\', '/');
+        // Rebase removes its own progress directories. A surviving
+        // parent strictly inside .git can only cover Git metadata.
+        // Observation still checks those events and repository stamps.
+        if (deletedSubtree && parent != ".git" &&
+            !parent.StartsWith(".git/", StringComparison.Ordinal))
             return false;
-        changed.Add(path.Length == root.Length ? "" : path[(root.Length + 1)..].ToString().Replace('\\', '/'));
+        changed.Add(parent);
         return true;
     }
 
