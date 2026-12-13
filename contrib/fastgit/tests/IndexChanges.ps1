@@ -97,8 +97,20 @@ try {
 	$null = Invoke-Native @('add', '-A')
 	$null = Invoke-Native @('commit', '-qm', 'base')
 	$null = Invoke-Native @('branch', 'old')
-	Assert-Query 'baseline' $all '^$'
 	Assert-Query 'baseline listing' $stage
+	$before = Get-Stats
+	[IO.File]::WriteAllText($tracked, "listed only`n")
+	$null = Invoke-Program $client @('add', '--', 'tracked.txt')
+	Assert-Query 'index-only update' $stage -Before $before
+	$listed = Get-Stats
+	if ($listed.fullScans -or
+		($listed.overflows -eq $before.overflows -and
+		 $listed.gitCalls -ne $before.gitCalls)) {
+		throw 'An index-only client triggered worktree queries'
+	}
+	$null = Invoke-Native @('checkout', 'HEAD', '--', 'tracked.txt')
+	Assert-Query 'baseline' $all '^$'
+	Assert-Query 'restored listing' $stage
 
 	# No intervening status between publishing the index and editing again.
 	$before = Get-Stats
@@ -154,6 +166,24 @@ try {
 	Assert-Query 'staged rename' $all $rename
 	$null = Invoke-Native @('mv', 'new name.txt', 'old.txt')
 	Assert-Query 'undo rename' $all '^$'
+
+	# The file has the old stat but new content. Moving only the index
+	# timestamp into its racy window must cause a content check.
+	$null = Invoke-Native @('config', 'core.trustctime', 'false')
+	$race = "$repo/old.txt"
+	$original = [IO.File]::ReadAllBytes($race)
+	$when = [DateTime]::UnixEpoch.AddYears(52)
+	[IO.File]::SetLastWriteTimeUtc($race, $when)
+	$null = Invoke-Native @('update-index', '--refresh')
+	[IO.File]::WriteAllText($race, ('x' * $original.Length))
+	[IO.File]::SetLastWriteTimeUtc($race, $when)
+	Assert-Query 'same stat' $all '^$'
+	[IO.File]::SetLastWriteTimeUtc($index, $when)
+	Assert-Query 'index timestamp only' $all '^1 \.M .* old\.txt\0$'
+	[IO.File]::WriteAllBytes($race, $original)
+	$null = Invoke-Native @('update-index', '--refresh')
+	$null = Invoke-Native @('config', '--unset', 'core.trustctime')
+	Assert-Query 'restore racy path' $all '^$'
 
 	# Only the index changes. The on-disk spelling stays Foo.txt.
 	[IO.File]::WriteAllText("$repo/Foo.txt", 'case')

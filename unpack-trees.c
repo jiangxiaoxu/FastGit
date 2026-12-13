@@ -31,6 +31,9 @@
 #include "entry.h"
 #include "parallel-checkout.h"
 #include "setup.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 /*
  * Error messages expected by scripts out of plumbing commands such as
@@ -2228,9 +2231,21 @@ static int verify_uptodate_1(const struct cache_entry *ce,
 			     enum unpack_trees_error_types error_type)
 {
 	struct stat st;
+	int recheck = 0, stat_result;
 
 	if (o->index_only)
 		return 0;
+
+#ifdef WITH_FASTGIT
+	/*
+	 * This path may be overwritten or removed. A monitor can miss an
+	 * edit, even when no service was available to supply a hint.
+	 * Recheck only destinations, preserving explicit reset semantics.
+	 */
+	if (fastgit_active && !o->reset && S_ISREG(ce->ce_mode) &&
+	    (ce->ce_flags & CE_FSMONITOR_VALID))
+		recheck = 1;
+#endif
 
 	/*
 	 * CE_VALID and CE_SKIP_WORKTREE cheat, we better check again
@@ -2239,12 +2254,27 @@ static int verify_uptodate_1(const struct cache_entry *ce,
 	 */
 	if ((ce->ce_flags & CE_VALID) || ce_skip_worktree(ce))
 		; /* keep checking */
-	else if (o->reset || ce_uptodate(ce))
+	else if (o->reset || (ce_uptodate(ce) && !recheck))
 		return 0;
 
-	if (!lstat(ce->name, &st)) {
+#ifdef WITH_FASTGIT
+	if (recheck)
+		stat_result = mingw_lstat(ce->name, &st);
+	else
+#endif
+		stat_result = lstat(ce->name, &st);
+
+	if (!stat_result) {
 		int flags = CE_MATCH_IGNORE_VALID|CE_MATCH_IGNORE_SKIP_WORKTREE;
-		unsigned changed = ie_match_stat(o->src_index, ce, &st, flags);
+		unsigned changed;
+
+		if (recheck)
+			flags |= CE_MATCH_IGNORE_FSMONITOR;
+		if (recheck && !(ce->ce_flags & CE_VALID) &&
+		    !ce_skip_worktree(ce))
+			changed = ie_modified(o->src_index, ce, &st, flags);
+		else
+			changed = ie_match_stat(o->src_index, ce, &st, flags);
 
 		if (submodule_from_ce(ce)) {
 			int r = check_submodule_move_head(ce,

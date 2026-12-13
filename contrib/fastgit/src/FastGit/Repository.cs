@@ -89,7 +89,24 @@ internal sealed partial class Repository(string root) : IDisposable
             overflows++;
             lastGap = changes.Reason;
         }
-        return changes;
+        if (prefetched != null &&
+            (changes.Index || changes.Metadata || changes.Lost))
+        {
+            spare = prefetched.Index;
+            prefetched = null;
+        }
+        if (pending == null) return changes;
+
+        // Writer probes can observe several commands before the next
+        // status. Preserve all invalidations since the cached snapshot.
+        var first = pending;
+        pending = null;
+        bool large = first.Paths.Count + changes.Paths.Count > 512;
+        if (!large) first.Paths.AddRange(changes.Paths);
+        return new Changes(first.Metadata || changes.Metadata || large,
+            first.Lost || changes.Lost, large ? [] : first.Paths,
+            changes.Reason ?? first.Reason, first.Index || changes.Index,
+            first.Refs || changes.Refs, first.PreviousIndex);
     }
 
     private void EnsureFresh()
@@ -390,6 +407,9 @@ internal sealed partial class Repository(string root) : IDisposable
                 Observation.WatchOnlyLifetimeMs;
         watch?.Dispose();
         watch = null;
+        pending = null;
+        prefetched = null;
+        spare = null;
         files = null;
         untracked = null;
         index = null;

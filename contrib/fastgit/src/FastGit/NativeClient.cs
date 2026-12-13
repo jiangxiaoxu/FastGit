@@ -9,6 +9,7 @@ namespace FastGit;
 internal static unsafe class NativeClient
 {
     private static Route? prepared;
+    private static string? publication;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     private static string Argument(byte* value) =>
@@ -63,19 +64,47 @@ internal static unsafe class NativeClient
         }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v1")]
-    public static int Execute()
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v2")]
+    public static int Execute(byte* hints, int capacity)
     {
         var route = prepared;
         prepared = null;
         if (route == null) return -1;
-        try { return Program.TryRun(route) ?? -1; }
+        try
+        {
+            if (Program.TryRun(route) is { } exit) return exit;
+        }
         catch (Exception error)
         {
             // Never let a managed exception escape a native entry point.
             try { return Program.Print(Result.Failure(error.Message, 128)); }
             catch (Exception) { return 128; }
         }
+
+        // Fetch extra checks before the builtin takes its index lock.
+        // A busy or absent service must not delay or retry a writer.
+        try
+        {
+            if (capacity >= 2 && route.Operation == Operation.Forward &&
+                IndexLock.MayWrite(route) &&
+                !Route.HasContextOverrides() && Route.IsRoot(route.Root))
+                publication = Service.WriterHints(route.Root,
+                    new Span<byte>(hints, capacity));
+        }
+        catch (Exception) { }
+        return -1;
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_published_v1")]
+    public static void Published()
+    {
+        try
+        {
+            if (publication != null &&
+                EventWaitHandle.TryOpenExisting(publication, out var signal))
+                using (signal) signal.Set();
+        }
+        catch (Exception) { } // Publication succeeded regardless of the hint.
     }
 }
 #endif

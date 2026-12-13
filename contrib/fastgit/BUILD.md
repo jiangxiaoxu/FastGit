@@ -72,7 +72,8 @@ The root `git.exe` is an unstripped build product. Test the assembled
 - `builtin/commit.c` tries the prepared status query after option and
   pathspec validation. Other eligible builtins use the hook in
   `run_builtin()`. The management entry is `git fastgit`.
-- `src/FastGit/NativeClient.cs` exports the two NativeAOT functions.
+- `src/FastGit/NativeClient.cs` exports the NativeAOT entry points for
+  preparation, execution and notification of a successful builtin.
   `Commands/Route.cs` defines the supported invocations. Read-only status
   accepts a small set of explicit configuration overrides. Other overrides
   stay in Git. Exact snapshots are keyed by arguments and overrides.
@@ -83,6 +84,21 @@ The root `git.exe` is an unstripped build product. Test the assembled
   without inheriting caller handles. The server checks volume and file
   identities at idle intervals and before handling requests. Native child
   queries have `FASTGIT_BYPASS=1` to prevent re-entry.
+- `WriterHints.cs` reports observed paths to writers before locking.
+  `fsmonitor.c` uses them only to invalidate native cache entries.
+  `unpack-trees.c` rechecks monitored files at risk of replacement.
+  A successful command can signal a hot daemon to read the new index.
+  Background prefetch never runs a Git command, hook or filter.
+- `IndexChanges.cs` reconciles a published index against the last
+  observed snapshot. `Index/GitIndex.cs` verifies the complete encoding
+  and rotates retired buffers. In the fork, a private read-only v2
+  status request limits the worktree comparison to candidate paths.
+  `wt-status.c` still compares the entire index to HEAD. The standalone
+  backend uses a separate cached diff when refs change.
+- `read-cache.c` can reserve a whole v2 or v3 entry in the hash buffer.
+  `sha1dc_git.c` prefers the accelerated collision-detecting SHA-1
+  backend for eligible builtins. Explicit backend selection still wins.
+  Neither change turns off checksums.
 - `VERSION` supplies the internal version to Make and MSBuild.
   `help.c` appends it to the Git version shown to users.
 - `scripts/Build-Setup.ps1` generates the release file list and defaults.
@@ -107,6 +123,7 @@ just test-publish
 just test-portable
 just test-setup
 just benchmark D:\Repos\Example 30
+just benchmark-writes 20000 3
 ```
 
 The first two commands exercise the development and published backends in
@@ -115,7 +132,9 @@ against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. It exercises LFS through a local bare
 remote and tests a portable upgrade with a live daemon. Lifecycle tests
 cover lazy initialization, linked worktrees, nonstandard inherited handles,
-directory replacement, deletion and automatic shutdown.
+directory replacement, deletion and automatic shutdown. Index tests check
+complete bytes against the bypass path, staged and unstaged changes,
+external index replacement and writer behavior with a frozen FSMonitor.
 
 `just test-setup` verifies both checksums and extracts the real installer
 with innounp. It compares executable files, DLLs, notices and sources,
@@ -131,6 +150,13 @@ the index before and after, separates cold and warm queries, records
 stdout, stderr and exit codes, and compares status to a second reference
 with Git's filesystem caches disabled. Stop that worktree's service when
 finished if you no longer need it.
+
+`just benchmark-writes` creates a temporary repository for `add`, `commit`,
+`checkout`, a fast-forward and a two-parent merge. It times each write
+and the next two read-only status requests separately, checking outputs
+and the final commit. The native group sets `FASTGIT_BYPASS=1`. The warm
+group can use the daemon. For zero-checksum indexes pass `-SkipHash`
+to `benchmarks/Writers.ps1` with `-Root <portable directory>`.
 
 ## Updating the fork
 

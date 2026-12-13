@@ -13,6 +13,9 @@
 #include "run-command.h"
 #include "strbuf.h"
 #include "trace2.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 #define INDEX_EXTENSION_VERSION1	(1)
 #define INDEX_EXTENSION_VERSION2	(2)
@@ -503,6 +506,39 @@ static void fsmonitor_refresh_callback(struct index_state *istate, char *name)
  */
 static int fsmonitor_force_update_threshold = 100;
 
+#ifdef WITH_FASTGIT
+/*
+ * A second observer can find edits hidden by a stale FSMonitor token.
+ * A hint can only invalidate a cache entry, never certify a clean file.
+ * Recheck old hints against the index Git actually loaded.
+ */
+static void apply_fastgit_hints(struct index_state *istate)
+{
+	char *name;
+
+	for (name = fastgit_dirty_paths; *name; name += strlen(name) + 1) {
+		int pos = index_name_pos(istate, name, strlen(name));
+		struct cache_entry *ce;
+		struct stat st;
+
+		if (pos < 0) {
+			/* A directory move can invalidate a whole subtree. */
+			fsmonitor_refresh_callback(istate, name);
+			continue;
+		}
+		ce = istate->cache[pos];
+		if (!(ce->ce_flags & CE_FSMONITOR_VALID) ||
+		    ce_skip_worktree(ce) || (ce->ce_flags & CE_VALID) ||
+		    ce_stage(ce) || ce_intent_to_add(ce))
+			continue;
+		if (mingw_lstat(ce->name, &st) ||
+		    ie_match_stat(istate, ce, &st, CE_MATCH_RACY_IS_DIRTY |
+				  CE_MATCH_IGNORE_FSMONITOR))
+			mark_fsmonitor_invalid(istate, ce);
+	}
+}
+#endif
+
 void refresh_fsmonitor(struct index_state *istate)
 {
 	static int warn_once = 0;
@@ -657,6 +693,12 @@ apply_results:
 	 */
 	trace2_region_enter("fsmonitor", "apply_results", istate->repo);
 
+#ifdef WITH_FASTGIT
+	if (istate == the_repository->index &&
+	    !strcmp(fastgit_dirty_paths, "/"))
+		is_trivial = 1;
+#endif
+
 	if (query_success && !is_trivial) {
 		/*
 		 * Mark all pathnames returned by the monitor as dirty.
@@ -677,6 +719,11 @@ apply_results:
 			fsmonitor_refresh_callback(istate, buf + bol);
 			count++;
 		}
+
+#ifdef WITH_FASTGIT
+		if (istate == the_repository->index)
+			apply_fastgit_hints(istate);
+#endif
 
 		/* Now mark the untracked cache for fsmonitor usage */
 		if (istate->untracked)

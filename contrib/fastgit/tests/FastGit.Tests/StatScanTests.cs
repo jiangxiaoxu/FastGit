@@ -51,7 +51,7 @@ public sealed class StatScanTests : IDisposable
 
         var candidates = StatScan.Candidates(scratch.FullName, index, true);
         Assert.Equal(new[] { "deleted", "dir", "empty", "modified", "size", "smudge" }, candidates.Select(e => e.Path));
-        Assert.Equal(original, index.Data);
+        Assert.Equal(original.AsSpan(), index.Data);
     }
 
     [Fact]

@@ -515,8 +515,13 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 	if (!help && !prefix && p->fn != cmd_status)
 		status = fastgit_execute();
 #endif
-	if (status < 0)
+	if (status < 0) {
 		status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
+#ifdef WITH_FASTGIT
+		if (!status)
+			fastgit_published();
+#endif
+	}
 	validate_cache_entries(repo->index);
 
 	if (status)

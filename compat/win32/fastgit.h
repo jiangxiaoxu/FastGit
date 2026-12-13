@@ -3,6 +3,8 @@
 
 /* Eligible builtin in this process, with acceleration enabled. */
 extern int fastgit_active;
+extern char fastgit_dirty_paths[];
+void fastgit_published(void);
 
 /*
  * Prepare before repository setup changes the environment and directory.

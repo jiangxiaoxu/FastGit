@@ -58,6 +58,57 @@ internal static partial class Service
         return build + Digest(git.ToString()) + Digest(all.ToString());
     }
 
+    // This private request neither starts a service nor executes Git.
+    // A positive reply also identifies the event for the published index.
+    private const string WriterRequest = "__writer_hints";
+
+    public static string? WriterHints(string root, Span<byte> output)
+    {
+        if (FileIdentity.At(root) is not { } identity) return null;
+        string name = Id(root, identity);
+        using var client = new NamedPipeClientStream(".", name,
+            PipeDirection.InOut,
+            PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+        try { client.Connect(0); }
+        catch (TimeoutException)
+        {
+            if (Mutex.TryOpenExisting(name, out var running))
+            {
+                running.Dispose();
+                output[0] = (byte)'/';
+            }
+            return null;
+        }
+        // If a live service times out while prefetching a large index,
+        // force a native check instead of trusting a stale FSMN bitmap.
+        output[0] = (byte)'/';
+        byte[] body = Encoding.UTF8.GetBytes(
+            string.Join('\0', Context(), "0", "0", WriterRequest));
+        byte[] request = new byte[body.Length + 4];
+        BinaryPrimitives.WriteInt32LittleEndian(request, body.Length);
+        body.CopyTo(request, 4);
+        using var deadline = new CancellationTokenSource(50);
+        var token = deadline.Token;
+        client.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
+        byte[] header = new byte[12];
+        client.ReadExactlyAsync(header, token).AsTask()
+            .GetAwaiter().GetResult();
+        int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
+        int code = BinaryPrimitives.ReadInt32LittleEndian(header);
+        if (code == DelegateToGit) output[0] = 0;
+        if (code != 0 || (uint)length > output.Length) return null;
+        if (length == 0) output[0] = 0;
+        else
+        {
+            byte[] paths = new byte[length];
+            client.ReadExactlyAsync(paths, token).AsTask()
+                .GetAwaiter().GetResult();
+            if (paths[^1] != 0) return null;
+            paths.CopyTo(output);
+        }
+        return name + ".published";
+    }
+
     public static int? Call(Route route, bool replaced = false)
     {
         int Stopped() => Program.Print(Result.Text(
@@ -214,6 +265,8 @@ internal static partial class Service
         using var repository = new Repository(root);
         using var stop = new EventWaitHandle(false,
             EventResetMode.ManualReset, StopEventName());
+        using var published = new EventWaitHandle(false,
+            EventResetMode.AutoReset, name + ".published");
         string context = Context();
 
         // Directory notifications cover children, not a move of the root.
@@ -239,9 +292,14 @@ internal static partial class Service
             {
                 var connected = pipe.WaitForConnectionAsync();
                 WaitHandle[] handles =
-                    [((IAsyncResult)connected).AsyncWaitHandle, stop];
-                while (WaitHandle.WaitAny(handles, HealthIntervalMs)
-                       == WaitHandle.WaitTimeout && Attached()) { }
+                    [((IAsyncResult)connected).AsyncWaitHandle,
+                     stop, published];
+                while (true)
+                {
+                    int ready = WaitHandle.WaitAny(handles, HealthIntervalMs);
+                    if (ready == 0 || ready == 1 || !Attached()) break;
+                    if (ready == 2) repository.Prefetch();
+                }
                 if (!connected.IsCompleted) break;
                 connected.GetAwaiter().GetResult();
                 connected.Dispose();
@@ -269,6 +327,14 @@ internal static partial class Service
                 if (fields[0].Length != context.Length) continue;
                 bool sameBuild = fields[0].AsSpan(0, 64)
                     .SequenceEqual(context.AsSpan(0, 64));
+                if (fields is [_, "0", "0", WriterRequest])
+                {
+                    bool matches = sameBuild && fields[0].AsSpan(64, 64)
+                        .SequenceEqual(context.AsSpan(64, 64));
+                    Respond(pipe, matches && Attached()
+                        ? repository.WriterHints() : null);
+                    continue;
+                }
                 if (!Attached() || (!route.Passive && !sameBuild))
                 {
                     repository.Dispose();

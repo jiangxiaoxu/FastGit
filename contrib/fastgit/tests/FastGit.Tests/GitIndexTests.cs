@@ -22,7 +22,8 @@ public sealed class GitIndexTests
         byte[] data = Create(version, [first, second], hashLength);
 
         var index = GitIndex.Parse(data, hashLength);
-        Assert.Same(data, index.Data);
+        Assert.True(index.Data.Overlaps(data));
+        Assert.Equal(data.Length, index.Data.Length);
         Assert.Equal(version, index.Version);
         Assert.Equal(hashLength, index.HashLength);
         Assert.True(index.ChecksumPresent);
@@ -147,7 +148,7 @@ public sealed class GitIndexTests
         Assert.Equal(new[] { "IEOT", "TREE", "UNTR", "FSMN", "Xabc", "EOIE" }, index.Extensions.Select(e => e.Signature));
         Assert.Equal(new IndexExtension("IEOT", start, 20), index.Extensions[0]);
         Assert.Equal(new IndexExtension("EOIE", start + all.Length - eoie.Length, 4 + hashLength), index.Extensions[^1]);
-        Assert.Equal(all, index.Data.AsSpan(start, all.Length).ToArray());
+        Assert.Equal(all.AsSpan(), index.Data.Slice(start, all.Length));
 
         // 即使 index.skipHash 为真, EOIE 的独立哈希也不能跳过.
         all[^1] ^= 1;

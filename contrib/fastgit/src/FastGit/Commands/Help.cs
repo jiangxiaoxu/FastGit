@@ -69,7 +69,12 @@ internal static class Help
             var target = Route.Parse(["-C", route.Root, .. args[2..]], route.Terminal);
             string mode = target.Operation switch
             {
-                Operation.Forward => Git.InstallRoot == null ? "Git passthrough" : "Native Git",
+                Operation.Forward when Git.InstallRoot != null &&
+                    IndexLock.MayWrite(target) &&
+                    !Route.HasContextOverrides() && Route.IsRoot(target.Root)
+                    => "Native Git (can consult a warm daemon)",
+                Operation.Forward => Git.InstallRoot == null
+                    ? "Git passthrough" : "Native Git",
                 Operation.Self => "FastGit management",
                 _ => $"FastGit {target.Operation} candidate (runtime checks may delegate to Git)"
             };
