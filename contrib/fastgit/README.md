@@ -1,5 +1,9 @@
 # FastGit
 
+For the native Git for Windows fork, see [PORTABLE.md](PORTABLE.md) and
+[BUILD.md](BUILD.md). The commands below describe the standalone backend
+and its original benchmarks. Use the fork root for distribution builds.
+
 Windows x64 上的 Git 命令行加速器. 在常用的 Git 命令中把可执行文件名换成 `fastgit` 即可. FastGit 在工作树中按需启动当前用户的后台服务, 直接解析 Git index, 维护状态快照, 并对安全的 stat 变更自行写回. 其余命令或参数组合交给 PATH 中的 `git.exe`.
 
 ## 快速开始

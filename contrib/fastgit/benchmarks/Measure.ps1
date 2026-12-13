@@ -16,6 +16,7 @@
 [CmdletBinding()]
 param(
     [string] $Repository = $PWD.Path,
+    [string] $ReferenceGit,
     [string] $Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe",
     [ValidateRange(1, 100000)] [int] $Iterations = 30,
     [string] $Output,
@@ -37,8 +38,13 @@ $runId = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fffffff')
 if (-not $Output) { $Output = [IO.Path]::Combine($artifacts, "benchmark-$runId.json") }
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 $root = (Get-Item -LiteralPath $Repository).FullName
-$git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-if (-not $BaselineOnly) { $Exe = (Get-Item -LiteralPath $Exe).FullName }
+$git = if ($ReferenceGit) { (Get-Item -LiteralPath $ReferenceGit).FullName }
+else { (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }
+if (-not $BaselineOnly) {
+    $Exe = (Get-Item -LiteralPath $Exe).FullName
+    if ($Exe -eq $git) { throw 'Select the stock Git using -ReferenceGit.' }
+    $management = if ([IO.Path]::GetFileName($Exe) -eq 'git.exe') { 'fastgit' } else { 'self' }
+}
 $cases = @($Mode -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)
 foreach ($name in $cases) {
     if ($name -notin 'normal', 'all', 'no', 'ls-files') { throw "Unknown benchmark mode '$name'." }
@@ -63,6 +69,7 @@ function Invoke-BenchProcess {
 
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Program
+    [void] $start.Environment.Remove('FASTGIT_BYPASS')
     $start.WorkingDirectory = $Directory
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     foreach ($key in @($start.Environment.Keys -like 'GIT_TRACE*')) {
@@ -126,7 +133,7 @@ function Get-IndexState {
 
 function Get-DaemonStats {
     if ($BaselineOnly) { return $null }
-    $stats = Read-BenchText $Exe @('self', 'stats', '--json') | ConvertFrom-Json -AsHashtable
+    $stats = Read-BenchText $Exe @($management, 'stats', '--json') | ConvertFrom-Json -AsHashtable
     if ($stats.running) {
         $daemon = Get-Process -Id $stats.pid -ErrorAction SilentlyContinue
         if ($daemon) { $stats.privateBytes = $daemon.PrivateMemorySize64 }
@@ -280,7 +287,7 @@ try {
         gitVersion = Read-BenchText $git @('--version')
         gitLfsVersion = Read-BenchText $git @('lfs', 'version') -Optional
         fastgit = if (-not $BaselineOnly) { $Exe }
-        fastgitVersion = if (-not $BaselineOnly) { [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).ProductVersion }
+        fastgitVersion = if (-not $BaselineOnly) { Read-BenchText $Exe @($management, 'version') }
         config = $config
         inheritedGitOptionalLocks = $env:GIT_OPTIONAL_LOCKS
         baselineOnly = $BaselineOnly.IsPresent

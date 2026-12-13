@@ -1,6 +1,11 @@
 Git for Windows
 ===============
 
+This fork includes the FastGit worktree accelerator. See the
+[portable user guide](contrib/fastgit/PORTABLE.md) and
+[build and validation instructions](contrib/fastgit/BUILD.md).
+The upstream Git for Windows documentation follows.
+
 [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg)](CODE_OF_CONDUCT.md)
 [![Open in Visual Studio Code](https://img.shields.io/static/v1?logo=visualstudiocode&label=&message=Open%20in%20Visual%20Studio%20Code&labelColor=2c2c32&color=007acc&logoColor=007acc)](https://open.vscode.dev/git-for-windows/git)
 [![Build status](https://github.com/git-for-windows/git/actions/workflows/main.yml/badge.svg)](https://github.com/git-for-windows/git/actions?query=branch%3Amain+event%3Apush)

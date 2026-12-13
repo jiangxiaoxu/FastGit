@@ -1,0 +1,44 @@
+set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
+
+portable := "artifacts/dist/FastGit-2.56.1.2-64-bit-portable"
+base := "artifacts/portable-base/PortableGit-2.56.1.2-64-bit"
+backend := "contrib/fastgit"
+managed := "artifacts/managed"
+
+default:
+    @just --list
+
+# Fetch or validate the pinned UCRT64 SDK and stock portable distribution.
+prepare:
+    pwsh -NoProfile -File {{backend}}/scripts/Prepare-Portable.ps1; exit $LASTEXITCODE
+
+# Compile Git itself and check its runtime dependencies.
+native: prepare
+    pwsh -NoProfile -File {{backend}}/scripts/Build-NativeGit.ps1; exit $LASTEXITCODE
+
+# Build the Windows x64 service and the in-process NativeAOT client.
+accelerator:
+    dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -o {{managed}}/host --nologo; exit $LASTEXITCODE
+    dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -p:FastGitClient=true -o {{managed}}/client --nologo; exit $LASTEXITCODE
+
+# Create the portable and overlay archives, with matching source.
+package $source="": native accelerator
+    pwsh -NoProfile -File {{backend}}/scripts/Package-Portable.ps1 -GitExe artifacts/native/git.exe -ClientDll {{managed}}/client/fastgit-client.dll -FastGitExe {{managed}}/host/fastgit.exe -SourceArchive ([string]$env:source); exit $LASTEXITCODE
+
+# Test the packaged command, LFS, extraction and a live upgrade.
+test-portable:
+    pwsh -NoProfile -File {{backend}}/tests/Portable.ps1 -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableUpgrade.ps1 -Dist artifacts/dist -BaseDirectory {{base}}; exit $LASTEXITCODE
+
+# Exercise the standalone backend, including index and concurrency tests.
+test:
+    just --justfile {{backend}}/justfile test; exit $LASTEXITCODE
+
+# Test the backend's NativeAOT executable in isolated worktrees.
+test-publish:
+    just --justfile {{backend}}/justfile test-publish; exit $LASTEXITCODE
+
+# Compare the real Git entry points without writing the target index.
+benchmark $repository iterations="30":
+    pwsh -NoProfile -File {{backend}}/benchmarks/Measure.ps1 -Repository $env:repository -Exe {{portable}}/cmd/git.exe -ReferenceGit {{base}}/cmd/git.exe -Iterations {{iterations}} -DiskReference; exit $LASTEXITCODE
