@@ -28,6 +28,9 @@
 #include "strvec.h"
 #include "submodule.h"
 #include "entry.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static const char * const builtin_mv_usage[] = {
 	N_("git mv [-v] [-f] [-n] [-k] <source> <destination>"),
@@ -254,7 +257,11 @@ int cmd_mv(int argc,
 	if (--argc < 1)
 		usage_with_options(builtin_mv_usage, builtin_mv_options);
 
+#ifdef WITH_FASTGIT
+	fastgit_lock_index_before_read(the_repository, &lock_file, show_only);
+#else
 	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR);
+#endif
 	if (repo_read_index(the_repository) < 0)
 		die(_("index file corrupt"));
 

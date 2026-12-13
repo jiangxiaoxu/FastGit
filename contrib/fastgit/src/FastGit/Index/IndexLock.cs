@@ -12,7 +12,35 @@ internal static partial class IndexLock
     private const int ObservationMs = 1000;
     private const int PollMs = 100;
 
-    public static Result? Before(Route route, string? nativeIndex = null)
+    // A single native command can lose the race between our last probe
+    // and its first O_EXCL. Keep the wait budget across those attempts.
+    internal sealed class NativeIndex(string path)
+    {
+        internal readonly Stopwatch Elapsed = new();
+        internal bool Observed;
+        private bool mayRetry, missed;
+
+        internal Result? Check(string command)
+        {
+            mayRetry = command is "add" or "stage" or "rm" or "mv";
+            return File.Exists(path + ".lock") ? Wait(path, false, this) : null;
+        }
+
+        internal int Retry(string actual)
+        {
+            if (!mayRetry || path != actual) return -1;
+            Observed = false;
+            if (Wait(path, false, this) is { } failure)
+                return Program.Print(failure);
+            // A racing writer can finish before the first probe. Do not
+            // spin if Git repeatedly reports a lock we cannot observe.
+            if (missed && !Observed) return -1;
+            missed = !Observed;
+            return 0;
+        }
+    }
+
+    public static Result? Before(Route route, NativeIndex? nativeIndex = null)
     {
         if (route.Operation == Operation.Self)
         {
@@ -28,9 +56,7 @@ internal static partial class IndexLock
             Route.HasContextOverrides(route.Operation == Operation.Forward) ||
             Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
             return null;
-        if (nativeIndex != null)
-            return File.Exists(nativeIndex + ".lock")
-                ? Wait(nativeIndex, false) : null;
+        if (nativeIndex != null) return nativeIndex.Check(route.Command);
         string? root = FindLockedRoot(route.Root);
         if (root == null) return null;
         string? index = Resolve(root);
@@ -106,7 +132,7 @@ internal static partial class IndexLock
 
 	private const string WaitPrefix = @"Local\FastGit.index-wait.";
 
-	private static Result? Wait(string index, bool explain)
+	private static Result? Wait(string index, bool explain, NativeIndex? target = null)
 	{
 		// A native Git process may write as soon as this returns.
 		// Reset even if another probe still holds the event open.
@@ -114,16 +140,21 @@ internal static partial class IndexLock
 			new EventWaitHandle(false,
 				EventResetMode.ManualReset,
 				WaitPrefix + Environment.ProcessId);
-		try { return WaitForRelease(index, explain, marker); }
-		finally { marker?.Reset(); }
+		var timer = target?.Elapsed ?? new Stopwatch();
+		timer.Start();
+		try { return WaitForRelease(index, explain, marker, timer, target); }
+		finally
+		{
+			timer.Stop();
+			marker?.Reset();
+		}
 	}
 
     private static Result? WaitForRelease(string index, bool explain,
-        EventWaitHandle? marker)
+        EventWaitHandle? marker, Stopwatch timer, NativeIndex? target)
     {
         string path = index + ".lock";
         string owner = index + "~pid.lock";
-        var timer = Stopwatch.StartNew();
         string? option = Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS");
         if (!int.TryParse(option, out int timeout) || timeout < 0) timeout = Timeout.Infinite;
         string volume = Path.GetPathRoot(path)!;
@@ -132,19 +163,23 @@ internal static partial class IndexLock
         string possibleOwners = "";
         long since = 0;
         string? backup = null;
+        Result TimedOut() => Result.Failure(
+            $"timed out waiting for {path} after {timer.ElapsedMilliseconds} ms. No index changes were made.", 75);
         while (true)
         {
             Sample? sample = null;
             using (var file = Open(path, false, out bool missing))
             {
+                if (target != null && timeout > 0 && timer.ElapsedMilliseconds >= timeout)
+                    return TimedOut();
                 if (missing)
                     return explain ? Result.Text(backup == null ? "ready" : $"recovered: {backup}") : null;
+                if (target != null) target.Observed = true;
                 if (local && !file.IsInvalid)
                     sample = new(Identify(file), Stamp.Read(index), Stamp.Read(owner));
             }
             long now = timer.ElapsedMilliseconds;
-            if (timeout != Timeout.Infinite && now >= timeout)
-                return Result.Failure($"timed out waiting for {path} after {now} ms. No command was run.", 75);
+            if (timeout != Timeout.Infinite && now >= timeout) return TimedOut();
             if (sample != previous || sample == null)
             {
                 previous = sample;
@@ -162,7 +197,7 @@ internal static partial class IndexLock
                 // Git 允许关掉句柄后再提交, 例如 commit -a 等待编辑器或 hook.
                 // 探测活动进程时必须放开文件句柄, 以免阻碍合法写者完成 rename.
                 if (!OwnerActive(owner) && !NativeOwner(index) &&
-                    NoUnknownWriter(possibleOwners) &&
+                    NoUnknownWriter(possibleOwners, timer, timeout) &&
                     (timeout == Timeout.Infinite || timer.ElapsedMilliseconds < timeout) &&
                     TryPreserve(index, sample.Value, out string? saved))
                 {
@@ -224,7 +259,7 @@ internal static partial class IndexLock
     // The fork identifies its active index transactions independently.
     // Stock Git may close its lock handle during a hook. Only consider
     // processes alive at the first observation of this same lock.
-    private static bool NoUnknownWriter(string possibleOwners)
+    private static bool NoUnknownWriter(string possibleOwners, Stopwatch timer, int timeout)
     {
         if (possibleOwners.Length == 0) return true;
 
@@ -297,7 +332,9 @@ internal static partial class IndexLock
         try
         {
             using var child = Process.Start(start)!;
-            return child.WaitForExit(5000) && child.ExitCode == 0;
+            int remaining = timeout < 0 ? 5000 :
+                (int)Math.Clamp(timeout - timer.ElapsedMilliseconds, 0, 5000);
+            return child.WaitForExit(remaining) && child.ExitCode == 0;
         }
         catch (Win32Exception) { return false; }
     }

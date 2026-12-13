@@ -574,7 +574,11 @@ int cmd_add(int argc,
 			     (0 < addremove_explicit) ||
 			     add_resolved);
 
+#ifdef WITH_FASTGIT
+	fastgit_lock_index_before_read(repo, &lock_file, show_only);
+#else
 	repo_hold_locked_index(repo, &lock_file, LOCK_DIE_ON_ERROR);
+#endif
 
 	/*
 	 * Check the "pathspec '%s' did not match any files" block

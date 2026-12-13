@@ -10,6 +10,7 @@ internal static unsafe class NativeClient
 {
     private static Route? prepared;
     private static string? publication, writerRoot;
+    private static IndexLock.NativeIndex? writerIndex;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     private static string Argument(byte* value) =>
@@ -100,15 +101,16 @@ internal static unsafe class NativeClient
         var route = prepared;
         prepared = null;
         if (route == null) return -1;
-        string? index = null;
+        IndexLock.NativeIndex? index = null;
         if (worktree != null)
         {
             try
             {
                 string root = Path.TrimEndingDirectorySeparator(
                     Path.GetFullPath(Argument(worktree)));
-                index = Path.GetFullPath(Argument(indexFile));
-                if (IndexLock.DefaultIndex(root) != index) return -1;
+                string path = Path.GetFullPath(Argument(indexFile));
+                if (IndexLock.DefaultIndex(root) != path) return -1;
+                index = new(path);
                 route = route with { Root = root };
             }
             catch (Exception) { return -1; }
@@ -133,10 +135,25 @@ internal static unsafe class NativeClient
                     arg is "--fsmonitor-valid" or "--no-fsmonitor-valid"
                         or "--fsmonitor" or "--no-fsmonitor"))
                 return -1;
+            writerIndex = index;
             writerRoot = route.Root;
             FetchHints(hints, capacity);
         }
         return -1;
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_wait_index_v1")]
+    public static int WaitForIndex(byte* file)
+    {
+        try
+        {
+            return writerIndex?.Retry(Path.GetFullPath(Argument(file))) ?? -1;
+        }
+        catch (Exception error)
+        {
+            try { return Program.Print(Result.Failure(error.Message, 128)); }
+            catch (Exception) { return 128; }
+        }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "fastgit_recheck_v1")]

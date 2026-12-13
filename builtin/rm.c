@@ -24,6 +24,9 @@
 #include "sparse-index.h"
 #include "submodule.h"
 #include "pathspec.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static const char * const builtin_rm_usage[] = {
 	N_("git rm [-f | --force] [-n] [-r] [--cached] [--ignore-unmatch]\n"
@@ -300,7 +303,11 @@ int cmd_rm(int argc,
 
 	prepare_repo_settings(the_repository);
 	the_repository->settings.command_requires_full_index = 0;
+#ifdef WITH_FASTGIT
+	fastgit_lock_index_before_read(the_repository, &lock_file, show_only);
+#else
 	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR);
+#endif
 
 	if (repo_read_index(the_repository) < 0)
 		die(_("index file corrupt"));
