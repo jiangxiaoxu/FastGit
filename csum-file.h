@@ -93,6 +93,22 @@ static inline off_t hashfile_total(struct hashfile *f)
 	return f->total + f->offset;
 }
 
+/*
+ * Reserve bytes for the caller to fill before the next hashfile operation.
+ * Leave CRC updates and any write that would flush the buffer to hashwrite().
+ */
+static inline unsigned char *hashfile_try_reserve(struct hashfile *f,
+						 unsigned int len)
+{
+	unsigned char *dst;
+
+	if (f->do_crc || len >= f->buffer_len - f->offset)
+		return NULL;
+	dst = f->buffer + f->offset;
+	f->offset += len;
+	return dst;
+}
+
 static inline void hashwrite_u8(struct hashfile *f, uint8_t data)
 {
 	hashwrite(f, &data, sizeof(data));

@@ -51,6 +51,9 @@
 #include "submodule.h"
 #include "submodule-config.h"
 #include "advice.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 /* Mask for the name length in ce_flags in the on-disk index */
 
@@ -2681,11 +2684,24 @@ static int ce_write_entry(struct hashfile *f, struct cache_entry *ce,
 	size = offsetof(struct ondisk_cache_entry,data) + ondisk_data_size(ce->ce_flags, 0);
 
 	if (!previous_name) {
-		int len = ce_namelen(ce);
+		unsigned int len = ce_namelen(ce);
+		unsigned int pad = align_padding_size(size, len);
+		unsigned char *dst = NULL;
+
+#ifdef WITH_FASTGIT
+		if (fastgit_active)
+			dst = hashfile_try_reserve(f, size + len + pad);
+#endif
 		copy_cache_entry_to_ondisk(ondisk, ce);
-		hashwrite(f, ondisk, size);
-		hashwrite(f, ce->name, len);
-		hashwrite(f, padding, align_padding_size(size, len));
+		if (dst) {
+			memcpy(dst, ondisk, size);
+			memcpy(dst + size, ce->name, len);
+			memset(dst + size + len, 0, pad);
+		} else {
+			hashwrite(f, ondisk, size);
+			hashwrite(f, ce->name, len);
+			hashwrite(f, padding, pad);
+		}
 	} else {
 		int common, to_remove;
 		uint8_t prefix_size;
