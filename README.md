@@ -2,7 +2,7 @@ Git for Windows
 ===============
 
 This fork includes the FastGit worktree accelerator. See the
-[portable user guide](contrib/fastgit/PORTABLE.md) and
+[installer and portable user guide](contrib/fastgit/PORTABLE.md) and
 [build and validation instructions](contrib/fastgit/BUILD.md).
 The upstream Git for Windows documentation follows.
 

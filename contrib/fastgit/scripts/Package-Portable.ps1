@@ -39,8 +39,9 @@ if (!$SourceArchive) {
 	if ($code -or $dirty) {
 		throw 'Commit the release sources before archiving HEAD.'
 	}
-	$SourceArchive = "$out/FastGit-$version-source.zip"
-	& $stock -C $repo archive --format=zip "--prefix=FastGit-$version/" `
+	[void][Directory]::CreateDirectory("$repo/artifacts/source")
+	$SourceArchive = "$repo/artifacts/source/Git-$version-source.zip"
+	& $stock -C $repo archive --format=zip "--prefix=Git-$version/" `
 		"--output=$SourceArchive" HEAD
 	$code = $LASTEXITCODE
 	if ($code) { throw "git archive failed ($code)" }
@@ -58,16 +59,18 @@ $buildName = "$out/fastgit.$([guid]::NewGuid()).build"
 $components = $GitExe, $ClientDll, $FastGitExe
 $digests = (Get-FileHash -LiteralPath $components -Algorithm SHA256).Hash
 [File]::WriteAllText($buildName, ($digests -join "`n") + "`n")
-$overlay = [ordered]@{
+$product = [ordered]@{
 	'usr/share/fastgit/source.zip' = Get-Item -LiteralPath $SourceArchive
 	'usr/share/fastgit/COPYING' = Get-Item -LiteralPath "$repo/COPYING"
 	'usr/share/fastgit/dotnet/LICENSE.TXT' =
 		Get-Item -LiteralPath "$runtimeDir/LICENSE.TXT"
 	'usr/share/fastgit/dotnet/THIRD-PARTY-NOTICES.TXT' =
 		Get-Item -LiteralPath "$runtimeDir/THIRD-PARTY-NOTICES.TXT"
-	'cmd/fastgit.build' = Get-Item -LiteralPath $buildName
-	'FASTGIT.md' = Get-Item -LiteralPath "$PSScriptRoot/../PORTABLE.md"
-	'cmd/fastgit.exe' = Get-Item -LiteralPath $FastGitExe
+	'ucrt64/libexec/fastgit/fastgit-daemon.build' =
+		Get-Item -LiteralPath $buildName
+	'README.portable' = Get-Item -LiteralPath "$PSScriptRoot/../PORTABLE.md"
+	'ucrt64/libexec/fastgit/fastgit-daemon.exe' =
+		Get-Item -LiteralPath $FastGitExe
 	'ucrt64/bin/fastgit-client.dll' = Get-Item -LiteralPath $ClientDll
 }
 $git = Get-Item -LiteralPath $GitExe
@@ -79,7 +82,7 @@ foreach ($name in 'ucrt64/bin/git.exe', 'ucrt64/libexec/git-core/git.exe',
 	if ((Get-FileHash -LiteralPath $path).Hash -ne $expected) {
 		throw "Expected stock PortableGit-$version at $path"
 	}
-	$overlay[$name] = $git
+	$product[$name] = $git
 }
 
 # PortableGit post-install copies these files from the build machine.
@@ -99,11 +102,11 @@ foreach ($name in 'README.portable', 'LICENSE.txt', 'bin/git.exe',
 		throw "Use an initialized PortableGit base. Missing $name"
 	}
 }
-foreach ($name in $overlay.Keys) {
-	if ($overlay[$name] -isnot [FileInfo] -or !$overlay[$name].Length) {
+foreach ($name in $product.Keys) {
+	if ($product[$name] -isnot [FileInfo] -or !$product[$name].Length) {
 		throw "Expected a non-empty file for $name"
 	}
-	$full[$name] = $overlay[$name]
+	$full[$name] = $product[$name]
 }
 
 function Write-PortableZip($path, $files) {
@@ -125,49 +128,32 @@ function Write-PortableZip($path, $files) {
 	}
 }
 
-$portable = "FastGit-$version-portable"
-$archives = [ordered]@{
-	"$portable.zip" = $full
-	"FastGit-$version-overlay.zip" = $overlay
-}
-$temp = ".$([guid]::NewGuid()).tmp"
+$portable = "PortableGit-$version"
+$file = "$out/$portable.zip"
+$temp = "$file.$([guid]::NewGuid()).tmp"
 try {
-	$sums = foreach ($name in $archives.Keys) {
-		$path = "$out/$name$temp"
-		Write-PortableZip $path $archives[$name]
-		$hash = (Get-FileHash -LiteralPath $path).Hash
-		"$($hash.ToLowerInvariant())  $name"
-	}
+	Write-PortableZip $temp $full
+	$hash = (Get-FileHash -LiteralPath $temp).Hash.ToLowerInvariant()
 
-	# Never package an existing test tree. Refresh it from the new ZIP.
+	# Re-extract from the ZIP so the build tests use the shipped payload.
 	$tree = "$out/$portable"
 	$mtab = "$tree/etc/mtab"
 	if ([File]::Exists($mtab)) {
 		[File]::SetAttributes($mtab, 'Normal')
 	}
 	try {
-		[ZipFile]::ExtractToDirectory("$tree.zip$temp", $tree, $true)
+		[ZipFile]::ExtractToDirectory($temp, $tree, $true)
 	} finally {
-		# MSYS recognizes its /proc/mounts link by the System bit.
 		if ([File]::Exists($mtab)) {
 			[File]::SetAttributes($mtab, 'System')
 		}
 	}
-
-	foreach ($name in $archives.Keys) {
-		[File]::Move("$out/$name$temp", "$out/$name", $true)
-	}
-	if ([Path]::GetDirectoryName([Path]::GetFullPath($SourceArchive)) -eq $out) {
-		$sourceHash = (Get-FileHash -LiteralPath $SourceArchive).Hash
-		$sums += $sourceHash.ToLowerInvariant() + '  ' +
-			[Path]::GetFileName($SourceArchive)
-	}
-	[File]::WriteAllText("$out/SHA256SUMS", ($sums -join "`n") + "`n")
+	[File]::Move($temp, $file, $true)
+	$line = "$hash  $portable.zip"
+	[File]::WriteAllText("$out/SHA256SUMS", $line + "`n")
 	"Portable root: $tree"
-	$sums
+	$line
 } finally {
 	[File]::Delete($buildName)
-	foreach ($name in $archives.Keys) {
-		[File]::Delete("$out/$name$temp")
-	}
+	[File]::Delete($temp)
 }

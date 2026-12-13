@@ -782,7 +782,11 @@ void get_version_info(struct strbuf *buf, int show_build_options)
 	 *
 	 * Always show the version, even if other options are given.
 	 */
-	strbuf_addf(buf, "git version %s\n", git_version_string);
+	strbuf_addf(buf, "git version %s", git_version_string);
+#ifdef WITH_FASTGIT
+	strbuf_addstr(buf, " (FastGit " FASTGIT_VERSION ")");
+#endif
+	strbuf_addch(buf, '\n');
 
 	if (show_build_options) {
 		strbuf_addf(buf, "cpu: %s\n", GIT_HOST_CPU);
@@ -802,7 +806,7 @@ void get_version_info(struct strbuf *buf, int show_build_options)
 		strbuf_addstr(buf, "rust: disabled\n");
 #endif
 #ifdef WITH_FASTGIT
-		strbuf_addstr(buf, "fastgit: native v1\n");
+		strbuf_addstr(buf, "feature: worktree-accelerator\n");
 #endif
 
 		if (fsmonitor_ipc__is_supported())

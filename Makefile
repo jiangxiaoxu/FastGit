@@ -2760,6 +2760,12 @@ git$X: git.o GIT-LDFLAGS $(BUILTIN_OBJS) $(GITLIBS)
 		$(filter %.o,$^) $(LIBS)
 
 help.sp help.s help.o: command-list.h
+ifeq ($(FASTGIT),1)
+help.sp help.s help.o: contrib/fastgit/VERSION
+help.sp help.s help.o: EXTRA_CPPFLAGS = \
+	'-DFASTGIT_VERSION="$(strip $(file <contrib/fastgit/VERSION))"'
+endif
+
 builtin/bugreport.sp builtin/bugreport.s builtin/bugreport.o: hook-list.h
 hook.sp hook.s hook.o: hook-list.h
 

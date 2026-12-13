@@ -1,6 +1,6 @@
 set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 
-portable := "artifacts/dist/FastGit-2.56.1.2-64-bit-portable"
+portable := "artifacts/dist/PortableGit-2.56.1.2-64-bit"
 base := "artifacts/portable-base/PortableGit-2.56.1.2-64-bit"
 backend := "contrib/fastgit"
 managed := "artifacts/managed"
@@ -18,18 +18,42 @@ native: prepare
 
 # Build the Windows x64 service and the in-process NativeAOT client.
 accelerator:
-    dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -o {{managed}}/host --nologo; exit $LASTEXITCODE
+    dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release \
+        -r win-x64 -p:PublishAot=true -p:FastGitDaemon=true \
+        -o {{managed}}/host --nologo; exit $LASTEXITCODE
     dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -p:FastGitClient=true -o {{managed}}/client --nologo; exit $LASTEXITCODE
 
-# Create the portable and overlay archives, with matching source.
-package $source="": native accelerator
-    pwsh -NoProfile -File {{backend}}/scripts/Package-Portable.ps1 -GitExe artifacts/native/git.exe -ClientDll {{managed}}/client/fastgit-client.dll -FastGitExe {{managed}}/host/fastgit.exe -SourceArchive ([string]$env:source); exit $LASTEXITCODE
+# Build both the Windows installer and the portable ZIP.
+package source="": (portable source) setup
+
+# Create the portable distribution with matching source.
+portable $source="": native accelerator
+    pwsh -NoProfile -File {{backend}}/scripts/Package-Portable.ps1 \
+        -GitExe artifacts/native/git.exe \
+        -ClientDll {{managed}}/client/fastgit-client.dll \
+        -FastGitExe {{managed}}/host/fastgit-daemon.exe \
+        -SourceArchive ([string]$env:source); exit $LASTEXITCODE
+
+# Compile the installer from the verified portable ZIP.
+setup:
+    pwsh -NoProfile -File {{backend}}/scripts/Build-Setup.ps1; \
+        exit $LASTEXITCODE
+
+# Inspect the real EXE offline and exercise setup's process controls.
+test-setup:
+    pwsh -NoProfile -File {{backend}}/tests/Setup.ps1 \
+        -Dist artifacts/dist; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/SetupProcesses.ps1 \
+        -Root {{portable}}; exit $LASTEXITCODE
 
 # Test the packaged command, LFS, extraction and a live upgrade.
 test-portable:
     pwsh -NoProfile -File {{backend}}/tests/Portable.ps1 -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableLifetime.ps1 \
+        -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableUpgrade.ps1 -Dist artifacts/dist -BaseDirectory {{base}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableUpgrade.ps1 \
+        -Dist artifacts/dist; exit $LASTEXITCODE
 
 # Exercise the standalone backend, including index and concurrency tests.
 test:

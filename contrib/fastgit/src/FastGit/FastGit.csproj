@@ -3,9 +3,15 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>fastgit</AssemblyName>
     <RootNamespace>FastGit</RootNamespace>
-    <Version>0.3.0</Version>
+    <TagFile>$(MSBuildThisFileDirectory)../../VERSION</TagFile>
+    <Version>$([System.IO.File]::ReadAllText('$(TagFile)').Trim())</Version>
     <IsAotCompatible>true</IsAotCompatible>
     <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(FastGitDaemon)' == 'true'">
+    <AssemblyName>fastgit-daemon</AssemblyName>
+    <AssemblyTitle>FastGit Daemon</AssemblyTitle>
+    <Product>FastGit</Product>
   </PropertyGroup>
   <PropertyGroup Condition="'$(FastGitClient)' == 'true'">
     <OutputType>Library</OutputType>
