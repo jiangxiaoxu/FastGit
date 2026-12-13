@@ -130,6 +130,11 @@ internal sealed partial class Repository(string root) : IDisposable
                 Reset(changes.Reason);
             else if (!watch.WithinLifetime(git))
                 Reset("snapshot renewal unavailable");
+            // Moving the replacement directory out can produce just one
+            // event for the tracked name, none for its untracked children.
+            else if (changes.Paths.Count != 0 && records.Values.Any(
+                view => view.DirectoryReplacementChanged(changes.Paths)))
+                Reset("tracked path was a directory");
             else if (changes.Index || changes.Refs)
             {
                 exact.Clear();

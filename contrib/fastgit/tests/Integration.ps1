@@ -86,6 +86,47 @@ try {
     [IO.File]::WriteAllText("$repo/partial.txt", 'staged')
     $null = Invoke-Program $git @('add', 'partial.txt')
     Assert-Parity $readOnly
+
+    # A tracked file can be absent while its name is a directory.
+    # Compare Git's own folding and ignore rules in each mode.
+    $bytes = [IO.File]::ReadAllBytes($index)
+    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
+    $normal = @('--no-optional-locks', 'status', '--porcelain=v2', '-z')
+    $others = @('ls-files', '--others', '--exclude-standard', '-z')
+    [IO.File]::Delete("$repo/tracked.txt")
+    [void][IO.Directory]::CreateDirectory("$repo/tracked.txt")
+    [IO.File]::WriteAllText("$repo/tracked.txt/child", 'child')
+    [IO.File]::WriteAllText("$repo/tracked.txt/ignored.tmp", 'ignored')
+    Assert-Parity $normal
+    Assert-Parity $readOnly
+    Assert-Parity ($normal + '-uno')
+    Assert-Parity $others
+    $null = Invoke-Program $Exe @('self', 'verify', '--full')
+    $null = Invoke-Program $Exe @('self', 'check', '--', 'tracked.txt')
+    $null = Get-HotReadStats { Assert-Parity $readOnly; Get-Stats }
+
+    # Moving the whole directory may not notify its individual children.
+    [IO.Directory]::Move("$repo/tracked.txt", "$sandbox/was-directory")
+    [IO.File]::WriteAllText("$repo/tracked.txt", 'base')
+    Assert-Parity $readOnly
+    Assert-Parity $others
+
+    [IO.Directory]::Move("$repo/Script", "$sandbox/was-script")
+    [IO.File]::WriteAllText("$repo/Script", 'file')
+    Assert-Parity $normal
+    Assert-Parity $readOnly
+    Assert-Parity ($normal + '-uno')
+    Assert-Parity $others
+    $null = Invoke-Program $Exe @('self', 'verify', '--full')
+    [IO.File]::Delete("$repo/Script")
+    [IO.Directory]::Move("$sandbox/was-script", "$repo/Script")
+    Assert-Parity $readOnly
+    if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+        [Convert]::ToBase64String($bytes) -cne
+        [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))) {
+        throw 'File/directory status changed the staged index'
+    }
+
     [IO.File]::WriteAllText("$repo/partial.txt", 'unstaged')
     Assert-Parity $readOnly
     $null = Invoke-Program $git @('mv', 'move me.txt', 'Script/改名 文件.as')

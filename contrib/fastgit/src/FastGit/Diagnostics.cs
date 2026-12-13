@@ -87,12 +87,16 @@ internal sealed partial class Repository
         var disk = git.Worktree(args);
         if (native.Code != 0 || disk.Code != 0 || native.Error.Length != 0 || disk.Error.Length != 0)
             return Result.Failure("cannot complete both Git checks.");
-        string open = probe.Opened ? $"present ({probe.Bytes} bytes)" : "missing";
-        string listing = probe.Listed ? "present" : "missing";
+        string open = probe.IsDirectory ? "directory" :
+            probe.Opened ? $"present ({probe.Bytes} bytes)" : "missing";
+        string listing = probe.IsDirectory ? "directory" :
+            probe.Listed ? "present" : "missing";
         bool reportedMissing = disk.Output.Length > 1 && disk.Output[1] == 'D';
         bool fileConflict = tracked && e.Mode is 0x81a4 or 0x81ed && !e.SkipWorktree && !e.AssumeValid &&
             probe.Opened == reportedMissing;
-        bool disagree = fileConflict || !native.Output.AsSpan().SequenceEqual(disk.Output) || probe.Opened != probe.Listed;
+        bool disagree = fileConflict ||
+            !native.Output.AsSpan().SequenceEqual(disk.Output) ||
+            (probe.Opened || probe.IsDirectory) != probe.Listed;
         return Result.Text($"""
             Worktree: {root}
             Path: {GitPath.Quote(path, false)}

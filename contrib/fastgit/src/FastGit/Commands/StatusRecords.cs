@@ -17,6 +17,7 @@ internal sealed class StatusRecords
     private readonly SortedDictionary<string, Change> _changes = new(PathOrder);
     private readonly HashSet<string> _renamePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _others = [];
+    private HashSet<string>? _directoryReplacements;
     private bool _hasWorktreeDestination;
     private int _hashWidth;
     private byte[]? _v2Z;
@@ -65,16 +66,29 @@ internal sealed class StatusRecords
         if (HasUntracked) throw new InvalidOperationException("Snapshot has untracked entries.");
         var copy = Parse(Render(StatusFormat.V2, true, quotePath));
         copy.Native = Native;
+        copy._directoryReplacements = _directoryReplacements;
         return copy;
     }
 
+    public bool DirectoryReplacementChanged(List<PathChange> paths) =>
+        _directoryReplacements != null &&
+        paths.Any(change => _directoryReplacements.Contains(change.Path));
+
     public void ConfirmDeletions(string root)
     {
+        _directoryReplacements = null;
         foreach (var (path, change) in _changes)
         {
             // 冲突记录的 D 是合并双方的状态, 并不表示工作树文件应当缺失.
-            if (change.Prefix[0] != 'u' && change.Prefix[3] == 'D')
-                PathProbe.RequireMissing(Path.Combine(root, path));
+            if (change.Prefix[0] == 'u' || change.Prefix[3] != 'D') continue;
+            var probe = PathProbe.RequireMissing(Path.Combine(root, path),
+                allowDirectory: true);
+            if (probe.IsDirectory)
+            {
+                _directoryReplacements ??=
+                    new(StringComparer.OrdinalIgnoreCase);
+                _directoryReplacements.Add(path);
+            }
         }
     }
     private StatusRecords() { }
