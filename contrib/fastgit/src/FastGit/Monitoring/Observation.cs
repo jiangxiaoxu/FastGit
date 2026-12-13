@@ -2,11 +2,12 @@ namespace FastGit;
 
 internal sealed record Changes(bool Metadata, bool Lost,
     List<PathChange> Paths, string? Reason, bool Index, bool Refs,
-    Stamp PreviousIndex)
+    bool Objects, Stamp PreviousIndex)
 {
-    public bool Any => Metadata || Lost || Index || Refs || Paths.Count != 0;
-    public bool RefsOnly =>
-	Refs && !Index && !Metadata && !Lost && Paths.Count == 0;
+    public bool Any =>
+        Metadata || Lost || Index || Refs || Objects || Paths.Count != 0;
+    public bool RefsOrObjectsOnly => (Refs || Objects) &&
+        !Index && !Metadata && !Lost && Paths.Count == 0;
 }
 
 internal sealed class Observation : IDisposable
@@ -84,7 +85,7 @@ internal sealed class Observation : IDisposable
         return path.SequenceEqual("fsmonitor--daemon/cookies");
     }
 
-    public Changes Drain(bool publishing = false)
+    public Changes Drain(bool publishing = false, bool cachedOutput = false)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -92,6 +93,7 @@ internal sealed class Observation : IDisposable
         bool metadata = invalidation != null;
         var previous = index;
         bool changedIndex = Changed(ref index, layout.IndexPath);
+        bool objects = false;
         bool refs = Changed(ref head, headPath);
         refs |= Changed(ref packed, packedPath);
 
@@ -118,6 +120,11 @@ internal sealed class Observation : IDisposable
             {
                 case "index":
                     changedIndex |= !publishing;
+                    break;
+                // A pack or loose object can change abbreviated OIDs
+                // in diff --raw without any ref or index update.
+                case "objects" when cachedOutput:
+                    objects = true;
                     break;
                 // Force a new HEAD comparison and fresh operation
                 // headers, retaining the continuous worktree watch.
@@ -187,7 +194,7 @@ internal sealed class Observation : IDisposable
             foreach (var item in events)
                 ObserveGitPath(item.Path, item.Kind, layout.CommonDir);
         }
-        metadata |= refs && layout.RefDependentConfig;
+        metadata |= (refs || objects) && layout.RefDependentConfig;
         observedChanges |= changedIndex || refs || metadata || lost ||
             paths.Count != 0;
         if ((!HasJournal || observedChanges) &&
@@ -198,12 +205,13 @@ internal sealed class Observation : IDisposable
         }
         reason ??= lost ? "watcher overflow" : metadata
             ? invalidation ?? "Git metadata event" :
-	    paths.Count > 0 ? $"{paths.Count} worktree events " +
-		$"({paths[0].Kind} {paths[0].Path})" :
-	    changedIndex ? "index update" :
-	    refs ? "reference or operation update" : null;
+            paths.Count > 0 ? $"{paths.Count} worktree events " +
+                $"({paths[0].Kind} {paths[0].Path})" :
+            changedIndex ? "index update" :
+            refs ? "reference or operation update" :
+            objects ? "object database update" : null;
         return new(metadata, lost, paths, reason, changedIndex, refs,
-            previous);
+            objects, previous);
     }
 
     // Only a foreground query can perform the periodic Git check.

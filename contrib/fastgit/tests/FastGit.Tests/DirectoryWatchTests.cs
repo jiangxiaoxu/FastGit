@@ -8,18 +8,25 @@ public sealed class DirectoryWatchTests : IDisposable
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
-    [Fact]
-    public void OnlyIsolatedRefsAllowRecheckingWithoutADiskScan()
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void OnlyRefsAndObjectsAllowRecheckingWithoutADiskScan(
+        bool refs, bool objects)
     {
-	var refs = new Changes(false, false, [], null, false, true,
-	    default);
-	Assert.True(refs.RefsOnly);
-	Assert.False((refs with { Refs = false }).RefsOnly);
-	Assert.False((refs with { Index = true }).RefsOnly);
-	Assert.False((refs with { Lost = true }).RefsOnly);
-	Assert.False((refs with { Metadata = true }).RefsOnly);
-	var edit = new PathChange("tracked", ChangeKind.Modified);
-	Assert.False((refs with { Paths = [edit] }).RefsOnly);
+        var changed = new Changes(false, false, [], null, false, refs,
+            objects, default);
+        Assert.True(changed.Any);
+        Assert.True(changed.RefsOrObjectsOnly);
+        var empty = changed with { Refs = false, Objects = false };
+        Assert.False(empty.Any);
+        Assert.False(empty.RefsOrObjectsOnly);
+        Assert.False((changed with { Index = true }).RefsOrObjectsOnly);
+        Assert.False((changed with { Lost = true }).RefsOrObjectsOnly);
+        Assert.False((changed with { Metadata = true }).RefsOrObjectsOnly);
+        var edit = new PathChange("tracked", ChangeKind.Modified);
+        Assert.False((changed with { Paths = [edit] }).RefsOrObjectsOnly);
     }
 
     [Fact]

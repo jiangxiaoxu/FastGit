@@ -77,6 +77,12 @@ with worktree changes still expires. Files changing during a query
 can affect the result.
 Use `git fastgit verify --full` to check against a disk scan.
 
+Git can lengthen abbreviated object names as more objects arrive.
+Repositories with `objects/info/alternates` can also receive objects
+outside the watched directories. In these repositories the daemon
+recomputes exact output such as `git diff --cached --raw`. Ordinary
+porcelain records and index listings can still be reused.
+
 `git --no-optional-locks status` leaves the index unchanged. Ordinary
 `status` can refresh file metadata. Supported index writers wait for a
 busy lock. On a local fixed drive the fork backs up an abandoned
