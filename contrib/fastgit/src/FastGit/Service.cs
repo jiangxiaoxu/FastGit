@@ -61,24 +61,19 @@ internal static partial class Service
     // This private request neither starts a service nor executes Git.
     // A positive reply also identifies the event for the published index.
     private const string WriterRequest = "__writer_hints";
+    private const int WriterTimeoutMs = 50;
 
     public static string? WriterHints(string root, Span<byte> output)
     {
         if (FileIdentity.At(root) is not { } identity) return null;
         string name = Id(root, identity);
+	// On Windows even Connect(0) can wait on a busy pipe. Check
+	// presence first so there is no wait on a cold worktree.
+	if (!Mutex.TryOpenExisting(name, out var running)) return null;
+	running.Dispose();
         using var client = new NamedPipeClientStream(".", name,
             PipeDirection.InOut,
             PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
-        try { client.Connect(0); }
-        catch (TimeoutException)
-        {
-            if (Mutex.TryOpenExisting(name, out var running))
-            {
-                running.Dispose();
-                output[0] = (byte)'/';
-            }
-            return null;
-        }
         // If a live service times out while prefetching a large index,
         // force a native check instead of trusting a stale FSMN bitmap.
         output[0] = (byte)'/';
@@ -88,7 +83,10 @@ internal static partial class Service
         byte[] request = new byte[body.Length + 4];
         BinaryPrimitives.WriteInt32LittleEndian(request, body.Length);
         body.CopyTo(request, 4);
-        using var deadline = new CancellationTokenSource(50);
+	// Connect once, sharing the same deadline with the exchange.
+	using var deadline = new CancellationTokenSource(WriterTimeoutMs);
+	try { client.Connect(WriterTimeoutMs); }
+	catch (TimeoutException) { return null; }
         var token = deadline.Token;
         client.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
         byte[] header = new byte[12];

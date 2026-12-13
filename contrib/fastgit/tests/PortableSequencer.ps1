@@ -68,7 +68,10 @@ function Invoke-Writer(
 	$after = Get-Stats
 	if (!$after.running -or $after.pid -ne $daemonPid -or
 		$after.writerChecks -lt $before.writerChecks + $Checks) {
-		throw "$Command expected at least $Checks writer checks"
+		$stats = @($before, $after) | ConvertTo-Json -Compress
+		$line = $MyInvocation.ScriptLineNumber
+		throw "Line $line, $Command (exit $ExitCode) expected " +
+			"at least $Checks writer checks. $stats"
 	}
 	if (!$Incremental) { return }
 	if ($after.overflows -gt $before.overflows) {

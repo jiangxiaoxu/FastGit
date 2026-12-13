@@ -38,6 +38,59 @@ function Assert-HotView {
 	Assert-Read $stage
 }
 
+function Assert-BusyWriter {
+	# Hold a real read until a writer finishes on a different file.
+	# Waiting indefinitely for the daemon would deadlock this pair.
+	$filter = @'
+if test "$GIT_OPTIONAL_LOCKS" = 0 && test -f .git/hold-read
+then
+	: >.git/reading
+	i=0
+	while test -f .git/hold-read; do
+		i=$((i + 1))
+		test "$i" -lt 200 || exit 1
+		sleep 0.1
+	done
+fi
+cat
+'@
+	[File]::WriteAllText("$repo/.git/filter", $filter.Replace("`r", ''))
+	[File]::WriteAllText("$repo/.git/info/attributes",
+		"entry filter=hold`n")
+	$null = Get-DiskText @('config', 'filter.hold.clean', 'sh .git/filter')
+	$null = Get-DiskText @('config', 'filter.hold.required', 'true')
+	Assert-HotView
+	$before = Get-Stats
+	[File]::WriteAllText("$repo/entry", 'later')
+	[File]::SetLastWriteTimeUtc("$repo/entry", [DateTime]::UnixEpoch)
+	[File]::WriteAllText("$repo/.git/hold-read", '')
+	$actual = Invoke-Program $git $status -OnStarted {
+		param($reader)
+		try {
+			$timer = [Diagnostics.Stopwatch]::StartNew()
+			while (![File]::Exists("$repo/.git/reading")) {
+				if ($reader.WaitForExit(10) -or
+					$timer.ElapsedMilliseconds -gt 5000) {
+					throw 'No read in the filter'
+				}
+			}
+			$add = 'add', '--', 'loose'
+			$null = Invoke-Program $git $add -TimeoutMs 5000
+		} finally {
+			[File]::Delete("$repo/.git/hold-read")
+		}
+	}
+	$want = Invoke-Program $git ($scan + $status) -Environment $bypass
+	Assert-ProgramEqual $actual $want 'status concurrent with add'
+	$after = Get-Stats
+	if (!$after.running -or $after.pid -ne $before.pid -or
+		$after.writerChecks -ne $before.writerChecks -or
+		(Get-DiskText @('cat-file', 'blob', ':loose')) -cne 'main') {
+		throw 'Unexpected writer result with a busy daemon'
+	}
+	Assert-HotView
+}
+
 function Invoke-Writer(
 	[string[]]$Command, [string]$Directory = $repo,
 	[hashtable]$Environment = @{}
@@ -202,6 +255,7 @@ try {
 			[File]::ReadAllBytes($index))) {
 		throw 'Linked writes affected the primary daemon or index'
 	}
+	Assert-BusyWriter
 	Write-Host 'Portable writer routes passed.'
 } finally {
 	Remove-TestSandbox @($repo, $linked)
