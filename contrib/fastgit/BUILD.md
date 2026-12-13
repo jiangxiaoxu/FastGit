@@ -126,10 +126,15 @@ The root `git.exe` is an unstripped build product. Test the assembled
   invalidate the cached children even without per-file events.
 - `Repository.cs` discards a query result when notifications arrive
   during the read. If only refs or sequencer state changed, it can
-  keep the worktree watch and compare against HEAD again. An index
-  replacement can change the untracked set even if the old bytes are
-  restored. That case, mixed changes and custom filters require a new
-  baseline. A second change during the retry sends the query to Git.
+  keep the worktree watch and compare against HEAD again. Object
+  changes alone can require longer abbreviations in raw diffs and
+  status output. Invalidate those replies separately from the tracked
+  worktree records. When `objects/info/alternates` exists, the service
+  cannot watch all object stores and does not cache exact replies.
+  An index replacement can change the untracked set even if the old
+  bytes are restored. That case, mixed changes and custom filters
+  require a new baseline. A second change during the retry sends the
+  query to Git.
 - `read-cache.c` can reserve a whole v2 or v3 entry in the hash buffer.
   `sha1dc_git.c` prefers the accelerated collision-detecting SHA-1
   backend for eligible builtins. Explicit backend selection still wins.

@@ -57,6 +57,59 @@ function Assert-Hot([string[]]$Arguments, [hashtable]$Environment = @{}) {
 	}
 }
 
+function Assert-Abbreviations {
+	# "base" and "edit" have SHA-1 prefixes 8681f and 8491a.
+	# Add objects outside the history without changing refs or the index.
+	$raw = @('--no-optional-locks', 'diff', '--cached', '--raw', '-z',
+		'--', 'tracked.txt')
+	$null = Invoke-Program $Git @('config', 'core.abbrev', '4')
+	$objects = "$sandbox/other-objects"
+	[void][IO.Directory]::CreateDirectory("$objects/pack")
+	$other = @{ GIT_OBJECT_DIRECTORY = $objects }
+	$write = @('hash-object', '-w', '--stdin')
+	# An alternate object directory gets no notifications here.
+	$alternates = "$repo/.git/objects/info/alternates"
+	[IO.File]::WriteAllText($alternates, $objects.Replace('\', '/') + "`n")
+	Assert-Hot $readOnly
+	Assert-Git $raw
+	Assert-Git $raw
+	$blob = Invoke-Program $Git $write -Environment $other `
+		-StdinBytes $utf8.GetBytes('test-33327') # 8491c
+	Assert-Git $raw
+	$shared = Invoke-Program $Git $raw
+	[IO.File]::Delete($alternates)
+	Assert-Hot $raw
+	$before = Invoke-Program $Git $raw
+
+	$null = Invoke-Program $Git @('pack-objects',
+		"$repo/.git/objects/pack/pack") -Environment $other `
+		-StdinBytes $blob.Stdout
+	Assert-Hot $raw
+	$packed = Invoke-Program $Git $raw
+	Assert-Hot $readOnly
+	$warm = Get-PortableStats
+	$null = Invoke-Program $Git $write `
+		-StdinBytes $utf8.GetBytes('test-106970') # 86816
+	Assert-Git $readOnly
+	$after = Get-PortableStats
+	if (Test-JournalFallback $warm $after) {
+		Assert-Hot $readOnly
+	} elseif ($after.pid -ne $warm.pid -or $after.hits -le $warm.hits -or
+		$after.gitCalls -ne $warm.gitCalls -or
+		$after.indexTransitions -ne $warm.indexTransitions -or
+		$after.incrementalScans -ne $warm.incrementalScans) {
+		throw 'Publishing a loose object invalidated the worktree'
+	}
+	Assert-Hot $raw
+	$loose = Invoke-Program $Git $raw
+	if ($utf8.GetString($shared.Stdout) -cnotmatch ' 8681 8491a M' -or
+		$utf8.GetString($before.Stdout) -cnotmatch ' 8681 8491 M' -or
+		$utf8.GetString($packed.Stdout) -cnotmatch ' 8681 8491a M' -or
+		$utf8.GetString($loose.Stdout) -cnotmatch ' 8681f 8491a M') {
+		throw 'Raw diff did not require both longer abbreviations'
+	}
+}
+
 function Assert-Refresh {
 	$refresh = @('update-index', '--refresh')
 	$debug = @('ls-files', '--debug', '--', 'clean.txt')
@@ -318,6 +371,7 @@ try {
 		throw 'Read-only status modified the index'
 	}
 	Assert-Refresh
+	Assert-Abbreviations
 	if ($SkipLock) { Write-Host 'Skipped index.lock checks.' }
 	else { Assert-Locks }
 	$stats = Get-PortableStats status

@@ -61,15 +61,15 @@ internal sealed partial class Repository(string root) : IDisposable
                         return Refresh(route, result);
                     return result;
                 }
-		// Recheck a late ref or sequencer event against HEAD.
-		// An intervening index can change which files count as
-		// untracked, even if its bytes are later restored.
-		if (attempt == 0 && concurrent.RefsOnly &&
-		    !layout.NeedsExactEnvironment)
-		{
-		    pending = concurrent;
-		    continue;
-		}
+                // Recheck late refs or abbreviated object names. An
+                // intervening index can change which files are untracked,
+                // even if its bytes are later restored.
+                if (attempt == 0 && concurrent.RefsOrObjectsOnly &&
+                    !layout.NeedsExactEnvironment)
+                {
+                    pending = concurrent;
+                    continue;
+                }
                 string reason = "working tree changed during query: " +
                     concurrent.Reason;
                 Reset(reason);
@@ -95,7 +95,7 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private Changes DrainChanges()
     {
-        var changes = watch!.Drain();
+        var changes = watch!.Drain(cachedOutput: exact.Count != 0);
         if (changes.Lost)
         {
             overflows++;
@@ -118,7 +118,8 @@ internal sealed partial class Repository(string root) : IDisposable
         return new Changes(first.Metadata || changes.Metadata || large,
             first.Lost || changes.Lost, large ? [] : first.Paths,
             changes.Reason ?? first.Reason, first.Index || changes.Index,
-            first.Refs || changes.Refs, first.PreviousIndex);
+            first.Refs || changes.Refs, first.Objects || changes.Objects,
+            first.PreviousIndex);
     }
 
     private void EnsureFresh()
@@ -154,6 +155,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 }
                 generation++;
             }
+            else if (changes.Objects)
+                exact.Clear();
         }
         if (watch != null) return;
         layout = new RepositoryLayout(root, git);
@@ -346,7 +349,11 @@ internal sealed partial class Repository(string root) : IDisposable
         bool difference = route.Operation == Operation.Diff && result.Code == 1 &&
             command.TakeWhile(x => x != "--").Any(x => x is "--quiet" or "--exit-code");
         if ((result.Code != 0 && !difference) || result.Error.Length > 0) return null;
-        if (result.Output.Length <= 4 * 1024 * 1024)
+        // Objects in alternate stores can change abbreviations without
+        // generating a notification under either watched Git directory.
+        if (result.Output.Length <= 4 * 1024 * 1024 &&
+            !File.Exists(Path.Combine(layout.CommonDir, "objects", "info",
+                "alternates")))
         {
             if (exact.Count == 8) exact.Clear();
             exact.Add(key, result);
