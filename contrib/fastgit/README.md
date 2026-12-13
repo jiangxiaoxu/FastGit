@@ -83,7 +83,7 @@ fastgit self --help
   Git process cannot own the same observed candidate. A pre-existing Git
   process without these markers may still delay recovery.
 - 确认无人占用后用独占句柄再次核实同一个文件, 在 Git 目录中将原锁保存为 `index.fastgit-stale-*.bak`, 原 PID 文件附加 `.pid`. 备份是未发布的候选, 不能直接当成有效索引. 不删除其它进程持有的锁.
-- 自动回收无法证明未遵守 Git 锁协议的外部程序已退出. 非标准环境, 替代索引和未知命令不做自动接管. 透传后新出现的竞争由 Git 报告, 已开始的写命令不会被自动重放.
+- 自动回收无法证明未遵守 Git 锁协议的外部程序已退出. 非标准环境, 替代索引和未知命令不做自动接管. Windows 发行版的普通 `add`, `stage`, `rm` 和 `mv` 在读取索引前遇到新的锁竞争时, 可在同一等待时限内重试建锁. 已读取索引后的竞争仍由 Git 报告. 写命令不会被自动重放.
 
 ## 服务与诊断
 

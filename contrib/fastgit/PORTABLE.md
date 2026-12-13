@@ -91,9 +91,15 @@ information, such as an older build, may delay recovery until it exits.
 
 Use `git fastgit lock status` to inspect the lock. An unclaimed handle
 alone does not prove that the transaction has ended. To bound waiting,
-set `FASTGIT_LOCK_TIMEOUT_MS` to a positive millisecond count. Timeout
-returns exit code 75 before running the command. A value of `0` restores
-Git's original lock behavior for ordinary commands.
+set `FASTGIT_LOCK_TIMEOUT_MS` to a positive millisecond count. A timeout
+returns 75 without changing the index. A value of `0` restores Git's
+original lock behavior for ordinary commands.
+
+Several writers can wake up together. Ordinary `add`, `stage`, `rm` and
+`mv` can wait again if another writer takes the lock before they read
+the index. These waits share the original time limit. Commands that
+already read the index can still report a late lock conflict. Retrying
+them with a stale index could overwrite another writer's changes.
 
 ## Index changes
 

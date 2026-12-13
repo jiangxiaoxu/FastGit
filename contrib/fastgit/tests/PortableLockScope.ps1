@@ -12,6 +12,8 @@ $ErrorActionPreference = 'Stop'
 $Root = (Get-Item -LiteralPath $Root).FullName
 $Git = (Get-Item -LiteralPath $Git).FullName
 $portable = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
+# Run the real client directly when identifying a waiting PID.
+$client = "$Root/ucrt64/bin/git.exe"
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 $utf8 = [Text.Encoding]::UTF8
 $backups = 'index.fastgit-stale-*.bak'
@@ -45,6 +47,164 @@ function Assert-IndependentRecovery([string]$Label) {
 		[Convert]::ToBase64String([File]::ReadAllBytes($saved[0])) -cne
 		[Convert]::ToBase64String($marker)) {
 		throw 'Expected one byte-exact backup in the other repository'
+	}
+}
+
+function Wait-IndexClient([Diagnostics.Process]$Waiter, [switch]$Observed) {
+	$name = "Local\FastGit.index-wait.$($Waiter.Id)"
+	$signal = $null
+	$timer = [Diagnostics.Stopwatch]::StartNew()
+	while (![Threading.EventWaitHandle]::TryOpenExisting(
+		$name, [ref]$signal)) {
+		if ($Waiter.WaitForExit(10) -or
+			$timer.ElapsedMilliseconds -gt 5000) {
+			throw "No waiting client for PID $($Waiter.Id)"
+		}
+	}
+	try {
+		# An open writer prevents sampling. Only a closed lock can
+		# signal the event after the client records possible owners.
+		if ($Observed -and !$signal.WaitOne(5000)) {
+			throw 'Waiter did not observe the stale lock'
+		}
+	} finally {
+		$signal.Dispose()
+	}
+}
+
+function Test-ConcurrentWriters([string]$Target, [switch]$Limited) {
+	[void][Directory]::CreateDirectory($Target)
+	$null = Invoke-Program $Git @('init', '-q', '-b', 'main') $Target
+	$admin = "$Target/.git"
+	$files = 'one.slow', 'two.slow', 'stdin path.slow'
+	foreach ($file in $files) {
+		[File]::WriteAllText("$Target/$file", "content of $file")
+		# Avoid extra clean filters from Git's racy timestamp checks.
+		[File]::SetLastWriteTimeUtc("$Target/$file", [DateTime]::UnixEpoch)
+	}
+	[File]::WriteAllText("$Target/.gitattributes", "*.slow filter=slow`n")
+	$clean = @'
+printf x >>.git/%f.calls || exit 1
+i=0
+while test -f .git/hold-filter; do
+	i=$((i + 1))
+	test "$i" -lt 100 || exit 1
+	sleep 0.1
+done
+sleep 0.2 && cat
+'@
+	$config = 'config', 'filter.slow.clean', $clean.Replace("`r", '')
+	$null = Invoke-Program $Git $config $Target
+	$required = 'config', 'filter.slow.required', 'true'
+	$null = Invoke-Program $Git $required $Target
+	$commands = @(
+		@{ Arguments = 'add', '--', $files[0] }
+		@{ Arguments = 'stage', '--', $files[1] }
+		@{ Arguments = 'add', '--pathspec-from-file=-', '--pathspec-file-nul'
+			StdinBytes = $utf8.GetBytes("$($files[2])`0") }
+	)
+	$limits = @{
+		FASTGIT_LOCK_TIMEOUT_MS = '15000'
+		PATH = "$Root\ucrt64\bin;$Root\usr\bin;$env:PATH"
+	}
+	if ($Limited) {
+		$limits.FASTGIT_LOCK_TIMEOUT_MS = '5000'
+		[File]::WriteAllText("$admin/hold-filter", '')
+	} else {
+		[File]::WriteAllText("$Target/source", 'move me')
+		[File]::WriteAllText("$Target/obsolete", 'remove me')
+		$seed = 'add', '--', 'source', 'obsolete'
+		$null = Invoke-Program $Git $seed $Target
+		$commands += @{ Arguments = 'mv', '--', 'source', 'moved' }
+		$commands += @{ Arguments = 'rm', '-qf', '--', 'obsolete' }
+	}
+
+	$writers = [Collections.Generic.List[Diagnostics.Process]]::new()
+	$results = [object[]]::new($commands.Length)
+	function Invoke-Contender([int]$Slot) {
+		$request = $commands[$Slot]
+		$results[$Slot] = Invoke-Program $client @request -Directory $Target `
+			-Environment $limits -ExpectedExit -1 -OnStarted {
+			param($child)
+			$writers.Add($child)
+			if ($writers.Count -lt $commands.Length) {
+				Invoke-Contender ($Slot + 1)
+				return
+			}
+			foreach ($writer in $writers) { Wait-IndexClient $writer }
+			if ($Limited) { Start-Sleep -Milliseconds 3000 }
+			if ($writers.Where({ $_.HasExited }).Count) {
+				throw 'Writer exited before the initial lock was released'
+			}
+			$gate.Dispose()
+			[File]::Delete("$admin/index.lock")
+			if (!$Limited) { return }
+
+			# Keep the winner in its filter. The others have about two
+			# seconds left, even if Git lost a race after preflight.
+			$timer = [Diagnostics.Stopwatch]::StartNew()
+			try {
+				$losers = $writers.Count - 1
+				while ($writers.Where({ $_.HasExited }).Count -lt $losers) {
+					if ($timer.ElapsedMilliseconds -gt 3500) {
+						throw 'Contenders received a fresh lock timeout'
+					}
+					Start-Sleep -Milliseconds 25
+				}
+			} finally {
+				[File]::Delete("$admin/hold-filter")
+			}
+		}
+	}
+
+	$gate = [File]::Open("$admin/index.lock", 'CreateNew', 'Write', 'None')
+	try { Invoke-Contender 0 }
+	finally { $gate.Dispose() }
+
+	$staged = @()
+	$timeout = '^fastgit: timed out waiting for .+index\.lock after (\d+) ms\.'
+	for ($i = 0; $i -lt $commands.Length; $i++) {
+		$result = $results[$i]
+		$errorText = $utf8.GetString($result.Stderr)
+		if ($Limited -and $result.ExitCode -eq 75) {
+			if ($result.Stdout.Length -or $errorText -cnotmatch $timeout -or
+				[long]$Matches[1] -lt [int]$limits.FASTGIT_LOCK_TIMEOUT_MS -or
+				[File]::Exists("$admin/$($files[$i]).calls")) {
+				throw "Invalid timeout for $($files[$i]): $errorText"
+			}
+			continue
+		}
+		if ($result.ExitCode -or $result.Stdout.Length -or
+			$result.Stderr.Length) {
+			$command = $commands[$i].Arguments
+			throw "$command exited $($result.ExitCode): $errorText"
+		}
+		if ($i -lt $files.Length) {
+			$file = $files[$i]
+			if ([File]::ReadAllText("$admin/$file.calls") -cne 'x') {
+				throw "Expected exactly one clean filter call for $file"
+			}
+			Assert-Blob ":$file" "content of $file" $Target
+			$staged += $file
+		}
+	}
+	if ($Limited) {
+		if ($staged.Length -ne 1) { throw 'Expected a single winning writer' }
+	} else {
+		if ([File]::Exists("$Target/source") -or
+			[File]::Exists("$Target/obsolete") -or
+			[File]::ReadAllText("$Target/moved") -cne 'move me') {
+			throw 'Concurrent mv or rm lost a worktree change'
+		}
+		Assert-Blob ':moved' 'move me' $Target
+		$staged += 'moved'
+	}
+	$list = Invoke-Program $Git @('ls-files', '-z') $Target
+	$expected = (($staged | Sort-Object) -join "`0") + "`0"
+	if ($utf8.GetString($list.Stdout) -cne $expected -or
+		[Directory]::GetFiles($admin, 'index*.lock').Length -or
+		[Directory]::GetFiles($admin, $backups).Length) {
+		throw "Unexpected index entries, lock or backup in $Target"
 	}
 }
 
@@ -162,6 +322,8 @@ $sandbox = New-TestSandbox
 $repo = "$sandbox/held commit"
 $other = "$sandbox/other repo"
 $linked = "$sandbox/alternate index"
+$concurrent = "$sandbox/concurrent writers"
+$timed = "$sandbox/timed writers"
 try {
 	foreach ($path in $repo, $other) {
 		[void][Directory]::CreateDirectory($path)
@@ -240,27 +402,9 @@ done
 	[File]::WriteAllText("$other/.git/index.lock", 'older lock')
 	$wait = 'fastgit', 'lock', 'wait'
 	$bounded = @{ FASTGIT_LOCK_TIMEOUT_MS = '8000' }
-	# Run the real client directly to identify the waiting PID.
-	$client = "$Root/ucrt64/bin/git.exe"
 	$earlier = Invoke-Program $client $wait $other $bounded -OnStarted {
 		param($waiter)
-		$name = "Local\FastGit.index-wait.$($waiter.Id)"
-		$signal = $null
-		$timer = [Diagnostics.Stopwatch]::StartNew()
-		while (![Threading.EventWaitHandle]::TryOpenExisting(
-			$name, [ref]$signal)) {
-			if ($waiter.WaitForExit(10) -or
-				$timer.ElapsedMilliseconds -gt 5000) {
-				throw 'No waiting client'
-			}
-		}
-		try {
-			if (!$signal.WaitOne(5000)) {
-				throw 'Waiter did not observe the stale lock'
-			}
-		} finally {
-			$signal.Dispose()
-		}
+		Wait-IndexClient $waiter -Observed
 		Test-HeldCommit $Git 'stock' -EarlierWaiter $waiter
 	}
 	if (!$utf8.GetString($earlier.Stdout).StartsWith('recovered:') -or
@@ -282,7 +426,9 @@ done
 	if ((Get-FileHash -LiteralPath "$repo/.git/index").Hash -cne $prior) {
 		throw 'Unpublished changes replaced the live index'
 	}
+	Test-ConcurrentWriters $concurrent
+	Test-ConcurrentWriters $timed -Limited
 	Write-Host 'Portable lock scope tests passed.'
 } finally {
-	Remove-TestSandbox @($repo, $other, $linked)
+	Remove-TestSandbox @($repo, $other, $linked, $concurrent, $timed)
 }

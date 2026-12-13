@@ -97,8 +97,8 @@ The root `git.exe` is an unstripped build product. Test the assembled
   made before the watch began. `builtin/add.c` limits the extra checks
   to Git's parsed pathspec. Explicit FSMonitor flag edits bypass hints.
   `sequencer.c` rechecks after an external command or a todo editor.
-  Exit notifications cover success and
-  conflicts. Background prefetch checks the published file and never
+  Exit notifications cover success and conflicts.
+  Background prefetch checks the published file and never
   runs a Git command, hook or filter.
 - `builtin/stash.c` preloads the working tree in parallel for
   `stash create` when the staged check is clean and FSMonitor is off.
@@ -167,6 +167,11 @@ The root `git.exe` is an unstripped build product. Test the assembled
   recovery. The query returns process metadata without command lines.
   Recheck the exact candidate through an exclusive handle before
   renaming it to a backup.
+  Only the early index locks in `add`, `stage`, `rm` and `mv` can retry
+  `EEXIST` via `fastgit_wait_index_v1`. The client verifies the default
+  index and shares the preflight wait budget. Git must still win the
+  exclusive create before reading any index. Never move this retry into
+  generic locking code that can run after reading the index.
   `Index/IndexWriter.cs` writes verified stat changes without changing
   staged object IDs.
 

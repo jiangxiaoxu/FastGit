@@ -1,4 +1,6 @@
 #include "../../git-compat-util.h"
+#include "../../lockfile.h"
+#include "../../read-cache-ll.h"
 #include "../../repository.h"
 #include "fastgit.h"
 #include "lazyload.h"
@@ -6,9 +8,11 @@
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
 				  int, const char **, int);
 typedef int (__cdecl *execute_fn)(char *, int, const char *, const char *);
+typedef int (__cdecl *wait_index_fn)(const char *);
 typedef void (__cdecl *recheck_fn)(char *, int);
 typedef void (__cdecl *published_fn)(void);
 static execute_fn execute;
+static wait_index_fn wait_index;
 static published_fn published;
 static recheck_fn recheck;
 static int writer;
@@ -199,6 +203,8 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		GetProcAddress(module, "fastgit_prepare_v2");
 	run = (execute_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_execute_v3");
+	wait_index = (wait_index_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_wait_index_v1");
 	recheck = (recheck_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_recheck_v1");
 	published = (published_fn)(FARVOIDPROC)
@@ -245,4 +251,33 @@ void fastgit_recheck(void)
 {
 	if (writer && recheck)
 		recheck(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1);
+}
+
+/*
+ * Only for builtins which take their first lock before reading the index.
+ * Never wait here with a snapshot that could predate another publication.
+ */
+void fastgit_lock_index_before_read(struct repository *repo,
+				    struct lock_file *lock, int dry_run)
+{
+	if (dry_run || !writer || !wait_index ||
+	    (repo->index && repo->index->initialized)) {
+		repo_hold_locked_index(repo, lock, LOCK_DIE_ON_ERROR);
+		return;
+	}
+
+	while (repo_hold_locked_index(repo, lock, 0) < 0) {
+		int err = errno;
+		const char *path = repo_get_index_file(repo);
+		int status = err == EEXIST ? wait_index(path) : -1;
+
+		if (status < 0 || status > 255)
+			unable_to_lock_die(path, err);
+		if (status)
+			exit(status);
+
+		/* Another writer may have published since the first probe. */
+		fastgit_dirty_paths[0] = '/';
+		fastgit_dirty_paths[1] = '\0';
+	}
 }

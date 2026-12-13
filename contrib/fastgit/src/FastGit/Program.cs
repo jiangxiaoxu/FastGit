@@ -50,7 +50,7 @@ internal static class Program
 
     // Null is the only permission to continue with Git's original builtin.
     // A failed reply after a possible index write must never run it again.
-    internal static int? TryRun(Route route, string? nativeIndex = null)
+    internal static int? TryRun(Route route, IndexLock.NativeIndex? nativeIndex = null)
     {
         if (route.Operation == Operation.Self)
         {
