@@ -165,10 +165,10 @@ internal sealed partial class Repository(string root) : IDisposable
                 return Result.Ok(Records("all").Others(args.Contains("-z"), layout.QuotePath));
             case Operation.Status:
             {
-                if (route.Config.Length != 0)
-                    return Exact(route, ["status", .. args]);
                 var request = StatusRequest.Parse(args, layout.Untracked, route.Terminal);
-                if (request.Format is { } format && layout.CanRender)
+                // The permitted overrides do not change the native file set.
+                // Keep rendering and the output cache specific to the options.
+                if (route.Config.Length == 0 && request.Format is { } format && layout.CanRender)
                     return Result.Ok(Records(request.Mode).Render(format, request.Nul, layout.QuotePath));
                 return Exact(route, ["status", .. args], request);
             }
