@@ -114,12 +114,12 @@ internal static partial class IndexLock
 			new EventWaitHandle(false,
 				EventResetMode.ManualReset,
 				WaitPrefix + Environment.ProcessId);
-		marker?.Set();
-		try { return WaitForRelease(index, explain); }
+		try { return WaitForRelease(index, explain, marker); }
 		finally { marker?.Reset(); }
 	}
 
-    private static Result? WaitForRelease(string index, bool explain)
+    private static Result? WaitForRelease(string index, bool explain,
+        EventWaitHandle? marker)
     {
         string path = index + ".lock";
         string owner = index + "~pid.lock";
@@ -129,6 +129,7 @@ internal static partial class IndexLock
         string volume = Path.GetPathRoot(path)!;
         bool local = volume.Length == 3 && new DriveInfo(volume).DriveType == DriveType.Fixed;
         Sample? previous = null;
+        string possibleOwners = "";
         long since = 0;
         string? backup = null;
         while (true)
@@ -147,13 +148,21 @@ internal static partial class IndexLock
             if (sample != previous || sample == null)
             {
                 previous = sample;
+                // A new Git cannot acquire a lock that already exists.
+                // Take a new snapshot if the file or owner changes.
+                if (sample != null)
+                {
+                    possibleOwners = GitProcesses();
+                    marker?.Set();
+                }
                 since = now;
             }
             else if (now - since >= ObservationMs)
             {
                 // Git 允许关掉句柄后再提交, 例如 commit -a 等待编辑器或 hook.
                 // 探测活动进程时必须放开文件句柄, 以免阻碍合法写者完成 rename.
-                if (!OwnerActive(owner) && NoForegroundGit() &&
+                if (!OwnerActive(owner) && !NativeOwner(index) &&
+                    NoUnknownWriter(possibleOwners) &&
                     (timeout == Timeout.Infinite || timer.ElapsedMilliseconds < timeout) &&
                     TryPreserve(index, sample.Value, out string? saved))
                 {
@@ -183,20 +192,47 @@ internal static partial class IndexLock
         catch (Exception e) when (e is IOException or Win32Exception or UnauthorizedAccessException) { return true; }
     }
 
-	// Exclude only marked waiters and their own Git for Windows
-	// launchers. CIM filters fsmonitor without returning command lines.
-    private static bool NoForegroundGit()
+    // A hook can replace index.lock. The transaction belongs to the
+    // actual index directory, including for an alternate index or -C.
+    private static bool NativeOwner(string index)
+    {
+        if (FileIdentity.At(Path.GetDirectoryName(index)!) is not { } dir)
+            return true;
+        string name = @"Local\FastGit.index-owner.v1." +
+            $"{dir.Volume:X16}.{dir.Id:X32}";
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting(name, out var marker))
+                return false;
+            marker.Dispose();
+            return true;
+        }
+        catch (Exception e) when (e is IOException or
+            UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+        {
+            return true;
+        }
+    }
+
+    private static string GitProcesses()
     {
         var processes = Process.GetProcessesByName("git");
-        foreach (var process in processes) process.Dispose();
-        if (processes.Length == 0) return true;
+        try { return string.Join(',', processes.Select(p => p.Id)); }
+        finally { foreach (var p in processes) p.Dispose(); }
+    }
+
+    // The fork identifies its active index transactions independently.
+    // Stock Git may close its lock handle during a hook. Only consider
+    // processes alive at the first observation of this same lock.
+    private static bool NoUnknownWriter(string possibleOwners)
+    {
+        if (possibleOwners.Length == 0) return true;
 
         string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
         var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true };
 		Git.ApplyEnvironment(start);
-		start.Environment["FASTGIT_LOCK_ROOT"] =
-			Git.InstallRoot ?? string.Empty;
+        start.Environment["FASTGIT_LOCK_PIDS"] = possibleOwners;
         start.ArgumentList.Add("-NoProfile");
         start.ArgumentList.Add("-NonInteractive");
         start.ArgumentList.Add("-Command");
@@ -208,30 +244,53 @@ internal static partial class IndexLock
 			    "CommandLine IS NULL OR NOT CommandLine " +
 			    "LIKE 'git fsmonitor--daemon run --detach%')"
 			$git = Get-CimInstance -OperationTimeoutSec 3 -Query $q
-			$root = "$env:FASTGIT_LOCK_ROOT".TrimEnd('\')
-			$clients = "$root\ucrt64\bin\git.exe",
-			    "$root\ucrt64\libexec\git-core\git.exe"
-			$launchers = "$root\cmd\git.exe", "$root\bin\git.exe"
-			$parents = @()
-			$wrappers = @()
-			foreach ($p in $git) {
-			    if (!$root) { exit 1 }
-			    if ($p.ExecutablePath -in $launchers) {
-			        $wrappers += $p.ProcessId
-			        continue
-			    }
-			    if ($p.ExecutablePath -notin $clients) { exit 1 }
-			    $name = '{{WaitPrefix}}' + $p.ProcessId
+			function Test-IndexEvent($name) {
 			    $marker = $null
 			    $open = [Threading.EventWaitHandle]::
 			        TryOpenExisting($name, [ref]$marker)
-			    if (!$open) { exit 1 }
-			    try { if (!$marker.WaitOne(0)) { exit 1 } }
+			    if (!$open) { return $false }
+			    try { return $marker.WaitOne(0) }
 			    finally { $marker.Dispose() }
-			    $parents += $p.ParentProcessId
 			}
-			foreach ($id in $wrappers) {
-			    if ($id -notin $parents) { exit 1 }
+			function Test-BatchReader($id) {
+			    # Check the leading builtin without retrieving
+			    # arguments or guessing from a working directory.
+			    $q = "SELECT ProcessId FROM Win32_Process " +
+			        "WHERE ProcessId=$id AND (" +
+			        "CommandLine LIKE 'git.exe cat-file --batch%'" +
+			        " OR CommandLine LIKE 'git cat-file --batch%')"
+			    return [bool](Get-CimInstance -Query $q `
+			        -OperationTimeoutSec 3)
+			}
+			$ids = $env:FASTGIT_LOCK_PIDS.Split(',')
+			$protocol = 'Local\FastGit.index-protocol.v1.'
+			$waiter = '{{WaitPrefix}}'
+			$client = '^(.+)\\(ucrt64|mingw64)\\' +
+			    '(bin|libexec\\git-core)\\git\.exe$'
+			$parents = @{}
+			$wrappers = @{}
+			foreach ($p in $git) {
+			    $id = $p.ProcessId
+			    $seen = [string]$id -in $ids
+			    if ($p.ExecutablePath -match $client) {
+			        $root = $Matches[1]
+			        if ($seen -and
+			            !(Test-IndexEvent ($protocol + $id)) -and
+			            !(Test-IndexEvent ($waiter + $id)) -and
+			            !(Test-BatchReader $id)) {
+			            exit 1
+			        }
+			        # The launcher may predate its child.
+			        $parents[$p.ParentProcessId] = $root
+			    } elseif (!$seen) {
+			        continue
+			    } elseif ($p.ExecutablePath -match
+			        '^(.+)\\(cmd|bin)\\git\.exe$') {
+			        $wrappers[$id] = $Matches[1]
+			    } else { exit 1 }
+			}
+			foreach ($id in $wrappers.Keys) {
+			    if ($wrappers[$id] -ne $parents[$id]) { exit 1 }
 			}
 			exit 0
 			""");
@@ -249,7 +308,9 @@ internal static partial class IndexLock
         string owner = index + "~pid.lock";
         using var file = Open(index + ".lock", true, out _);
         if (file.IsInvalid || Identify(file) != baseline.Lock ||
-            Stamp.Read(index) != baseline.Index || Stamp.Read(owner) != baseline.Owner) return false;
+            Stamp.Read(index) != baseline.Index ||
+            Stamp.Read(owner) != baseline.Owner || NativeOwner(index))
+            return false;
 
         string destination = $"{index}.fastgit-stale-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}.bak";
         if (baseline.Owner != default)

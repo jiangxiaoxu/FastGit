@@ -12,9 +12,96 @@ static execute_fn execute;
 static published_fn published;
 static recheck_fn recheck;
 static int writer;
+static int bypassed;
+static HANDLE index_protocol;
 int fastgit_active;
 /* The last byte stays zero even when the client fills its buffer. */
 char fastgit_dirty_paths[16384 + 1];
+
+static HANDLE index_event(const char *name)
+{
+	HANDLE event = CreateEventA(NULL, TRUE, TRUE, name);
+
+	/* An observer can still have the previous event open. */
+	if (event && GetLastError() == ERROR_ALREADY_EXISTS &&
+	    !SetEvent(event)) {
+		CloseHandle(event);
+		return NULL;
+	}
+	return event;
+}
+
+void fastgit_start_index_protocol(void)
+{
+	const char *bypass = getenv("FASTGIT_BYPASS");
+	char name[64];
+
+	bypassed = bypass && *bypass;
+	if (bypassed)
+		return;
+
+	/* Cover aliases and native commands that never load the client. */
+	snprintf(name, sizeof(name), "Local\\FastGit.index-protocol.v1.%lu",
+		 GetCurrentProcessId());
+	index_protocol = index_event(name);
+}
+
+static HANDLE index_owner_event(const char *path, int len)
+{
+	wchar_t parent[MAX_LONG_PATH];
+	DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+	FILE_ID_INFO id;
+	uint64_t halves[2];
+	int root = offset_1st_component(path);
+	HANDLE dir;
+	BOOL ok;
+	char name[96];
+
+	if (len < root)
+		len = root;
+	if (xutftowcs_path_ex(parent, path, MAX_LONG_PATH, len, MAX_PATH,
+			      are_long_paths_enabled()) < 0)
+		return NULL;
+	dir = CreateFileW(parent, 0, share, NULL, OPEN_EXISTING,
+			  FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (dir == INVALID_HANDLE_VALUE)
+		return NULL;
+	ok = GetFileInformationByHandleEx(dir, FileIdInfo, &id, sizeof(id));
+	CloseHandle(dir);
+	if (!ok)
+		return NULL;
+
+	/* Match FileIdentity's little-endian UInt128 on Windows. */
+	memcpy(halves, id.FileId.Identifier, sizeof(halves));
+	snprintf(name, sizeof(name), "Local\\FastGit.index-owner.v1."
+		 "%016" PRIX64 ".%016" PRIX64 "%016" PRIX64,
+		 (uint64_t)id.VolumeSerialNumber, halves[1], halves[0]);
+	return index_event(name);
+}
+
+HANDLE fastgit_index_owner(const char *path)
+{
+	const char *sep;
+	HANDLE owner;
+	int saved_errno = errno;
+
+	if (!index_protocol)
+		return NULL;
+	sep = find_last_dir_sep(path);
+	if (!sep || strcasecmp(sep + 1, "index.lock"))
+		return NULL;
+
+	/* A child can replace the lock file before the parent commits it. */
+	owner = index_owner_event(path, sep - path);
+	if (!owner) {
+		/* Fall back to the checks for an unmodified Git process. */
+		ResetEvent(index_protocol);
+		CloseHandle(index_protocol);
+		index_protocol = NULL;
+	}
+	errno = saved_errno;
+	return owner;
+}
 
 static int is_candidate(const char *cmd)
 {
@@ -78,17 +165,13 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		    int argc, const char **argv, int allow_client)
 {
 	static wchar_t path[MAX_LONG_PATH];
-	const char *bypass;
 	int management, kind;
 	HMODULE module;
 	prepare_fn prepare;
 	execute_fn run;
 
-	if (!is_candidate(argv[0]) ||
+	if (bypassed || !is_candidate(argv[0]) ||
 	    !supported_options(global_argc, global_argv))
-		return -1;
-	bypass = getenv("FASTGIT_BYPASS");
-	if (bypass && *bypass)
 		return -1;
 	fastgit_active = 1;
 	/* An inherited -c can disable IPC without disabling local

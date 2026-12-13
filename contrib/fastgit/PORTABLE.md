@@ -79,9 +79,22 @@ Use `git fastgit verify --full` to check against a disk scan.
 
 `git --no-optional-locks status` leaves the index unchanged. Ordinary
 `status` can refresh file metadata. Supported index writers wait for a
-busy lock. A stable, abandoned lock is saved as
-`index.fastgit-stale-*.bak` before recovery. Set
-`FASTGIT_LOCK_TIMEOUT_MS=0` for Git's original lock behavior.
+busy lock. On a local fixed drive the fork backs up an abandoned
+lock as `index.fastgit-stale-*.bak` before retrying lock acquisition.
+
+This build identifies active transactions by the directory containing
+the actual index. A commit waiting in a hook still protects its own
+index. Another worktree using this build can recover a stale lock
+independently. A Git process launched after the same lock was first
+observed cannot own it. An earlier Git process without ownership
+information, including an older or bypassed Git, may delay recovery
+until it exits.
+
+Use `git fastgit lock status` to inspect the lock. An unclaimed handle
+alone does not prove that the transaction has ended. To bound waiting,
+set `FASTGIT_LOCK_TIMEOUT_MS` to a positive millisecond count. Timeout
+returns exit code 75 before running the command. A value of `0` restores
+Git's original lock behavior for ordinary commands.
 
 ## Index changes
 

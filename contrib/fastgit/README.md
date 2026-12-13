@@ -76,7 +76,12 @@ fastgit self --help
 常规 `status`, 显式刷新及常见写命令如 `add`, `commit` 在启动前遇到已有锁会自动等待, 无需参数. 只读查询仍可读取已发布的索引. 等待可用 Ctrl+C 取消. 自动化可用进程环境变量 `FASTGIT_LOCK_TIMEOUT_MS` 设置上限, 超时退出 75. 设为 0 时普通 Git 命令沿用 Git 原本的锁竞争行为.
 
 - Windows 文件共享检查能识别仍被持有的写句柄. Git 也允许关闭句柄后等待编辑器或 hook, 因此一次探测没有写者不足以证明锁已遗留.
-- 只对经 Git 确认的本地固定盘工作树索引自动恢复. 连续观察至少 1 秒, 要求文件身份, 大小, 时间, 现有索引及 PID 记录稳定. 若 `index~pid.lock` 指向活进程或无法判定, 继续等待. 必要时用 Windows PowerShell 和 CIM 排除仍在运行的前台 Git. 其他仓库的长时间 Git 命令也可能使恢复推迟.
+- Recovery requires a confirmed local index on a fixed drive and at least
+  one second of stable lock identity, length, timestamps, index and PID
+  data. A live or uncertain PID blocks recovery. The fork marks active
+  index directories through the lifetime of the transaction. A later
+  Git process cannot own the same observed candidate. A pre-existing Git
+  process without these markers may still delay recovery.
 - 确认无人占用后用独占句柄再次核实同一个文件, 在 Git 目录中将原锁保存为 `index.fastgit-stale-*.bak`, 原 PID 文件附加 `.pid`. 备份是未发布的候选, 不能直接当成有效索引. 不删除其它进程持有的锁.
 - 自动回收无法证明未遵守 Git 锁协议的外部程序已退出. 非标准环境, 替代索引和未知命令不做自动接管. 透传后新出现的竞争由 Git 报告, 已开始的写命令不会被自动重放.
 

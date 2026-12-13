@@ -131,9 +131,21 @@ The root `git.exe` is an unstripped build product. Test the assembled
   larger inputs or an unconfirmed HEAD require a new baseline.
   Uncertain or unsupported operations fall back to Git. A request that
   might have published an index write is never replayed after a lost reply.
-- `Index/IndexLock.cs` distinguishes callers waiting on a lock from active
-  writers. `Index/IndexWriter.cs` writes verified stat changes without
-  changing staged object IDs.
+- `tempfile.c` registers the lifetime of a new `index.lock` with
+  `compat/win32/fastgit.c`. Two non-inherited Windows events identify
+  participating Git processes and active index directories by volume and
+  file ID. The directory marker survives a closed descriptor or a hook
+  replacing the lock file, until publication, rollback or process exit.
+  No new marker files or persistent directory handles are needed.
+- `Index/IndexLock.cs` records possible owners at the first observation
+  of a stable candidate. CIM distinguishes participating clients and
+  their launchers from older Git processes. A direct `cat-file --batch`
+  reader is harmless. Unclassified processes already running can block
+  recovery. The query returns process metadata without command lines.
+  Recheck the exact candidate through an exclusive handle before
+  renaming it to a backup.
+  `Index/IndexWriter.cs` writes verified stat changes without changing
+  staged object IDs.
 
 ## Validation
 
@@ -149,8 +161,11 @@ just benchmark-writes 20000 3
 The first two commands exercise the development and published backends in
 isolated repositories. The packaged suite checks the Git entry point
 against the official build, including binary streams, lock contention,
-metadata refreshes and aliases. It exercises LFS through a local bare
-remote and tests a portable upgrade with a live daemon. Lifecycle tests
+metadata refreshes and aliases. `PortableLockScope.ps1` checks recovery
+while a different repository has a commit waiting in a hook. It also
+checks alternate indexes, hook replacements, a long-lived stock reader
+and a forcibly interrupted test commit. The suite exercises LFS through
+a local bare remote and tests a live portable upgrade. Lifecycle tests
 cover lazy initialization, linked worktrees, nonstandard inherited handles,
 directory replacement, deletion and automatic shutdown. Index tests check
 complete bytes against the bypass path, staged and unstaged changes,

@@ -7,6 +7,9 @@ extern char fastgit_dirty_paths[];
 struct repository;
 void fastgit_recheck(void);
 
+void fastgit_start_index_protocol(void);
+HANDLE fastgit_index_owner(const char *path);
+
 /*
  * Prepare before repository setup changes the environment and directory.
  * Only "git fastgit" runs immediately. Both hooks return -1 to continue in
