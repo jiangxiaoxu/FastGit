@@ -8,6 +8,7 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
     public bool Passive => Operation == Operation.Self && Args is ["stop" or "stats" or "status", ..];
 
     public string[] Config { get; init; } = [];
+    public StatusDisplay? Display { get; init; }
 
     public static Route Parse(string[] args, bool terminal)
     {
@@ -54,6 +55,11 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
         if (i == args.Length) return Forward();
         string name = args[i++];
         string[] tail = args[i..];
+        // An empty pathspec is common in editor queries. Only strip a
+        // final delimiter when it is the first one, never a file name.
+        if (name is "status" or "ls-files" && tail.Length != 0 &&
+            Array.IndexOf(tail, "--") == tail.Length - 1)
+            tail = tail[..^1];
         // Only read-only, machine-readable status can opt into the narrow
         // override list. Never discard any caller-supplied configuration.
         if (config != null && (optional || name != "status" ||

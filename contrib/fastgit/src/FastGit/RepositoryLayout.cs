@@ -40,6 +40,8 @@ internal sealed class RepositoryLayout
     public bool CanRender => !Flag("status.branch", false) && !Flag("status.showstash", false)
         && Get("color.status", Get("color.ui", "auto")) is not ("always" or "true");
     public bool AutoColor => Get("color.status", Get("color.ui", "auto")) == "auto";
+    public bool HasColumns => config.ContainsKey("column.ui") ||
+        config.ContainsKey("column.status");
     public bool HasPager => config.ContainsKey("pager.status") || config.ContainsKey("pager.ls-files");
     public bool CanWrite { get; }
     public bool AmbiguousFilters => config.Keys.Any(k => k.StartsWith("filter.unset.", StringComparison.OrdinalIgnoreCase)
@@ -186,6 +188,7 @@ internal sealed class RepositoryLayout
             @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|" +
             @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
+            @"column\.(ui|status)$|" +
             @"filter\..*\.(clean|process)|status\.|extensions\.|hook\.|" +
             @"remote\..*\.(promisor|partialclonefilter)$|" +
             @"include(if)?\.|pager\.(status|ls-files))");

@@ -1,0 +1,76 @@
+using System.Diagnostics;
+
+namespace FastGit;
+
+public sealed class StatusDisplayTests
+{
+    [Fact]
+    public void OnlyLongStatusNeedsNativeTerminalColumns()
+    {
+        Assert.True(StatusRequest.MayUseColumns([]));
+        Assert.True(StatusRequest.MayUseColumns(["--long", "-uall"]));
+        Assert.True(StatusRequest.MayUseColumns(["--", "-z"]));
+        Assert.True(StatusRequest.MayUseColumns(["--short", "--long"]));
+        Assert.True(StatusRequest.MayUseColumns(["--porcelain", "--long"]));
+        Assert.False(StatusRequest.MayUseColumns(["--long", "--short"]));
+        Assert.False(StatusRequest.MayUseColumns(["--short", "-b"]));
+        Assert.False(StatusRequest.MayUseColumns(["--porcelain=v2"]));
+        Assert.False(StatusRequest.MayUseColumns(["-z", "-uall"]));
+    }
+
+    [Fact]
+    public void RecreatesOnlyKnownPresentationSettings()
+    {
+        var env = new Dictionary<string, string?>(
+            StringComparer.OrdinalIgnoreCase)
+        {
+            ["Lang"] = "C.UTF-8", ["LC_ALL"] = "POSIX",
+            ["TERM"] = "dumb", ["NO_COLOR"] = "1",
+            ["COLUMNS"] = "160", ["HOME"] = "unrelated"
+        };
+        var style = Assert.IsType<StatusDisplay>(StatusDisplay.Capture(env));
+        var decoded = Assert.IsType<StatusDisplay>(
+            StatusDisplay.Decode(style.Key));
+        Assert.True(decoded.Dumb);
+        var start = new ProcessStartInfo();
+        start.Environment.Clear();
+        start.Environment["LC_CTYPE"] = "C";
+        start.Environment["LC_MESSAGES"] = "extra";
+        start.Environment["LANGUAGE"] = "previous";
+        start.Environment["HOME"] = "original";
+        decoded.Apply(start);
+        Assert.Equal("C.UTF-8", start.Environment["LANG"]);
+        Assert.Equal("POSIX", start.Environment["LC_ALL"]);
+        Assert.Equal("dumb", start.Environment["TERM"]);
+        Assert.Equal("1", start.Environment["NO_COLOR"]);
+        Assert.Equal("160", start.Environment["COLUMNS"]);
+        Assert.Equal("original", start.Environment["HOME"]);
+        Assert.False(start.Environment.ContainsKey("LC_CTYPE"));
+        Assert.False(start.Environment.ContainsKey("LC_MESSAGES"));
+        Assert.False(start.Environment.ContainsKey("LANGUAGE"));
+    }
+
+    [Theory]
+    [InlineData("LC_ALL", "fr_FR.UTF-8")]
+    [InlineData("LC_TIME", "C")]
+    [InlineData("COLUMNS", "65536")]
+    [InlineData("COLUMNS", "01")]
+    [InlineData("TERM", "other")]
+    [InlineData("LANGUAGE", "en:de")]
+    public void UnknownSettingsRequireMatchingEnvironments(
+        string name, string value)
+    {
+        var env = new Dictionary<string, string?> { [name] = value };
+        Assert.Null(StatusDisplay.Capture(env));
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("000000")]
+    [InlineData("00009")]
+    [InlineData("00000-1")]
+    [InlineData("0000010000")]
+    [InlineData("000/0")]
+    public void RejectsInvalidKeys(string key) =>
+        Assert.Null(StatusDisplay.Decode(key));
+}

@@ -3,6 +3,22 @@ namespace FastGit;
 // 独立渲染无分支头的机器输出. 长格式, 分支头和重命名选项用 Git 建立逐参数快照.
 internal sealed record StatusRequest(string Mode, StatusFormat? Format, bool Nul)
 {
+    // Only long format uses column.status. Git decides automatic
+    // column layout and terminal width from the real stdout handle.
+    public static bool MayUseColumns(string[] args)
+    {
+        bool longFormat = true;
+        foreach (string arg in args)
+        {
+            if (arg == "--") break;
+            if (arg == "--long") longFormat = true;
+            else if (arg is "--short" or "-s" or "-sb" or "-bs" or
+                "-z" or "--porcelain" or "--porcelain=v1" or
+                "--porcelain=v2") longFormat = false;
+        }
+        return longFormat;
+    }
+
     public static bool Supports(string[] args) =>
         args.TakeWhile(x => x != "--").All(x => x is
         "-s" or "--short" or "-b" or "--branch" or "-sb" or "-bs" or "--long" or "--show-stash" or
