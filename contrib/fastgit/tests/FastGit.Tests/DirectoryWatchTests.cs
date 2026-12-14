@@ -124,6 +124,36 @@ public sealed class DirectoryWatchTests : IDisposable
     }
 
     [Fact]
+    public void IdleCollectionFoldsEditsButRetainsRenameEndpoints()
+    {
+        string file = Path.Combine(_root, "original");
+        File.WriteAllText(file, "text");
+        using var watch = new DirectoryWatch(_root, recursive: true);
+        var modified = new PathChange("original", ChangeKind.Modified);
+        int removed = 0;
+        for (int i = 0; i < 3; ++i)
+        {
+            File.AppendAllText(file, " edit");
+            Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+            removed += watch.CollectWorktree();
+        }
+        Assert.True(removed > 0);
+        Assert.Single(watch.CollectedPaths.ToArray(), x => x == modified);
+        string moved = Path.Combine(_root, "moved");
+        File.Move(file, moved);
+        Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        watch.CollectWorktree();
+        Expect(watch, modified,
+            new PathChange("original", ChangeKind.RenamedFrom),
+            new PathChange("moved", ChangeKind.RenamedTo));
+        File.Move(moved, file);
+        File.AppendAllText(file, " again");
+        Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        watch.CollectWorktree();
+        Expect(watch, modified);
+    }
+
+    [Fact]
     public void PreviewIncludesMetadataAndDoesNotConsumeIt()
     {
         var git = Directory.CreateDirectory(

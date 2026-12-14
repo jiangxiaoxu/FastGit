@@ -25,6 +25,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     private readonly bool _recursive;
     private readonly ManualResetEvent _ready = new(false);
     private readonly List<PathChange> _queued = [];
+    private readonly HashSet<string> _modified = new(StringComparer.Ordinal);
     private int _queuedBytes;
     private bool _lost;
     // 异步请求在 P/Invoke 返回后仍可写入这两块内存.
@@ -98,6 +99,34 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         _lost = true;
     }
 
+    // USN coverage is matched by parent. Another Modified for the
+    // same exact worktree name conveys no new evidence. Keep structural
+    // changes, original spelling and Git metadata sequences intact.
+    public int CollectWorktree()
+    {
+        int start = _queued.Count;
+        Collect();
+        if (_lost) return 0;
+        int kept = start;
+        for (int i = start; i < _queued.Count; i++)
+        {
+            var item = _queued[i];
+            if (item.Kind == ChangeKind.Modified &&
+                !item.Path.StartsWith(".git/",
+                    StringComparison.OrdinalIgnoreCase) &&
+                !_modified.Add(item.Path))
+            {
+                // Only release the header and UTF-16 name, not padding.
+                _queuedBytes -= 12 + item.Path.Length * 2;
+                continue;
+            }
+            _queued[kept++] = item;
+        }
+        int duplicates = _queued.Count - kept;
+        _queued.RemoveRange(kept, duplicates);
+        return duplicates;
+    }
+
     // 不等待未来的通知. 返回 false 时, 调用方须全量核验, 监听仍然有效.
     public bool Drain(List<PathChange> changes)
     {
@@ -106,6 +135,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         bool lost = _lost;
         _lost = false;
         _queuedBytes = 0;
+        _modified.Clear();
         if (_queued.Count != 0)
         {
             changes.AddRange(_queued);

@@ -70,12 +70,13 @@ internal sealed class Observation : IDisposable
 
     // Notifications can precede the USN record. Retain them until the
     // next regular drain, including the final check during a query.
-    public void Collect()
+    public int Collect()
     {
-        if (!CanCollect) return;
-        worktree.Collect();
+        if (!CanCollect) return 0;
+        int duplicates = worktree.CollectWorktree();
         repository?.Collect();
         common?.Collect();
+        return duplicates;
     }
 
     public bool StillWatchingOriginalPaths() =>
