@@ -11,6 +11,8 @@ build:
 test: build
     dotnet test FastGit.slnx -c Release --no-build --nologo; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/Integration.ps1; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/ClientReuse.ps1; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/WarmStatus.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/IndexChanges.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/Formats.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/Monitor.ps1; exit $LASTEXITCODE
@@ -26,6 +28,10 @@ publish:
 # 验收独立发布版
 test-publish: publish
     pwsh -NoProfile -File tests/Integration.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/ClientReuse.ps1 \
+        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/WarmStatus.ps1 \
+        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/IndexChanges.ps1 \
         -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/Formats.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE

@@ -1,0 +1,225 @@
+#requires -Version 7.2
+using namespace System.IO
+
+param([string]$Exe, [string]$Git)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Commands.ps1"
+if (!$Exe) {
+	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
+}
+$client = $Exe = (Get-Item -LiteralPath $Exe).FullName
+if ([Path]::GetFileName($client) -eq 'git.exe') {
+	# Commands.ps1 expects the independent manager for cleanup.
+	$root = Split-Path (Split-Path $client)
+	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+	if (!$Git) { $Git = $client }
+}
+if (!$Git) {
+	$Git = (Get-Command git.exe -CommandType Application |
+		Select-Object -First 1).Source
+}
+$Git = (Get-Item -LiteralPath $Git).FullName
+$bin = Split-Path $Git
+$lfs = Join-Path (Split-Path $bin) 'ucrt64/bin'
+$path = "$bin;$lfs;$([Environment]::SystemDirectory);$env:SystemRoot"
+$utf8 = [Text.Encoding]::UTF8
+$porcelain = '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall'
+$editor = 'status', '-z', '-uall'
+$short = 'status', '--short', '-uall'
+$normal = 'status', '--short', '-unormal'
+$long = @('status')
+$branch = @(
+	'-c', 'safe.bareRepository=explicit',
+	'-c', 'core.hooksPath=NUL',
+	'-c', 'core.fsmonitor=false',
+	'--no-optional-locks', 'status', '--porcelain=v2', '--branch',
+	'--no-ahead-behind', '--ignore-submodules=dirty'
+)
+$others = 'ls-files', '--others', '--exclude-standard'
+$tracked = 'ls-files', '-z'
+
+function Invoke-Reference([string[]]$Command, [hashtable]$Settings = $shell) {
+	$native = $Settings + @{ FASTGIT_BYPASS = '1' }
+	Invoke-Program $Git $Command -Environment $native
+}
+
+function Read-Client([string]$Caller, [string[]]$Command) {
+	$settings = $clients[$Caller]
+	$actual = Invoke-Program $client $Command -Environment $settings `
+		-ExpectedExit -1
+	$expected = Invoke-Reference $Command $settings
+	Assert-ProgramEqual $actual $expected "$Caller $Command"
+	$stats = 'self', 'stats', '--json'
+	$result = Invoke-Program $Exe $stats -Environment $settings
+	$utf8.GetString($result.Stdout) | ConvertFrom-Json
+}
+
+function Assert-Shared(
+	[string]$Caller, [string[]]$Command, [switch]$NewView, [switch]$Edit
+) {
+	$before = $script:last
+	$after = Read-Client $Caller $Command
+	if (!$after.running -or !$after.watching -or
+		$after.pid -ne $before.pid) {
+		throw "$first -> $Caller lost PID $($before.pid) on $Command"
+	}
+	# A native bypass can leave fullScans and forwarded unchanged.
+	$hits = $after.hits - $before.hits
+	$misses = $after.misses - $before.misses
+	if ($after.fullScans -ne $before.fullScans -or
+		$after.untrackedScans -ne $before.untrackedScans -or
+		$after.forwarded -ne $before.forwarded -or
+		$hits + $misses -lt 1 -or
+		(!$NewView -and ($hits -lt 1 -or $misses)) -or
+		(!$NewView -and !$Edit -and
+		 $after.gitCalls -ne $before.gitCalls) -or
+		($Edit -and
+		 $after.incrementalScans -le $before.incrementalScans)) {
+		$info = @($before, $after) | ConvertTo-Json -Compress
+		throw "$first -> $Caller failed to reuse $Command. $info"
+	}
+	$script:last = $after
+}
+
+$sandbox = New-TestSandbox
+$repo = "$sandbox/client reuse"
+$ideDir = "$sandbox/IDE tools"
+$codexDir = "$sandbox/Codex tools"
+$common = @{
+	USERPROFILE = $sandbox
+	APPDATA = $sandbox
+	LOCALAPPDATA = $sandbox
+	TEMP = $sandbox
+	TMP = $sandbox
+	BASH_ENV = ''
+}
+$shell = $common + @{
+	PATH = $path
+	COLUMNS = '28'
+	TERM = 'xterm-256color'
+	LANG = 'en_US.UTF-8'
+	LC_ALL = 'POSIX'
+	NO_COLOR = ''
+}
+$clients = @{
+	PowerShell = $shell
+	IDE = $common + @{
+		PATH = "$path;$ideDir"
+		COLUMNS = '160'
+		TERM = 'xterm'
+		LANG = 'en_US.UTF-8'
+		GIT_EDITOR = 'editor --wait'
+		GIT_SEQUENCE_EDITOR = 'sequence-editor'
+		GIT_ASKPASS = "$ideDir/askpass.exe"
+		GIT_PAGER = 'less'
+		NO_COLOR = '1'
+		GIT_OPTIONAL_LOCKS = '0'
+	}
+	Codex = $common + @{
+		PATH = "$path;$codexDir"
+		COLUMNS = '97'
+		TERM = 'dumb'
+		LANG = 'C.UTF-8'
+		LC_ALL = 'C.UTF-8'
+		LC_CTYPE = 'C.UTF-8'
+		GIT_PAGER = 'cat'
+		NO_COLOR = '1'
+	}
+}
+try {
+	foreach ($dir in $ideDir, $codexDir, "$repo/base", "$repo/tools") {
+		[void][Directory]::CreateDirectory($dir)
+	}
+	$version = Invoke-Program $client @('--version') -Environment $shell
+	$native = Invoke-Reference @('--version')
+	$suffix = ' \(FastGit [^)]+\)$'
+	$have = $utf8.GetString($version.Stdout).Trim() -replace $suffix
+	$want = $utf8.GetString($native.Stdout).Trim() -replace $suffix
+	if ($have -cne $want) { throw "Git versions differ: $have, $want" }
+
+	$null = Invoke-Reference @('init', '-q', '-b', 'main',
+		'--object-format=sha1')
+	$null = Invoke-Reference @('config', 'status.showUntrackedFiles', 'all')
+	$null = Invoke-Reference @('config', 'core.autocrlf', 'false')
+	$null = Invoke-Reference @('config', 'column.status', 'always')
+	# Build one native baseline outside the racy timestamp window.
+	$stamp = [DateTime]::UnixEpoch.AddYears(50)
+	for ($i = 0; $i -lt 4096; ++$i) {
+		$file = "$repo/base/$i.txt"
+		[File]::WriteAllText($file, 'base')
+		[File]::SetLastWriteTimeUtc($file, $stamp)
+	}
+	[File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
+	[File]::SetLastWriteTimeUtc("$repo/.gitignore", $stamp)
+	$null = Invoke-Reference @('add', '-A')
+	$null = Invoke-Reference @('-c', 'user.name=Test',
+		'-c', 'user.email=test@example.invalid',
+		'commit', '-qm', 'base')
+	# A tracked modification keeps the status formats distinguishable.
+	[File]::WriteAllText("$repo/base/0.txt", 'local edit')
+	[File]::WriteAllText("$repo/tools/ignored.tmp", 'ignored')
+	$loose = "$repo/tools/$([char]0xe9) [new].txt"
+	foreach ($i in 1..8) {
+		[File]::WriteAllText("$repo/untracked-$i.txt", 'other')
+	}
+	$narrow = Invoke-Reference $long $clients.PowerShell
+	$wide = Invoke-Reference $long $clients.IDE
+	if ($utf8.GetString($narrow.Stdout) -ceq $utf8.GetString($wide.Stdout)) {
+		throw 'Expected the stock Git column layouts to differ'
+	}
+
+	# Reverse who seeds the daemon. Every query uses redirected streams.
+	foreach ($first in 'PowerShell', 'IDE', 'Codex') {
+		$last = Get-HotReadStats { Read-Client $first $porcelain }
+		if (!$last.nativeScans -or $last.forwarded) {
+			throw "No native scan: $first. $($last.scanFallback)"
+		}
+		$warm = $last
+		Assert-Shared IDE $editor
+		Assert-Shared PowerShell $short
+		Assert-Shared Codex $branch -NewView
+		Assert-Shared IDE $branch
+		Assert-Shared PowerShell $tracked -NewView
+		Assert-Shared Codex $tracked
+		Assert-Shared IDE $others
+		Assert-Shared PowerShell $normal -NewView
+		# Different display environments share the same worktree
+		# records. Each gets its own exact long-format reply.
+		foreach ($caller in 'PowerShell', 'Codex', 'IDE') {
+			Assert-Shared $caller $long -NewView
+		}
+		foreach ($caller in 'IDE', 'PowerShell', 'Codex') {
+			Assert-Shared $caller $long
+		}
+
+		[File]::WriteAllText($loose, 'new')
+		$prior = $last
+		Assert-Shared IDE $editor -Edit
+		if ($last.gitCalls -gt $prior.gitCalls + 1) {
+			throw 'Two modes should share one local untracked listing'
+		}
+		Assert-Shared Codex $normal
+		Assert-Shared PowerShell $others
+		Assert-Shared Codex $branch -NewView
+		Assert-Shared PowerShell $short
+		Assert-Shared Codex $porcelain
+
+		[File]::Delete($loose)
+		Assert-Shared Codex $others -Edit
+		Assert-Shared IDE $normal
+		Assert-Shared PowerShell $short
+		Assert-Shared IDE $tracked
+		if ($last.sharedReads -le $warm.sharedReads) {
+			throw 'Missing cross-client reads in stats'
+		}
+		$updates = $last.incrementalScans - $warm.incrementalScans
+		Write-Host "$first seeded PID $($last.pid)," `
+			"$($last.hits - $warm.hits) hits," `
+			"$updates updates."
+		$null = Invoke-Program $Exe @('self', 'stop') $repo $shell
+	}
+} finally {
+	Remove-TestSandbox @($repo)
+}

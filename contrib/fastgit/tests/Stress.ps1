@@ -2,7 +2,8 @@
 param(
     [string]$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe",
     [int]$Seed = 20261213,
-    [ValidateRange(1, [int]::MaxValue)][int]$Steps = 60
+	[ValidateRange(1, [int]::MaxValue)][int]$Steps = 60,
+	[string]$Git
 )
 
 Set-StrictMode -Version Latest
@@ -10,14 +11,24 @@ $ErrorActionPreference = 'Stop'
 $helpers = "$PSScriptRoot/Commands.ps1"
 . $helpers
 $Exe = (Get-Item -LiteralPath $Exe).FullName
-$git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+if (!$Git) {
+	$Git = (Get-Command git.exe -CommandType Application |
+		Select-Object -First 1).Source
+}
+$Git = (Get-Item -LiteralPath $Git).FullName
 $random = [Random]::new($Seed)
 $status = @('--no-optional-locks', 'status', '--porcelain=v2', '-z')
 $comparisons = 0
+$incrementalChecks = 0
 $step = 0
 $action = 'setup'
 
-function Assert-ParallelStatus([hashtable]$Expected) {
+function Invoke-ReferenceGit([string[]]$Arguments, [int]$ExpectedExit = 0) {
+	Invoke-Program $Git $Arguments -Environment @{ FASTGIT_BYPASS = '1' } `
+		-ExpectedExit $ExpectedExit
+}
+
+function Assert-ParallelStatus([hashtable]$Expected, [switch]$Retried) {
     if ($Expected.all.Stdout.Length -le 128KB -or $Expected.normal.Stdout.Length -ge 128KB) {
         throw 'Expected both large and small status responses'
     }
@@ -48,30 +59,182 @@ function Assert-ParallelStatus([hashtable]$Expected) {
         $script:comparisons++
     }
     $after = Get-Stats
+	if ($after.overflows -gt $before.overflows) {
+		Assert-Recovery $before $after
+		if ($Retried) { throw 'Repeated gaps during parallel reads' }
+		Assert-ParallelStatus $Expected -Retried
+		return
+	}
     if ($after.pid -ne $before.pid -or $after.hits -lt $before.hits + $clients) {
         throw "Expected $clients concurrent hits, saw $($after.hits - $before.hits)"
     }
 }
 
-function Assert-Status([switch]$Concurrent) {
+function Assert-Status([switch]$PassThru, [switch]$NormalFirst) {
     $indexBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))
     $mtime = [IO.File]::GetLastWriteTimeUtc($index)
     $expected = @{}
     # 两种模式轮流先查. 修改后不 sleep, 不轮询等结果收敛, 不让 Git 预先刷新索引.
-    $modes = if ($step % 2) { 'normal', 'all' } else { 'all', 'normal' }
+	$modes = if ($NormalFirst -or $step % 2) {
+		'normal', 'all'
+	} else { 'all', 'normal' }
     foreach ($mode in $modes) {
         $arguments = $status + @("--untracked-files=$mode")
         $actual = Invoke-Program $Exe $arguments -ExpectedExit -1
-        $expected[$mode] = Invoke-Program $git $arguments -ExpectedExit -1
+		$expected[$mode] = Invoke-ReferenceGit $arguments -1
         Assert-ProgramEqual $actual $expected[$mode] "$action $mode"
         if ($expected[$mode].ExitCode -ne 0) { throw "Git status failed for $mode" }
         $script:comparisons++
     }
-    if ($Concurrent) { Assert-ParallelStatus $expected }
     if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
         $indexBytes -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))) {
         throw 'Read-only status modified the index'
     }
+	if ($PassThru) { $expected }
+}
+
+function Assert-Recovery($Before, $After) {
+	# The first responses already matched Git. A gap can discard the
+	# first mode while computing the second. Rewarm both.
+	Write-Host "Checking recovery for $action ($($After.lastGap))"
+	$hotPair = Get-HotReadStats { Assert-Status; Get-Stats }
+	if ($hotPair.pid -ne $Before.pid -or
+		$hotPair.fullScans -le $Before.fullScans) {
+		throw "No rebuild after $($After.lastGap)"
+	}
+}
+
+function Assert-Edit(
+	[string]$Name, [scriptblock]$Edit, [switch]$MayRebuild,
+	[switch]$Concurrent
+) {
+	$script:action = $Name
+	# Include any work the daemon does before the first status request.
+	$before = Get-Stats
+	& $Edit
+	$normal = $incrementalChecks % 2 -eq 1
+	$expected = Assert-Status -NormalFirst:$normal -PassThru:$Concurrent
+	$after = Get-Stats
+	if ($after.pid -ne $before.pid) { throw "Lost daemon during $Name" }
+	if ($after.overflows -gt $before.overflows) {
+		Assert-Recovery $before $after
+	} elseif (!$before.watching -or !$after.watching) {
+		throw "Lost the active watch during $Name"
+	} elseif (!$MayRebuild) {
+		$extra = $after.fullScans - $before.fullScans
+		$delta = $after.incrementalScans - $before.incrementalScans
+		if ($delta -le 0 -or $extra -or
+			$after.untrackedScans -ne $before.untrackedScans -or
+			$after.forwarded -ne $before.forwarded) {
+			$stats = @($before, $after) | ConvertTo-Json -Compress
+			throw "Expected incremental status for $Name. $stats"
+		}
+		$script:incrementalChecks++
+		if ($Concurrent) {
+			Write-Host "$Name had no gap. Incremental=$delta"
+		}
+	}
+	if ($Concurrent) { Assert-ParallelStatus $expected }
+}
+
+function Test-WorktreeEdits {
+	$prior = $incrementalChecks
+	# stats does not drain the watch. A new batch before any read
+	# demonstrates that a quiet service actually woke to collect it.
+	$idle = Get-Stats
+	[IO.File]::WriteAllText("$repo/a", 'awake')
+	$timer = [Diagnostics.Stopwatch]::StartNew()
+	do {
+		Start-Sleep -Milliseconds 30
+		$collected = Get-Stats
+	} while ($collected.backgroundStats -eq $idle.backgroundStats -and
+		$timer.ElapsedMilliseconds -lt 3000)
+	if ($collected.backgroundBatches -le $idle.backgroundBatches -or
+		$collected.backgroundStats -le $idle.backgroundStats -or
+		$collected.gitCalls -ne $idle.gitCalls -or
+		$collected.indexWrites -ne $idle.indexWrites) {
+		throw 'Expected passive collection without Git or index writes'
+	}
+	# Replace the speculative size verdict before a foreground read.
+	[IO.File]::WriteAllText("$repo/a", 'late')
+	Assert-Status
+	Assert-Edit 'restore after collection' {
+		[IO.File]::WriteAllText("$repo/a", 'base')
+	}
+	# Keep names short so hundreds of alternating writes fit the watch.
+	# The amount of distinct work is two files, even beyond 512 events.
+	Assert-Edit 'repeated edits to two tracked files' {
+		for ($i = 0; $i -lt 264; $i++) {
+			[IO.File]::AppendAllText("$repo/a", 'a')
+			[IO.File]::AppendAllText("$repo/b", 'b')
+		}
+	}
+	Assert-Edit 'restore both tracked files' {
+		[IO.File]::WriteAllText("$repo/a", 'base')
+		[IO.File]::WriteAllText("$repo/b", 'base')
+	}
+
+	$maps = "$repo/Content/Maps"
+	$draft = "$maps/draft.bin"
+	$loose = "$maps/Drafts"
+	$nested = "$loose/Scenes"
+	$rules = "$nested/.gitignore"
+	Assert-Edit 'loose file beside tracked map' {
+		[IO.File]::WriteAllText($draft, 'draft')
+	}
+	Assert-Edit 'compact loose siblings to a tracked directory' {
+		foreach ($n in 1..140) {
+			[IO.File]::WriteAllText("$maps/$n.new", 'new')
+		}
+	}
+	Assert-Edit 'delete siblings without dropping unrelated files' {
+		foreach ($n in 1..140) { [IO.File]::Delete("$maps/$n.new") }
+	}
+	Assert-Edit 'loose subtree beside tracked map' {
+		[void][IO.Directory]::CreateDirectory($nested)
+		[IO.File]::WriteAllText("$nested/a.bin", 'a')
+		[IO.File]::WriteAllText("$nested/b.bin", 'b')
+	}
+	Assert-Edit 'nested ignore with one exception' {
+		[IO.File]::WriteAllText($rules, "*`n!a.bin`n")
+		[IO.File]::SetLastWriteTimeUtc($rules, $baseTime)
+	}
+	Assert-Edit 'replace same-size ignore at the same timestamp' {
+		$tmp = "$nested/save.tmp"
+		[IO.File]::WriteAllText($tmp, "*`n!b.bin`n")
+		[IO.File]::SetLastWriteTimeUtc($tmp, $baseTime)
+		[IO.File]::Move($tmp, $rules, $true)
+	}
+	# Even the directory record in normal mode must disappear.
+	Assert-Edit 'hide entire untracked subtree' {
+		[IO.File]::WriteAllText($rules, "*`n")
+	}
+	Assert-Edit 'remove nested ignore' { [IO.File]::Delete($rules) }
+
+	# Relist both siblings when their parent's ignore rules change.
+	$parent = "$maps/.gitignore"
+	Assert-Edit 'ignore both loose siblings' {
+		[IO.File]::WriteAllText($parent, "/draft.bin`n/Drafts/`n")
+	}
+	Assert-Edit 'remove ancestor rules' {
+		[IO.File]::Delete($parent)
+	}
+	$moved = "$repo/Content/Moved"
+	Assert-Edit 'move tracked subtree with loose children' {
+		[IO.Directory]::Move($maps, $moved)
+	} -MayRebuild
+	Assert-Edit 'restore tracked subtree with loose children' {
+		[IO.Directory]::Move($moved, $maps)
+	} -MayRebuild
+	Assert-Edit 'remove loose file after restoration' {
+		[IO.File]::Delete($draft)
+	}
+	Assert-Edit 'remove loose subtree after restoration' {
+		[IO.Directory]::Move($loose, "$sandbox/export-drafts")
+	}
+	$checks = $incrementalChecks - $prior
+	if (!$checks) { throw 'No gap-free incremental checks' }
+	Write-Host "Worktree edits passed. Incremental=$checks"
 }
 
 $sandbox = New-TestSandbox
@@ -85,9 +248,18 @@ try {
     foreach ($dir in 'Script', 'Content/Maps', 'Content/Loose') {
         [void][IO.Directory]::CreateDirectory("$repo/$dir")
     }
-    $null = Invoke-Program $git @('init', '-q', '-b', 'main')
+	$version = Invoke-Program $Exe @('--version')
+	$reference = Invoke-ReferenceGit @('--version')
+	$utf8 = [Text.Encoding]::UTF8
+	$current = $utf8.GetString($version.Stdout).Trim()
+	$native = $utf8.GetString($reference.Stdout).Trim()
+	$suffix = ' \(FastGit [^)]+\)$'
+	if (($current -replace $suffix) -cne ($native -replace $suffix)) {
+		throw "Expected matching Git versions: $current vs $native"
+	}
+	$null = Invoke-ReferenceGit @('init', '-q', '-b', 'main')
     foreach ($setting in 'core.autocrlf', 'core.filemode', 'core.fsmonitor', 'core.untrackedCache') {
-        $null = Invoke-Program $git @('config', $setting, 'false')
+		$null = Invoke-ReferenceGit @('config', $setting, 'false')
     }
     [IO.File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
     [IO.File]::WriteAllText($hot, 'value-000')
@@ -96,8 +268,12 @@ try {
     [IO.File]::WriteAllText("$repo/Script/old.as", 'move')
     [IO.File]::WriteAllBytes($mesh, $asset)
     [IO.File]::WriteAllBytes("$repo/Content/Maps/original.umap", [byte[]](0, 255, 42))
-    $null = Invoke-Program $git @('add', '-A')
-    $null = Invoke-Program $git @('-c', 'user.name=Stress', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+	[IO.File]::WriteAllText("$repo/a", 'base')
+	[IO.File]::WriteAllText("$repo/b", 'base')
+	$null = Invoke-ReferenceGit @('add', '--', '.gitignore', 'Script',
+		'Content', 'a', 'b')
+	$null = Invoke-ReferenceGit @('-c', 'user.name=Stress', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
     [IO.File]::WriteAllBytes("$repo/Content/Loose/new.umap", $asset)
     [IO.File]::WriteAllBytes("$repo/Content/Loose/保留.uasset", $asset)
 
@@ -111,25 +287,30 @@ try {
         Assert-Status
         $cold = Get-Stats
     }
-    Assert-Status
-    $warm = Get-Stats
-    if ($warm.pid -ne $cold.pid -or $warm.hits -lt $cold.hits + 2) { throw "Missing warm status hits. Cold $($cold | ConvertTo-Json -Compress) Warm $($warm | ConvertTo-Json -Compress)" }
+	Assert-Status
+	$warm = Get-Stats
+	if ($warm.overflows -gt $cold.overflows) {
+		Assert-Recovery $cold $warm
+	} elseif ($warm.pid -ne $cold.pid -or $warm.hits -lt $cold.hits + 2) {
+		$stats = @($cold, $warm) | ConvertTo-Json -Compress
+		throw "Missing warm status hits. $stats"
+	}
 
     # 最终内容和上次检查同长且 mtime 相同, 但与 index 时间不同, Git 必须重新核对内容.
-    $action = 'same-size burst'
-    for ($i = 1; $i -le 16; $i++) { [IO.File]::WriteAllText($hot, ('value-{0:d3}' -f $i)) }
-    [IO.File]::SetLastWriteTimeUtc($hot, $baseTime.AddSeconds(1))
-    Assert-Status
-    $action = 'truncate, grow and restore'
-    [IO.File]::WriteAllText($hot, '')
-    [IO.File]::WriteAllText($hot, ('x' * 8192))
-    [IO.File]::WriteAllText($hot, 'value-000')
-    [IO.File]::SetLastWriteTimeUtc($hot, $baseTime.AddSeconds(1))
-    Assert-Status
-    $changed = Get-Stats
-    if ($changed.pid -ne $warm.pid -or $changed.incrementalScans -le $warm.incrementalScans) {
-        throw "Tracked edits never took the incremental path. Stats $($changed | ConvertTo-Json -Compress)"
-    }
+	Assert-Edit 'same-size burst' {
+		for ($i = 1; $i -le 16; $i++) {
+			$value = 'value-{0:d3}' -f $i
+			[IO.File]::WriteAllText($hot, $value)
+		}
+		[IO.File]::SetLastWriteTimeUtc($hot, $baseTime.AddSeconds(1))
+	}
+	Assert-Edit 'truncate, grow and restore' {
+		[IO.File]::WriteAllText($hot, '')
+		[IO.File]::WriteAllText($hot, ('x' * 8192))
+		[IO.File]::WriteAllText($hot, 'value-000')
+		[IO.File]::SetLastWriteTimeUtc($hot, $baseTime.AddSeconds(1))
+	}
+	Test-WorktreeEdits
 
     # 每轮无放回抽取, 同一 seed 的短跑可复现长跑前缀.
     $actions = [string[]]@('rewrite', 'resize', 'replace', 'move', 'git mv', 'ignore', 'stage', 'restore', 'import')
@@ -164,7 +345,8 @@ try {
             'git mv' {
                 $from, $to = 'Content/Maps/original.umap', 'Content/Maps/新 地图.umap'
                 if ([IO.File]::Exists("$repo/$to")) { $from, $to = $to, $from }
-                $null = Invoke-Program $git @('mv', '--', $from, $to)
+				$null = Invoke-ReferenceGit @('mv', '--',
+					$from, $to)
             }
             'ignore' {
                 $ignore = "$repo/Content/.gitignore"
@@ -173,15 +355,18 @@ try {
             }
             'stage' {
                 [IO.File]::WriteAllText("$repo/Script/stage.as", "staged-$step")
-                $null = Invoke-Program $git @('add', '--', 'Script/stage.as')
+				$null = Invoke-ReferenceGit @('add', '--',
+					'Script/stage.as')
                 [IO.File]::WriteAllText("$repo/Script/stage.as", "unstaged-$step")
                 Assert-Status
-                $null = Invoke-Program $git @('restore', '--staged', '--', 'Script/stage.as')
+				$null = Invoke-ReferenceGit @('restore',
+					'--staged', '--', 'Script/stage.as')
             }
             'restore' {
                 [IO.File]::WriteAllText("$repo/Script/stage.as", "discard-$step")
                 Assert-Status
-                $null = Invoke-Program $git @('restore', '--worktree', '--', 'Script/stage.as')
+				$null = Invoke-ReferenceGit @('restore',
+					'--worktree', '--', 'Script/stage.as')
             }
             'import' {
                 $batch = "$repo/Content/Imported"
@@ -198,24 +383,24 @@ try {
         Assert-Status
     }
 
-    $action = 'overflow and concurrent clients'
-    $before = Get-Stats
-    # 不在中间发起请求. 仅文件名通知已超过 64 KiB, all 模式输出也会超过单次管道缓冲区.
-    $burst = "$repo/Content/Burst"
-    [void][IO.Directory]::CreateDirectory($burst)
-    $padding = 'b' * 72
-    for ($i = 0; $i -lt 1536; $i++) {
-        [IO.File]::WriteAllText("$burst/$padding-$i.uasset", '')
-    }
-    [IO.File]::WriteAllText($hot, 'after overflow')
-    Assert-Status -Concurrent
-    $after = Get-Stats
-    if ($after.pid -ne $before.pid -or $after.overflows -le $before.overflows -or $after.fullScans -le $before.fullScans) {
-        throw "Missing recovery. Gaps $($before.overflows) -> $($after.overflows), scans $($before.fullScans) -> $($after.fullScans)"
-    }
-    $action = 'watch after overflow'
-    [IO.Directory]::Move($burst, "$sandbox/burst")
-    Assert-Status
+	# A gap during the last random step could leave only one mode warm.
+	Assert-Status
+	# The names exceed one watch buffer, but a background reader could
+	# drain them without losing events. Always check both full responses.
+	$burst = "$repo/Content/Burst"
+	Assert-Edit 'large burst and concurrent clients' {
+		[void][IO.Directory]::CreateDirectory($burst)
+		$padding = 'b' * 72
+		for ($i = 0; $i -lt 1536; $i++) {
+			$path = "$burst/$padding-$i.uasset"
+			[IO.File]::WriteAllText($path, '')
+		}
+		[IO.File]::WriteAllText($hot, 'after burst')
+	} -Concurrent
+	Assert-Edit 'watch after large burst' {
+		[IO.Directory]::Move($burst, "$sandbox/burst")
+	}
+	$after = Get-Stats
     $action = 'restart'
     $null = Invoke-Program $Exe @('self', 'restart')
     Assert-Status

@@ -35,6 +35,10 @@ function Assert-Discovery([string]$Mode, [switch]$Cold) {
     if (!$Cold) { return }
 
     $first = Get-Stats
+    if ($first.untrackedScans -ne $before.untrackedScans) {
+        $stats = @($before, $first) | ConvertTo-Json -Compress
+        throw "Unexpected full untracked listing for $Mode. $stats"
+    }
     if ($first.nativeScans -le $before.nativeScans) {
         throw "No native $Mode scan. Fallback $($first.scanFallback) / $($first.lastFallback). Stats $($first | ConvertTo-Json -Compress)"
     }
@@ -131,13 +135,19 @@ try {
         "$deep/discard/hidden.bin" = 'ignored'
     }
 
+    # These disjoint roots cannot be compacted into one pathspec.
+    # Both mixed and clean scans must rule them out without a full listing.
+    for ($i = 0; $i -lt 130; $i++) {
+        Set-FixtureFiles @{ "output-$i/cache/hidden.tmp" = '' }
+    }
+
     $null = Invoke-Program $Exe @('self', 'start')
     foreach ($mode in 'all', 'normal', 'no') { Assert-Discovery $mode -Cold }
     # 外部暂存重命名后不手工失效. 可以交给 Git 重算, 结果必须与直接扫描一致.
     $null = Invoke-Program $git @('mv', 'Script/old.as', 'Script/改名 [01].as')
     foreach ($mode in 'all', 'normal', 'no') { Assert-Discovery $mode }
 
-    # Cross all three discovery limits in the same clean checkout.
+    # Mix empty blobs, ignored files and trees with ignored leaves.
     $native = @{ FASTGIT_BYPASS = '1' }
     $null = Invoke-Program $Exe @('self', 'stop')
     for ($i = 0; $i -lt 283; $i++) {
@@ -170,8 +180,15 @@ try {
         ) -Environment $native
         $null = Invoke-Program $git @('status') -Environment $native
         $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+        $before = Get-Stats
         $warm = Get-HotReadStats {
             Assert-ToolsStatus 'warm' 'working tree clean'
+        }
+        if ($warm.nativeScans -le $before.nativeScans -or
+            $warm.untrackedCandidates -lt 8200 -or
+            $warm.untrackedScans -ne $before.untrackedScans) {
+            $stats = @($before, $warm) | ConvertTo-Json -Compress
+            throw "Expected bounded untracked discovery. $stats"
         }
         Set-FixtureFiles @{ 'Tools/new.txt' = 'new' }
         $added = Assert-ToolsStatus 'add' 'Tools/' $warm

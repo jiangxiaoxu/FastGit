@@ -30,6 +30,94 @@ function Assert-Parity {
     $script:comparisons++
 }
 
+function Assert-EnvironmentFallback {
+    param(
+        [hashtable]$Environment,
+        [string]$Reason = 'Git environment changed',
+        [string[]]$Arguments = $readOnly
+    )
+    $before = Get-Stats
+    Assert-Parity $Arguments -Environment $Environment
+    # Inspect from the client whose request the daemon just declined.
+    $stats = 'self', 'stats', '--json'
+    $result = Invoke-Program $Exe $stats -Environment $Environment
+    $after = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+    if ($after.pid -ne $before.pid -or $after.hits -ne $before.hits -or
+        $after.forwarded -ne $before.forwarded + 1 -or
+        !$after.lastFallback.StartsWith($Reason) -or
+        $after.lastFallback.Contains($sandbox)) {
+        throw "Expected one visible delegation for $Reason"
+    }
+}
+
+function Test-ServiceContext {
+    $editors = @{
+        GIT_EDITOR = 'base'
+        GIT_SEQUENCE_EDITOR = 'sequence-editor'
+    }
+    $null = Get-HotReadStats {
+        Assert-Parity $readOnly -Environment $editors
+        Get-Stats
+    }
+    $null = Get-HotReadStats {
+        Assert-Parity $readOnly -Environment @{
+            GIT_TERMINAL_PROMPT = '1'
+            LC_ALL = 'POSIX'
+            PATH = "$env:PATH;$sandbox"
+        }
+        Get-Stats
+    }
+    # Unrecognized display settings require the original environment.
+    $language = @{ LC_ALL = 'fr_FR.UTF-8' }
+    Assert-EnvironmentFallback $language -Arguments @('status')
+    foreach ($option in '--short', '-s', '-sb', '-bs') {
+        Assert-EnvironmentFallback $language -Arguments @(
+            '--no-optional-locks', 'status', $option, '-z')
+    }
+    Assert-EnvironmentFallback @{ GIT_CONFIG_GLOBAL = "$sandbox/other" }
+    $null = Get-HotReadStats {
+        Assert-Parity @('ls-files', '-z') -Environment $editors
+        Get-Stats
+    }
+
+    # A gitlink may run Git with its own clean filters, even if the
+    # superproject has no .gitmodules or external commands configured.
+    $id = Invoke-Program $git @('rev-parse', 'HEAD')
+    $head = [Text.Encoding]::UTF8.GetString($id.Stdout).Trim()
+    $null = Invoke-Program $git @(
+        'update-index', '--add', '--cacheinfo', "160000,$head,nested"
+    )
+    $null = Get-HotReadStats {
+        Assert-Parity $readOnly
+        Get-Stats
+    }
+    Assert-EnvironmentFallback $editors 'status requires'
+    $null = Invoke-Program $git @('update-index', '--force-remove', 'nested')
+
+    # Use a complete local object store. No network access is needed.
+    $key = 'remote.local.promisor'
+    $null = Invoke-Program $git @('config', $key, 'true')
+    Assert-Parity $readOnly
+    Assert-EnvironmentFallback $editors 'status requires'
+    $null = Invoke-Program $git @('config', '--unset', $key)
+
+    $attr = "$repo/.git/info/attributes"
+    [IO.File]::WriteAllText($attr, "tracked.txt filter=custom`n")
+    $clean = 'cat >/dev/null && printf %s "$GIT_EDITOR"'
+    $key = 'filter.custom.clean'
+    $null = Invoke-Program $git @('config', $key, $clean)
+    [IO.File]::SetLastWriteTimeUtc(
+        "$repo/tracked.txt", [DateTime]::UtcNow.AddHours(-1))
+    Assert-Parity $readOnly
+    Assert-EnvironmentFallback $editors 'external filter environment changed'
+    [IO.File]::Delete($attr)
+    $null = Invoke-Program $git @('config', '--unset', $key)
+    $null = Get-HotReadStats {
+        Assert-Parity $readOnly -Environment $editors
+        Get-Stats
+    }
+}
+
 try {
     [void][IO.Directory]::CreateDirectory("$repo/Script")
     $null = Invoke-Program $git @('init', '-q', '-b', 'main')
@@ -70,6 +158,30 @@ try {
     }
     Assert-Parity $readOnly -Environment @{ CALLER_REQUEST_ID = 'another call' }
     if ((Get-Stats).hits -le $after.hits) { throw 'Unrelated request ID prevented cache reuse' }
+    Test-ServiceContext
+
+    # Stash headers belong to user output, never the internal records.
+    $null = Invoke-Program $git @('config', 'status.showStash', 'true')
+    [IO.File]::AppendAllText("$repo/tracked.txt", 'save')
+    $null = Invoke-Program $git @('stash', 'push', '-q')
+    Assert-Parity $readOnly
+    $null = Invoke-Program $Exe @('self', 'verify', '--full')
+    $before = Get-Stats
+    [IO.File]::WriteAllText("$repo/partial.txt", 'staged with stash')
+    $null = Invoke-Program $git @('add', 'partial.txt')
+    Assert-Parity $readOnly
+    $null = Invoke-Program $Exe @('self', 'verify', '--full')
+    $after = Get-Stats
+    if ($after.forwarded -ne $before.forwarded -or
+        $after.baselineStarts -ne $before.baselineStarts -and
+        !(Test-JournalFallback $before $after)) {
+        throw 'Stash header prevented an index transition'
+    }
+    $null = Invoke-Program $git @(
+        'restore', '--staged', '--worktree', '--', 'partial.txt')
+    $null = Invoke-Program $git @('stash', 'drop', '-q')
+    $null = Invoke-Program $git @('config', '--unset', 'status.showStash')
+    Assert-Parity $readOnly
 
     # 内容相同但时间戳变化, 可写查询有机会刷新 stat. 两种只读形式都必须保留原索引.
     $index = "$repo/.git/index"
@@ -93,6 +205,22 @@ try {
     $mtime = [IO.File]::GetLastWriteTimeUtc($index)
     $normal = @('--no-optional-locks', 'status', '--porcelain=v2', '-z')
     $others = @('ls-files', '--others', '--exclude-standard', '-z')
+    # Both -uall and ls-files retain the trailing slash of a nested
+    # repository. Alternating between them must leave the view intact.
+    $child = 'nested repository'
+    $null = Invoke-Program $git @('init', '-q', '-b', 'main', $child)
+    $null = Get-HotReadStats { Assert-Parity $readOnly; Get-Stats }
+    $before = Get-Stats
+    Assert-Parity $others
+    Assert-Parity @('ls-files', '--others', '--exclude-standard')
+    Assert-Parity $readOnly
+    $after = Get-Stats
+    if ($after.forwarded -ne $before.forwarded -or
+        ($after.hits -lt $before.hits + 3 -and
+        !(Test-JournalFallback $before $after))) {
+        throw 'Nested repository invalidated an all-files view'
+    }
+    [IO.Directory]::Move("$repo/$child", "$sandbox/nested")
     [IO.File]::Delete("$repo/tracked.txt")
     [void][IO.Directory]::CreateDirectory("$repo/tracked.txt")
     [IO.File]::WriteAllText("$repo/tracked.txt/child", 'child')
