@@ -87,19 +87,28 @@ function Test-JournalFallback($Before, $After) {
 		$After.overflows -gt $Before.overflows
 }
 
-# Call only after confirming the output and index invariants. A denied
-# parent or an exhausted journal budget requires a fresh baseline.
+# If a vanished parent could not be resolved, the new watch can still
+# have a journal. Never apply this exception to worktree mismatches.
+function Test-ReadReset($Before, $After) {
+	$Before.journal -and $After.running -and $After.watching -and
+		$Before.pid -eq $After.pid -and
+		$After.overflows -eq $Before.overflows + 1 -and
+		$After.lastGap -eq $After.lastInvalidation -and
+		($After.lastGap -eq 'USN parent open failed: 87' -or
+		 (!$After.journal -and $After.lastGap -in
+			'USN parent open failed: 5', 'USN parent limit',
+			'USN time limit'))
+}
+
+# Call only after confirming the output and index invariants.
 function Assert-ReadContinuity($Before, $After, [string]$Context,
 	[switch]$IndexOnly) {
-	if (!(Test-JournalFallback $Before $After) -or
-		$After.lastGap -notin 'USN parent open failed: 5',
-			'USN parent limit', 'USN time limit') { return }
-	if ($After.overflows -ne $Before.overflows + 1 -or
-		$After.baselineStarts -ne $Before.baselineStarts + 1 -or
+	if (!(Test-ReadReset $Before $After)) { return }
+	if ($After.baselineStarts -ne $Before.baselineStarts + 1 -or
 		$After.forwarded -ne $Before.forwarded -or
-		$After.hits + $After.misses -le $Before.hits + $Before.misses -or
+		$After.misses -ne $Before.misses + 1 -or
 		(!$IndexOnly -and (!$After.observedAt -or
-		 $After.fullScans -le $Before.fullScans))) {
+		 $After.fullScans -ne $Before.fullScans + 1))) {
 		throw "$Context did not rebuild safely after $($After.lastGap)"
 	}
 	$gap = [InvalidOperationException]::new(
@@ -163,10 +172,7 @@ function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
 	$expired = !$Prior.journal -and $reason -eq 'snapshot expired' -and
 		$listed.lastGap -eq $Prior.lastGap -and
 		$listed.overflows -eq $Prior.overflows
-	$gap = $Prior.journal -and $reason -eq $listed.lastGap -and
-		$listed.overflows -eq $Prior.overflows + 1 -and
-		((Test-JournalFallback $Prior $listed) -or
-		 $reason -eq 'USN parent open failed: 87')
+	$gap = Test-ReadReset $Prior $listed
 	if ((!$expired -and !$gap) -or
 		$listed.baselineStarts -ne $Prior.baselineStarts + 1 -or
 		$listed.generation -ne $Prior.generation + 1 -or
