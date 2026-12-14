@@ -63,6 +63,7 @@ function Copy-ReleasePayload {
 	$hashes = [File]::ReadAllLines("$portable/$fingerprint")
 	$gitCore = 'ucrt64/libexec/git-core/git.exe'
 	$files = $components + $fingerprint + $gitCore + @(
+		'ucrt64/libexec/git-core/git-merge-one-file'
 		'usr/share/fastgit/source.zip'
 		'usr/share/fastgit/COPYING'
 		'usr/share/fastgit/dotnet/LICENSE.TXT'

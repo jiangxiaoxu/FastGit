@@ -113,6 +113,14 @@ The root `git.exe` is an unstripped build product. Test the assembled
   verifies saved contents before treating them as tracked in memory.
   `stash apply --index` computes its staged result on a private copy.
   Temporary indexes do not rotate the repository's split index base.
+- `unpack-trees.c` checks for leftover files before an aggressive
+  three-way worktree update hands a directory replacement to
+  `git-merge-one-file`. The helper also protects incoming paths that
+  appeared during the merge. Both packages ship the generated helper
+  from this checkout alongside the built Git executable.
+- `merge --abort` lets `builtin/reset.c` check incoming-only conflicts
+  before discarding their stages. `builtin/merge.c` retains the autostash
+  ref until the reset succeeds. Ordinary reset keeps its own cleanup.
 - `IndexChanges.cs` reconciles a published index against the last
   observed snapshot. `Index/GitIndex.cs` verifies the complete encoding
   and rotates retired buffers. In the fork, a private read-only v2
@@ -223,6 +231,12 @@ use a short, isolated `TEST_OUTPUT_DIRECTORY` in the SDK shell. Cover
 `t3905-stash-include-untracked.sh`. These exercise both replacement
 directions, concurrent edits during a clean filter, path selections,
 unrelated staged changes and index extensions.
+
+For directory replacements in the resolve strategy, run
+`t1004-read-tree-m-u-wf.sh`, `t1012-read-tree-df.sh`, `t6060-merge-index.sh`,
+`t6415-merge-dir-to-symlink.sh`, `t7605-merge-resolve.sh` and
+`t7611-merge-abort.sh`. Check that the installed exec path resolves the
+packaged helper. The portable tests also call `git merge-one-file` directly.
 
 `just test-setup` verifies both checksums and extracts the real installer
 with innounp. It compares executable files, DLLs, notices and sources,
