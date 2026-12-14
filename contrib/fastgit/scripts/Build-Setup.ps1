@@ -70,7 +70,15 @@ function Copy-ReleasePayload {
 		'usr/share/fastgit/dotnet/LICENSE.TXT'
 		'usr/share/fastgit/dotnet/THIRD-PARTY-NOTICES.TXT'
 	)
-	foreach ($file in $files) {
+	$guide = & "$PSScriptRoot/Get-UpdateGuide.ps1"
+	foreach ($file in $guide.Paths) {
+		$bytes = [File]::ReadAllBytes("$portable/$file")
+		$text = [Text.Encoding]::UTF8.GetString($bytes)
+		if (!$guide.Text.Equals($text)) {
+			throw "Unexpected update command in $archive at $file"
+		}
+	}
+	foreach ($file in ($files + $guide.Paths)) {
 		$source = Get-Item -LiteralPath "$portable/$file"
 		if (!$source.Length) { throw "Empty release file: $file" }
 		$target = Join-Path $tree $file

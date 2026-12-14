@@ -194,6 +194,14 @@ reapplies it. An explicit `git reset --merge` saves it in the stash list.
 
 ## Update
 
+Run `git update-git-for-windows` or `git update` to print this package's
+FastGit version, manual update instructions and the
+[private repository](https://github.com/jiangxiaoxu/FastGit) address.
+Both commands work offline. They do not check for releases, download
+files or launch an installer. Use `-h` for the same guide. Unsupported
+arguments, including `--yes` and `--quiet --gui`, exit with code 129.
+
+Verify your new FastGit package against its published SHA-256 checksum.
 Close active Git commands before replacing files. For an installed copy,
 use the new installer. On the in-use files page, **Stop daemons** asks
 the cache and built-in FSMonitor services of that installation to exit.

@@ -113,6 +113,10 @@ function Assert-Metadata {
 	if (!$code.Contains('FastGit.stop.')) {
 		throw 'Missing FastGit daemon shutdown event in installer'
 	}
+	if ($script -match '(?im)^\s*Name:\s*"?autoupdate"?\s*;' -or
+		$code.Contains('Git for Windows Updater')) {
+		throw 'Unexpected scheduled upstream updater'
+	}
 	if (!$code.Contains('&End all Git and daemons...') -or
 		$code.Contains('&End selected Git process...')) {
 		throw 'Expected a single batch action for Git and its daemons'
@@ -131,6 +135,9 @@ function Assert-Payload {
 		'bin/bash.exe', 'bin/sh.exe', 'git-bash.exe', 'git-cmd.exe'
 		'ucrt64/bin/git.exe', 'ucrt64/libexec/git-core/git.exe'
 		'ucrt64/libexec/git-core/git-merge-one-file'
+		'ucrt64/bin/git-update-git-for-windows'
+		'ucrt64/libexec/git-core/git-update'
+		'ucrt64/libexec/git-core/git-update-git-for-windows'
 		'ucrt64/bin/git-lfs.exe'
 		'ucrt64/bin/git-credential-manager.exe'
 		'ucrt64/bin/fastgit-client.dll', "$daemon.exe", "$daemon.build"
@@ -221,6 +228,7 @@ function Test-ExtractedGit {
 		$lfs -cnotmatch '^git-lfs/3\.8\.1\s') {
 		throw "Unexpected component versions. $line, $fast, $lfs"
 	}
+	& "$PSScriptRoot/UpdateGuide.ps1" -Root $root
 	$null = Invoke-GitText @('init', '-q', '-b', 'main')
 	try {
 		[File]::WriteAllText("$repo/probe.txt", 'data')

@@ -269,6 +269,7 @@ try {
 			$expectedVersion) {
 		throw 'Inconsistent build versions'
 	}
+	& "$PSScriptRoot/UpdateGuide.ps1" -Root $Root
 	if ((Get-PortableStats status).running) { throw 'Unexpected daemon' }
 	Assert-MergeHelper
 	foreach ($value in '1', '0') {

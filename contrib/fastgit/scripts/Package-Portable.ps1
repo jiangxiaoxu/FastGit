@@ -132,7 +132,13 @@ function Write-PortableZip($path, $files) {
 
 $file = Join-Path $out $names.Portable
 $temp = "$file.$([guid]::NewGuid()).tmp"
+$guideFile = "$buildName.update"
 try {
+	$guide = & "$PSScriptRoot/Get-UpdateGuide.ps1"
+	[File]::WriteAllText($guideFile, $guide.Text)
+	foreach ($name in $guide.Paths) {
+		$full[$name] = Get-Item -LiteralPath $guideFile
+	}
 	Write-PortableZip $temp $full
 	$hash = (Get-FileHash -LiteralPath $temp).Hash.ToLowerInvariant()
 
@@ -155,6 +161,7 @@ try {
 	"Portable root: $tree"
 	$line
 } finally {
+	[File]::Delete($guideFile)
 	[File]::Delete($buildName)
 	[File]::Delete($temp)
 }
