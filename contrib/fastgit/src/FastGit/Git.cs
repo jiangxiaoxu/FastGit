@@ -163,9 +163,10 @@ internal sealed class Git(string root)
         };
         ApplyEnvironment(start);
         display?.Apply(start);
-        // Internal queries must use Git's own implementation, including in
-        // hooks and filters that start Git below this process.
-        start.Environment["FASTGIT_BYPASS"] = "1";
+        // Keep child commands out of the daemon. The packaged Git can
+        // still clone LFS snapshots during status and index refreshes.
+        start.Environment["FASTGIT_BYPASS"] = InstallRoot == null
+            ? "1" : "client";
         // These bulk queries close stdin and read stdout to EOF. Do
         // not force a separate pipe flush for every input path.
         if (input != null && args is ["check-ignore" or "check-attr", ..])

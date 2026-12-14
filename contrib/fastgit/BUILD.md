@@ -138,7 +138,9 @@ copy checked against the expected SHA-256 before publication.
   portable directory replaceable. `DaemonProcess.cs` launches the service
   without inheriting caller handles. The server checks volume and file
   identities at idle intervals and before handling requests. Native child
-  queries have `FASTGIT_BYPASS=1` to prevent re-entry.
+  queries bypass the IPC client to prevent re-entry. Packaged readers
+  use `FASTGIT_BYPASS=client` so LFS clean can still clone a private
+  snapshot when status or an index refresh checks file contents.
   `Commands/StatusDisplay.cs` encodes a small set of display presets.
   The cache key includes the display preset and bounded column width.
   Scoped text can survive an untracked edit when its complete list of

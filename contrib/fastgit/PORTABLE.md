@@ -50,6 +50,9 @@ usual behavior. Cross-volume copies and NTFS cannot use this ReFS
 optimization. Existing objects and worktrees are not rewritten on
 upgrade. Use `FASTGIT_LFS_COW=0` to disable the extra FastGit paths
 for comparison. Git LFS's own `git lfs checkout` support is unchanged.
+Content checks by the daemon can also clone a temporary LFS snapshot.
+Switching `FASTGIT_LFS_COW` on a running service sends mismatched reads
+to Git. Restart the service to adopt the new setting.
 
 ## CPU scheduling
 
@@ -315,8 +318,9 @@ in use. Stop FSMonitor with `git fsmonitor--daemon stop` in its worktree.
 
 ## Diagnostics
 
-Set `FASTGIT_BYPASS` to any nonempty value to run native Git in this
+Set `FASTGIT_BYPASS=1` to run native Git in this
 executable without acceleration, lock waiting or stale lock recovery.
+The special value `client` keeps the Git LFS block-cloning paths active.
 Other processes can still identify this Git's active index transactions.
 Remove the variable to enable acceleration and management commands again.
 Git's own caches still apply in bypass mode. The second query below

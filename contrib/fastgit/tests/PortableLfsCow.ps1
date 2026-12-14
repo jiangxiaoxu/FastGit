@@ -161,6 +161,41 @@ function Test-LfsInputs {
 	[File]::Delete($other.Work)
 }
 
+function Test-DaemonClean {
+	# A fresh same-sized edit forces Git to run the clean filter.
+	# Inspect the new LFS object before any other command can create it.
+	$status = '--no-optional-locks', 'status', '--porcelain=v1', '-z'
+	$before = Get-HotReadStats {
+		if (Invoke-LfsGit $status) { throw 'Expected a clean tree' }
+		Get-Stats
+	}
+	$path = 'sample.bin'
+	$oid = Invoke-LfsGit @('rev-parse', ":$path")
+	foreach ($enabled in $true, $false) {
+		$edit = New-LfsSample $path (4MB + 137)
+		$stamp = [DateTime]::UtcNow.AddHours(-2)
+		[File]::SetLastWriteTimeUtc($edit.Work, $stamp)
+		$extra = @{}
+		if (!$enabled) { $extra.FASTGIT_LFS_COW = '0' }
+		if ((Invoke-LfsGit $status $extra) -cne " M $path`0") {
+			throw 'Missing dirty LFS file'
+		}
+		$after = Get-Stats
+		$forwards = $before.forwarded + [int](!$enabled)
+		if ($after.pid -ne $before.pid -or
+			$after.forwarded -ne $forwards -or
+			($enabled -and $after.gitCalls -le $before.gitCalls)) {
+			throw 'Unexpected route for the LFS content check'
+		}
+		Assert-LfsPair $edit 'status' $enabled
+		$before = $after
+	}
+	if ((Invoke-LfsGit @('rev-parse', ":$path")) -cne $oid) {
+		throw 'Status replaced the staged pointer'
+	}
+	$null = Invoke-LfsGit @('checkout', '--', $path)
+}
+
 try {
 	[void][Directory]::CreateDirectory("$repo/assets dir")
 	$format = [DriveInfo]::new([Path]::GetPathRoot($repo)).DriveFormat
@@ -228,6 +263,7 @@ try {
 		if (Invoke-LfsGit @('status', '--porcelain=v1')) {
 			throw "$mode left a dirty tree"
 		}
+		if ($enabled) { Test-DaemonClean }
 	}
 	$store = 'local store'
 	$null = Invoke-LfsGit @('config', 'lfs.storage', $store)

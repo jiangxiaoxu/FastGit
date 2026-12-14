@@ -268,10 +268,10 @@ index 000000000000..fde90ac11031
 +}
 diff --git a/git/fastgit_test.go b/git/fastgit_test.go
 new file mode 100644
-index 000000000000..695c30e89769
+index 000000000000..8a6f17af3c9b
 --- /dev/null
 +++ b/git/fastgit_test.go
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,101 @@
 +package git
 +
 +import (
@@ -293,6 +293,8 @@ index 000000000000..695c30e89769
 +	}{
 +		{"stock", false, "", "", false},
 +		{"enabled", true, "", "", runtime.GOOS == "windows"},
++		{"daemon", true, "client", "", runtime.GOOS == "windows"},
++		{"daemon disabled", true, "client", "0", false},
 +		{"disabled", true, "", "0", false},
 +		{"bypass", true, "1", "1", false},
 +	} {
@@ -372,19 +374,16 @@ index 000000000000..695c30e89769
 +	}
 +}
 diff --git a/git/filter_process_scanner.go b/git/filter_process_scanner.go
-index 0021cc67dc17..5f4b980d8495 100644
+index 0021cc67dc17..db690bfcd3fb 100644
 --- a/git/filter_process_scanner.go
 +++ b/git/filter_process_scanner.go
-@@ -4,6 +4,8 @@ package git
- 
- import (
- 	"io"
-+	"os"
-+	"runtime"
- 	"slices"
+@@ -8,11 +8,14 @@ import (
  	"strings"
  
-@@ -13,6 +15,8 @@ import (
+ 	"github.com/git-lfs/git-lfs/v3/errors"
++	"github.com/git-lfs/git-lfs/v3/tools"
+ 	"github.com/git-lfs/git-lfs/v3/tr"
+ 	"github.com/git-lfs/pktline"
  	"github.com/rubyist/tracerx"
  )
  
@@ -393,18 +392,17 @@ index 0021cc67dc17..5f4b980d8495 100644
  // FilterProcessScanner provides a scanner-like interface capable of
  // initializing the filter process with the Git parent, and scanning for
  // requests across the protocol.
-@@ -111,6 +115,10 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+@@ -111,6 +114,9 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
  	if slices.Contains(supCaps, "capability=delay") {
  		reqCaps = append(reqCaps, "capability=delay")
  	}
-+	if runtime.GOOS == "windows" && os.Getenv("FASTGIT_BYPASS") == "" &&
-+		os.Getenv("FASTGIT_LFS_COW") != "0" && slices.Contains(supCaps, FastGitFileCapability) {
++	if tools.FastGitFilesEnabled() && slices.Contains(supCaps, FastGitFileCapability) {
 +		reqCaps = append(reqCaps, FastGitFileCapability)
 +	}
  
  	for _, reqCap := range reqCaps {
  		if !slices.Contains(supCaps, reqCap) {
-@@ -123,7 +131,50 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+@@ -123,7 +129,50 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
  		return nil, errors.New(tr.Tr.Get("writing filter-process capabilities failed with %s", err))
  	}
  
@@ -630,10 +628,10 @@ index 2dcc366b9227..dc468674a971 100644
  	n, err := tools.CopyWithCallback(writer, reader, ptr.Size, cb)
 diff --git a/tools/fastgit_other.go b/tools/fastgit_other.go
 new file mode 100644
-index 000000000000..59ee8e15210c
+index 000000000000..26080abc2705
 --- /dev/null
 +++ b/tools/fastgit_other.go
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +//go:build !windows
 +
 +package tools
@@ -646,12 +644,14 @@ index 000000000000..59ee8e15210c
 +func ReopenWithoutWriters(*os.File) (*os.File, error) { return nil, errors.ErrUnsupported }
 +
 +func IsReFS(*os.File) bool { return false }
++
++func FastGitFilesEnabled() bool { return false }
 diff --git a/tools/fastgit_windows.go b/tools/fastgit_windows.go
 new file mode 100644
-index 000000000000..d3a8d71a9728
+index 000000000000..dcdfecce300f
 --- /dev/null
 +++ b/tools/fastgit_windows.go
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,39 @@
 +package tools
 +
 +import (
@@ -663,6 +663,13 @@ index 000000000000..d3a8d71a9728
 +)
 +
 +var reOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
++
++// FastGitFilesEnabled matches Git's decision to offer whole files.
++// Daemon queries bypass the IPC client but keep LFS block cloning.
++func FastGitFilesEnabled() bool {
++	bypass := os.Getenv("FASTGIT_BYPASS")
++	return (bypass == "" || bypass == "client") && os.Getenv("FASTGIT_LFS_COW") != "0"
++}
 +
 +// ReopenWithoutWriters takes a separate read handle to the same file.
 +// Callers own the returned handle, keeping it open only through the snapshot.

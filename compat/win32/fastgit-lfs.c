@@ -20,7 +20,9 @@ const char *fastgit_lfs_capability(const char *cmd)
 	const char *bypass = getenv("FASTGIT_BYPASS");
 	const char *cow = getenv("FASTGIT_LFS_COW");
 
-	if ((bypass && *bypass) || (cow && !strcmp(cow, "0")) ||
+	/* Internal disk checks must avoid IPC but can still clone files. */
+	if ((bypass && *bypass && strcmp(bypass, "client")) ||
+	    (cow && !strcmp(cow, "0")) ||
 	    strcmp(cmd, "git-lfs filter-process"))
 		return NULL;
 	return "fastgit-file-v1";

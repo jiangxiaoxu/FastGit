@@ -101,7 +101,8 @@ internal static partial class Service
             if (name.StartsWith("GIT_", StringComparison.Ordinal) ||
                 name.StartsWith("LC_", StringComparison.Ordinal) ||
                 kind == InputKind.Display && name == "COLUMNS" ||
-                name is "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH"
+                name is "FASTGIT_LFS_COW" or
+                    "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH"
                     or "XDG_CONFIG_HOME" or "PATH" or "PATHEXT" or "SYSTEMROOT"
                     or "LANG" or "LANGUAGE" or "TERM" or "NO_COLOR")
                 git.Append('\0').Append(name).Append('=')

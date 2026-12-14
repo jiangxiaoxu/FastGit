@@ -67,7 +67,7 @@ index 576a6a3ba08c..682de8b15dbd 100644
  				break
  			}
 diff --git a/lfs/util.go b/lfs/util.go
-index d1a0753bd5e0..3198f83083aa 100644
+index d1a0753bd5e0..2bc9cdadcdc4 100644
 --- a/lfs/util.go
 +++ b/lfs/util.go
 @@ -13,6 +13,7 @@ import (
@@ -78,7 +78,7 @@ index d1a0753bd5e0..3198f83083aa 100644
  )
  
  type Platform int
-@@ -236,10 +237,22 @@ func CopyFileContents(cfg *config.Configuration, src string, dst string) error {
+@@ -236,10 +237,21 @@ func CopyFileContents(cfg *config.Configuration, src string, dst string) error {
  	return os.Rename(tmp.Name(), dst)
  }
  
@@ -87,8 +87,7 @@ index d1a0753bd5e0..3198f83083aa 100644
  	if src == dst {
  		return nil
  	}
-+	if runtime.GOOS == "windows" && size >= 64*1024 &&
-+		os.Getenv("FASTGIT_BYPASS") == "" && os.Getenv("FASTGIT_LFS_COW") != "0" {
++	if size >= 64*1024 && tools.FastGitFilesEnabled() {
 +		in, err := os.Open(src)
 +		if err != nil {
 +			return err
@@ -102,7 +101,7 @@ index d1a0753bd5e0..3198f83083aa 100644
  	err := os.Link(src, dst)
  	if err == nil {
  		return err
-@@ -247,6 +260,52 @@ func LinkOrCopy(cfg *config.Configuration, src string, dst string) error {
+@@ -247,6 +259,52 @@ func LinkOrCopy(cfg *config.Configuration, src string, dst string) error {
  	return CopyFileContents(cfg, src, dst)
  }
  
