@@ -74,6 +74,17 @@ public sealed class ActivityEntryTests
     [InlineData("unmatched deletion")]
     [InlineData("root deletion")]
     [InlineData("mixed deletion")]
+    [InlineData("parentless directory")]
+    [InlineData("parentless data change")]
+    [InlineData("parentless link change")]
+    [InlineData("unclassified parentless record")]
+    [InlineData("delete in Git metadata")]
+    [InlineData("delete history limit")]
+    [InlineData("delete history incomplete")]
+    [InlineData("delete history mismatch")]
+    [InlineData("delete history changed")]
+    [InlineData("delete parent in scope")]
+    [InlineData("delete parent unavailable")]
     public void OnlyFixedDeletionDetailsCanBeReported(string reason)
     {
         Assert.Equal(reason, ActivityEntry.SafeGapDetail(reason));

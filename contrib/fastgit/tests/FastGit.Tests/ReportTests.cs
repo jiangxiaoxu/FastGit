@@ -103,12 +103,61 @@ public sealed class ReportTests
 	}
 
 	[Fact]
+	public void CountsLoggedRecoveriesEvenWithoutStatusScans()
+	{
+		var hit = new ActivityEntry("recovery", "ls-files", 1, "USN delete history verified")
+		{
+			Context = "shared", RecoveredDeletes = 4
+		};
+		string[] lines =
+		[
+			JsonSerializer.Serialize(hit, ActivityJson.Default.ActivityEntry),
+			"""{"command":"status","context":"original","kind":"slow","treeMs":0,"recoveredDeletes":2}""",
+			"""
+			{"command":"status","context":"original","kind":"gap","treeMs":10,
+			 "gaps":1,"gap":"USN missing parent","gapDetail":"delete parent in scope",
+			 "recoveredDeletes":3}
+			""",
+			"""{"command":"status","kind":"native","recoveredDeletes":9}""",
+			"""{"command":"status","context":"shared","kind":"client","recoveredDeletes":9}"""
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 20, true).Output);
+		var report = doc.RootElement;
+		Assert.Equal(9, report.GetProperty("loggedRecoveredDeletes").GetInt64());
+		Assert.Equal(1, report.GetProperty("statusScans").GetInt32());
+		Assert.Equal(1, report.GetProperty("scansWithGap").GetInt32());
+		Assert.Equal(10m, report.GetProperty("treeMs").GetDecimal());
+		var summary = ActivityReport.Format(lines, 20, false).Utf8;
+		Assert.Contains("Recovered USN deletes in logged requests: 9", summary);
+		Assert.Contains("delete parent in scope", summary);
+	}
+
+	[Fact]
+	public void IgnoresInvalidRecoveryCountsAndSumsWithoutWrapping()
+	{
+		string[] lines =
+		[
+			"""{"context":"shared","recoveredDeletes":1,"recoveredDeletes":2}""",
+			"""{"context":"shared","recoveredDeletes":"3"}""",
+			"""{"context":"shared","recoveredDeletes":-4}""",
+			"""{"context":"shared","recoveredDeletes":5.5}""",
+			"""{"context":"shared","recoveredDeletes":9223372036854775808}""",
+			"""{"context":"shared","recoveredDeletes":9223372036854775807}""",
+			"""{"context":"shared","recoveredDeletes":1}"""
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 20, true).Output);
+		Assert.Equal(9223372036854775808m,
+			doc.RootElement.GetProperty("loggedRecoveredDeletes").GetDecimal());
+	}
+
+	[Fact]
 	public void EmptyReportsHaveAStableShape()
 	{
 		Assert.Contains("No events", ActivityReport.Format([], 1000, false).Utf8);
 		using var doc = JsonDocument.Parse(ActivityReport.Format([], 1000, true).Output);
 		var report = doc.RootElement;
 		Assert.Equal(0, report.GetProperty("loggedEvents").GetInt32());
+		Assert.Equal(0, report.GetProperty("loggedRecoveredDeletes").GetInt64());
 		Assert.False(report.GetProperty("atLimit").GetBoolean());
 		Assert.Equal(0, report.GetProperty("statusScans").GetInt32());
 		Assert.Empty(report.GetProperty("reasons").EnumerateArray());

@@ -10,6 +10,8 @@ internal sealed class ActivityReport(int limit)
 	public int Limit { get; } = limit;
 	public int LoggedEvents { get; private set; }
 	public bool AtLimit => LoggedEvents == Limit;
+	// Up to 1000 positive Int64 deltas can exceed Int64 in a damaged log.
+	public decimal LoggedRecoveredDeletes { get; private set; }
 	public int StatusScans { get; private set; }
 	public int AbortedScans { get; private set; }
 	public int ForwardedScans { get; private set; }
@@ -35,6 +37,14 @@ internal sealed class ActivityReport(int limit)
 
 	private void Add(JsonElement entry)
 	{
+		LoggedEvents++;
+		AddScan(entry);
+		// Any daemon query can drain the journal, even on a fast hit.
+		LoggedRecoveredDeletes += LogCommand.RecoveredDeletes(entry);
+	}
+
+	private void AddScan(JsonElement entry)
+	{
 		string? Text(string name) =>
 			entry.TryGetProperty(name, out var value) &&
 			value.ValueKind == JsonValueKind.String ? value.GetString() : null;
@@ -44,7 +54,6 @@ internal sealed class ActivityReport(int limit)
 			value.ValueKind == JsonValueKind.Number &&
 			value.TryGetInt64(out long n) && n > 0;
 
-		LoggedEvents++;
 		// A full scan may use Git or only stat tracked files. Count
 		// requests with measured directory work, including retries,
 		// without adding overlapping client and native durations.
@@ -112,6 +121,8 @@ internal sealed class ActivityReport(int limit)
 			$"Directory scan time: {TreeMs:F2} ms ({ForwardedTreeMs:F2} ms before forwarding)"
 		];
 		if (AbortedScans > 0) lines.Add($"Scans stopped early: {AbortedScans}");
+		if (LoggedRecoveredDeletes > 0)
+			lines.Add($"Recovered USN deletes in logged requests: {LoggedRecoveredDeletes}");
 		if (counts.Count > 0)
 		{
 			lines.Add("\nReasons can overlap across fields.");

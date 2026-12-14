@@ -67,6 +67,8 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/Stats.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/DeferredDeletes.ps1 \
+        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/ClientReuse.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE

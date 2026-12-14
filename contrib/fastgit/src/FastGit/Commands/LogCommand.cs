@@ -67,7 +67,8 @@ internal static class LogCommand
 		{
 			try
 			{
-				using var doc = JsonDocument.Parse(line);
+				using var doc = JsonDocument.Parse(line,
+					new JsonDocumentOptions { AllowDuplicateProperties = false });
 				var entry = doc.RootElement;
 				if (entry.ValueKind != JsonValueKind.Object)
 					continue;
@@ -79,6 +80,21 @@ internal static class LogCommand
 				// Skip bad rows and unpaired surrogates.
 			}
 		}
+	}
+
+	internal static long RecoveredDeletes(JsonElement entry)
+	{
+		if (!entry.TryGetProperty("recoveredDeletes", out var value) ||
+			value.ValueKind != JsonValueKind.Number ||
+			!value.TryGetInt64(out long count) || count <= 0) return 0;
+		// Only a daemon query can verify delayed USN deletions.
+		if (!entry.TryGetProperty("context", out var context) ||
+			context.ValueKind != JsonValueKind.String ||
+			context.GetString() is not ("original" or "shared")) return 0;
+		if (entry.TryGetProperty("kind", out var kind) &&
+			(kind.ValueKind != JsonValueKind.String ||
+			 kind.GetString() is "client" or "native" or "lock")) return 0;
+		return count;
 	}
 
 	// Encode each object separately so malformed strings cannot leave
@@ -104,9 +120,16 @@ internal static class LogCommand
 		}
 
 		string reason = Field("reason", "");
+		string? detail = ActivityEntry.SafeGapDetail(Field("gapDetail"));
+		if (detail != null && ActivityEntry.SafeReason(Field("gap")) is { } gap &&
+			gap != "other" && gap != reason)
+			reason += $"  {gap}";
+		long recovered = RecoveredDeletes(entry);
 		return $"{Field("timeUtc")}  {Field("elapsedMs"),7} ms  " +
 			$"{Field("kind")} {Field("command")}" +
-			(reason.Length == 0 ? "" : $"  {reason}");
+			(reason.Length == 0 ? "" : $"  {reason}") +
+			(detail == null ? "" : $" ({detail})") +
+			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
 	}
 
 	private static bool Printable(char c) =>

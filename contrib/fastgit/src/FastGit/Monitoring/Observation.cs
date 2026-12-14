@@ -33,6 +33,7 @@ internal sealed class Observation : IDisposable
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
+    internal long RecoveredDeletes => journal?.RecoveredDeletes ?? 0;
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public string? RenewalBlocker => renewal.Blocker;
@@ -70,7 +71,7 @@ internal sealed class Observation : IDisposable
             Signals[0] = worktree.Signal;
             if (repository != null) Signals[1] = repository.Signal;
             if (common != null) Signals[^1] = common.Signal;
-            if (useJournal) journal = JournalFence.TryOpen(layout.Root);
+            if (useJournal) journal = JournalFence.TryOpen(layout.Root, layout);
             renewal = new Renewal(HasJournal);
             index = Stamp.Read(layout.IndexPath);
             infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
@@ -115,7 +116,7 @@ internal sealed class Observation : IDisposable
         if (layout.HasChanged) return new("configuration or rule changed");
         if (index != Stamp.Read(layout.IndexPath)) return new("index changed during scan");
         return journal?.ScanGap(layout.Root, ref checkedThrough) is { } gap
-            ? new(gap, true) : null;
+            ? new(gap, true, journal.GapDetail) : null;
     }
 
     public bool AcceptPublishedIndex(PublishedIndex published, out Changes changes)

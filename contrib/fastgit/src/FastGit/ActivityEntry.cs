@@ -37,6 +37,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
     public long? IncrementalScans { get; init; }
     public long? IgnoredWrites { get; init; }
     public long? JournalWrites { get; init; }
+    public long? RecoveredDeletes { get; init; }
     public long? ImportedTrees { get; init; }
     public long? ScanBatches { get; init; }
     public long? AbortedScans { get; init; }
@@ -110,6 +111,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
         "directory casing" or "root deletion" or "mixed deletion" or
         "incomplete deletion" or "unmatched deletion" or "unverified ignored root" or
         "relist unavailable" => detail,
+        _ when DeferredDeletes.IsDetail(detail) => detail,
         _ => null
     };
 

@@ -32,16 +32,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.8 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.9 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.8-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.8-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.8-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.8-SHA256SUMS` with all three hashes
+- `FastGit-0.5.9-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.9-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.9-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.9-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.8-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.9-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -480,12 +480,13 @@ It checks unregistered directories, same-version retries, altered files
 and broken links. For a live upgrade, pass the absolute path to a verified
 older FastGit portable ZIP on the same Git base. The test reconstructs
 the installed layout, keeps Git commands running and checks rollback,
-interruption, recovery, daemon replacement and cleanup. Check both
-supported upgrade paths for 0.5.8.
+interruption, recovery, daemon replacement and cleanup. Check all three
+supported upgrade paths for 0.5.9.
 
 ```powershell
 just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.7-PortableGit-2.56.1.2-64-bit.zip
+just test-hot-update D:\Releases\FastGit-0.5.8-PortableGit-2.56.1.2-64-bit.zip
 ```
 
 The benchmark compares the portable and stock Git launchers. It reads

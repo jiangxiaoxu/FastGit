@@ -136,6 +136,30 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
+	public void HumanLogsExposeVerifiedCountsAndOnlyKnownGapDetails()
+	{
+		string[] lines =
+		[
+			"""
+			{"kind":"fallback","command":"status","context":"original",
+			 "reason":"worktree changed during query","gap":"USN missing parent",
+			 "gapDetail":"delete history incomplete","recoveredDeletes":4}
+			""",
+			"""{"kind":"gap","gapDetail":"delete history incomplete: private"}""",
+			"""{"context":"shared","recoveredDeletes":-1}""",
+			"""{"context":"shared","recoveredDeletes":"private"}""",
+			"""{"context":"shared","recoveredDeletes":5,"recovered\u0044eletes":6}"""
+		];
+		var result = LogCommand.Format(lines, false);
+		Assert.Contains("USN missing parent (delete history incomplete)", result.Utf8);
+		Assert.Contains("recoveredDeletes=4", result.Utf8);
+		Assert.DoesNotContain("private", result.Utf8);
+		Assert.DoesNotContain("recoveredDeletes=-", result.Utf8);
+		using var doc = JsonDocument.Parse(LogCommand.Format(lines, true).Output);
+		Assert.Equal(4, doc.RootElement.GetArrayLength());
+	}
+
+	[Fact]
 	public void HumanOutputBoundsFieldsAndToleratesSchemaChanges()
 	{
 		string longText = new('Q', 1024);

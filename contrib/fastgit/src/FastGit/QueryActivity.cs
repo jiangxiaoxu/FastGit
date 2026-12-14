@@ -7,8 +7,11 @@ namespace FastGit;
 
 internal sealed partial class Repository
 {
-    // Take cheap counter snapshots on the service thread. Only a slow
-    // call, a scan, a monitoring gap or a fallback touches the log.
+    // A single request can replace the watch after a successful drain.
+    private long RecoveredDeletes => priorRecoveredDeletes + (watch?.RecoveredDeletes ?? 0);
+
+    // Take cheap counter snapshots on the service thread. Ordinary
+    // fast hits without a monitoring incident never touch the log.
     internal Result? QueryWithActivity(Route route, bool compatible,
         bool sameEnvironment, NamedPipeServerStream pipe)
     {
@@ -20,6 +23,7 @@ internal sealed partial class Repository
         long writes = indexWrites, declined = forwarded;
         long failures = failedDiscoveries;
         long ignored = ignoredWrites, recovered = journalWrites;
+        long deletes = RecoveredDeletes;
         long batches = scanBatches, aborted = abortedScans;
         long imports = importedTrees;
         int? buffer = watch?.BufferBytes;
@@ -28,12 +32,13 @@ internal sealed partial class Repository
         var reply = compatible ? Execute(route, sameEnvironment) :
             EnvironmentFallback();
         double ms = ActivityEntry.Since(start);
+        long recoveredDeletes = RecoveredDeletes - deletes;
         bool error = reply != null &&
             ActivityEntry.IsError(route.Operation, reply.Code);
         if (ms < ActivityEntry.SlowMs && declined == forwarded &&
             full == fullScans && first == baselineStarts &&
             gaps == overflows && failures == failedDiscoveries &&
-            !error && reply != null)
+            recoveredDeletes <= 0 && !error && reply != null)
             return reply;
 
         try
@@ -56,10 +61,12 @@ internal sealed partial class Repository
             var kind = fallback != null ? "fallback" :
                 gap != null ? "gap" : baselineStarts != first ? "baseline" :
                 fullScans != full || scan != null ? "scan" :
-                error ? "error" : "slow";
+                error ? "error" :
+                recoveredDeletes > 0 && ms < ActivityEntry.SlowMs ? "recovery" : "slow";
             string reason = fallback ?? gap ?? invalidation ?? scan ??
                 (cold ? "cold start" : kind == "slow" ? "slow request" :
-                kind == "error" ? "command failed" : "cache miss");
+                kind == "error" ? "command failed" :
+                kind == "recovery" ? "USN delete history verified" : "cache miss");
             new ActivityEntry(kind, ActivityEntry.SafeCommand(route.Command),
                 ms, reason)
             {
@@ -81,6 +88,7 @@ internal sealed partial class Repository
                 IncrementalScans = incrementalScans - incremental,
                 IgnoredWrites = ignoredWrites - ignored,
                 JournalWrites = journalWrites - recovered,
+                RecoveredDeletes = recoveredDeletes > 0 ? recoveredDeletes : null,
                 ImportedTrees = importedTrees - imports,
                 ScanBatches = scanBatches - batches,
                 AbortedScans = abortedScans != aborted ? abortedScans - aborted : null,

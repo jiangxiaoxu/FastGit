@@ -119,8 +119,8 @@ inheritance and fallback behavior.
 
 `fastgit self logs` reads the local [activity log](PORTABLE.md#activity-logs)
 even with the service stopped. `fastgit self report` summarizes directory
-scans in the most recent 1000 events. The Windows package accepts
-`git fastgit logs` and `git fastgit report`.
+scans and verified ReFS delete records in the most recent 1000 events.
+The Windows package accepts `git fastgit logs` and `git fastgit report`.
 
 ```powershell
 fastgit self status

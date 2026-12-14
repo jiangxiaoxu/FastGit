@@ -18,12 +18,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     private readonly SafeFileHandle _volume;
     private readonly string _root;
+    private readonly RepositoryLayout? _layout;
     private Watermark? _cursor;
     private ImportedDirectories? capture;
     private Action<UInt128, UInt128, uint>? indexObserver;
     private LfsSnapshots? snapshots;
+    private DeferredDeletes? deferred;
 
     public bool RetryLater { get; private set; }
+    internal long RecoveredDeletes { get; private set; }
     public bool LinksChanged { get; private set; }
     public string? GapDetail { get; private set; }
     internal long Batch { get; private set; }
@@ -211,14 +214,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
     }
 
-    private JournalFence(SafeFileHandle volume, string root, Watermark cursor)
+    private JournalFence(SafeFileHandle volume, string root, Watermark cursor,
+        RepositoryLayout? layout)
     {
         _volume = volume;
         _root = root;
         _cursor = cursor;
+        _layout = layout;
     }
 
-    public static JournalFence? TryOpen(string root)
+    public static JournalFence? TryOpen(string root, RepositoryLayout? layout = null)
     {
         if (!OperatingSystem.IsWindows() || Path.GetPathRoot(root) is not { Length: 3 } drive ||
             GetDriveTypeW(drive) != DriveType.Fixed)
@@ -236,7 +241,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         var volume = CreateFileW(drive, 0, ShareAll, 0, FileMode.Open, BackupSemantics, 0);
         if (!volume.IsInvalid && Query(volume) is { } mark &&
             ReadPage(volume, mark.Journal, mark.Next, stackalloc byte[1024], out _))
-            return new JournalFence(volume, canonical, mark);
+            return new JournalFence(volume, canonical, mark, layout);
         volume.Dispose();
         return null;
     }
@@ -256,10 +261,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (!end.Covers(start)) return "USN journal discontinuity";
         if (end.Next == start.Next || end.Next == checkedThrough) return null;
         checkedThrough = end.Next;
-        using var probe = TryOpen(root);
+        using var probe = TryOpen(root, _layout);
         if (probe == null || probe._root != _root) return null;
         probe._cursor = start;
         var issue = probe.Drain([], out _, out _, out _);
+        if (issue == "USN missing parent")
+        {
+            if (probe.GapDetail is "delete history limit" or "delete history changed")
+                return null;
+            GapDetail = probe.GapDetail;
+        }
         // Timeouts, unfinished deletes and lagging watch notifications
         // can resolve before the final drain. Do not cancel on those.
         return issue switch
@@ -346,6 +357,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     out var write);
                 if (error == null)
                 {
+                    if (deferred != null)
+                    {
+                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget))
+                            return "USN missing parent";
+                        RecoveredDeletes += deferred.Count;
+                    }
                     _cursor = consumed;
                     ambiguous = uncertain;
                     deleted = candidate;
@@ -377,6 +394,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             capture = null;
             indexObserver = null;
             snapshots = null;
+            deferred = null;
             parents.Dispose();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
@@ -471,6 +489,21 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 buffer.Length, out size, 0) != 0 && size >= 8 && size <= buffer.Length;
     }
 
+    internal static int RecordSize(ReadOnlySpan<byte> data, long minimum,
+        long next, out long usn, out bool extended)
+    {
+        usn = 0;
+        extended = false;
+        if (data.Length < 8) return 0;
+        int size = ReadInt32LittleEndian(data);
+        int version = ReadUInt16LittleEndian(data[4..]);
+        extended = version == 3;
+        if (version is not (2 or 3) || size < (extended ? 76 : 60) ||
+            (size & 7) != 0 || size > data.Length) return 0;
+        usn = ReadInt64LittleEndian(data[(extended ? 40 : 24)..]);
+        return usn >= minimum && usn < next ? size : 0;
+    }
+
     internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,
         Span<ParentId> parents, ref int count, ref ReadBudget budget,
         out PageError error, JournalFence? source = null,
@@ -484,18 +517,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
         long previous = position;
         while (!data.IsEmpty)
         {
-            if (budget.Expired || data.Length < 8)
-                return false;
-            int size = ReadInt32LittleEndian(data);
-            int version = ReadUInt16LittleEndian(data[4..]);
-            bool extended = version == 3;
-            if (version is not (2 or 3) || size < (extended ? 76 : 60) ||
-                (size & 7) != 0 || size > data.Length)
-                return false;
-
-            long usn = ReadInt64LittleEndian(data[(extended ? 40 : 24)..]);
-            if (usn < previous || usn >= next)
-                return false;
+            if (budget.Expired) return false;
+            int size = RecordSize(data, previous, next, out long usn, out bool extended);
+            if (size == 0) return false;
             previous = usn;
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
             var child = ReadId(data[8..], extended);
@@ -511,15 +535,34 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 source.LinksChanged = true;
             if (!directory && (reason & (dataWrite | basic | hardLink)) != 0)
                 observeFile?.Invoke(child.Value);
+            if (id.Value == 0)
+            {
+                // Keep all earlier writes and link changes. Only the
+                // final close can be explained by a separate history read.
+                if (source == null || !extended || reason != 0x80000200 ||
+                    attrs != FileAttributes.Archive ||
+                    ReadUInt32LittleEndian(data[60..]) != 0 ||
+                    !(source.deferred ??= new()).Add(child.Value, usn))
+                {
+                    if (source != null)
+                        source.GapDetail = directory ? "parentless directory" :
+                            (reason & hardLink) != 0 ? "parentless link change" :
+                            (reason & dataWrite) != 0 ? "parentless data change" :
+                            source.deferred?.Count == DeferredDeletes.Limit
+                                ? "delete history limit" : "unclassified parentless record";
+                    error = PageError.MissingParent;
+                    return false;
+                }
+                observeFile?.Invoke(child.Value);
+                source.snapshots?.Observe(0, child.Value, reason, attrs);
+                source.indexObserver?.Invoke(0, child.Value, reason);
+                data = data[size..];
+                continue;
+            }
             int parent = FindId(parents[..count], id);
             bool first = parent < 0;
             if (first)
             {
-                if (id.Value == 0)
-                {
-                    error = PageError.MissingParent;
-                    return false;
-                }
                 if (count == InlineParents)
                 {
                     budget.Extend();

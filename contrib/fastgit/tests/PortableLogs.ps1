@@ -40,26 +40,31 @@ function Assert-Report {
 	}
 
 	# The small repository does not trigger a directory scan. Supply
-	# two recorded events after clearing the isolated log instead.
+	# a scan, a separate recovery and a native client event instead.
 	[File]::WriteAllLines($file, [string[]]@(
-		'{"command":"status","context":"shared","treeMs":25.5,"forwarded":1,"gaps":1,"gap":"USN time limit"}'
+		('{"command":"status","context":"shared","treeMs":25.5,"forwarded":1,"gaps":1,' +
+			'"gap":"USN missing parent","gapDetail":"delete history incomplete"}')
+		'{"command":"status","kind":"recovery","context":"shared","recoveredDeletes":4}'
 		'{"command":"status","kind":"native","elapsedMs":80,"nativeMs":50}'
 	))
 	$full = Invoke-Program $client $query $repo $common
 	$self = Invoke-Program $Exe @('self', 'report', '--json') $repo $common
 	Assert-ProgramEqual $full $self 'offline report'
 	$report = $utf8.GetString($full.Stdout) | ConvertFrom-Json
-	if ($full.Stderr.Length -or $report.loggedEvents -ne 2 -or
+	$text = Read-Logs @()
+	if ($full.Stderr.Length -or $report.loggedEvents -ne 3 -or
 		$report.statusScans -ne 1 -or $report.forwardedScansWithGap -ne 1 -or
-		$report.forwardedTreeMs -ne 25.5 -or
-		$report.reasons.reason -notcontains 'USN time limit') {
+		$report.forwardedTreeMs -ne 25.5 -or $report.loggedRecoveredDeletes -ne 4 -or
+		$report.reasons.reason -notcontains 'delete history incomplete' -or
+		!$text.Contains('USN missing parent (delete history incomplete)') -or
+		!$text.Contains('recoveredDeletes=4')) {
 		throw 'Incorrect status scan report'
 	}
 	$tail = Invoke-Program $client ($query + '--limit', '1') $repo $common
 	$last = $utf8.GetString($tail.Stdout) | ConvertFrom-Json
 	if ($tail.Stderr.Length -or $last.loggedEvents -ne 1 -or
-		!$last.atLimit -or $last.statusScans -ne 0 -or
-		(Read-Events).Count -ne 2 -or (Read-Service).running) {
+		!$last.atLimit -or $last.statusScans -ne 0 -or $last.loggedRecoveredDeletes -ne 0 -or
+		(Read-Events).Count -ne 3 -or (Read-Service).running) {
 		throw 'Report must limit events before filtering and stay offline'
 	}
 	$null = Read-Logs @('--clear')
@@ -208,8 +213,12 @@ try {
 		 (Read-Service).watchBufferBytes -ne 16MB)) {
 		throw 'A small local worktree should have a 16 MiB watch'
 	}
-	# A slow command may emit diagnostics even on a cache hit.
+	# A warm hit can still be slow or recover a delayed USN delete.
 	foreach ($row in ($events | Select-Object -Skip $prior)) {
+		if ($row.kind -eq 'recovery' -and $row.command -eq 'status' -and
+			$row.context -in 'shared', 'original' -and $row.elapsedMs -lt 500 -and
+			$row.recoveredDeletes -gt 0 -and !$row.gaps -and !$row.forwarded -and
+			!$row.fullScans) { continue }
 		if ($row.kind -notin 'slow', 'client' -or
 			$row.elapsedMs -lt 500) {
 			throw 'Ordinary cache hits should not emit events'

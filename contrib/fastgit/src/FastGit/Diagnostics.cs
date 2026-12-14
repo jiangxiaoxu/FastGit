@@ -25,6 +25,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long CoalescedEvents { get; init; }
     public long IgnoredWrites { get; init; }
     public long JournalWrites { get; init; }
+    public long? RecoveredDeletes { get; init; }
     public long ImportedTrees { get; init; }
     public long ScanBatches { get; init; }
     public long? AbortedScans { get; init; }
@@ -192,6 +193,7 @@ internal sealed partial class Repository
             CoalescedEvents = coalescedEvents,
             IgnoredWrites = ignoredWrites,
             JournalWrites = journalWrites,
+            RecoveredDeletes = this.RecoveredDeletes,
             ImportedTrees = importedTrees,
             ScanBatches = scanBatches,
             AbortedScans = abortedScans,

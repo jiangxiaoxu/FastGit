@@ -37,14 +37,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.8)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.9)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.8`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.9`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -191,6 +191,15 @@ without journal access can miss those external writes. If another
 tool edits such a link, use `git fastgit cache invalidate` before
 the next status or run the disk check under [Diagnostics](#diagnostics).
 
+On ReFS, a file can stay open after its name has been removed. When
+the last handle closes, the USN journal can record the deletion with
+a zero parent ID. FastGit accepts the record only if a bounded journal
+read confirms that the same regular file stayed in one directory from
+creation through deletion. The directory must resolve outside the
+worktree and Git metadata and contain no monitored Git inputs. The
+daemon still checks directory moves and link changes. Unknown changes
+or incomplete evidence leave a gap and require a fresh baseline.
+
 If a deleted directory cannot be resolved, the service checks its
 surviving parent. A parent outside the worktree or inside its Git
 metadata can rule out a working file change. If several subtrees
@@ -262,6 +271,7 @@ Counters accumulate for the lifetime of the process.
 | `abortedScans` | The daemon stopped a status scan after the baseline became invalid. |
 | `ignoredWrites` | Confirmed writes did not affect ordinary status. |
 | `journalWrites` | The journal alone identified an ignored write. |
+| `recoveredDeletes` | The daemon verified a late ReFS delete record against the USN journal. |
 | `importedTrees` | A directory import qualified for a scoped relist. |
 | `backgroundStats` | It checked ordinary files before the next query. |
 | `coalescedEvents` | Repeated notifications were combined. |
@@ -418,7 +428,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.8 can update a registered FastGit 0.5.6 or 0.5.7 installation
+FastGit 0.5.9 can update registered copies of FastGit 0.5.6, 0.5.7 or 0.5.8
 on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
 confirm the installation path, or choose **Hot update** when the full
 installer offers it. Both use the same offline updater. It keeps your
@@ -437,7 +447,7 @@ git --no-optional-locks status --short -uall
 git fastgit stats
 ```
 
-If the first report shows `FastGit 0.5.8   daemon 0.5.7 (PID 1234)`,
+If the first report shows `FastGit 0.5.9   daemon 0.5.8 (PID 1234)`,
 the old daemon is still running. The read-only status query triggers the
 switch. The second report should show matching versions and a new PID.
 Use `git fastgit restart` to switch immediately without a scan.
@@ -447,7 +457,7 @@ elevated terminal to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.8-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.9-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
@@ -507,6 +517,13 @@ and native timings. Reasons from different fields can overlap.
 Fast hits are usually absent, so these events cannot measure an overall
 hit rate or latency percentile.
 
+`git fastgit report --json` also shows `loggedRecoveredDeletes`. It sums
+the per-request `recoveredDeletes` counts across the selected events,
+including requests without a status scan. The sample can span daemon
+restarts or omit events. Use `git fastgit stats --full --json` for the
+current daemon's total. One request can verify several delete records
+and still need a full scan.
+
 To investigate a slow `status`, reproduce it and check recent events
 in PowerShell. Match the time of your query to avoid picking up an IDE
 request or an older scan.
@@ -515,7 +532,8 @@ request or an older scan.
 git --no-optional-locks status --short -uall
 $events = git fastgit logs --json --limit 50 | ConvertFrom-Json
 $events | Where-Object command -eq status | Select-Object -Last 5 |
-    Format-List timeUtc,kind,reason,pid,clientPid,context,*Ms
+    Format-List timeUtc,kind,reason,pid,clientPid,context,gap,gapDetail,
+        recoveredDeletes,*Ms
 ```
 
 `--json` returns an array. `--limit` selects the last 1 to 1000 events
@@ -526,9 +544,13 @@ before PowerShell filters them. Each row includes the event type
   `context` identifies the original, shared or incompatible environment.
   `invalidation` explains a reset, `gap` a loss of monitoring coverage
   and `scanFallback` a failed FastGit scan. `gapDetail` can identify
-  which deletion check failed. `renewalBlocker` records the first
-  reason a snapshot could not be renewed. A background watch failure
-  appears separately as `command=watch`.
+  which deletion check failed. For `USN missing parent`, look for
+  incomplete history, a read limit or an unavailable parent.
+  `renewalBlocker` records the first reason a snapshot could not be
+  renewed. A background watch failure appears as `command=watch`.
+- `recoveredDeletes` counts late delete records verified during this
+  request, even on a fast cache hit. A short request logged only for
+  this reason has `kind=recovery`.
 - `fullScans`, `incrementalScans`, `gaps` and `gitCalls` are per-request
   counts. `gitMs` measures time in Git subprocesses and `treeMs` covers
   the FastGit tree scan. `cpuMs` measures daemon CPU time. Look for
@@ -553,7 +575,8 @@ output or exit code.
 the first event. Under `%LOCALAPPDATA%\FastGit\Logs`, each worktree
 has a `fastgit-<hash>.jsonl` file and at most one previous segment
 ending in `.1.jsonl`. The hash identifies the worktree. Events omit
-paths, arguments, environment values, Git output and exception text.
+paths, file IDs, arguments, environment values, Git output and
+exception text.
 
 On append, the log rotates at 4 MiB or seven days. Reads and writes
 prune segments created or last written at least 14 days ago. A shared

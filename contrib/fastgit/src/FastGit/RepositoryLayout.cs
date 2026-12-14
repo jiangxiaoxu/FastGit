@@ -60,6 +60,11 @@ internal sealed class RepositoryLayout
     public bool IsGitInput(string path) =>
         worktreeInputs.Contains(path.Replace('\\', '/'));
 
+    // A file directly in this directory cannot be a rule file in a
+    // descendant. In particular, the temporary root can contain repos.
+    internal bool HasInputIn(string directory) => inputs.Keys.Any(path =>
+        directory.Equals(Path.GetDirectoryName(path), StringComparison.OrdinalIgnoreCase));
+
     // Even an ignored directory can contain a configured rules file,
     // an included config or a linked worktree's Git directory.
     public bool ContainsGitInput(string directory)

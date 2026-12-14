@@ -3,9 +3,11 @@ using System.Diagnostics;
 
 namespace FastGit;
 
-internal sealed class ScanInterruption(string reason, bool gap = false) : Exception(reason)
+internal sealed class ScanInterruption(string reason, bool gap = false,
+    string? detail = null) : Exception(reason)
 {
     public bool Gap { get; } = gap;
+    public string? Detail { get; } = detail;
 }
 
 internal sealed partial class Repository

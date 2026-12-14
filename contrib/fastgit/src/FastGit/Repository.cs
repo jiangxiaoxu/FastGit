@@ -15,6 +15,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private UntrackedPaths? untracked;
     private IgnoredDirectories? ignored;
     private long ignoredWrites, journalWrites, importedTrees;
+    private long priorRecoveredDeletes;
     private int peakBatchBytes, peakQueueBytes;
     private RefreshPlan? refresh;
     private readonly Dictionary<string, StatusRecords> records = new();
@@ -149,8 +150,8 @@ internal sealed partial class Repository(string root) : IDisposable
             {
                 overflows++;
                 lastGap = e.Message;
-                lastGapDetail = e.Message == JournalFence.DeletedDirectory
-                    ? "mixed deletion" : null;
+                lastGapDetail = e.Detail ?? (e.Message == JournalFence.DeletedDirectory
+                    ? "mixed deletion" : null);
             }
             Reset(e.Message);
             return Fallback(e.Message);
@@ -830,6 +831,7 @@ internal sealed partial class Repository(string root) : IDisposable
     {
         if (watch != null)
         {
+            priorRecoveredDeletes += watch.RecoveredDeletes;
             lastInvalidation = reason ?? "cache cleared";
             lastRenewalBlocker = reason is "snapshot expired" or
                 "snapshot renewal unavailable" or

@@ -160,6 +160,8 @@ internal static class StatsDisplay
             Line("Events", $"batches {s.BackgroundBatches:N0}   coalesced {s.CoalescedEvents:N0}");
             Line("USN", $"writes {s.JournalWrites:N0}   ignored {s.IgnoredWrites:N0}" +
                 $"   imported trees {s.ImportedTrees:N0}");
+            if (s.RecoveredDeletes is { } recovered)
+                Line("USN recovery", $"late final deletes {recovered:N0} (verified against journal history)");
             Line("Watch buffer", $"{MiB(s.WatchBufferBytes)}   peak batch {s.PeakBatchBytes:N0} B" +
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");
