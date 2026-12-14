@@ -95,4 +95,66 @@ test_expect_success 'merge-one-file respects core.worktree' '
 	test_cmp expect-merged subdir/file-index
 '
 
+test_expect_success 'merge-one-file leaves an untracked directory intact' '
+	git init obstruction &&
+	(
+		cd obstruction &&
+		oid=$(echo incoming | git hash-object -w --stdin) &&
+		mkdir -p new/sub &&
+		echo local >expect &&
+		cp expect new/sub/file &&
+		test_must_fail git merge-one-file "" "" "$oid" new "" "" 100644 &&
+		test_cmp expect new/sub/file &&
+		git ls-files -- new >actual &&
+		test_must_be_empty actual
+	)
+'
+
+test_expect_success 'merge-one-file protects files created after checking' '
+	git init late &&
+	(
+		cd late &&
+		oid=$(echo incoming | git hash-object -w --stdin) &&
+		echo local >expect &&
+		write_script .git/hooks/post-index-change <<-\EOF &&
+		if ! test -e new
+		then
+			cp expect new
+		fi
+		EOF
+		test_must_fail git merge-one-file "" "" "$oid" new "" "" 100644 &&
+		test_cmp expect new
+	)
+'
+
+test_expect_success 'merge-one-file keeps an existing gitlink directory' '
+	oid=$(git rev-parse HEAD) &&
+	git init super &&
+	(
+		cd super &&
+		git init sub &&
+		test_commit -C sub inner &&
+		git -C sub rev-parse HEAD >before &&
+		git merge-one-file "" "" "$oid" sub "" "" 160000 &&
+		test "$oid" = "$(git rev-parse :sub)" &&
+		git -C sub rev-parse HEAD >after &&
+		test_cmp before after &&
+		test_path_is_file sub/inner.t
+	)
+'
+
+test_expect_success SYMLINKS 'merge-one-file protects a dangling link' '
+	git init dangling &&
+	(
+		cd dangling &&
+		oid=$(echo incoming | git hash-object -w --stdin) &&
+		ln -s missing new &&
+		test_must_fail git merge-one-file "" "" "$oid" new "" "" 100644 &&
+		test -h new &&
+		test "$(test_readlink new)" = missing &&
+		git ls-files -- new >actual &&
+		test_must_be_empty actual
+	)
+'
+
 test_done

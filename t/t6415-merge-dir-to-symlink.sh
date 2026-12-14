@@ -99,13 +99,56 @@ test_expect_success SYMLINKS 'a/b was resolved as symlink' '
 	test -h a/b
 '
 
-test_expect_failure 'do not lose untracked in merge (resolve)' '
+test_expect_success 'do not lose untracked in merge (resolve)' '
 	git reset --hard &&
 	git checkout baseline^0 &&
-	>a/b/c/e &&
+	echo local >expect &&
+	cp expect a/b/c/e &&
 	test_must_fail git merge -s resolve main &&
-	test_path_is_file a/b/c/e &&
+	test_path_is_missing .git/MERGE_HEAD &&
+	test_cmp_rev baseline HEAD &&
+	git diff-index --quiet --cached HEAD -- &&
+	git diff-files --quiet &&
+	test_cmp expect a/b/c/e &&
+	test_path_is_file a/b/c/d &&
 	test_path_is_file a/b-2/c/d
+'
+
+test_expect_success 'resolve restores autostash on an obstructed merge' '
+	git checkout -f baseline^0 &&
+	echo local >expect &&
+	cp expect a/b/c/e &&
+	echo dirty >wanted &&
+	cp wanted a/x &&
+	test_must_fail git merge --autostash -s resolve main &&
+	test_path_is_missing .git/MERGE_HEAD &&
+	test_path_is_missing .git/MERGE_AUTOSTASH &&
+	test_cmp_rev baseline HEAD &&
+	git diff-index --quiet --cached HEAD -- &&
+	test_cmp wanted a/x &&
+	test_cmp expect a/b/c/e &&
+	test_path_is_file a/b/c/d
+'
+
+test_expect_success 'resolve protects a path below a deleted directory' '
+	git checkout -f baseline^0 &&
+	git rm -r a/b &&
+	git commit -m "delete a/b" &&
+	test_when_finished "git checkout -f baseline^0" &&
+	echo local >expect &&
+	mkdir -p a/b/c &&
+	cp expect a/b/c/e &&
+	test_must_fail git merge -s resolve main &&
+	test_path_is_missing .git/MERGE_HEAD &&
+	git diff-index --quiet --cached HEAD -- &&
+	test_cmp expect a/b/c/e &&
+	rm a/b/c/e &&
+	rmdir a/b/c a/b &&
+	cp expect a/b &&
+	test_must_fail git merge -s resolve main &&
+	test_path_is_missing .git/MERGE_HEAD &&
+	git diff-index --quiet --cached HEAD -- &&
+	test_cmp expect a/b
 '
 
 test_expect_success 'do not lose untracked in merge (recursive)' '

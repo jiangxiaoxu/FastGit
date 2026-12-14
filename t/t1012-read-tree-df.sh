@@ -77,6 +77,26 @@ test_expect_success '3-way (2)' '
 	EOF
 '
 
+test_expect_success 'aggressive worktree update protects local children' '
+	settree A-000 &&
+	echo local >expect-local &&
+	cp expect-local a/b/c/e &&
+	git ls-files -s >before &&
+	read_tree_u_must_fail -m -u --aggressive O-000 A-000 B-000 &&
+	git ls-files -s >after &&
+	test_cmp before after &&
+	test_path_is_file a/b/c/d &&
+	test_cmp expect-local a/b/c/e &&
+	read_tree_must_succeed -m -i --aggressive O-000 A-000 B-000 &&
+	test_path_is_file a/b/c/d &&
+	test_cmp expect-local a/b/c/e &&
+	checkindex <<-EOF
+	3 a/b
+	0 a/b-2/c/d
+	0 a/x
+	EOF
+'
+
 test_expect_success '3-way (3)' '
 	settree A-010 &&
 	read_tree_u_must_succeed -m -u O-010 A-010 B-010 &&
