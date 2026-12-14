@@ -76,11 +76,23 @@ jobs:
       - name: Test the Git LFS protocol and snapshots
         run: just test-lfs
 
-      - name: Build the installer and portable ZIP
+      - name: Build the installer, hot update and portable ZIP
         run: just package
 
       - name: Verify the extracted installer and process controls
         run: just test-setup
+
+      - name: Test a live update from the first supported FastGit release
+        run: |
+          $release = 'https://github.com/jiangxiaoxu/FastGit/releases/download/v0.5.6'
+          $name = 'FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip'
+          $archive = Join-Path $env:RUNNER_TEMP $name
+          $expected = 'a90b7880e1f7ccc54d1bdfc931fe8518afa8065fe1fa8c337980a97f86f0877a'
+          Invoke-WebRequest "$release/$name" -OutFile $archive -MaximumRetryCount 2
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne $expected) {
+            throw "Unexpected SHA-256 for $name"
+          }
+          just test-hot-update $archive
 
       - name: Test the packaged Git, LFS and live upgrades
         run: just test-portable

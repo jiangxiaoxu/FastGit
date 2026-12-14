@@ -63,7 +63,7 @@ function Copy-ReleasePayload {
 	$fingerprint = "$daemon.build"
 	$hashes = [File]::ReadAllLines("$portable/$fingerprint")
 	$gitCore = 'ucrt64/libexec/git-core/git.exe'
-	$files = $components + $fingerprint + $gitCore + @(
+	$files = $components + $fingerprint + @(
 		'ucrt64/libexec/git-core/git-merge-one-file'
 		'usr/share/fastgit/source.zip'
 		'usr/share/fastgit/COPYING'
@@ -80,7 +80,8 @@ function Copy-ReleasePayload {
 			throw "Unexpected update command in $archive at $file"
 		}
 	}
-	foreach ($file in ($files + $guide.Paths)) {
+	$files += $guide.Paths
+	foreach ($file in ($files + $gitCore)) {
 		$source = Get-Item -LiteralPath "$portable/$file"
 		if (!$source.Length) { throw "Empty release file: $file" }
 		$target = Join-Path $tree $file
@@ -98,6 +99,8 @@ function Copy-ReleasePayload {
 	if (($expected -join ',') -ne ($actual -join ',')) {
 		throw "Mismatched binaries in $archive"
 	}
+	# The updater recreates Git's aliases from the verified primary.
+	$files + 'usr/share/fastgit/README.md'
 }
 
 # Match the UCRT64 release.sh file list. PortableGit creates extra DLL
@@ -122,7 +125,8 @@ function Write-FileList {
 	$normal = "$flags; AfterInstall: DeleteFromVirtualStore"
 	$bash = 'Source: "ucrt64\share\git\compat-bash.exe"'
 	$list = @(
-		'Source: "ucrt64\bin\blocked-file-util.exe"; Flags: dontcopy'
+		'Source: "{#SourcePath}\fastgit-update.exe"; Flags: dontcopy solidbreak'
+		'Source: "ucrt64\bin\blocked-file-util.exe"; Flags: dontcopy solidbreak'
 		'Source: "{#SourcePath}\package-versions.txt"; ' +
 			"DestDir: {app}\etc; $normal"
 		'Source: "{#SourcePath}\..\ReleaseNotes.css"; ' +
@@ -150,10 +154,6 @@ function Write-ReleaseConfig {
 	if ($build[0] -cne "git version $gitVersion (FastGit $tag)" -or
 	    $build -cnotcontains 'feature: worktree-accelerator') {
 		throw "Unexpected Git build in $archive. Found $($build[0])"
-	}
-	$binary = [FileVersionInfo]::GetVersionInfo("$tree/ucrt64/bin/git.exe")
-	if ($binary.ProductVersion -ne $gitVersion) {
-		throw "Expected Git $gitVersion in $archive"
 	}
 	$branch = Invoke-ReleaseGit @('var', 'GIT_DEFAULT_BRANCH')
 	$config = Invoke-ReleaseGit @(
@@ -211,6 +211,59 @@ function Write-ReleaseConfig {
 		[Text.UTF8Encoding]::new($true))
 }
 
+function Publish-Setup {
+	$files = [ordered]@{
+		(Join-Path $Dist $installer) = $exe
+		(Join-Path $Dist $names.Update) = "$iss/fastgit-update.exe"
+	}
+	$updated = $lines
+	$records = foreach ($target in $files.Keys) {
+		$name = [Path]::GetFileName($target)
+		$hash = (Get-FileHash -LiteralPath $files[$target]).Hash
+		$record = '  ' + [regex]::Escape($name) + '$'
+		$updated = @($updated -cnotmatch $record)
+		"$($hash.ToLowerInvariant())  $name"
+	}
+	[File]::WriteAllText($sums, (($updated + $records) -join "`n") + "`n")
+	# Keep a verified copy for the isolated installation tests only.
+	$probe = [Directory]::CreateDirectory(
+		"$PSScriptRoot/../../../artifacts/managed/update").FullName
+	$files["$probe/payload.zip"] = "$root/payload.zip"
+	$files[$manifest] = $sums
+
+	# Replace each file on the same volume, publishing the manifest last.
+	# Keep the old files until all replacements have succeeded.
+	$published = @()
+	$suffix = '.' + [Path]::GetFileName($stage)
+	try {
+		foreach ($target in $files.Keys) {
+			[File]::Move($files[$target], "$target$suffix.tmp")
+		}
+		foreach ($target in $files.Keys) {
+			if ([File]::Exists($target)) {
+				[File]::Replace("$target$suffix.tmp", $target,
+					"$target$suffix.bak")
+			} else {
+				[File]::Move("$target$suffix.tmp", $target)
+			}
+			$published += $target
+		}
+	} catch {
+		foreach ($target in $published) {
+			if ([File]::Exists("$target$suffix.bak")) {
+				[File]::Move("$target$suffix.bak", $target, $true)
+			} else {
+				[File]::Delete($target)
+			}
+		}
+		throw
+	} finally {
+		foreach ($target in $files.Keys) { [File]::Delete("$target$suffix.tmp") }
+	}
+	foreach ($target in $published) { [File]::Delete("$target$suffix.bak") }
+	$records
+}
+
 # Use a clean extraction of the published ZIP, never its unpacked test tree.
 $parent = [Directory]::CreateDirectory(
 	"$PSScriptRoot/../../../artifacts/setup-build").FullName
@@ -232,7 +285,7 @@ try {
 	[void][Directory]::CreateDirectory($root)
 	& (Join-Path $PSScriptRoot 'Prepare-Setup.ps1') `
 		-CacheRoot $CacheRoot -PortableRoot $portable -OutputRoot $root
-	Copy-ReleasePayload
+	$payload = @(Copy-ReleasePayload)
 	$openSsh = @(
 		'etc\ssh\moduli', 'etc\ssh\ssh_config', 'etc\ssh\sshd_config'
 		'usr\bin\scp.exe', 'usr\bin\sftp.exe', 'usr\bin\ssh.exe'
@@ -259,8 +312,9 @@ try {
 			throw "Incomplete installer tree. Missing $name"
 		}
 	}
-	Write-FileList
 	Write-ReleaseConfig
+	& "$PSScriptRoot/Build-Update.ps1" -SetupRoot $root -Files $payload
+	Write-FileList
 	& (Join-Path $PSScriptRoot 'Customize-Setup.ps1') -InstallerRoot $iss
 	& "$iss/InnoSetup/ISCC.exe" /Q "/O$stage" "$iss/install.iss"
 	$code = $LASTEXITCODE
@@ -269,14 +323,7 @@ try {
 		throw "Empty installer at $exe"
 	}
 
-	$hash = (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
-	$line = "$hash  $installer"
-	$record = '^[a-fA-F0-9]{64}  ' + [regex]::Escape($installer) + '$'
-	$updated = @($lines -cnotmatch $record) + $line
-	[File]::WriteAllText($sums, ($updated -join "`n") + "`n")
-	[File]::Move($exe, "$Dist/$installer", $true)
-	[File]::Move($sums, $manifest, $true)
-	$line
+	Publish-Setup
 } finally {
 	[Directory]::Delete($stage, $true)
 }

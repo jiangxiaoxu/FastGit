@@ -17,14 +17,17 @@ $gitVersion = $names.GitVersion
 $version = $names.FileVersion
 $tag = $names.Tag
 $installer = Join-Path $Dist $names.Installer
+$update = Join-Path $Dist $names.Update
 $portable = Join-Path $Dist $names.Portable
 $daemon = 'ucrt64/libexec/fastgit/fastgit-daemon'
 $sums = [File]::ReadAllLines("$Dist/$($names.Checksums)")
-foreach ($artifact in $installer, $portable) {
+foreach ($artifact in $installer, $update, $portable) {
 	$name = [Path]::GetFileName($artifact)
 	$hash = (Get-FileHash -LiteralPath $artifact).Hash
-	if ($sums -notcontains "$hash  $name") {
-		throw "Missing or incorrect checksum for $artifact"
+	$record = '  ' + [regex]::Escape($name) + '$'
+	$lines = @($sums -cmatch $record)
+	if ($lines.Count -ne 1 -or $lines[0] -ne "$hash  $name") {
+		throw "Expected one matching checksum for $artifact"
 	}
 }
 
@@ -73,13 +76,15 @@ function Expand-Installer {
 }
 
 function Assert-Metadata {
-	$pe = [Reflection.PortableExecutable.PEReader]::new(
-		[File]::OpenRead($installer))
-	try {
-		if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64') {
-			throw 'Expected an x64 installer'
-		}
-	} finally { $pe.Dispose() }
+	foreach ($file in $installer, $update) {
+		$pe = [Reflection.PortableExecutable.PEReader]::new(
+			[File]::OpenRead($file))
+		try {
+			if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64') {
+				throw "Expected an x64 executable at $file"
+			}
+		} finally { $pe.Dispose() }
+	}
 	$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
 	$parts = $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart,
 		$info.FilePrivatePart
@@ -99,6 +104,20 @@ function Assert-Metadata {
 	}
 
 	$script = [File]::ReadAllText("$output/install_script.iss")
+	$helper = @($script -split '\r?\n' -match '^Source: .*fastgit-update\.exe')
+	if ($helper.Count -ne 1 -or $helper[0] -notmatch 'Flags:[^;]*\bdontcopy\b') {
+		throw 'Expected a single temporary update helper'
+	}
+	$embedded = Join-Path $output '{tmp}/fastgit-update.exe'
+	if ((Get-FileHash -LiteralPath $embedded).Hash -ne
+		(Get-FileHash -LiteralPath $update).Hash) {
+		throw 'Embedded and standalone update executables differ'
+	}
+	$result = Invoke-Program $update @('--version') $sandbox $isolated
+	if ([Text.Encoding]::UTF8.GetString($result.Stdout).TrimEnd() -cne
+		"FastGit Update $tag" -or $result.Stderr.Length) {
+		throw 'Unexpected standalone update version'
+	}
 	$setup = @{
 		AppId = 'Git'
 		AppName = 'FastGit'
@@ -155,6 +174,9 @@ function Assert-Metadata {
 	$code = [Text.Encoding]::ASCII.GetString($bytes).Replace("`0", '')
 	if (!$code.Contains('FastGit.stop.')) {
 		throw 'Missing FastGit daemon shutdown event in installer'
+	}
+	if (!$code.Contains('fastgit-update.exe') -or !$code.Contains('--apply')) {
+		throw 'Missing FastGit update action in installer'
 	}
 	if (!$code.Contains('Use Git from Git Bash only') -or
 		!$code.Contains('Git from the command line and also from') -or
@@ -243,6 +265,7 @@ function Assert-Payload {
 	}
 	$notes = [File]::ReadAllText("$root/ReleaseNotes.html")
 	if (!$notes.Contains("FastGit $tag by jiangxiaoxu") -or
+		!$notes.Contains('Hot update') -or !$notes.Contains('git fastgit report') -or
 		!$notes.Contains('git update') -or
 		![File]::Exists("$root/usr/share/fastgit/README.md")) {
 		throw 'Missing release documentation'

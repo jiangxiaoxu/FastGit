@@ -9,8 +9,11 @@ show_guide () {
 		'Read the release notes and download a package here' \
 		'https://github.com/jiangxiaoxu/FastGit/releases/latest' \
 		'Verify the SHA-256 hash of the new FastGit package.' \
-		'Run the FastGit installer or extract the portable ZIP' \
-		'over your existing portable directory.'
+		'For a registered FastGit installation on the same Git for Windows base,' \
+		'run the Update EXE or choose Hot update in the installer.' \
+		'Use full setup to change the Git base or installation options.' \
+		'Extract the portable ZIP into a new directory, then point clients' \
+		'at its cmd\git.exe.'
 }
 
 case "$#:${1-}" in

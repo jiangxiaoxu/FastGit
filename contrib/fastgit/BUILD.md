@@ -16,14 +16,15 @@ NativeAOT. Run these commands at the Git fork root.
 just package
 just test-portable
 just test-setup
+just test-hot-update
 ```
 
-`just package` builds a complete installer and portable ZIP. It runs
+`just package` builds the portable ZIP, full installer and standalone
+[hot updater](#hot-update-packaging). It runs
 `just prepare`, `just native`, `just accelerator`, `just lfs`, the ZIP
 assembler and `just setup`. Use `just portable` for the ZIP alone.
-The installer build reads the verified ZIP, extracts the upstream
-PortableGit tree and adds the matching binaries, notices and source
-archive before the installation scripts run.
+`just setup` reads the verified ZIP, prepares the installer tree and
+builds both executables from the same binaries, notices and source.
 
 Build a release from a clean commit. Each package carries its source at
 `usr/share/fastgit/source.zip`. The same archive is available under
@@ -31,15 +32,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.6 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.7 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.6-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.6-SHA256SUMS` with both hashes
+- `FastGit-0.5.7-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.7-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.7-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.7-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.6-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.7-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -48,13 +50,15 @@ not change the installed Git identity. The local build is unsigned.
 `workflow_dispatch`. Use **Run workflow** in the Actions tab to start it.
 Pushes, tags and pull requests do not start builds. There is no schedule.
 The job puts the pinned reference Git first on PATH. Native builds use
-`DEVELOPER=1`. Both publish commands run under this directory's
+`DEVELOPER=1`. The NativeAOT publish commands run under this directory's
 `global.json` to select the .NET 10 SDK.
 
 The job logs the test volume type. If both ReFS and NTFS are available,
 the LFS checkout checks run on both. Only ReFS exercises physical
-block sharing. The job keeps the verified installer,
-ZIP and SHA-256 list as a workflow artifact for three days.
+block sharing. The job keeps the verified installer, updater, ZIP and
+SHA-256 list as a workflow artifact for three days. It also verifies
+the SHA-256 of the first compatible FastGit release ZIP and uses it
+to exercise a live upgrade in a temporary installation.
 
 ## Build inputs
 
@@ -88,6 +92,31 @@ C SHA1_DC implementation instead of the optional Rust variant. It checks
 the stripped executable's imported DLLs against the stock portable tree.
 The root `git.exe` is an unstripped build product. Test the assembled
 `cmd/git.exe` to include the normal launcher and portable environment.
+
+## Hot update packaging
+
+`scripts/Build-Update.ps1` checks PE versions and packages the 16 release
+files and `ReleaseNotes.html` in a ZIP. It publishes `src/FastGit.Update`
+as a NativeAOT executable with the ZIP and its SHA-256 digest embedded,
+then runs `--verify`. Inno Setup includes this EXE as a temporary helper.
+`setup/HotUpdate.iss` offers it for compatible upgrades and handles
+`/HOTUPDATE`. A failed hot update exits without starting full setup.
+
+`Installation.cs` matches the registered FastGit root and Git base.
+`UpdatePackage.cs` checks the fixed file list, versions, build fingerprint
+and link layout. The installer has a separate `git-core/git.exe` copy,
+three hard links to `ucrt64/bin/git.exe` and one to `fastgit-client.dll`.
+An installation that explicitly excluded Git LFS keeps that choice.
+Matching builds need no replacements. Downgrades and different files
+under the same FastGit version are rejected.
+
+`UpdateTransaction.cs` stages changes and keeps hard links to both
+generations under `.fastgit-update`. It records `pending` before the
+first rename, replaces files individually, publishes `fastgit-daemon.build`
+last and updates the registered FastGit version. After verification the
+journal becomes a cleanup receipt. Interrupted updates can restore the
+previous files and version. Old processes may hold backups until they exit.
+See [Hot update](PORTABLE.md#hot-update) for recovery and cleanup.
 
 ## Git LFS data paths
 
@@ -134,7 +163,9 @@ copy checked against the expected SHA-256 before publication.
   are keyed by arguments and overrides. The separate writer allowlist
   leaves configuration and editors in the foreground process.
 - `Service.cs` manages the per-user, per-distribution worktree service.
-  It compares release fingerprints before a new request can execute.
+  It compares release fingerprints and loaded assembly versions before
+  a new active request can execute. This detects an old daemon image
+  that first reads the installed fingerprint after a hot update.
   The service image lives in a content-addressed user cache, leaving the
   portable directory replaceable. `DaemonProcess.cs` launches the service
   without inheriting caller handles. The server checks volume and file
@@ -162,6 +193,9 @@ copy checked against the expected SHA-256 before publication.
   During large baseline reads, `ScanWithNotifications` waits for both
   the worker and Windows completions. The owner rearms the watches
   and joins the worker before interpreting events or reusing buffers.
+  Long status scans check for invalidation once a second through a
+  separate USN reader. Only the regular drain advances the real cursor.
+  A confirmed loss can cancel `TreeScan` before any optional index write.
   Each fixed local worktree gets the same notification budget,
   including before the first index exists. See the
   [worktree cache](PORTABLE.md#worktree-cache) for fallback sizes.
@@ -172,7 +206,8 @@ copy checked against the expected SHA-256 before publication.
   Keep arguments, paths, output and exception text out of these records.
   `ActivityLog.cs` serializes access across processes and bounds storage.
   `Commands/LogCommand.cs` reads the [activity log](PORTABLE.md#activity-logs)
-  locally through either management entry point.
+  locally through either management entry point. `Commands/Report.cs`
+  aggregates daemon status scans by request, including interrupted ones.
 - `WriterHints.cs` reports observed paths to writers. Most writers ask
   before locking. The early-lock builtins below defer that request.
   `fsmonitor.c` uses them only to invalidate native cache entries.
@@ -203,7 +238,7 @@ copy checked against the expected SHA-256 before publication.
 - `unpack-trees.c` checks for leftover files before an aggressive
   three-way worktree update hands a directory replacement to
   `git-merge-one-file`. The helper also protects incoming paths that
-  appeared during the merge. Both packages ship the generated helper
+  appeared during the merge. All three packages ship the generated helper
   from this checkout alongside the built Git executable.
 - `merge --abort` lets `builtin/reset.c` check incoming-only conflicts
   before discarding their stages. `builtin/merge.c` retains the autostash
@@ -241,6 +276,9 @@ copy checked against the expected SHA-256 before publication.
   Directory metadata alone can be stale after hard-link edits.
   `Monitoring/TrackedFileIds.cs` uses journal child IDs to add checks
   even when a write was reported through another name or parent.
+  `Monitoring/WorktreeLinks.cs` verifies the full list of hard links
+  and their identities before ordinary status rechecks the affected
+  names. A link outside the worktree still requires a new baseline.
   Unknown IDs cannot prove that a path is clean.
 - `Index/UntrackedDirectories.cs` enumerates candidate subtrees under
   a byte budget. Git checks the ignore rules in bounded batches. A
@@ -328,7 +366,10 @@ copy checked against the expected SHA-256 before publication.
   Git has read its index. Interactive add keeps the preflight check
   without a ticket.
 - `Index/IndexWriter.cs` writes verified stat changes without changing
-  staged object IDs.
+  staged object IDs. `Monitoring/IndexPublication.cs` matches the lock
+  and rename sequence across the validation and publication drains.
+  Only a verified self-write can replace the expected index identity
+  for renewal. It leaves the existing deadline and blockers intact.
 
 ## Validation
 
@@ -343,6 +384,7 @@ just test-publish
 just test-lfs
 just test-portable
 just test-setup
+just test-hot-update
 just benchmark D:\Repos\Example 30
 just benchmark-writes 20000 3
 ```
@@ -354,7 +396,9 @@ metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
 client among shells, IDEs and Codex, including Chinese UTF-8 locales.
 The packaged run also alternates launchers and checks a change to
 `HOME\bin`. `WarmStatus.ps1` checks mode changes, staged files, renames,
-racy timestamps and large edit batches.
+racy timestamps, large edit batches, deleted directories, hard links and
+interrupted scans. `IndexRenewal.ps1` checks publication evidence in main
+and linked worktrees.
 
 `PortableLogs.ps1` checks event selection, fallback correlation, lock
 timeouts and redaction. It verifies that logs remain readable after
@@ -367,8 +411,9 @@ and FIFO order across timeouts and forced exits.
 delayed pathspec input, linked worktrees and readers during contention.
 `PortableWriter.ps1` covers edits while `add` and `rm` wait for stdin.
 
-The suite exercises LFS through a local bare remote and tests a live
-portable upgrade. Lifecycle tests cover lazy initialization, linked
+The suite exercises LFS through a local bare remote. `PortableUpgrade.ps1`
+checks daemon turnover after file replacement in a disposable ZIP
+extraction. Lifecycle tests cover lazy initialization, linked
 worktrees, nonstandard inherited handles, directory replacement,
 deletion and automatic shutdown. Index tests check complete bytes
 against the bypass path, staged and unstaged changes,
@@ -401,14 +446,28 @@ For directory replacements in the resolve strategy, run
 `t7611-merge-abort.sh`. Check that the installed exec path resolves the
 packaged helper. The portable tests also call `git merge-one-file` directly.
 
-`just test-setup` verifies both checksums and extracts the real installer
-with innounp. It compares executable files, DLLs, notices and sources,
-checks the compiled script for Explorer commands and runs the extracted
-Git. A separate, unregistered Inno test program exercises the same
-process controls against two temporary installations. The release
+`just test-setup` verifies all three checksums and extracts the real
+installer with innounp. It compares the embedded and standalone updaters,
+other executable files, DLLs, notices and sources, checks the compiled
+script for Explorer commands and runs the extracted Git. Unregistered
+Inno test programs exercise the process controls and hot update routing,
+including cancellation, elevation and failure handling. The release
 installer itself uses Git's registered application identity. A custom
 `/DIR` alone cannot isolate an upgrade from an existing installation.
 Use a disposable Windows VM for a full install and uninstall walkthrough.
+
+`just test-hot-update` checks the updater's embedded payload against
+`artifacts/managed/update/payload.zip`. A NativeAOT test executable runs
+the update code with simulated registration in a temporary installation.
+It checks unregistered directories, same-version retries, altered files
+and broken links. For a live upgrade, pass the absolute path to a verified
+older FastGit portable ZIP on the same Git base. The test reconstructs
+the installed layout, keeps Git commands running and checks rollback,
+interruption, recovery, daemon replacement and cleanup.
+
+```powershell
+just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
+```
 
 The benchmark compares the portable and stock Git launchers. It reads
 the index before and after, separates cold and warm queries, records
@@ -425,10 +484,21 @@ to `benchmarks/Writers.ps1` with `-Root <portable directory>`.
 
 ## Updating the fork
 
+For each compatible FastGit release, bump `VERSION` and rebuild with
+`just package`. Test the update from the previous release before shipping.
+Keep the file list in `Build-Setup.ps1`, the count in `Build-Update.ps1`,
+the entries and aliases in `UpdatePackage.cs` and the fingerprint order
+in `Package-Portable.ps1` in sync. Check that changes to Git LFS or the
+client and daemon protocol remain compatible with running processes.
+Require full setup for a new Git base or incompatible layout. Update
+the base and minimum FastGit versions in `Installation.cs` and
+`setup/HotUpdate.iss` together. Repin the upgrade fixture in
+`.github/workflows/main.yml` when the oldest supported build changes.
+
 Fetch the next Git for Windows release tag from `upstream`. Merge it on
 a development branch, resolve changes around the entry points above,
 and refresh the matching PortableGit URL, digests, build version and
 archive names. Review changes to the installer template, process APIs
-and file list before repinning their digests. Verify both packages and
+and file list before repinning their digests. Verify all three packages and
 the original Git test scripts before distributing. Preserve the stock
 launchers and LFS protocol tests when updating those components.

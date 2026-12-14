@@ -101,13 +101,27 @@ if ($iss.Replace("(PathOption='CmdTools')", '') -match 'CmdTools' -or
 
 # Use the same controls at install and uninstall time. Do not use the
 # upstream unscoped FSMonitor/GPG shutdown or automatic termination loop.
-$includes = 'Product.iss', 'ProcessPage.iss', 'Processes.iss',
+$includes = 'Product.iss', 'HotUpdate.iss', 'ProcessPage.iss', 'Processes.iss',
 	'StopFSMonitor.iss'
 foreach ($name in $includes) {
 	[File]::Copy("$PSScriptRoot/../setup/$name", "$InstallerRoot/$name")
 }
 Replace-Block 'procedure DeleteContextMenuEntries;' `
 	'procedure SetAndMarkEnvString(' "#include `"ProcessPage.iss`"`n`n"
+# Decide before the wizard probes Git, stops daemons or invokes an old
+# uninstaller. Only the full setup path continues into InitializeSetup.
+$initialize = 'function InitializeSetup:Boolean;'
+$iss = $iss.Replace($initialize, "#include `"HotUpdate.iss`"`n`n$initialize")
+Replace-Block '    UpdateInfFilenames;' '    if not IsWin64' @'
+    Result := ContinueFullSetup();
+    if not Result then Exit;
+    UpdateInfFilenames;
+
+'@
+# Check before probing Git. Reserve both registered locations before
+# full setup can remove one and replace the other.
+$query = '    QueryUninstallValues();'
+$iss = $iss.Replace($query, "$query`n    RequireIdleFastGit(UninstallAppPath, False);")
 $refresh = '    ProcessesRefresh:=TNewButton.Create(WizardForm);'
 $iss = $iss.Replace("    SessionHandle:DWORD;`n", '').
 	Replace($refresh, "    AddProcessButtons();`n$refresh")
@@ -119,6 +133,9 @@ Replace-Block "        RefreshProcessList(NIL);`n        // It would" `
 	"        Result:=ReadyToInstall();`n    end;`nend;`n`n"
 Replace-Block '        // Shutdown locking processes' `
 	'        CleanupWhenUpgrading();' @'
+        RequireIdleFastGit(UninstallAppPath, True);
+        if CompareText(UninstallAppPath, ExpandConstant('{app}')) <> 0 then
+            RequireIdleFastGit(ExpandConstant('{app}'), True);
         if not ReadyToInstall() then
             RaiseException('Git files are still in use.');
 
@@ -137,6 +154,7 @@ Replace-Block "    {`n        Restart any processes" `
 	"`nend;`n`nprocedure RegisterPreviousData("
 Replace-Block '        Form.ActiveControl:=ContinueButton;' `
 	"    finally`n        Form.free;" @'
+        RequireIdleFastGit(ExpandConstant('{app}'), False);
         AddProcessButtons();
         if UninstallSilent() then begin
             Result:=ReadyToReplace(True);
@@ -147,6 +165,9 @@ Replace-Block '        Form.ActiveControl:=ContinueButton;' `
             Result:=(Form.ShowModal()=mrOk) and ReadyToReplace(False);
 
 '@
+$reset = '    // Reset the console font'
+$iss = $iss.Replace($reset,
+	"    RequireIdleFastGit(ExpandConstant('{app}'), True);`n$reset")
 if ($iss -match 'git_shell|git_gui|ext\\(guihere|shellhere)|autoupdate' -or
 	$iss -match 'TerminateProcessByID|ShutdownGPGDaemons|RmShutdown') {
 	throw 'Unexpected shell integration or process action in installer.'

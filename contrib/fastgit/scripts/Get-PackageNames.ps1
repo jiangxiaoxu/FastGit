@@ -17,6 +17,7 @@ $gitName = "Git-$version-64-bit"
 	FileVersion = $version
 	SourceRoot = $gitName
 	Installer = "$prefix-$gitName.exe"
+	Update = "$prefix-Update-$gitName.exe"
 	Portable = "$prefix-Portable$gitName.zip"
 	Source = "$prefix-$gitName-source.zip"
 	Checksums = "$prefix-SHA256SUMS"

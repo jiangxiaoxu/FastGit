@@ -39,10 +39,12 @@ query starts a daemon and builds a baseline. Repeat the same query in a
 quiet worktree and check that `hits` increases. A cold query may take
 several seconds on a large checkout.
 
-For a system installation, use the EXE. It can replace a registered
-Git for Windows installation. Finish active Git operations before
-upgrading. The installer can ask all listed Git processes and daemons
-from that installation to close in one batch.
+For a new installation or a change of Git for Windows base, use the
+full installer. Close active Git operations first. To upgrade a
+registered FastGit installation on the same base, choose
+**[Hot update](contrib/fastgit/PORTABLE.md#hot-update)** in the installer
+or run the smaller Update EXE. Active commands can finish. For a
+portable upgrade, extract the new ZIP into a separate directory.
 
 Run `git update` to see the installed FastGit version, the
 [latest release][releases] URL and manual upgrade instructions. It works
@@ -74,6 +76,7 @@ Run these commands at a worktree root with FastGit on your PATH.
 | --- | --- |
 | `git fastgit stats --json` | Check hits, scans and fallback reasons. |
 | `git fastgit logs` | See recent scans, slow requests and lock waits. |
+| `git fastgit report` | Summarize directory scans, monitoring gaps and time spent before fallback. |
 | `git ls-files --others --exclude-standard` | List untracked files. |
 | `git fastgit verify --full` | Compare the index and status with Git. |
 | `git fastgit restart` | Reopen the service with the current environment. |
@@ -98,11 +101,12 @@ just test-publish
 just test-lfs
 just package
 just test-setup
+just test-hot-update
 just test-portable
 ```
 
-The installer and portable ZIP are under `artifacts/dist`. Their names
-include both the [FastGit version](contrib/fastgit/VERSION) and the Git
+The installer, Update EXE and portable ZIP are under `artifacts/dist`.
+Their names include the [FastGit version](contrib/fastgit/VERSION) and Git
 for Windows release. Verify downloads against the matching
 `FastGit-<version>-SHA256SUMS` file. Local builds are unsigned.
 

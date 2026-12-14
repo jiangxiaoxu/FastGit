@@ -15,16 +15,20 @@ neither a separate Git installation nor a .NET runtime.
   Setup adds only `cmd` to PATH by default. Choose Git Bash only to
   skip this step. Old `CmdTools` settings map to `Cmd` on upgrade or
   unattended installation. Setup can upgrade a registered Git
-  installation. It omits Explorer context menu commands. Updates to this
-  fork are distributed as new packages. Setup does not schedule the
-  upstream updater.
+  installation. It omits Explorer context menu commands and does not
+  schedule the upstream updater.
+- **[Hot update](#hot-update)**. For a registered FastGit installation on
+  the same Git for Windows base, use the smaller
+  `FastGit-<version>-Update-Git-2.56.1.2-64-bit.exe` or choose
+  **Hot update** in the installer.
 - **Portable ZIP**. Extract
   `FastGit-<version>-PortableGit-2.56.1.2-64-bit.zip` into its own
   directory and keep the layout intact. This does not register an
   application or change PATH. Point clients at `cmd\git.exe`.
 
 In PowerShell, from the installation or extracted root, check the version
-and run a read-only query in a local working tree.
+and run a read-only query in a local working tree. Skip `lfs version` if
+you deselected Git LFS during setup.
 
 ```powershell
 .\cmd\git.exe --version
@@ -33,14 +37,14 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.6)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.7)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.6`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.7`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -123,6 +127,9 @@ service thread keeps collecting these events. For a large completion it
 rearms the watch before parsing names. If a batch is lost the next
 read must establish a fresh baseline. A request that has already spent
 a second on a full scan can go back to Git instead of starting over.
+During a long status scan, a confirmed monitoring gap or an index
+change can stop the directory walk early. The service discards the
+incomplete result and lets Git run the command.
 
 Ordinary status can ignore a write to a confirmed single-link file
 below a top-level directory that Git excludes as a whole. The directory
@@ -134,7 +141,9 @@ verified file identities, Git can relist the affected untracked scope.
 
 Edits through a hard link outside the worktree may not produce a
 local notification. A native tree scan can match tracked file IDs
-against a continuous USN journal. A Git-built baseline or a watch
+against a continuous USN journal. For a stable set of links within
+one worktree, status can check all the names, even if the write used
+an ignored name. A Git-built baseline or a watch
 without journal access can miss those external writes. If another
 tool edits such a link, use `git fastgit cache invalidate` before
 the next status or run the disk check under [Diagnostics](#diagnostics).
@@ -145,7 +154,10 @@ metadata can rule out a working file change. If several subtrees
 disappear under untracked directories, the daemon checks each deletion
 chain against the journal and directory notifications. Git can then
 relist the affected untracked directories, including any surviving
-siblings. Incomplete or ambiguous evidence requires a fresh baseline.
+siblings. For an ignored directory it can also verify a closed write
+followed by removal of the file and its parent, or match a deleted
+top-level directory by its original file ID. Incomplete or ambiguous
+evidence requires a fresh baseline.
 Busy volumes can report hundreds of unrelated directories between
 queries. FastGit checks a larger batch within a time budget. If a
 directory vanishes while being checked, the service can follow one
@@ -156,7 +168,10 @@ to 30 seconds. The next baseline retries the journal.
 
 With a continuous journal, the first query after five minutes can
 reuse a snapshot across ordinary file edits. The service verifies the
-original index identity, configuration and rule files, and HEAD.
+expected index identity, configuration and rule files, and HEAD.
+When the daemon refreshes stat data itself, it can adopt the new index
+identity after matching the lock, published bytes and notifications.
+An external index replacement can still prevent renewal.
 Git's FSMonitor synchronization cookies do not count as edits. A
 background `git maintenance` prefetch can also keep the worktree
 snapshot warm. New packs still invalidate cached command output,
@@ -201,6 +216,7 @@ Counters accumulate for the lifetime of the process.
 | `sharedReads` | A read used a compatible but different environment. |
 | `backgroundBatches` | The daemon collected queued notifications. |
 | `scanBatches` | Notifications were collected during a baseline scan. |
+| `abortedScans` | The daemon stopped a status scan after the baseline became invalid. |
 | `ignoredWrites` | Confirmed writes did not affect ordinary status. |
 | `journalWrites` | The journal alone identified an ignored write. |
 | `importedTrees` | A directory import qualified for a scoped relist. |
@@ -356,8 +372,54 @@ files or launch an installer. Use `-h` for the same guide. Unsupported
 arguments, including `--yes` and `--quiet --gui`, exit with code 129.
 
 Verify your new FastGit package against its published SHA-256 checksum.
-Close active Git commands before replacing files. For an installed copy,
-use the new installer. On the in-use files page, **Stop daemons** asks
+
+### Hot update
+
+FastGit 0.5.7 can update a registered FastGit 0.5.6 installation based
+on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
+confirm the installation path, or choose **Hot update** when the full
+installer offers it. Both use the same offline updater. It keeps your
+settings, selected components and uninstaller. If you deselected Git LFS
+during setup, it stays uninstalled.
+
+Running commands can finish with their loaded code. Files switch one at
+a time, so wait for success before starting new commands. Then check
+`git --version`. The next accelerated query starts a new cache daemon
+when the build changes.
+
+For a scripted update, run the downloaded EXE from PowerShell. Use an
+elevated terminal to change an all-users installation. `--check` inspects
+the installation without changing it. `--apply` runs without a prompt.
+
+```powershell
+$update = '.\FastGit-0.5.7-Update-Git-2.56.1.2-64-bit.exe'
+& $update --check
+if ($LASTEXITCODE -eq 0) { & $update --apply }
+```
+
+If multiple installations are registered, select one by appending
+`--dir 'C:\Program Files\Git'` to each action, using its actual path.
+`--verify` alone checks the embedded package without opening an
+installation. The full installer's `/HOTUPDATE` switch applies the
+update directly. Use `/DIR="C:\Program Files\Git"` to select the
+registered copy. Silent setup defaults to full setup.
+
+If a replacement fails, the updater tries to roll back. If interrupted,
+leave `.fastgit-update` intact, resolve any reported file lock or
+permission error and run `& $update --recover` to restore the previous
+version. Retrying `--apply` also recovers a pending update first.
+Recovery only handles unfinished updates.
+
+If old commands still hold backups, run `& $update --cleanup` after they
+exit or let the next update retry cleanup. Before reinstalling or
+uninstalling, finish any update or recovery and clear remaining backups.
+The 0.5.6 uninstaller cannot detect a hot update or clean up its backups.
+
+### Full setup
+
+Use the full installer to switch from stock Git, change the Git base
+or installation options, or repair an incompatible installation. Close
+active Git commands first. On the in-use files page, **Stop daemons** asks
 the cache and built-in FSMonitor services of that installation to exit.
 **End all Git and daemons...** asks once for the entire list. It requests
 shutdown of both services and ends remaining listed Git commands from
@@ -365,18 +427,30 @@ this installation. Busy cache services can finish their current request.
 Interrupting a Git command can leave a lock or unfinished work. Silent
 setup does not force an active Git command to exit.
 
-For the portable edition, extract the full new ZIP over the old portable
-directory. Keep local configuration outside the distribution directory.
-An idle cache daemon runs from a private copy and can stay up during
-extraction. The next query detects a changed build and starts a new
-process. A running Git shell or Git's own FSMonitor can still have files
-in use. Stop FSMonitor with `git fsmonitor--daemon stop` in its worktree.
+### Portable ZIP
+
+The hot updater requires a registered installation. Extract the portable
+ZIP into a new directory and verify its version. Point clients at the
+new `cmd\git.exe` or update PATH to use the new `cmd` directory.
+Keep local configuration outside the distribution. Let old commands
+and shells exit before removing the previous directory. To stop Git's
+FSMonitor, run `git fsmonitor--daemon stop` in its worktree using the
+old Git.
 
 ## Activity logs
 
 At the worktree root, run `git fastgit logs` to see the last 20 events
 in recording order. You can also use `git -C <root> fastgit logs`.
 These commands work with the daemon stopped and do not start it.
+
+Run `git fastgit report` for a summary of the last 1000 events, or
+`git fastgit report --json --limit 100` for a smaller sample. The report
+counts daemon status requests with measured directory work (`treeMs`),
+including interrupted scans. `forwardedTreeMs` is the part spent on
+requests later handed to Git. The report excludes overlapping client
+and native timings. Reasons from different fields can overlap.
+Fast hits are usually absent, so these events cannot measure an overall
+hit rate or latency percentile.
 
 To investigate a slow `status`, reproduce it and check recent events
 in PowerShell. Match the time of your query to avoid picking up an IDE
@@ -396,7 +470,9 @@ before PowerShell filters them. Each row includes the event type
 - For a daemon query, check `reason` for a cold start or fallback.
   `context` identifies the original, shared or incompatible environment.
   `invalidation` explains a reset, `gap` a loss of monitoring coverage
-  and `scanFallback` a failed FastGit scan. A background watch failure
+  and `scanFallback` a failed FastGit scan. `gapDetail` can identify
+  which deletion check failed. `renewalBlocker` records the first
+  reason a snapshot could not be renewed. A background watch failure
   appears separately as `command=watch`.
 - `fullScans`, `incrementalScans`, `gaps` and `gitCalls` are per-request
   counts. `gitMs` measures time in Git subprocesses and `treeMs` covers
@@ -451,7 +527,7 @@ try {
 }
 ```
 
-Both packages include the corresponding Git and accelerator sources,
-build scripts and notices under `usr/share/fastgit`. See `source.zip`,
-`COPYING`, the Git LFS source and license in `lfs`, the .NET notices
-in `dotnet` and Git's included licenses.
+The installed and portable trees include the corresponding Git and
+accelerator sources, build scripts and notices under `usr/share/fastgit`.
+See `source.zip`, `COPYING`, the Git LFS source and license in `lfs`,
+the .NET notices in `dotnet` and Git's included licenses.

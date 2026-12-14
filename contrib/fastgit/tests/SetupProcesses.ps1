@@ -39,6 +39,119 @@ function Build-ProcessProbe {
 	$compiler = "$sandbox/InnoSetup/ISCC.exe"
 	$flags = '/Q', "/O$sandbox", $script
 	$null = Invoke-Program $compiler $flags $sandbox $isolated
+
+	# Replace the registry, UI and elevation calls in a private copy. The
+	# real extraction and child process run only against our own probe.
+	$script = 'SetupHotUpdate.iss'
+	[File]::Copy("$PSScriptRoot/$script", "$sandbox/$script")
+	$code = [File]::ReadAllText("$PSScriptRoot/../setup/HotUpdate.iss").
+		Replace('RegQueryStringValue(', 'ProbeQuery(').
+		Replace('ShellExec(', 'ProbeElevate(').
+		Replace('TaskDialogMsgBox(', 'ProbeDialog(').
+		Replace('MsgBox(', 'ProbeMessage(').
+		Replace('IsAdmin', 'ProbeAdmin').
+		Replace('IsUninstaller', 'ProbeUninstaller').
+		Replace('UninstallSilent()', 'ProbeSilent()').
+		Replace('WizardSilent()', 'ProbeSilent()')
+	[File]::WriteAllText("$sandbox/HotUpdate.iss", $code)
+	$flags = '/Q', "/O$sandbox", $script
+	$null = Invoke-Program $compiler (@('/DPROBE_HELPER') + $flags) $sandbox $isolated
+	$null = Invoke-Program $compiler $flags $sandbox $isolated
+}
+
+function Test-HotUpdateRoute([string]$Scenario, [int]$Exit,
+		[string]$Action = '', [string[]]$Options = @(),
+		[string]$Directory = $other.App) {
+	$marker = Join-Path $sandbox ([Path]::GetRandomFileName())
+	$log = "$marker.log"
+	$folded = $Directory -creplace '[a-z]', { $_.Value.ToUpperInvariant() }
+	$rootBytes = [Text.Encoding]::Unicode.GetBytes($folded)
+	$id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($rootBytes))
+	$envs = $isolated + @{
+		FASTGIT_PROBE_ROOT = $Directory
+		FASTGIT_PROBE_CASE = $Scenario
+		FASTGIT_PROBE_MARKER = $marker
+		FASTGIT_PROBE_MUTEX = "Global\FastGit.full-setup.$id"
+	}
+	$flags = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+		"/LOG=$log") + $Options
+	$probe = Join-Path $sandbox 'SetupHotUpdate.exe'
+	$result = Invoke-Program $probe $flags $sandbox $envs -ExpectedExit (-1)
+	$actual = if ([File]::Exists($marker)) { [File]::ReadAllText($marker) } else { '' }
+	if ($result.ExitCode -ne $Exit -or $actual -cne $Action -or
+		($Scenario -eq 'failure' -and
+		 ![File]::ReadAllText($log).Contains('FastGit update failed (42)'))) {
+		throw "Setup $Scenario $Options returned $($result.ExitCode) with '$actual'"
+	}
+}
+
+function Test-HotUpdateRoutes {
+	# 20 means the original full setup path, 1 means aborted setup.
+	$dir = "/DIR=$($other.App)"
+	$elevated = '/HOTUPDATE', '/HOTUPDATEMACHINE', $dir
+	Test-HotUpdateRoute ui-apply 0 --user
+	Test-HotUpdateRoute ui-full 20
+	Test-HotUpdateRoute ui-cancel 1
+	Test-HotUpdateRoute ui-elevate 0 runas
+	Test-HotUpdateRoute ui-decline 1 runas
+	Test-HotUpdateRoute ui-child-error 1 runas
+	Test-HotUpdateRoute same 20
+	Test-HotUpdateRoute silent 20
+	Test-HotUpdateRoute uninstall 20
+	$unicode = [Directory]::CreateDirectory("$sandbox/Git `u{e9}`u{6d4b}`u{b5}").FullName
+	Test-HotUpdateRoute unicode 20 -Directory $unicode
+	Test-HotUpdateRoute user 0 --user @('/hotupdate', $dir)
+	Test-HotUpdateRoute same 0 --user '/HOTUPDATE'
+	Test-HotUpdateRoute machine 0 --machine $elevated
+	Test-HotUpdateRoute changed-scope 1 '' $elevated
+	Test-HotUpdateRoute unprivileged 1 '' '/HOTUPDATE'
+	Test-HotUpdateRoute unprivileged 1 '' $elevated
+	Test-HotUpdateRoute failure 1 --user '/HOTUPDATE'
+	foreach ($case in 'missing', 'stock', 'newer', 'base', 'both') {
+		Test-HotUpdateRoute $case 1 '' '/HOTUPDATE'
+	}
+	foreach ($arg in '/SKIPIFINUSE', '/VSNOTICE', '/o:PathOption=Cmd',
+		'/COMPONENTS=gitlfs', "/DIR=$($target.App)") {
+		Test-HotUpdateRoute ui-apply 20 '' $arg
+		Test-HotUpdateRoute user 1 '' @('/HOTUPDATE', $arg)
+	}
+	$state = [Directory]::CreateDirectory("$($other.App)/.fastgit-update").FullName
+	foreach ($name in 'lock', 'pending') {
+		# Hold a real updater-style lock, including delete-on-close.
+		$lock = $null
+		if ($name -eq 'lock') {
+			$lock = [FileStream]::new("$state/lock", 'CreateNew', 'Write',
+				'None', 1, [FileOptions]::DeleteOnClose)
+		} else {
+			[File]::WriteAllText("$state/pending", 'probe')
+		}
+		try {
+			Test-HotUpdateRoute silent 1
+			Test-HotUpdateRoute late 1
+			Test-HotUpdateRoute uninstall 1
+			Test-HotUpdateRoute base 1
+			Test-HotUpdateRoute missing 20
+			Test-HotUpdateRoute stock 20
+			Test-HotUpdateRoute silent 0 '' '/SKIPIFINUSE'
+			Test-HotUpdateRoute silent 0 '' '/VSNOTICE'
+			Test-HotUpdateRoute silent 0 '' '/SKIPIFINUSE=1'
+			Test-HotUpdateRoute silent 0 '' '/VSNOTICE=1'
+			Test-HotUpdateRoute silent 1 '' '/SKIPIFINUSE=0'
+			if ($name -eq 'pending') {
+				Test-HotUpdateRoute interrupted 0 --user '/HOTUPDATE'
+				Test-HotUpdateRoute ui-recover 0 --user
+				Test-HotUpdateRoute ui-recover-cancel 1
+				Test-HotUpdateRoute ui-recover-machine 0 runas
+			} else {
+				Test-HotUpdateRoute ui-full 1
+			}
+		} finally {
+			if ($lock) { $lock.Dispose() }
+			else { [File]::Delete("$state/pending") }
+		}
+	}
+	[Directory]::Delete($state)
+	Write-Output 'Setup hot update routing, scope and failure handling passed.'
 }
 
 function Copy-ProbeGit($app) {
@@ -128,6 +241,7 @@ try {
 	$target, $second, $other = $fixtures
 	Copy-ProbeGit $target.App
 	Copy-ProbeGit $other.App
+	Test-HotUpdateRoutes
 	foreach ($fixture in $fixtures) { Initialize-ProbeFixture $fixture }
 	$probe = Join-Path $sandbox 'SetupProcesses.exe'
 	$status = 'fsmonitor--daemon', 'status'

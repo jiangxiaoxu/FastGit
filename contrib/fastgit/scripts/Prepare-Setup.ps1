@@ -96,10 +96,13 @@ $description = @"
 
 This independent build of Git for Windows shares an in-memory worktree
 cache across compatible editors and terminals. The cache starts on
-demand. Use **git fastgit stats --json** to inspect it and
+demand. Use **git fastgit stats --json** to inspect it,
+**git fastgit report** to review recent status scans and
 **git fastgit stop** to release a worktree's memory.
 
-Run **git update** for manual update instructions. This installer adds
+For compatible FastGit installations on the same Git for Windows base,
+choose **Hot update** or use the standalone Update EXE. Run **git update**
+for manual update instructions. This installer adds
 no scheduled updater or Explorer context menu commands. See the
 [user guide](usr/share/fastgit/README.md) for details.
 The upstream release notes follow.

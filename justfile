@@ -37,7 +37,7 @@ accelerator:
         -r win-x64 -p:PublishAot=true -p:FastGitClient=true \
         -o ../../{{managed}}/client --nologo; exit $LASTEXITCODE
 
-# Build both the Windows installer and the portable ZIP.
+# Build the Windows installer, hot update and portable ZIP.
 package source="": (portable source) setup
 
 # Create the portable distribution with matching source.
@@ -97,6 +97,11 @@ test-portable:
         -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableUpgrade.ps1 \
         -Dist artifacts/dist; exit $LASTEXITCODE
+
+# Test registered installation updates in disposable installation layouts.
+test-hot-update $previous="":
+    pwsh -NoProfile -File {{backend}}/tests/HotUpdate.ps1 \
+        -Dist artifacts/dist -PreviousZip ([string]$env:previous); exit $LASTEXITCODE
 
 # Exercise the standalone backend, including index and concurrency tests.
 test:

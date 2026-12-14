@@ -60,14 +60,17 @@ try {
 		if ($ok.Stderr.Length -or ($text -split '\r?\n')[0] -cne
 			"FastGit $tag" -or !$text.Contains($url) -or
 			!$text.Contains('Manual updates only.') -or
-			!$text.Contains('installer') -or
-			!$text.Contains('portable ZIP')) {
+			!$text.Contains('registered FastGit installation') -or
+			!$text.Contains('same Git for Windows base') -or
+			!$text.Contains('Update EXE or choose Hot update in the installer') -or
+			!$text.Contains('portable ZIP into a new directory') -or
+			!$text.Contains('cmd\git.exe')) {
 			throw "Missing offline instructions from git $cmd"
 		}
 		$help = Invoke-Program @run -Arguments @($cmd, '-h')
 		Assert-ProgramEqual $help $ok "git $cmd -h"
 		foreach ($option in '-y', '--yes', '--quiet --gui', '--testing',
-			'--unknown', '-h --yes') {
+			'--check', '--apply', '--unknown', '-h --yes') {
 			$query = @($cmd) + $option.Split(' ')
 			$bad = Invoke-Program @run -Arguments $query `
 				-ExpectedExit 129
