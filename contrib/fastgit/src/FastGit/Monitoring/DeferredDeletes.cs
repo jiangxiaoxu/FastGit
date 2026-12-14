@@ -212,10 +212,15 @@ internal sealed unsafe partial class JournalFence
             return false;
         }
         string location = path.ToString();
+        if (FileIdentity.At(location) is not { } identity || identity.Id != parent)
+        {
+            GapDetail = "delete parent unavailable";
+            return false;
+        }
         if (!OutsideMetadata(_layout!.GitDir) ||
             _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir))
             return false;
-        if (Inside(location, _root) || _layout.HasInputIn(location[4..]))
+        if (Inside(location, _root) || _layout.HasInputIn(location[4..], identity))
         {
             GapDetail = "delete parent in scope";
             return false;
