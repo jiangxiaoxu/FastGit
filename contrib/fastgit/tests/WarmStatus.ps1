@@ -138,6 +138,11 @@ function Test-StableLinks {
 				param($retry)
 				[File]::WriteAllText($first, 'base')
 				[File]::SetLastWriteTimeUtc($first, $stamp)
+				# On NTFS the second name can still list the old size
+				# until its next open. Settle it before starting the watch.
+				if ($external -and [File]::ReadAllText($second) -cne 'base') {
+					throw "$scenario failed to restore the second link"
+				}
 				$null = Invoke-Program $Exe @('self', 'cache', 'invalidate') `
 					-Environment $settings
 				$cold = Get-Stats
@@ -151,6 +156,12 @@ function Test-StableLinks {
 					$dirty = !$dirty
 					if ($dirty) {
 						[File]::WriteAllText($name, 'linked edit')
+						# Isolate the outside-link rejection from a late
+						# directory update during the replacement scan.
+						if ($external -and
+							[File]::ReadAllText($second) -cne 'linked edit') {
+							throw 'The second link did not reflect the edit'
+						}
 						$rows = 'base/7.txt', 'base/8.txt'
 					} else {
 						[File]::WriteAllText($name, 'base')
@@ -188,6 +199,9 @@ function Test-StableLinks {
 								'working tree changed during query: multiple worktree links') {
 							$info = @($before, $after) | ConvertTo-Json -Compress
 							throw "$scenario failed to rebuild. $info"
+						}
+						if ($external) {
+							$null = Compare-Status $all $after -Hit -ExpectedRows $rows
 						}
 					} elseif (!$after.journal -or $after.fullScans -ne $before.fullScans -or
 						$after.statScans -ne $before.statScans -or
