@@ -53,7 +53,7 @@ try {
 	if ([Path]::GetFullPath($path) -ne [Path]::GetFullPath("$Root/$core")) {
 		throw "Unexpected Git exec path: $path"
 	}
-	$url = 'https://github.com/jiangxiaoxu/FastGit'
+	$url = 'https://github.com/jiangxiaoxu/FastGit/releases/latest'
 	foreach ($cmd in 'update-git-for-windows', 'update') {
 		$ok = Invoke-Program @run -Arguments @($cmd)
 		$text = $utf8.GetString($ok.Stdout)

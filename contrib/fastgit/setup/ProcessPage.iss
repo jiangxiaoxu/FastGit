@@ -29,7 +29,12 @@ var
     I: Integer;
     Caption: String;
 begin
-    FindApplications(ExpandConstant('{app}'));
+    // Updating the Install button can run before the directory page.
+    // The uninstaller has no wizard and already knows its destination.
+    if IsUninstaller then
+        FindApplications(ExpandConstant('{app}'))
+    else
+        FindApplications(WizardDirValue);
     ProcessesListBox.Items.Clear;
     for I := 0 to GetArrayLength(Processes) - 1 do begin
         Caption := Processes[I].Name + ' (PID ' +

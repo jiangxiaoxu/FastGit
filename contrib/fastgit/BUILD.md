@@ -31,15 +31,15 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.4 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.5 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.4-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.4-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.4-SHA256SUMS` with both hashes
+- `FastGit-0.5.5-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.5-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.5-SHA256SUMS` with both hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.4-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.5-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -54,7 +54,7 @@ The job puts the pinned reference Git first on PATH. Native builds use
 The job logs the test volume type. If both ReFS and NTFS are available,
 the LFS checkout checks run on both. Only ReFS exercises physical
 block sharing. The job keeps the verified installer,
-ZIP and SHA-256 list as a private workflow artifact for three days.
+ZIP and SHA-256 list as a workflow artifact for three days.
 
 ## Build inputs
 

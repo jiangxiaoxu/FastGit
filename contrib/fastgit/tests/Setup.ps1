@@ -122,13 +122,26 @@ function Assert-Metadata {
 	$fields = @(
 		'^\s*Name:\s*"?gitlfs"?\s*;'
 		'ValueName:\s*"?InstallPath\b'
-		'Description:\s*"?View FastGit release notes\b'
 		"^Root: HKLM; $gitVersionEntry"
 		"^Root: HKCU; $gitVersionEntry"
 	)
 	foreach ($field in $fields) {
 		if ($script -notmatch "(?im)$field") {
 			throw "Missing installer metadata matching $field"
+		}
+	}
+	$notes = @($script -split '\r?\n' | Where-Object {
+		$_ -match '^Filename: "?\{app\}\\ReleaseNotes\.html"?;'
+	})
+	$label = 'Description: "?View FastGit release notes"?;'
+	if ($notes.Count -ne 1 -or $notes[0] -notmatch $label -or
+		$notes[0] -notmatch 'Flags:\s*([^;]+)') {
+		throw 'Expected a single release notes action'
+	}
+	$flags = $Matches[1] -split '\s+'
+	foreach ($flag in 'postinstall', 'skipifsilent', 'unchecked') {
+		if ($flags -notcontains $flag) {
+			throw "Missing release notes flag: $flag"
 		}
 	}
 

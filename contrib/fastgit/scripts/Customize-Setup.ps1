@@ -28,11 +28,27 @@ function Replace-Block([string] $Begin, [string] $End,
 Replace-Block 'AppName={#APP_NAME}' 'ChangesAssociations=yes'
 Replace-Block 'UninstallDisplayName=' 'UninstallDisplayIcon='
 Replace-Block '[Messages]' '[Registry]' "#include `"Product.iss`"`n`n"
-$iss = $iss.Replace('View Release Notes', 'View FastGit release notes').
+$notes = 'View Release Notes; Flags: shellexec skipifdoesntexist ' +
+	'postinstall skipifsilent'
+$iss = $iss.Replace($notes, $notes.Replace('View Release Notes',
+		'View FastGit release notes') + ' unchecked').
 	Replace('{group}\Git Release Notes', '{group}\FastGit Release Notes').
 	Replace('Git Uninstall:', '{#FASTGIT_TITLE} Uninstall:').
 	Replace('Do you really want to downgrade to Git for Windows ',
 		'Install {#FASTGIT_TITLE} and downgrade Git for Windows to ')
+
+# Reinstalling the same Git version is common between FastGit releases.
+# A per-user installation may have only an uninstall path, not a
+# machine-wide version. Never skip unseen pages on a fresh install.
+$iss = $iss.Replace('For upgrades, default to skipping.',
+		'Reuse saved choices on upgrades and reinstalls.').
+	Replace("Checked:=IsUpgrade(ExpandConstant('{#APP_VERSION}'));",
+		"Checked:=(PreviousGitForWindowsVersion<>'') or " +
+		"(UninstallAppPath<>'');").
+	Replace("if (PreviousGitForWindowsVersion='') then`n" +
+		'        OnlyShowNewOptions.Hide;',
+		"if not OnlyShowNewOptions.Checked then`n" +
+		'        OnlyShowNewOptions.Hide;')
 
 # No Explorer commands, including upgrades with remembered components
 # or unattended installs which explicitly request the old component IDs.

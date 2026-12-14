@@ -14,6 +14,7 @@ files and local objects during ordinary `git add` and checkout. See
 [Git LFS on ReFS](contrib/fastgit/PORTABLE.md#git-lfs-on-refs) for
 requirements and fallback behavior.
 
+[Download FastGit for Windows x64][releases] |
 [Install and update](contrib/fastgit/PORTABLE.md) |
 [Build and test](contrib/fastgit/BUILD.md) |
 [Accelerator source](contrib/fastgit/src/FastGit)
@@ -43,8 +44,8 @@ Git for Windows installation. Finish active Git operations before
 upgrading. The installer can ask all listed Git processes and daemons
 from that installation to close in one batch.
 
-Run `git update` to see the installed FastGit version, the private
-repository address and manual upgrade instructions. This command works
+Run `git update` to see the installed FastGit version, the
+[latest release][releases] URL and manual upgrade instructions. It works
 offline. The installer does not schedule automatic updates.
 
 ## What the cache does
@@ -114,3 +115,4 @@ The Windows packages include matching source and runtime notices under
 `usr/share/fastgit`.
 
 [upstream]: https://github.com/git-for-windows/git
+[releases]: https://github.com/jiangxiaoxu/FastGit/releases/latest

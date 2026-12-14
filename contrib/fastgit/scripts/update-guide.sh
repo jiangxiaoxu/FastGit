@@ -6,8 +6,8 @@ show_guide () {
 		'FastGit @VERSION@' \
 		'Manual updates only. No online version check was made.' \
 		'Nothing was downloaded or installed.' \
-		'Read the release notes in the private repository:' \
-		'https://github.com/jiangxiaoxu/FastGit' \
+		'Read the release notes and download a package here' \
+		'https://github.com/jiangxiaoxu/FastGit/releases/latest' \
 		'Verify the SHA-256 hash of the new FastGit package.' \
 		'Run the FastGit installer or extract the portable ZIP' \
 		'over your existing portable directory.'

@@ -9,6 +9,9 @@ neither a separate Git installation nor a .NET runtime.
 
 - **Installer**. Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
   The FastGit wizard keeps Git's upgrade identity, Git Bash and Git CMD.
+  With a previous installation, **Only show new options** starts checked.
+  Clear it to review all settings. On a first install the wizard shows
+  the full set of choices. Opening release notes at the end is opt-in.
   Setup adds only `cmd` to PATH by default. Choose Git Bash only to
   skip this step. Old `CmdTools` settings map to `Cmd` on upgrade or
   unattended installation. Setup can upgrade a registered Git
@@ -30,14 +33,14 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.4)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.5)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.4`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.5`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -294,7 +297,7 @@ reapplies it. An explicit `git reset --merge` saves it in the stash list.
 
 Run `git update-git-for-windows` or `git update` to print this package's
 FastGit version, manual update instructions and the
-[private repository](https://github.com/jiangxiaoxu/FastGit) address.
+[latest release](https://github.com/jiangxiaoxu/FastGit/releases/latest) URL.
 Both commands work offline. They do not check for releases, download
 files or launch an installer. Use `-h` for the same guide. Unsupported
 arguments, including `--yes` and `--quiet --gui`, exit with code 129.
