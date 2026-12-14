@@ -53,6 +53,36 @@ Replace-Block "    {`n        Install a scheduled task" `
 Replace-Block "    {`n        Remove the scheduled task" `
 	"    {`n        Modify the environment"
 
+# Keep the wrapper on PATH. Old CmdTools answers from the registry,
+# an INF or /o:PathOption fall through to Cmd. Keep the legacy check
+# in the uninstaller so it can still remove old entries.
+Replace-Block '    GP_CmdTools ' '    GP_MaxPath '
+$iss = $iss.Replace('GP_MaxPath        = 3;', 'GP_MaxPath        = 2;')
+Replace-Block "    // 3rd choice`n    RdbPath[GP_CmdTools]" `
+	'    // Restore the setting chosen during a previous install.'
+Replace-Block "        'CmdTools': RdbPath" "`n    else"
+Replace-Block "    // Get the current user's directories in PATH." `
+	'        // First, remove the current installation directory' `
+	@'
+    if RdbPath[GP_Cmd].Checked then begin
+        EnvPath:=GetEnvStrings('PATH',IsAdmin);
+
+'@
+Replace-Block '        // List \cmd before \bin' `
+	"`n`n    {`n        Create shortcuts" @'
+        EnvPath[i]:=AppDir+'\cmd';
+        if not SetEnvStrings('PATH',EnvPath,True,IsAdmin,True) then
+            LogError('Unable to set the PATH environment variable.');
+    end;
+'@
+Replace-Block '    end else if RdbPath[GP_CmdTools].Checked' `
+	"    end;`n    RecordChoice(PreviousDataKey,'Path Option'"
+if ($iss.Replace("(PathOption='CmdTools')", '') -match 'CmdTools' -or
+	$iss -notmatch 'GP_MaxPath\s*= 2;' -or
+	$iss -match 'EnvPath\[i\+\d+\]:=AppDir') {
+	throw 'Unexpected PATH option in installer.'
+}
+
 # Use the same controls at install and uninstall time. Do not use the
 # upstream unscoped FSMonitor/GPG shutdown or automatic termination loop.
 $includes = 'Product.iss', 'ProcessPage.iss', 'Processes.iss',

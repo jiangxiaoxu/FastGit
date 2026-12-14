@@ -143,6 +143,12 @@ function Assert-Metadata {
 	if (!$code.Contains('FastGit.stop.')) {
 		throw 'Missing FastGit daemon shutdown event in installer'
 	}
+	if (!$code.Contains('Use Git from Git Bash only') -or
+		!$code.Contains('Git from the command line and also from') -or
+		$code.Contains('Use Git and optional Unix tools') -or
+		$code.Contains('Both Git and the optional Unix tools')) {
+		throw 'Expected only BashOnly and Cmd PATH options'
+	}
 	if (!$code.Contains('Uninstall\Git_is1') -or
 		!$code.Contains("$title Uninstall:")) {
 		throw 'Expected FastGit branding and Git upgrade identity'

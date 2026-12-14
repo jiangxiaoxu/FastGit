@@ -8,8 +8,10 @@ neither a separate Git installation nor a .NET runtime.
 ## Choose a package
 
 - **Installer**. Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
-  The FastGit wizard keeps Git's upgrade identity, Git Bash, Git CMD
-  and PATH choices. Setup can upgrade a registered Git
+  The FastGit wizard keeps Git's upgrade identity, Git Bash and Git CMD.
+  Setup adds only `cmd` to PATH by default. Choose Git Bash only to
+  skip this step. Old `CmdTools` settings map to `Cmd` on upgrade or
+  unattended installation. Setup can upgrade a registered Git
   installation. It omits Explorer context menu commands. Updates to this
   fork are distributed as new packages. Setup does not schedule the
   upstream updater.
