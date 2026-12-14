@@ -45,7 +45,7 @@ function Assert-Git {
 }
 
 function Get-PortableStats([string]$Command = 'stats') {
-	$query = @('fastgit', $Command, '--json')
+	$query = @('fastgit', $Command, '--full', '--json')
 	$result = Invoke-Program $portable $query
 	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }

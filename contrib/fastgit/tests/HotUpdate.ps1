@@ -142,14 +142,47 @@ function Invoke-GitText([string[]]$Arguments) {
 	$utf8.GetString($result.Stdout).Trim()
 }
 
-function Get-StatusStats {
+function Get-StatusStats([string]$Version = $tag) {
 	$actual = Invoke-Program $git $query $repo $isolated
 	Assert-ProgramEqual $actual $expected 'status around hot update'
-	$stats = (Invoke-GitText @('fastgit', 'stats', '--json')) | ConvertFrom-Json
-	if (!$stats.running -or $stats.root -ne $repo -or $stats.git -ne $git) {
-		throw "Unexpected test daemon for $root"
+	# Older clients already return every field and reject --full.
+	$options = 'fastgit', 'stats', '--json'
+	$hasFull = [version]$Version -ge [version]'0.5.8'
+	if ($hasFull) { $options += '--full' }
+	$stats = (Invoke-GitText $options) | ConvertFrom-Json
+	if (!$stats.running -or $stats.root -ne $repo -or $stats.git -ne $git -or
+		($hasFull -and ($stats.clientVersion -cne $Version -or $stats.daemonVersion -cne $Version))) {
+		throw "Expected FastGit $Version after status in $root. $stats"
 	}
 	$stats
+}
+
+function Assert-PreviousStats($Prior, [string]$Version) {
+	# A newly installed client must describe the still-running private
+	# image, even when that image predates versioned stats.
+	$text = Invoke-GitText @('fastgit', 'stats')
+	if ($text -notmatch '^FastGit\s+(\S+)\s+daemon\s+(\S+)\s+\(PID\s+(\d+)\)' -or
+		$Matches[1] -cne $tag -or $Matches[2] -cne $Version -or [int]$Matches[3] -ne $Prior.pid) {
+		throw "Expected client $tag and daemon $Version (PID $($Prior.pid)). $text"
+	}
+	$summary = (Invoke-GitText @('fastgit', 'stats', '--json')) | ConvertFrom-Json
+	$full = (Invoke-GitText @('fastgit', 'stats', '--full', '--json')) | ConvertFrom-Json
+	foreach ($stats in $summary, $full) {
+		if (!$stats.running -or $stats.pid -ne $Prior.pid -or $stats.root -ne $repo -or
+			$stats.clientVersion -cne $tag -or $stats.daemonVersion -cne $Version -or
+			$stats.fullScans -ne $Prior.fullScans -or $stats.hits -ne $Prior.hits -or
+			$stats.misses -ne $Prior.misses -or $stats.forwarded -ne $Prior.forwarded) {
+			throw "Expected unchanged daemon $Version (PID $($Prior.pid)) before status. $stats"
+		}
+	}
+	# For example, 0.5.6 has no processorAffinity field. --full should
+	# preserve exactly the original fields plus the two versions.
+	$fields = $Prior.PSObject.Properties.Name + @('clientVersion', 'daemonVersion') | Sort-Object -Unique
+	$diff = Compare-Object $fields $full.PSObject.Properties.Name -CaseSensitive
+	if ($diff) { throw "Unexpected field changes for daemon $Version. $($diff.InputObject -join ', ')" }
+	if ($summary.PSObject.Properties['git'] -or $full.git -ne $git) {
+		throw 'Expected only full stats to include the Git path'
+	}
 }
 
 function New-TestStart([string]$Program) {
@@ -227,7 +260,10 @@ function Test-LateDaemon {
 				throw 'The late daemon did not start'
 			}
 		} while ($true)
-		if ($ready.pid -ne $late.Id) { throw 'Unexpected daemon before first status' }
+		if ($ready.pid -ne $late.Id -or $ready.clientVersion -cne $tag -or
+			$ready.daemonVersion -cne $old) {
+			throw "Unexpected daemon before first status. $ready"
+		}
 		$fresh = Get-StatusStats
 		if ($fresh.pid -eq $late.Id -or !$fresh.watching -or
 			!$late.WaitForExit(10000) -or $late.ExitCode) {
@@ -270,7 +306,7 @@ function Test-Live {
 	$readers = [Collections.Generic.List[Process]]::new()
 	$daemon = $null
 	try {
-		$prior = Get-StatusStats
+		$prior = Get-StatusStats $old
 		if (!$prior.watching) { throw 'Expected the old daemon to monitor this worktree' }
 		$daemon = Get-Process -Id $prior.pid
 		$batch = Start-Reader 'cat-file --batch'
@@ -334,6 +370,8 @@ function Test-Live {
 			(Invoke-GitText @('fastgit', 'version')) -cne "FastGit $tag") {
 			throw 'New process did not find the new Git and client'
 		}
+		Assert-PreviousStats $prior $old
+		if ($daemon.HasExited) { throw 'Passive stats retired the previous daemon' }
 		$next = Get-StatusStats
 		if ($next.pid -eq $prior.pid -or !$next.watching -or !$daemon.WaitForExit(10000)) {
 			throw 'The previous daemon did not retire'

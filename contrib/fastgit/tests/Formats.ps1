@@ -90,7 +90,8 @@ function Test-ConfigOptions {
         $after = Get-Stats
         if ($after.pid -ne $before.pid -or $after.forwarded -or
             $after.indexWrites -ne ($before.indexWrites + 1)) {
-            throw "Expected a FastGit stat update for fsmonitor$alias"
+            $stats = @($before, $after) | ConvertTo-Json -Compress
+            throw "Expected a FastGit stat update for fsmonitor$alias. $stats"
         }
         $before = $after
         $stamp = $stamp.AddMinutes(1)

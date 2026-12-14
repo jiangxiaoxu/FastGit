@@ -4,6 +4,8 @@ namespace FastGit;
 
 internal static class Program
 {
+    internal static string Version => typeof(Program).Assembly.GetName().Version!.ToString(3);
+
     public static int Main(string[] args)
     {
         try

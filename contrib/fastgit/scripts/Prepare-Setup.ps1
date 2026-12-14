@@ -96,9 +96,11 @@ $description = @"
 
 This independent build of Git for Windows shares an in-memory worktree
 cache across compatible editors and terminals. The cache starts on
-demand. Use **git fastgit stats --json** to inspect it,
-**git fastgit report** to review recent status scans and
-**git fastgit stop** to release a worktree's memory.
+demand. Use **git fastgit stats** to compare the client and daemon
+versions and inspect the cache. Scripts that need every counter can
+use **git fastgit stats --full --json**. Use **git fastgit report**
+to review recent status scans and **git fastgit stop** to release a
+worktree's memory.
 
 For compatible FastGit installations on the same Git for Windows base,
 choose **Hot update** or use the standalone Update EXE. Run **git update**

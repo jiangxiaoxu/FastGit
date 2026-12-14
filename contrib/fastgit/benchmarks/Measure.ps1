@@ -133,7 +133,7 @@ function Get-IndexState {
 
 function Get-DaemonStats {
     if ($BaselineOnly) { return $null }
-    $stats = Read-BenchText $Exe @($management, 'stats', '--json') | ConvertFrom-Json -AsHashtable
+    $stats = Read-BenchText $Exe $statsQuery | ConvertFrom-Json -AsHashtable
     if ($stats.running) {
         $daemon = Get-Process -Id $stats.pid -ErrorAction SilentlyContinue
         if ($daemon) { $stats.privateBytes = $daemon.PrivateMemorySize64 }
@@ -299,6 +299,12 @@ try {
         indexBefore = Get-IndexState
         cases = [Collections.Generic.List[object]]::new()
         ok = $true
+    }
+    if (-not $BaselineOnly) {
+        $statsQuery = @($management, 'stats')
+        $version = $report.fastgitVersion -replace '^FastGit ', ''
+        if ([version]$version -ge [version]'0.5.8') { $statsQuery += '--full' }
+        $statsQuery += '--json'
     }
     foreach ($name in $cases) {
         Write-Host "Measuring $name ($Iterations timed queries per executable)..."

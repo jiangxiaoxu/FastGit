@@ -221,8 +221,16 @@ function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
 	}
 }
 
+# Benchmarks can target older builds where --json already returned all counters.
+$statsQueries = @{}
 function Get-Stats([string]$Directory = $repo) {
-    $result = Invoke-Program $Exe @('self', 'stats', '--json') $Directory
+    if (!$statsQueries.ContainsKey($Exe)) {
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
+        $query = 'self', 'stats'
+        if ([version]$info.FileVersion -ge [version]'0.5.8') { $query += '--full' }
+        $statsQueries[$Exe] = $query + '--json'
+    }
+    $result = Invoke-Program $Exe $statsQueries[$Exe] $Directory
     [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }
 

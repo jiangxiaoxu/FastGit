@@ -1,0 +1,83 @@
+using System.Text;
+using System.Text.Json;
+
+namespace FastGit;
+
+public sealed class StatsDisplayTests
+{
+    private static Result Display(string payload, params string[] options) =>
+        StatsDisplay.Format(["stats", .. options], Encoding.UTF8.GetBytes(payload), null);
+
+    [Fact]
+    public void UnknownOldImageIsNotLabeledWithTheClientVersion()
+    {
+        const string old = """
+            {"running":true,"pid":42,"root":"Z:\\repo","hits":0,"misses":0}
+            """;
+        using var doc = JsonDocument.Parse(Display(old, "--json").Output);
+        var summary = doc.RootElement;
+        Assert.Equal(Program.Version, summary.GetProperty("clientVersion").GetString());
+        Assert.Equal(JsonValueKind.Null, summary.GetProperty("daemonVersion").ValueKind);
+        Assert.Equal(@"Z:\repo", summary.GetProperty("root").GetString());
+        Assert.False(summary.TryGetProperty("processorAffinity", out _));
+        Assert.Contains("daemon unknown (PID 42)", Display(old).Utf8);
+    }
+
+    [Fact]
+    public void SummaryPreservesCountersAndShowsOnlyApplicableReasons()
+    {
+        const string newer = """
+            {"running":true,"pid":43,"daemonVersion":"9.2.3","root":"Z:\\工作树",
+             "clientVersion":"stale","lastGap":null,"lastFallback":"snapshot expired",
+             "hits":9223372036854775807,"futureCounter":100}
+            """;
+        using var doc = JsonDocument.Parse(Display(newer, "--json").Output);
+        var summary = doc.RootElement;
+        Assert.Equal(Program.Version, summary.GetProperty("clientVersion").GetString());
+        Assert.Equal("9.2.3", summary.GetProperty("daemonVersion").GetString());
+        Assert.Equal(long.MaxValue, summary.GetProperty("hits").GetInt64());
+        Assert.False(summary.TryGetProperty("lastGap", out _));
+        Assert.Equal("snapshot expired", summary.GetProperty("lastFallback").GetString());
+        Assert.False(summary.TryGetProperty("futureCounter", out _));
+        var full = Display(newer, "--full", "--json");
+        Assert.Contains("工作树", full.Utf8);
+        Assert.DoesNotContain('\r', full.Utf8);
+        Assert.EndsWith("}\n", full.Utf8);
+        using var detail = JsonDocument.Parse(full.Output);
+        Assert.Equal(100, detail.RootElement.GetProperty("futureCounter").GetInt32());
+        Assert.Equal(JsonValueKind.Null, detail.RootElement.GetProperty("lastGap").ValueKind);
+        Assert.Single(detail.RootElement.EnumerateObject(), p => p.Name == "clientVersion");
+        Assert.Contains("will reload the daemon", Display(newer).Utf8);
+    }
+
+    [Theory]
+    [InlineData("true", "yes")]
+    [InlineData("false", "no")]
+    [InlineData("null", "unknown")]
+    public void DetailedTextDistinguishesUnknownEfficiency(string value, string label)
+    {
+        var detail = Display($$"""
+            {"running":true,"pid":43,"processorAffinity":"0xFF",
+             "priorityClass":"Normal","efficiencyCoresOnly":{{value}}}
+            """, "--full");
+        Assert.Equal(0, detail.Code);
+        Assert.Contains("mask 0xFF", detail.Utf8);
+        Assert.Matches($@"E-cores only +{label}\n", detail.Utf8);
+        Assert.DoesNotContain('\r', detail.Utf8);
+        Assert.EndsWith("\n", detail.Utf8);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("[]")]
+    [InlineData("""{"running":true}""")]
+    [InlineData("""{"running":true,"pid":0}""")]
+    [InlineData("""{"running":true,"pid":43,"daemonVersion":"\ud800"}""")]
+    public void InvalidReplyDoesNotDescribeAStoppedService(string payload)
+    {
+        var error = Display(payload, "--json");
+        Assert.Equal(128, error.Code);
+        Assert.Empty(error.Output);
+        Assert.NotEmpty(error.Error);
+    }
+}

@@ -32,16 +32,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.7 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.8 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.7-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.7-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.7-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.7-SHA256SUMS` with all three hashes
+- `FastGit-0.5.8-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.8-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.8-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.8-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.7-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.8-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -172,6 +172,10 @@ copy checked against the expected SHA-256 before publication.
   It compares release fingerprints and loaded assembly versions before
   a new active request can execute. This detects an old daemon image
   that first reads the installed fingerprint after a hot update.
+  Passive `stats` and `status` requests use the existing `stats --json`
+  protocol. The client formats the summary or `--full` report locally.
+  For 0.5.6 and 0.5.7 daemons, it uses the named pipe's server PID
+  to read `FileVersion` from the running daemon's private executable.
   The service image lives in a content-addressed user cache, leaving the
   portable directory replaceable. `DaemonProcess.cs` launches the service
   without inheriting caller handles. The server checks volume and file
@@ -476,10 +480,12 @@ It checks unregistered directories, same-version retries, altered files
 and broken links. For a live upgrade, pass the absolute path to a verified
 older FastGit portable ZIP on the same Git base. The test reconstructs
 the installed layout, keeps Git commands running and checks rollback,
-interruption, recovery, daemon replacement and cleanup.
+interruption, recovery, daemon replacement and cleanup. Check both
+supported upgrade paths for 0.5.8.
 
 ```powershell
 just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
+just test-hot-update D:\Releases\FastGit-0.5.7-PortableGit-2.56.1.2-64-bit.zip
 ```
 
 The benchmark compares the portable and stock Git launchers. It reads

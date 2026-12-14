@@ -36,7 +36,7 @@ function Assert-CloneStatus([string]$Expected) {
 }
 
 function Get-PortableStats([string]$Directory) {
-	$query = @('fastgit', 'stats', '--json')
+	$query = @('fastgit', 'stats', '--full', '--json')
 	$stats = Invoke-PortableGit $query $Directory | ConvertFrom-Json
 	if (!$stats.running) { throw 'No daemon after status' }
 	$relative = [IO.Path]::GetRelativePath($Root, $stats.git)

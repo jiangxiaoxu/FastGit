@@ -34,17 +34,17 @@ you deselected Git LFS during setup.
 .\cmd\git.exe --version
 .\cmd\git.exe lfs version
 .\cmd\git.exe -C D:\Repos\Example --no-optional-locks status -sb
-.\cmd\git.exe -C D:\Repos\Example fastgit stats --json
+.\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.7)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.8)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.7`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.8`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -117,16 +117,30 @@ independent processes. Merely launching Git or querying service statistics
 does not populate the cache.
 
 ```powershell
-git fastgit status
+git fastgit stats
 git fastgit stats --json
+git fastgit stats --full
+git fastgit stats --full --json
 git fastgit verify --full
 git fastgit restart
 git fastgit stop
 ```
 
-`start` starts an empty daemon. The first eligible query sets up monitoring
-and builds the requested data. Statistics include `watching`, `hits`,
-`misses`, `gitCalls`, `indexWrites`, `workingSetBytes` and `privateBytes`.
+`git fastgit stats` and its alias `git fastgit status` show both FastGit
+versions, PID, memory use, CPU settings, monitoring and cache activity.
+Neither command starts or restarts a daemon. Add `--full` for all
+counters and diagnostics. Add `--json` to either view for indented JSON.
+Scripts that read fields like `gitCalls`, `indexWrites` or `privateBytes`
+should use `--full --json` with FastGit 0.5.8 or later.
+
+`clientVersion` identifies the FastGit client making the request.
+`daemonVersion` identifies the process that replied, which can still be
+an older build after a [hot update](#hot-update). Older daemons can omit
+newer fields. With no daemon, JSON reports `"running": false`, the client
+version and `"daemonVersion": null`.
+
+`git fastgit start` starts an empty daemon. The first eligible query
+sets up monitoring and builds the requested data.
 Use `stop` to reclaim a worktree's memory. Idle daemons have no timeout.
 They check directory identity every two seconds and before serving requests.
 Moving, deleting or replacing a worktree retires the old process. The
@@ -139,15 +153,16 @@ ordinary tracked files. It runs no background content filters. The next
 query verifies the file type and timestamps, applies pending changes
 and checks the USN journal where available. Queries never rely on a
 preliminary file check alone. Gaps, overflow and expired snapshots can
-require a new scan. The JSON report shows `overflows` and `lastGap` for
-watch failures. Check `lastInvalidation` for the last snapshot reset,
-including rule changes and expiry.
+require a new scan. The JSON summary shows `overflows` and includes
+`lastGap` and `lastFallback` when present. In the full report,
+`lastInvalidation` explains the last snapshot reset, including rule
+changes and expiry.
 
 Each fixed local worktree requests a 16 MiB notification buffer and
 has a 32 MiB queue budget, independent of the index size. The watch
 can retry with 1 MiB if allocation or startup fails. Network and other
-unconfirmed volumes keep 64 KiB. Check the active size in
-`watchBufferBytes`. The budget counts notification bytes. Decoded
+unconfirmed volumes keep 64 KiB. The full report shows the active size
+in `watchBufferBytes`. The budget counts notification bytes. Decoded
 names, kernel memory and temporary copies need additional space.
 
 Windows signals completed batches. During a large baseline scan the
@@ -235,7 +250,7 @@ The explanation names the variable and omits its value.
 for the current directory or explicit `-C` root. They do not follow
 `GIT_DIR` to another worktree or start a new daemon.
 
-Compare two `git fastgit stats --json` reports with the same `pid`.
+Compare two `git fastgit stats --full --json` reports with the same `pid`.
 Counters accumulate for the lifetime of the process.
 
 | Counter | What changed |
@@ -341,7 +356,7 @@ bounded path list can require a full scan. A scoped status may skip its
 stat write. An explicit `git update-index --refresh` still verifies
 eligibility for a complete refresh.
 
-Use `git fastgit stats --json` to see how much work was shared.
+Use `git fastgit stats --full --json` to see how much work was shared.
 
 - `writerChecks` counts writer requests handled by a warm daemon.
 - `indexPrefetches` counts completed background index reads.
@@ -403,7 +418,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.7 can update a registered FastGit 0.5.6 installation based
+FastGit 0.5.8 can update a registered FastGit 0.5.6 or 0.5.7 installation
 on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
 confirm the installation path, or choose **Hot update** when the full
 installer offers it. Both use the same offline updater. It keeps your
@@ -412,15 +427,27 @@ during setup, it stays uninstalled.
 
 Running commands can finish with their loaded code. Files switch one at
 a time, so wait for success before starting new commands. Then check
-`git --version`. The next accelerated query starts a new cache daemon
-when the build changes.
+`git --version`. The updater leaves running daemons alone. The next
+accelerated query from the updated client replaces the old daemon for
+that worktree. To see the switch, run these commands at its root.
+
+```powershell
+git fastgit stats
+git --no-optional-locks status --short -uall
+git fastgit stats
+```
+
+If the first report shows `FastGit 0.5.8   daemon 0.5.7 (PID 1234)`,
+the old daemon is still running. The read-only status query triggers the
+switch. The second report should show matching versions and a new PID.
+Use `git fastgit restart` to switch immediately without a scan.
 
 For a scripted update, run the downloaded EXE from PowerShell. Use an
 elevated terminal to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.7-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.8-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```

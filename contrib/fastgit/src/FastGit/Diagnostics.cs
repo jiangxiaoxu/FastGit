@@ -15,6 +15,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     DateTime? ObservedAt, DateTime? VerifiedAt)
 {
     public DateTime StartedAt { get; init; }
+    public string? DaemonVersion { get; init; }
     public string PriorityClass { get; init; } = "";
     public string? ProcessorAffinity { get; init; }
     public bool? EfficiencyCoresOnly { get; init; }
@@ -26,7 +27,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long JournalWrites { get; init; }
     public long ImportedTrees { get; init; }
     public long ScanBatches { get; init; }
-    public long AbortedScans { get; init; }
+    public long? AbortedScans { get; init; }
     public string? LastGapDetail { get; init; }
     public string? RenewalBlocker { get; init; }
     public string? LastRenewalBlocker { get; init; }
@@ -181,6 +182,7 @@ internal sealed partial class Repository
             observedAt, verifiedAt)
         {
             StartedAt = startedAt,
+            DaemonVersion = Program.Version,
             PriorityClass = process.PriorityClass.ToString(),
             ProcessorAffinity = affinity.Mask,
             EfficiencyCoresOnly = affinity.EfficiencyOnly,
@@ -209,39 +211,7 @@ internal sealed partial class Repository
             TreeScanSeconds = treeScanSeconds
         };
         if (json) return Result.Text(JsonSerializer.Serialize(stats, Reports.Default.ServiceStats));
-        return Result.Text($"""
-            FastGit running (PID {stats.Pid})
-            Priority: {stats.PriorityClass}
-            Processor affinity: {stats.ProcessorAffinity ?? "unavailable"}
-            Efficiency cores only: {stats.EfficiencyCoresOnly?.ToString() ?? "unknown"}
-            Worktree: {root}
-            Git: {stats.Git}
-            Index: {stats.IndexPath}
-            Watching: {stats.Watching}
-            USN cross-check: {stats.Journal}
-            Last monitoring gap: {stats.LastGap ?? "-"}
-            Last gap detail: {stats.LastGapDetail ?? "-"}
-            Last invalidation: {stats.LastInvalidation ?? "-"}
-            Renewal blocker: {stats.RenewalBlocker ?? "-"}, last expiry: {stats.LastRenewalBlocker ?? "-"}
-            Generation: {generation}, hits: {hits}, misses: {misses}
-            Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}
-            Scans stopped early: {abortedScans}
-            Directories: {scannedDirectories}, untracked candidates: {untrackedCandidates}
-            Last scan fallback: {scanFallback ?? "-"}
-            Index transitions: {indexTransitions}
-            Writer checks: {writerChecks}, index prefetches: {indexPrefetches}
-            Index writes: {indexWrites}, Git calls: {git.Calls}, delegated: {forwarded}
-            Notification batches: {backgroundBatches}
-            Coalesced events: {coalescedEvents}
-            Background file checks: {backgroundStats}
-            Baselines: {baselineStarts}, stat scans: {statScans}
-            Shared reads: {sharedReads}
-            Full untracked listings: {git.UntrackedScans}
-            Last fallback: {lastFallback ?? "-"}
-            Worktree observed (UTC): {observedAt:O}
-            Last verification (UTC): {verifiedAt:O}
-            Working set: {stats.WorkingSetBytes / 1048576.0:F1} MiB
-            """);
+        return StatsDisplay.Text(stats, full: true);
     }
 
     private Result Inspect(bool json)

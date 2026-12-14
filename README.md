@@ -74,7 +74,9 @@ Run these commands at a worktree root with FastGit on your PATH.
 
 | Command | When to use it |
 | --- | --- |
-| `git fastgit stats --json` | Check hits, scans and fallback reasons. |
+| `git fastgit stats` | Compare client and daemon versions without starting or restarting the daemon. |
+| `git fastgit stats --json` | Check hits, scans and the last fallback. |
+| `git fastgit stats --full --json` | Read all available counters and diagnostics. |
 | `git fastgit logs` | See recent scans, slow requests and lock waits. |
 | `git fastgit report` | Summarize directory scans, monitoring gaps and time spent before fallback. |
 | `git ls-files --others --exclude-standard` | List untracked files. |

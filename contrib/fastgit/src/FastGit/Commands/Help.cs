@@ -10,8 +10,9 @@ internal static class Help
         ["start"] = "start                     Start without scanning.",
         ["stop"] = "stop                      Stop the service and release its in-memory snapshots.",
         ["restart"] = "restart                   Reload the executable, environment and configuration.",
-        ["status"] = "status [--json]           Report whether the service is running, without starting it.",
-        ["stats"] = "stats [--json]            Query counters, working set, CPU and last fallback.",
+        ["status"] = "status [--full] [--json]  Alias for stats. Never start or restart the daemon.",
+        ["stats"] = "stats [--full] [--json]   Show client and daemon versions, CPU, memory and cache activity.\n" +
+            "                          Use --full for all counters and diagnostics.",
         ["logs"] = "logs [--json] [--limit <n>]  Show recent worktree events " +
             "(1-1000, default 20).\n" +
             "logs --path               Print the current log file path.\n" +
@@ -62,7 +63,7 @@ internal static class Help
             if (Topics.TryGetValue(topic, out var help)) return Result.Text($"Usage: {tool} " + help);
         }
         if (args[0] is "logs" or "report") return LogCommand.Run(route);
-        if (args is ["version"]) return Result.Text($"FastGit {typeof(Program).Assembly.GetName().Version!.ToString(3)}");
+        if (args is ["version"]) return Result.Text($"FastGit {Program.Version}");
         if (args is ["capabilities"] or ["capabilities", "--json"])
         {
             string[] commands = ["status", "ls-files", "diff", "diff-files", "diff-index",
@@ -98,10 +99,14 @@ internal static class Help
             return Result.Text($"Route: {mode}\nIndex writes: {write}{reason}");
         }
         if (args is ["start" or "restart" or "stop" or "snapshot" or "verify"] or ["verify", "--full"]
-            or ["check", "--", _] or ["doctor" or "stats" or "status"] or ["doctor" or "stats" or "status", "--json"]
+            or ["check", "--", _] or ["doctor"] or ["doctor", "--json"]
+            or ["stats" or "status"] or ["stats" or "status", "--json" or "--full"]
+            or ["stats" or "status", "--json", "--full"] or ["stats" or "status", "--full", "--json"]
             or ["index", "inspect" or "verify" or "plan"] or ["index", "inspect", "--json"]
             or ["cache", "rebuild" or "invalidate"] or ["lock", "status" or "wait"])
             return null;
+        if (args[0] == "stats")
+            return Result.Failure($"usage: {tool} stats [--full] [--json]", 2);
         if (args[0] == "status")
             return Result.Failure($"'{tool} status' reports the service. Use 'git status' for worktree changes.", 2);
         return Result.Failure($"unknown management command or option. See '{tool} --help'.", 2);

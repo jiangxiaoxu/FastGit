@@ -27,7 +27,7 @@ function Get-TestWorktree([string]$Name) {
 }
 
 function Get-WorktreeStats([string]$Path) {
-	$stats = 'fastgit', 'stats', '--json'
+	$stats = 'fastgit', 'stats', '--full', '--json'
 	$result = Invoke-Program $git $stats $Path $isolated
 	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }

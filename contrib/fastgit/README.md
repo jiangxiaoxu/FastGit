@@ -99,12 +99,17 @@ behavior.
 
 ## 服务与诊断
 
-`self status`, `self stats` and `self stop` never start a service. Explicit
-`self start` does not build a snapshot. Use `self stats --json` to inspect
-`watching`, `pid`, `workingSetBytes` and `privateBytes`. The service keeps
-its snapshots until invalidated or stopped. Every two seconds while idle,
-it checks for a moved, deleted or replaced worktree and exits if the
-original directory is gone. Use `self stop` to free the memory earlier.
+`self stats` and `self status` show the same summary without starting
+or restarting the service. `clientVersion` identifies the caller and
+`daemonVersion` identifies the running service, or is null when stopped.
+Both commands accept `--full` for all available counters and `--json`
+for indented JSON in either view.
+
+`self stop` never starts a service. Explicit `self start` does not build
+a snapshot. The service keeps its snapshots until invalidated or stopped.
+Every two seconds while idle, it checks for a moved, deleted or replaced
+worktree and exits if the original directory is gone. Use `self stop` to
+free the memory earlier.
 
 Set `FASTGIT_AFFINITY=efficiency` to restrict the standalone frontend
 and its children to available efficiency cores on supported CPUs.
@@ -121,6 +126,7 @@ scans in the most recent 1000 events. The Windows package accepts
 fastgit self status
 fastgit self start
 fastgit self stats --json
+fastgit self stats --full --json
 fastgit self logs --json --limit 50
 fastgit self report --json
 fastgit self doctor
@@ -140,7 +146,7 @@ fastgit self restart
 fastgit self stop
 ```
 
-- `stats --json` 中 `nativeScans` 是 FastGit 独立建立状态的次数, `scanFallback` 记录转为完整核验的原因. `incrementalScans` 表示按路径更新, `indexWrites` 仅统计 FastGit 自主写入.
+- `stats --full --json` 中 `nativeScans` 是 FastGit 独立建立状态的次数, `scanFallback` 记录转为完整核验的原因. `incrementalScans` 表示按路径更新, `indexWrites` 仅统计 FastGit 自主写入.
 - `index plan` 只读预览当前索引的自主刷新条件. 大型索引通过 Windows 文件属性扫描筛选待核对项, 不信任 Git 的 FSMonitor 有效位. `index verify` 与 Git 的 `ls-files --stage -z` 做字节比较.
 - `verify` 另查默认状态. 与禁用缓存的 Git 不一致时清除快照并返回非零码. `verify --full` 强制 all 模式, 同时与当前配置的 Git 比较. 仅当前配置的 Git 与磁盘基线不同时, 打印警告和两边各自独有的前 10 行, 验收仍以磁盘基线为准.
 - `check -- <文件>` 只读比对指定文件的索引对象, Windows 文件打开, 父目录枚举以及两种 Git 状态. 输出当前工作树的完整路径, 便于辨别同名仓库. 有分歧时退出 1. 它不自动还原文件, 不改变索引或配置.

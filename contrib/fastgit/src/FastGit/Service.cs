@@ -226,9 +226,11 @@ internal static partial class Service
 
     public static int? Call(Route route, bool replaced = false)
     {
-        int Stopped() => Program.Print(Result.Text(
-            route.Args.Contains("--json") ? "{\"running\":false}" :
-                "FastGit is stopped."));
+        bool stats = route.Operation == Operation.Self &&
+            route.Args is ["stats" or "status", ..];
+        int Stopped() => Program.Print(stats
+            ? StatsDisplay.Stopped(route.Args.Contains("--json"))
+            : Result.Text("FastGit is stopped."));
 
         if (FileIdentity.At(route.Root) is not { } rootId)
             return route.Passive ? Stopped() : null;
@@ -243,9 +245,12 @@ internal static partial class Service
             string context = Context(input, input == InputKind.Strict ?
                 null : MissingHomeBin());
             string output = (route.Terminal ? "1" : "0") + settings?.Key;
+            // Keep the wire request readable by pre-update daemons. The
+            // requesting client owns the choice of summary or full output.
+            string[] args = stats ? [route.Args[0], "--json"] : route.Args;
             return Encoding.UTF8.GetBytes(string.Join('\0',
                 [context, output, route.OptionalLocks ? "1" : "0",
-                 .. route.Config, route.Command, .. route.Args]));
+                 .. route.Config, route.Command, .. args]));
         }
         byte[] request = Request(display);
         if (request.Length > RequestLimit) return null;
@@ -284,7 +289,7 @@ internal static partial class Service
                 request = Request(null);
             marker?.Dispose();
         }
-        using var stopping = self && route.Args is ["stop"] ? ServerProcess(client) : null;
+        using var server = stats || self && route.Args is ["stop"] ? ServerProcess(client) : null;
         Span<byte> header = stackalloc byte[12];
         BinaryPrimitives.WriteInt32LittleEndian(header, request.Length);
         client.Write(header[..4]);
@@ -307,9 +312,15 @@ internal static partial class Service
         int stderr = BinaryPrimitives.ReadInt32LittleEndian(header[8..]);
         if ((uint)stdout > ReplyLimit || (uint)stderr > ReplyLimit)
             throw new InvalidDataException("invalid response length.");
+        if (stats && code == 0 && stderr == 0)
+        {
+            byte[] data = new byte[stdout];
+            client.ReadExactly(data);
+            return Program.Print(StatsDisplay.Format(route.Args, data, server));
+        }
         if (stdout > 0) Transfer(client, Console.OpenStandardOutput(), stdout);
         if (stderr > 0) Transfer(client, Console.OpenStandardError(), stderr);
-        if (stopping != null && !stopping.WaitForExit(5000))
+        if (!stats && server != null && !server.WaitForExit(5000))
             throw new TimeoutException("service has not stopped yet.");
         return code;
     }

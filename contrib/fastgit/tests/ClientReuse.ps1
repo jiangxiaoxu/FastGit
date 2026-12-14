@@ -54,7 +54,7 @@ function Read-Client([string]$Caller, [string[]]$Command) {
 		-ExpectedExit -1
 	$expected = Invoke-Reference $Command $settings
 	Assert-ProgramEqual $actual $expected "$Caller $Command"
-	$stats = 'self', 'stats', '--json'
+	$stats = 'self', 'stats', '--full', '--json'
 	$result = Invoke-Program $Exe $stats -Environment $settings
 	$utf8.GetString($result.Stdout) | ConvertFrom-Json
 }
@@ -99,7 +99,7 @@ function Test-PassiveCommands {
 	$before = Get-Stats
 	foreach ($running in $true, $false) {
 		foreach ($op in 'stats', 'status') {
-			$query = '-C', $repo, $manage, $op, '--json'
+			$query = '-C', $repo, $manage, $op, '--full', '--json'
 			$r = Invoke-Program $client $query $sandbox $settings
 			$data = $utf8.GetString($r.Stdout) | ConvertFrom-Json
 			if ($data.running -ne $running -or ($running -and

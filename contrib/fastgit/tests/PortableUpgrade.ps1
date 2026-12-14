@@ -25,15 +25,17 @@ function Invoke-GitText([string[]]$Arguments) {
 function Get-StatusStats {
 	$result = Invoke-Program $git $query $repo $isolated
 	Assert-ProgramEqual $result $expected "status in $root"
-	$json = Invoke-GitText @('fastgit', 'stats', '--json')
+	$json = Invoke-GitText @('fastgit', 'stats', '--full', '--json')
 	$stats = $json | ConvertFrom-Json
-	if (!$stats.running -or $stats.git -ne $git) {
+	if (!$stats.running -or $stats.git -ne $git -or
+		$stats.clientVersion -cne $names.Tag -or $stats.daemonVersion -cne $names.Tag) {
 		throw "Wrong daemon after status in $root. $json"
 	}
 	$stats
 }
 
-function Test-LiveUpgrade([int]$OldId) {
+function Test-LiveUpgrade($Before) {
+	$OldId = $Before.pid
 	$old = Get-Process -Id $OldId
 	try {
 		if ($old.Path -eq $manager) {
@@ -49,10 +51,15 @@ function Test-LiveUpgrade([int]$OldId) {
 			[File]::ReadAllText($buildFile) -cne $buildStamp) {
 			throw 'Upgrade did not restore the packaged build'
 		}
-		if ($old.HasExited) {
-			throw "Daemon $OldId exited during extraction"
+		# The release ID changed, but both binaries have the same version.
+		# Reading stats must leave the previous daemon and snapshot intact.
+		$stats = (Invoke-GitText @('fastgit', 'stats', '--json')) | ConvertFrom-Json
+		if ($old.HasExited -or !$stats.running -or $stats.pid -ne $OldId -or
+			$stats.clientVersion -cne $names.Tag -or $stats.daemonVersion -cne $names.Tag -or
+			$stats.fullScans -ne $Before.fullScans) {
+			throw "Expected daemon $OldId to survive extraction and stats. $stats"
 		}
-		# The first command after extraction must handle the change.
+		# The first status after extraction must handle the change.
 		$newId = (Get-HotReadStats { Get-StatusStats }).pid
 		if ($newId -eq $OldId -or !$old.WaitForExit(5000)) {
 			throw "Daemon did not retire. Old $OldId, new $newId"
@@ -166,7 +173,7 @@ try {
 	$buildStamp = [File]::ReadAllText($buildFile)
 	[File]::WriteAllText($buildFile, 'prior build')
 	try {
-		$first = (Get-HotReadStats { Get-StatusStats }).pid
+		$first = Get-HotReadStats { Get-StatusStats }
 		Test-LiveUpgrade $first
 	} finally {
 		$null = Invoke-GitText @('fastgit', 'stop')

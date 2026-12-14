@@ -266,6 +266,7 @@ function Assert-Payload {
 	$notes = [File]::ReadAllText("$root/ReleaseNotes.html")
 	if (!$notes.Contains("FastGit $tag by jiangxiaoxu") -or
 		!$notes.Contains('Hot update') -or !$notes.Contains('git fastgit report') -or
+		!$notes.Contains('git fastgit stats --full --json') -or
 		!$notes.Contains('git update') -or
 		![File]::Exists("$root/usr/share/fastgit/README.md")) {
 		throw 'Missing release documentation'
@@ -317,7 +318,7 @@ function Test-ExtractedGit {
 			if ((Invoke-GitText $query) -cne "A  probe.txt`0") {
 				throw 'Incorrect status from installer payload'
 			}
-			$json = Invoke-GitText @('fastgit', 'stats', '--json')
+			$json = Invoke-GitText @('fastgit', 'stats', '--full', '--json')
 			$json | ConvertFrom-Json
 		}
 		if ($hot.git -ne $git) { throw "Wrong daemon for $git" }

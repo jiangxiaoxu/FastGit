@@ -66,7 +66,7 @@ function Assert-Report {
 }
 
 function Read-Service([string]$Tree = $repo) {
-	$query = 'self', 'stats', '--json'
+	$query = 'self', 'stats', '--full', '--json'
 	$result = Invoke-Program $Exe $query $Tree $common
 	$utf8.GetString($result.Stdout) | ConvertFrom-Json
 }
