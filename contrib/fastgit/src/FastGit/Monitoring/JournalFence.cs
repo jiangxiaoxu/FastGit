@@ -20,15 +20,49 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     public bool RetryLater { get; private set; }
 
+    // Preserve the original four pages even on slow volumes. A burst
+    // under one parent can span many more cheap pages. Limit the whole
+    // extended batch to leave room for the rest of a 50 ms writer probe.
+    internal struct ReadBudget(TimeProvider clock)
+    {
+        private readonly long started = clock.GetTimestamp();
+        private int pages;
+
+        public readonly bool Extended => pages > 4;
+        public readonly bool Expired => Extended &&
+            clock.GetElapsedTime(started) >= TimeSpan.FromMilliseconds(12);
+
+        public bool TryBeginPage()
+        {
+            pages++;
+            return !Expired;
+        }
+    }
+
     internal readonly record struct Watermark(ulong Journal, long First, long Next)
     {
         public bool Covers(Watermark previous) =>
             Journal == previous.Journal && First <= previous.Next && previous.Next <= Next;
+
+        // A read can return records appended after the first query.
+        // Confirm coverage, but never skip unread records from the
+        // second query.
+        public Watermark? ReadThrough(long position, Watermark? current) =>
+            current is { } latest && latest.Covers(this) &&
+            Next <= position && position <= latest.Next
+                ? latest with { Next = position } : null;
     }
 
     internal readonly record struct ParentId(UInt128 Value, bool Extended)
     {
         public bool DeletedSubtree { get; init; }
+        public UInt128 FirstChild { get; init; }
+        public bool Ambiguous { get; init; }
+
+        // Metadata has its own rules for maintenance and cookie traffic.
+        public bool BlocksRenewal(string parent) =>
+            (FirstChild == 0 || Ambiguous) && parent != ".git" &&
+            !parent.StartsWith(".git/", StringComparison.Ordinal);
     }
 
     private JournalFence(SafeFileHandle volume, string root, Watermark cursor)
@@ -65,8 +99,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     // A non-null result requires a fresh baseline. Do not report the
     // names or file IDs of other directories on the volume.
-    public string? Drain(HashSet<string> directories)
+    public string? Drain(HashSet<string> directories, out bool ambiguous)
     {
+        ambiguous = false;
         var previous = _cursor;
         _cursor = Query(_volume);
         if (previous is not { } start || _cursor is not { } end ||
@@ -81,13 +116,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             int count = 0;
             long position = start.Next;
-            for (int page = 0; position < end.Next; page++)
+            var budget = new ReadBudget(TimeProvider.System);
+            while (position < end.Next)
             {
-                if (page == 4)
-                {
-                    RetryLater = true;
-                    return "USN page limit";
-                }
+                if (!budget.TryBeginPage()) return TimeLimit();
                 if (!ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size))
                     return "USN read failed";
@@ -99,11 +131,23 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 }
             }
 
+            // Recheck extended reads even on an exact page boundary.
+            if (budget.Expired) return TimeLimit();
+            var consumed = end;
+            if (budget.Extended || position > end.Next)
+            {
+                if (start.ReadThrough(position, Query(_volume))
+                    is not { } confirmed)
+                    return "USN journal discontinuity";
+                consumed = confirmed;
+            }
+
             // USN 无文件名. 仅在批内按父 ID 去重, 目录可能随时改名或被删除.
             var changed = new List<string>();
             Span<char> path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
             foreach (ParentId id in parents[..count])
             {
+                if (budget.Expired) return TimeLimit();
                 using var directory = OpenParent(id);
                 if (directory.IsInvalid)
                 {
@@ -114,10 +158,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 }
                 int length = ReadPath(directory, path);
                 if (length == 0) return "USN parent path unavailable";
+                int before = changed.Count;
                 if (!CollectDirectory(_root, path[..length], changed,
                     id.DeletedSubtree))
                     return "USN ambiguous or deleted worktree directory";
+                if (changed.Count != before && id.BlocksRenewal(changed[^1]))
+                    ambiguous = true;
             }
+            if (budget.Expired) return TimeLimit();
+            _cursor = consumed;
             directories.UnionWith(changed);
             return null;
         }
@@ -127,6 +176,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
             parents.Clear();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
+    }
+
+    private string TimeLimit()
+    {
+        RetryLater = true;
+        return "USN time limit";
     }
 
     private static Watermark? Query(SafeFileHandle volume)
@@ -183,6 +238,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 return false;
             previous = usn;
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
+            var child = ReadId(data[8..], extended);
             int parent = FindId(parents[..count], id);
             if (parent < 0)
             {
@@ -193,24 +249,37 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return false;
                 }
                 parent = count++;
-                parents[parent] = id;
+                parents[parent] = id with { FirstChild = child.Value };
             }
+
+            // One notification can cover repeated writes to one file.
+            // It cannot account for a sibling, an ACL change or a
+            // directory swap. Keep that uncertainty across page breaks.
+            const uint create = 0x100, delete = 0x200, security = 0x800;
+            const uint rename = 0x3000, hardLink = 0x10000;
+            const uint reparse = 0x100000;
+            int offset = extended ? 56 : 40;
+            uint reason = ReadUInt32LittleEndian(data[offset..]);
+            bool directory = (ReadUInt32LittleEndian(data[(offset + 12)..]) &
+                (uint)FileAttributes.Directory) != 0;
+            if (parents[parent].FirstChild != child.Value ||
+                (reason & (security | hardLink | reparse)) != 0 ||
+                directory && (reason & (create | delete | rename)) != 0)
+                parents[parent] = parents[parent] with { Ambiguous = true };
 
             // A directory removed in this batch cannot be opened by ID.
             // Its deletion reports the surviving parent. Carry the need
             // to prove it is outside the worktree up the deletion chain.
-            const uint fileDelete = 0x200;
-            int reason = extended ? 56 : 40;
-            if ((ReadUInt32LittleEndian(data[reason..]) & fileDelete) != 0 &&
-                (ReadUInt32LittleEndian(data[(reason + 12)..]) &
-                    (uint)FileAttributes.Directory) != 0)
+            if (directory && (reason & delete) != 0)
             {
-                var deleted = ReadId(data[8..], extended);
-                int old = FindId(parents[..count], deleted);
+                int old = FindId(parents[..count], child);
                 if (old == parent) return false;
                 if (old >= 0)
                 {
-                    parents[parent] = id with { DeletedSubtree = true };
+                    parents[parent] = parents[parent] with
+                    {
+                        DeletedSubtree = true
+                    };
                     parents[old] = parents[--count];
                 }
             }

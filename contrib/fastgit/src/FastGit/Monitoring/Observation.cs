@@ -20,15 +20,24 @@ internal sealed class Observation : IDisposable
     private Stamp index, head, packed;
     private readonly string headPath, packedPath;
     private long checkedSince = Environment.TickCount64;
-    private bool observedChanges;
+    private readonly Renewal renewal;
     private readonly FileIdentity? initialIndex;
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
-    private long LifetimeMs => HasJournal ? 300_000 : WatchOnlyLifetimeMs;
     public bool HasJournal => journal != null;
     public bool JournalBlocked => journal?.RetryLater == true;
     public Stamp IndexStamp => index;
     public FileIdentity RootIdentity => worktree.Identity;
+
+    // Borrowed wait handles. Refresh the wait set after replacing this
+    // observation or reaching the budget of any one of the watches.
+    public WaitHandle[] Signals { get; }
+    public bool CanCollect => worktree.CanCollect &&
+        repository?.CanCollect != false && common?.CanCollect != false;
+
+    // Unverified worktree notifications, including .git. Borrow only
+    // until Collect or Drain. Never use this preview to certify a reply.
+    public ReadOnlySpan<PathChange> CollectedPaths => worktree.CollectedPaths;
 
     public Observation(RepositoryLayout layout, bool useJournal)
     {
@@ -42,7 +51,13 @@ internal sealed class Observation : IDisposable
                 repository = new DirectoryWatch(layout.GitDir, true);
             if (!layout.CommonDir.Equals(layout.GitDir, StringComparison.OrdinalIgnoreCase))
                 common = new DirectoryWatch(layout.CommonDir, true);
+            Signals = new WaitHandle[1 + (repository == null ? 0 : 1) +
+                (common == null ? 0 : 1)];
+            Signals[0] = worktree.Signal;
+            if (repository != null) Signals[1] = repository.Signal;
+            if (common != null) Signals[^1] = common.Signal;
             if (useJournal) journal = JournalFence.TryOpen(layout.Root);
+            renewal = new Renewal(HasJournal);
             index = Stamp.Read(layout.IndexPath);
             infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
                 "info"));
@@ -51,6 +66,16 @@ internal sealed class Observation : IDisposable
             packed = Stamp.Read(packedPath);
         }
         catch { Dispose(); throw; }
+    }
+
+    // Notifications can precede the USN record. Retain them until the
+    // next regular drain, including the final check during a query.
+    public void Collect()
+    {
+        if (!CanCollect) return;
+        worktree.Collect();
+        repository?.Collect();
+        common?.Collect();
     }
 
     public bool StillWatchingOriginalPaths() =>
@@ -85,6 +110,42 @@ internal sealed class Observation : IDisposable
         return path.SequenceEqual("fsmonitor--daemon/cookies");
     }
 
+    internal enum Lifetime { Current, Verify, Expired }
+
+    internal sealed class Renewal(bool hasJournal)
+    {
+        private readonly int lifetime = hasJournal
+            ? 300_000 : WatchOnlyLifetimeMs;
+        public bool Eligible { get; private set; } = hasJournal;
+
+        public void Block() => Eligible = false;
+
+        // A rule or nested repository can affect more than this name.
+        public void ObservePath(ReadOnlySpan<char> path)
+        {
+            if (!Eligible) return;
+            const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+            foreach (var part in path.Split('/'))
+            {
+                var name = path[part];
+                if (name.Equals(".git", cmp) ||
+                    name.Equals(".gitignore", cmp) ||
+                    name.Equals(".gitattributes", cmp) ||
+                    name.Equals(".gitmodules", cmp))
+                {
+                    Block();
+                    return;
+                }
+            }
+        }
+
+        public Lifetime Decide(long elapsed)
+        {
+            if (elapsed <= lifetime) return Lifetime.Current;
+            return Eligible ? Lifetime.Verify : Lifetime.Expired;
+        }
+    }
+
     public Changes Drain(bool publishing = false, bool cachedOutput = false)
     {
         string? invalidation = !StillWatchingOriginalPaths()
@@ -96,7 +157,7 @@ internal sealed class Observation : IDisposable
         bool objects = false;
         bool refs = Changed(ref head, headPath);
         refs |= Changed(ref packed, packedPath);
-        observedChanges |= refs;
+        if (refs) renewal.Block();
         PrefetchBatch? prefetch = null;
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -111,13 +172,13 @@ internal sealed class Observation : IDisposable
                 infoDirectory != null &&
                 FileIdentity.At(Path.Combine(gitDir, path)) == infoDirectory)
                 return;
-            if (HasJournal && !observedChanges)
+            if (renewal.Eligible)
             {
                 int end = path.LastIndexOf('/');
                 if (end < 0 || !IsCookieDirectory(path.AsSpan(0, end)))
                 {
                     if (!(prefetch ??= new()).Accept(path, kind))
-                        observedChanges = true;
+                        renewal.Block();
                     else if (worktreePath != null && parents.Count != 0)
                         parents.Remove(worktreePath[
                             ..worktreePath.LastIndexOf('/')]);
@@ -156,7 +217,9 @@ internal sealed class Observation : IDisposable
             }
         }
 
-        string? reason = journal?.Drain(parents);
+        bool ambiguous = false;
+        string? reason = journal?.Drain(parents, out ambiguous);
+        if (ambiguous) renewal.Block();
         bool lost = reason != null;
         List<PathChange> events = [];
         lost |= !worktree.Drain(events);
@@ -169,22 +232,23 @@ internal sealed class Observation : IDisposable
             else if (item.Path.Equals(".git",
                 StringComparison.OrdinalIgnoreCase))
             {
-                observedChanges = true;
+                renewal.Block();
                 metadata |= repository != null;
             }
             else
             {
                 paths.Add(item);
+                renewal.ObservePath(item.Path);
                 int slash = item.Path.LastIndexOf('/');
                 parents.Remove(slash < 0 ? "" : item.Path[..slash]);
             }
         }
         // USN records have no names. Only discount a metadata parent
         // matched by a specific maintenance notification, or a cookie.
-        if (!observedChanges)
-            observedChanges = parents.Any(p =>
-                !p.StartsWith(".git/", StringComparison.Ordinal) ||
-                !IsCookieDirectory(p.AsSpan(5)));
+        if (renewal.Eligible && parents.Any(p =>
+            !p.StartsWith(".git/", StringComparison.Ordinal) ||
+            !IsCookieDirectory(p.AsSpan(5))))
+            renewal.Block();
         // 卷日志有变化而工作树通知没有覆盖对应目录时, 禁止复用原结果.
         if (parents.Any(p => !p.Equals(".git", StringComparison.OrdinalIgnoreCase) &&
             !p.StartsWith(".git/", StringComparison.OrdinalIgnoreCase)))
@@ -207,10 +271,14 @@ internal sealed class Observation : IDisposable
                 ObserveGitPath(item.Path, item.Kind, layout.CommonDir);
         }
         metadata |= (refs || objects) && layout.RefDependentConfig;
-        observedChanges |= changedIndex || metadata || lost ||
-            paths.Count != 0 || prefetch is { Confirmed: false };
-        if ((!HasJournal || observedChanges) &&
-            Environment.TickCount64 - checkedSince > LifetimeMs)
+        // Keep every ordinary path in Changes. Writer probes queue it and
+        // EnsureFresh reconciles it or drops the affected views before a
+        // reply. Any path arriving during the query still forces a retry.
+        if (changedIndex || metadata || lost ||
+            prefetch is { Confirmed: false })
+            renewal.Block();
+        if (renewal.Decide(Environment.TickCount64 - checkedSince) ==
+            Lifetime.Expired)
         {
             metadata = true;
             invalidation ??= "snapshot expired";
@@ -231,9 +299,9 @@ internal sealed class Observation : IDisposable
     public bool WithinLifetime(Git git)
     {
         long now = Environment.TickCount64;
-        if (now - checkedSince <= LifetimeMs)
-            return true;
-        if (observedChanges || !HasJournal || initialIndex == null ||
+        Lifetime state = renewal.Decide(now - checkedSince);
+        if (state == Lifetime.Current) return true;
+        if (state == Lifetime.Expired || initialIndex == null ||
             FileIdentity.At(layout.IndexPath) != initialIndex ||
             !layout.ConfirmQuietBaseline(git)) return false;
         checkedSince = now;

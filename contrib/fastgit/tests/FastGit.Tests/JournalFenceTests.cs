@@ -5,6 +5,60 @@ namespace FastGit;
 
 public sealed class JournalFenceTests
 {
+    private sealed class TestClock : TimeProvider
+    {
+        public long Milliseconds { get; set; }
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Milliseconds;
+    }
+
+    [Fact]
+    public void SlowSmallBatchesStillHaveFourPages()
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock);
+        clock.Milliseconds = 100;
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.True(budget.TryBeginPage());
+            Assert.False(budget.Extended);
+            Assert.False(budget.Expired);
+        }
+        Assert.False(budget.TryBeginPage());
+        Assert.True(budget.Expired);
+    }
+
+    [Fact]
+    public void ExtendedReadsShareOneDeadlineThroughParentLookup()
+    {
+        var clock = new TestClock { Milliseconds = 500 };
+        var budget = new ReadBudget(clock);
+        ParentId[] ids = new ParentId[1];
+        int count = 0;
+        long position = 100;
+        for (int i = 0; i < 31; i++)
+        {
+            clock.Milliseconds = 500 + i / 3;
+            Assert.True(budget.TryBeginPage());
+            Assert.Equal(i >= 4, budget.Extended);
+
+            // A sibling in an extra page still blocks renewal even
+            // when all later pages return to the original child.
+            UInt128 child = i == 5 ? 3U : 2U;
+            var page = ChildPage(position, 3, child, 1, 1, false);
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+            Assert.Equal(1, count);
+            Assert.Equal(i >= 5, ids[0].BlocksRenewal("Tools"));
+        }
+
+        clock.Milliseconds = 511;
+        Assert.False(budget.Expired);
+        clock.Milliseconds++;
+        Assert.True(budget.Expired);
+        Assert.False(budget.TryBeginPage());
+    }
+
     [Fact]
     public void RequiresContinuousJournalCoverage()
     {
@@ -14,6 +68,47 @@ public sealed class JournalFenceTests
         Assert.False(new Watermark(15, 10, 300).Covers(previous));
         Assert.False(new Watermark(12, 201, 300).Covers(previous));
         Assert.False(new Watermark(12, 10, 199).Covers(previous));
+    }
+
+    [Fact]
+    public void APageCanIncludeWritesAfterTheFirstQuery()
+    {
+        var start = new Watermark(12, 10, 100);
+        var first = new Watermark(12, 10, 200);
+        var last = new Watermark(12, 40, 400);
+        long position = start.Next;
+        ParentId[] parents = new ParentId[3];
+        int count = 0;
+        // Both parents are seen in one watch batch. Replaying the
+        // second parent would look like a missing notification.
+        var page = Page(first.Next - 1, 300, (3, 1), (3, 2));
+        Assert.True(ParsePage(page, ref position, parents, ref count,
+            out _));
+        Assert.Equal(2, count);
+        Assert.True(position > first.Next);
+        var cursor = start.ReadThrough(position, last).GetValueOrDefault();
+        Assert.Equal(new Watermark(12, 40, 300), cursor);
+        Assert.Equal(cursor, start.ReadThrough(position, cursor));
+
+        // A second query saw more writes than the parsed page. Keep
+        // the next record pending, even if more arrive before the read.
+        count = 0;
+        position = cursor.Next;
+        Assert.True(ParsePage(Page(300, 450, (3, 3)), ref position,
+            parents, ref count, out _));
+        Assert.Equal(1, count);
+        Assert.Equal(new ParentId(3, true), parents[0]);
+    }
+
+    [Fact]
+    public void CannotAdvanceAcrossAChangedOrTruncatedJournal()
+    {
+        var start = new Watermark(12, 10, 100);
+        Assert.Null(start.ReadThrough(300, null));
+        Assert.Null(start.ReadThrough(300, new Watermark(13, 10, 400)));
+        Assert.Null(start.ReadThrough(300, new Watermark(12, 101, 400)));
+        Assert.Null(start.ReadThrough(300, new Watermark(12, 10, 299)));
+        Assert.Null(start.ReadThrough(99, new Watermark(12, 10, 400)));
     }
 
     [Fact]
@@ -35,6 +130,55 @@ public sealed class JournalFenceTests
         Assert.Equal(new ParentId(high, true), parents[0]);
         Assert.Equal(new ParentId(24, false), parents[1]);
         Assert.Equal(new ParentId(high + 1, true), parents[2]);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void OneNotificationCannotExplainSiblingChanges(int format)
+    {
+        ushort version = (ushort)format;
+        UInt128 other = version == 3 ? ((UInt128)1 << 96) + 2 : 3;
+        ParentId[] ids = new ParentId[1];
+        int count = 0;
+        long position = 100;
+        foreach (UInt128 child in new UInt128[] { 2, 2, other, 2 })
+        {
+            var page = ChildPage(position, version, child, 1, 1, false);
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+            Assert.Equal(1, count);
+            Assert.Equal(position >= 400, ids[0].BlocksRenewal("Tools"));
+        }
+        Assert.True(ids[0].BlocksRenewal(""));
+        Assert.False(ids[0].BlocksRenewal(".git"));
+        Assert.False(ids[0].BlocksRenewal(".git/refs"));
+        Assert.True(ids[0].BlocksRenewal(".github"));
+        Assert.True(new ParentId(1, true).BlocksRenewal("Tools"));
+    }
+
+    [Theory]
+    [InlineData(0x800, false)]   // Security
+    [InlineData(0x10000, false)] // Hard link
+    [InlineData(0x100000, false)] // Reparse point
+    [InlineData(0x100, true)]    // Directory created
+    [InlineData(0x200, true)]    // Directory deleted
+    [InlineData(0x1000, true)]   // Rename from
+    [InlineData(0x2000, true)]   // Rename to
+    public void AParentNotificationCannotCertifyStructuralChanges(
+        int reason, bool directory)
+    {
+        foreach (ushort version in new ushort[] { 2, 3 })
+        {
+            ParentId[] ids = new ParentId[1];
+            int count = 0;
+            long position = 100;
+            var page = ChildPage(position, version, 2, 1,
+                (uint)reason, directory);
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+            Assert.True(ids[0].BlocksRenewal("Tools"));
+        }
     }
 
     [Theory]
@@ -78,7 +222,11 @@ public sealed class JournalFenceTests
     }
 
     private static byte[] DeletePage(long start, ushort version,
-        UInt128 child, UInt128 parent)
+        UInt128 child, UInt128 parent) =>
+        ChildPage(start, version, child, parent, 0x80000200, true);
+
+    private static byte[] ChildPage(long start, ushort version,
+        UInt128 child, UInt128 parent, uint reason, bool directory)
     {
         byte[] page = Page(start, start + 100, (version, parent));
         var record = page.AsSpan(8);
@@ -86,9 +234,10 @@ public sealed class JournalFenceTests
             WriteUInt64LittleEndian(record[8..], (ulong)child);
         else
             WriteUInt128LittleEndian(record[8..], child);
-        int reason = version == 2 ? 40 : 56;
-        WriteUInt32LittleEndian(record[reason..], 0x80000200);
-        WriteUInt32LittleEndian(record[(reason + 12)..], 0x10);
+        int offset = version == 2 ? 40 : 56;
+        WriteUInt32LittleEndian(record[offset..], reason);
+        if (directory)
+            WriteUInt32LittleEndian(record[(offset + 12)..], 0x10);
         return page;
     }
 
@@ -192,7 +341,7 @@ public sealed class JournalFenceTests
                 File.AppendAllText(Path.Combine(sibling, "ignored"), "a");
                 File.AppendAllText(Path.Combine(root, "a"), "a");
                 File.AppendAllText(Path.Combine(nested, "b"), "b");
-                if (fence.Drain(changed) != null)
+                if (fence.Drain(changed, out _) != null)
                 {
                     Assert.Empty(changed);
                     continue;

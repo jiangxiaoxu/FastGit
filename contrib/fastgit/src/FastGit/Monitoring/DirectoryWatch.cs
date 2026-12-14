@@ -13,6 +13,7 @@ internal readonly record struct PathChange(string Path, ChangeKind Kind);
 internal sealed unsafe partial class DirectoryWatch : IDisposable
 {
     private const int BufferSize = 64 * 1024;
+    private const int BatchLimit = 32;
     private const int ErrorNotifyEnumDir = 1022;
     private const int ErrorOperationAborted = 995;
     private const NotifyFilters Filter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
@@ -23,11 +24,25 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     public FileIdentity Identity { get; }
     private readonly bool _recursive;
     private readonly ManualResetEvent _ready = new(false);
+    private readonly List<PathChange> _queued = [];
+    private int _queuedBytes;
+    private bool _lost;
     // 异步请求在 P/Invoke 返回后仍可写入这两块内存.
     private readonly byte[] _buffer = GC.AllocateUninitializedArray<byte>(BufferSize, pinned: true);
     private readonly NativeOverlapped[] _operation = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
     private bool _pending;
     private bool _disposed;
+
+    // Borrowed by the serial consumer until this watch is disposed.
+    public WaitHandle Signal => _ready;
+    public ReadOnlySpan<PathChange> CollectedPaths =>
+        CollectionsMarshal.AsSpan(_queued);
+    internal int QueueTarget { get; init; } = 8192;
+    // Reserve room for the entire next completion. A full queue only
+    // pauses background collection. The kernel watch remains armed.
+    public bool CanCollect => !_disposed && !_lost &&
+        _queuedBytes <= (BatchLimit - 1) * BufferSize &&
+        _queued.Count < QueueTarget;
 
     public DirectoryWatch(string path, bool recursive)
     {
@@ -73,14 +88,39 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         }
     }
 
+    // Keep completed batches for the next foreground journal check.
+    // Overflow remains visible even if rearming succeeds immediately.
+    public void Collect()
+    {
+        if (!CanCollect) return;
+        if (ReadAvailable(_queued, collecting: true)) return;
+        _queued.Clear();
+        _lost = true;
+    }
+
     // 不等待未来的通知. 返回 false 时, 调用方须全量核验, 监听仍然有效.
     public bool Drain(List<PathChange> changes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        int start = changes.Count;
+        bool lost = _lost;
+        _lost = false;
+        _queuedBytes = 0;
+        if (_queued.Count != 0)
+        {
+            changes.AddRange(_queued);
+            _queued.Clear();
+        }
+        if (ReadAvailable(changes, collecting: false) && !lost) return true;
+        changes.RemoveRange(start, changes.Count - start);
+        return false;
+    }
+
+    private bool ReadAvailable(List<PathChange> changes, bool collecting)
+    {
         if (!_pending)
             throw new IOException("Directory watch is no longer active.");
 
-        int start = changes.Count;
         try
         {
             fixed (NativeOverlapped* op = _operation)
@@ -97,12 +137,14 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
                     }
 
                     // 成功但字节数为零同样表示溢出. 持续写入时限制本次消费量.
-                    bool complete = batch < 32 && size is > 0 and <= BufferSize &&
+                    bool complete = batch < BatchLimit &&
+                        size is > 0 and <= BufferSize &&
                         AppendChanges(_buffer.AsSpan(0, size), changes);
-                    if (!Arm() || !complete)
+                    if (!Arm() || !complete) return false;
+                    if (collecting)
                     {
-                        changes.RemoveRange(start, changes.Count - start);
-                        return false;
+                        _queuedBytes += size;
+                        if (!CanCollect || batch + 1 == BatchLimit) break;
                     }
                 }
             }

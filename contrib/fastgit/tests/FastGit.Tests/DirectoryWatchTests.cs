@@ -95,6 +95,114 @@ public sealed class DirectoryWatchTests : IDisposable
     }
 
     [Fact]
+    public void BackgroundBatchesRemainOrderedWithTheForegroundTail()
+    {
+        using var watch = new DirectoryWatch(_root, recursive: true);
+        var signal = watch.Signal;
+        watch.Collect();
+        foreach (string name in new[] { "first", "second" })
+        {
+            File.WriteAllText(Path.Combine(_root, name), "new");
+            Assert.True(signal.WaitOne(TimeSpan.FromSeconds(3)));
+            watch.Collect();
+            Assert.True(watch.CanCollect);
+            Assert.Same(signal, watch.Signal);
+        }
+        File.Delete(Path.Combine(_root, "first"));
+        var first = new PathChange("first", ChangeKind.Added);
+        var second = new PathChange("second", ChangeKind.Added);
+        var removed = new PathChange("first", ChangeKind.Removed);
+        var changes = Expect(watch, first, second, removed);
+        Assert.True(changes.IndexOf(first) < changes.IndexOf(second));
+        Assert.True(changes.IndexOf(second) < changes.IndexOf(removed));
+        Assert.Single(changes, item => item == first);
+        Assert.Single(changes, item => item == second);
+        List<PathChange> later = [];
+        Assert.True(watch.Drain(later));
+        Assert.DoesNotContain(first, later);
+        Assert.DoesNotContain(second, later);
+    }
+
+    [Fact]
+    public void PreviewIncludesMetadataAndDoesNotConsumeIt()
+    {
+        var git = Directory.CreateDirectory(
+            Path.Combine(_root, ".git")).FullName;
+        using var watch = new DirectoryWatch(_root, recursive: true);
+        var index = new PathChange(".git/index", ChangeKind.Added);
+        File.WriteAllText(Path.Combine(git, "index"), "new");
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            watch.Collect();
+            return watch.CollectedPaths.Contains(index);
+        }, TimeSpan.FromSeconds(3)));
+        Assert.True(watch.CollectedPaths.Contains(index));
+        Expect(watch, index);
+        Assert.True(watch.CollectedPaths.IsEmpty);
+    }
+
+    [Fact]
+    public void PausedCollectionKeepsTheKernelWatchArmed()
+    {
+        using var watch = new DirectoryWatch(_root, recursive: true)
+        {
+            QueueTarget = 1
+        };
+        File.WriteAllText(Path.Combine(_root, "before"), "1");
+        Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        watch.Collect();
+        Assert.False(watch.CanCollect);
+        Assert.True(watch.CollectedPaths.Contains(
+            new PathChange("before", ChangeKind.Added)));
+        File.WriteAllText(Path.Combine(_root, "tail"), "2");
+        Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        watch.Collect();
+        Assert.False(watch.CanCollect);
+        Assert.False(watch.CollectedPaths.Contains(
+            new PathChange("tail", ChangeKind.Added)));
+        Expect(watch, new PathChange("before", ChangeKind.Added),
+            new PathChange("tail", ChangeKind.Added));
+        Assert.True(watch.CanCollect);
+    }
+
+    [Fact]
+    public void BackgroundOverflowPersistsOnlyOnTheAffectedWatch()
+    {
+        string left = Directory.CreateDirectory(
+            Path.Combine(_root, "left")).FullName;
+        string right = Directory.CreateDirectory(
+            Path.Combine(_root, "right")).FullName;
+        using var busy = new DirectoryWatch(left, recursive: true);
+        using var quiet = new DirectoryWatch(right, recursive: true);
+        File.WriteAllText(Path.Combine(right, "keep"), "ok");
+        Assert.True(quiet.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        quiet.Collect();
+        File.WriteAllText(Path.Combine(left, "before"), "ok");
+        Assert.True(busy.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        busy.Collect();
+        string prefix = Path.Combine(left, new string('x', 160));
+        for (int i = 0; i < 256; i++)
+            File.Create(prefix + i).Dispose();
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            busy.Collect();
+            return !busy.CanCollect;
+        }, TimeSpan.FromSeconds(3)));
+        busy.Collect();
+        Assert.True(busy.CollectedPaths.IsEmpty);
+        Assert.False(quiet.CollectedPaths.IsEmpty);
+        var prior = new PathChange("prior", ChangeKind.Modified);
+        List<PathChange> changes = [prior];
+        Assert.False(busy.Drain(changes));
+        Assert.Equal(prior, Assert.Single(changes));
+        Assert.True(busy.CanCollect);
+        Assert.True(quiet.CanCollect);
+        Expect(quiet, new PathChange("keep", ChangeKind.Added));
+        File.WriteAllText(Path.Combine(left, "after"), "ok");
+        Expect(busy, new PathChange("after", ChangeKind.Added));
+    }
+
+    [Fact]
     public void OverflowInvalidatesTheBatchAndRestartsListening()
     {
         using var watch = new DirectoryWatch(_root, recursive: true);
