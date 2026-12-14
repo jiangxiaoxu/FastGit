@@ -21,6 +21,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private Watermark? _cursor;
     private ImportedDirectories? capture;
     private Action<UInt128, UInt128, uint>? indexObserver;
+    private LfsSnapshots? snapshots;
 
     public bool RetryLater { get; private set; }
     public bool LinksChanged { get; private set; }
@@ -276,7 +277,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ImportedDirectories? imports = null,
         Action<UInt128>? observeFile = null,
         Action<UInt128, UInt128, uint>? observeIndex = null,
-        IgnoredDirectories? ignored = null)
+        IgnoredDirectories? ignored = null, LfsSnapshots? lfs = null)
     {
         Batch++;
         LinksChanged = false;
@@ -299,6 +300,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             capture = imports;
             indexObserver = observeIndex;
+            snapshots = lfs;
             var budget = new ReadBudget(TimeProvider.System);
             var changed = new List<string>();
             long position = start.Next;
@@ -374,6 +376,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             capture = null;
             indexObserver = null;
+            snapshots = null;
             parents.Dispose();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
@@ -539,6 +542,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const uint reparse = 0x100000;
             source?.capture?.Record(id, child.Value, reason, attrs);
             source?.indexObserver?.Invoke(id.Value, child.Value, reason);
+            source?.snapshots?.Observe(id.Value, child.Value, reason, attrs);
             ref var current = ref parents[parent];
             // Keep the general mixed-delete veto. A separate, narrower
             // sequence can be checked against an ignored directory and

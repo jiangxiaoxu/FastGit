@@ -403,7 +403,7 @@ internal sealed partial class Repository(string root) : IDisposable
     }
 
     private GitIndex Index => index ??= GitIndex.Read(layout.IndexPath, layout.HashLength);
-    private WorktreeFiles Files => files ??= new(layout, Index, git, watch!.IndexStamp);
+    private WorktreeFiles Files => files ??= new(layout, Index, git, watch!);
     private UntrackedPaths Boundaries =>
         (untracked ??= new UntrackedPaths(Index)).Prepare(Index);
 
@@ -800,7 +800,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (accepted)
                 {
                     var updated = GitIndex.Parse(published!.Data, Index.HashLength);
-                    files = Files.AfterRefresh(updated, watch.IndexStamp);
+                    files = Files.AfterRefresh(updated);
                     index = updated;
                     refresh.Published(updates);
                     if (updates.Any(u => files.IsRacy(u.MTimeSeconds)))

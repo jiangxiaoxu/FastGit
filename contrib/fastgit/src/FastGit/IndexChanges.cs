@@ -44,7 +44,7 @@ internal sealed partial class Repository
         }
         if (delta == null || !index.CanScopeStatus ||
             !next.CanScopeStatus) return false;
-        var current = new WorktreeFiles(layout, next, git, watch!.IndexStamp);
+        var current = new WorktreeFiles(layout, next, git, watch!);
         long previous = new DateTimeOffset(changes.PreviousIndex.Modified)
             .ToUnixTimeSeconds();
         if (changes.Index)

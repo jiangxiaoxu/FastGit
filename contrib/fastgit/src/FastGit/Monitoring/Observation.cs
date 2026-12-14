@@ -29,6 +29,7 @@ internal sealed class Observation : IDisposable
     private FileIdentity? expectedIndex;
     private readonly FileIdentity? gitDirectory;
     private IndexPublication? publication;
+    private LfsSnapshots? snapshots;
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
@@ -167,6 +168,19 @@ internal sealed class Observation : IDisposable
         return new(directory, previous, linked);
     }
 
+    // Only the bundled filter understands the per-request marker. The
+    // worktree journal must also cover the shared LFS storage directory.
+    internal LfsSnapshots? LfsChecks()
+    {
+        if (!renewal.Eligible || Git.InstallRoot == null) return null;
+        if (snapshots != null) return snapshots;
+        string path = Path.Combine(layout.CommonDir, "lfs", "tmp");
+        if (layout.ContainsGitInput(path) ||
+            FileIdentity.At(path) is not { } id || id.Volume != RootIdentity.Volume)
+            return null;
+        return snapshots = new(path, id);
+    }
+
     // Git's own FSMonitor touches a cookie for each synchronization.
     // A linked worktree can report it through both metadata watches.
     // Call only for paths relative to a confirmed Git directory.
@@ -188,7 +202,7 @@ internal sealed class Observation : IDisposable
     internal static bool IsRenewalBlocker(string? value) => value is
         "watch-only" or "rule" or "refs" or "index" or "index-lock" or
         "metadata" or "prefetch" or "ambiguous-usn" or "unmatched-usn" or
-        "gap" or "index-identity" or "baseline";
+        "gap" or "index-identity" or "baseline" or "lfs";
 
     private static bool IsRule(ReadOnlySpan<char> name)
     {
@@ -371,6 +385,9 @@ internal sealed class Observation : IDisposable
             renewal.Block("index-lock");
         }
         PrefetchBatch? prefetch = null;
+        // Consume the marker list once, after any scan worker has joined.
+        var lfs = snapshots;
+        snapshots = null;
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         void ObserveGitPath(string path, ChangeKind kind, string gitDir,
@@ -384,7 +401,15 @@ internal sealed class Observation : IDisposable
                 infoDirectory != null &&
                 FileIdentity.At(Path.Combine(gitDir, path)) == infoDirectory)
                 return;
-            if (renewal.Eligible)
+            if (renewal.Eligible && path.StartsWith("lfs/", StringComparison.Ordinal))
+            {
+                if (gitDir != layout.CommonDir ||
+                    worktreePath != null && (repository != null ||
+                        !worktreePath.StartsWith(".git/", StringComparison.Ordinal)) ||
+                    lfs?.Accept(path, kind) != true)
+                    renewal.Block("lfs");
+            }
+            else if (renewal.Eligible)
             {
                 int end = path.LastIndexOf('/');
                 if (end < 0 || !IsCookieDirectory(path.AsSpan(0, end)))
@@ -450,7 +475,7 @@ internal sealed class Observation : IDisposable
         string? reason = journal?.Drain(parents, out ambiguous, out deleted,
             out writes, imports, Tracked == null ? null : Tracked.Observe,
             publication == null ? null : publication.Observe,
-            imports == null ? null : ignored);
+            imports == null ? null : ignored, lfs);
         if (reason != null) renewal.Block("gap");
         if (ambiguous) renewal.Block("ambiguous-usn");
         bool lost = reason != null;
@@ -501,6 +526,13 @@ internal sealed class Observation : IDisposable
             lost |= !common.Drain(events);
             foreach (var item in events)
                 ObserveGitPath(item.Path, item.Kind, layout.CommonDir);
+        }
+        if (lfs != null && renewal.Eligible)
+        {
+            if (lost || journal!.LinksChanged || !lfs.Confirmed())
+                renewal.Block("lfs");
+            else if (repository == null)
+                parents.Remove(".git/lfs/tmp");
         }
         // ID matches supplement the worktree events but cannot explain
         // a missing directory notification or a gap in monitoring.

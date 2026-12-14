@@ -49,6 +49,9 @@ internal sealed class RepositoryLayout
     public bool AmbiguousFilters => config.Keys.Any(k => k.StartsWith("filter.unset.", StringComparison.OrdinalIgnoreCase)
         || k.StartsWith("filter.unspecified.", StringComparison.OrdinalIgnoreCase));
     public bool NeedsExactEnvironment { get; private set; }
+    public bool StandardLfs => !NeedsExactEnvironment && !HasPromisor &&
+        !config.ContainsKey("lfs.storage") &&
+        config.GetValueOrDefault("filter.lfs.process") == "git-lfs filter-process";
     public bool MonitorConfigured { get; }
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value);
 
@@ -256,7 +259,7 @@ internal sealed class RepositoryLayout
             @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
             @"column\.(ui|status)$|" +
-            @"filter\..*\.(clean|process)|lfs\.extension\..*\.clean$|" +
+            @"filter\..*\.(clean|process)|lfs\.(storage|extension\..*\.clean)$|" +
             @"status\.|extensions\.|hook\.|" +
             @"remote\..*\.(promisor|partialclonefilter)$|" +
             @"include(if)?\.|pager\.(status|ls-files))");

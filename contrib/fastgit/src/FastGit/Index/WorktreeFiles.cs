@@ -4,11 +4,13 @@ using System.Text;
 
 namespace FastGit;
 
-internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git git, Stamp baseline)
+internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git git, Observation watch)
 {
-    private Dictionary<string, bool> raw = new(StringComparer.Ordinal);
-    public WorktreeFiles AfterRefresh(GitIndex updated, Stamp stamp) => new(layout, updated, git, stamp) { raw = this.raw };
-    private readonly long indexSeconds = new DateTimeOffset(baseline.Modified).ToUnixTimeSeconds();
+    private enum Conversion { Raw, Git, Lfs }
+    private Dictionary<string, Conversion> conversions = new(StringComparer.Ordinal);
+    public WorktreeFiles AfterRefresh(GitIndex updated) =>
+        new(layout, updated, git, watch) { conversions = this.conversions };
+    private readonly long indexSeconds = new DateTimeOffset(watch.IndexStamp.Modified).ToUnixTimeSeconds();
     private readonly Dictionary<string, FileCheck> checkedPaths = new(StringComparer.Ordinal);
 
     public bool TryFind(string path, out IndexEntry entry,
@@ -126,9 +128,9 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
     {
         // 小索引首次内容复核时一次取齐, 避免连续编辑不同文件时逐个重复启动 Git.
         // 大索引只读取已变化路径, 不为几十万条记录分配属性文本.
-        if (raw.Count == 0 && index.Entries.Length <= 4096 && index.Data.Length <= 1024 * 1024)
+        if (conversions.Count == 0 && index.Entries.Length <= 4096 && index.Data.Length <= 1024 * 1024)
             paths = index.Entries.Select(e => e.Path).Distinct(StringComparer.Ordinal);
-        var names = paths.Where(x => !raw.ContainsKey(x)).ToArray();
+        var names = paths.Where(x => !conversions.ContainsKey(x)).ToArray();
         if (names.Length == 0) return;
         byte[] input = Encoding.UTF8.GetBytes(string.Join('\0', names) + "\0");
         var check = git.Query(input, "check-attr", "-z", "--stdin", "filter", "working-tree-encoding", "text",
@@ -140,30 +142,35 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         foreach (var name in names)
         {
             bool ordinary = layout.RawText && !layout.AmbiguousFilters;
+            bool lfs = fields[i + 1] == "filter" && fields[i + 2] == "lfs" && layout.StandardLfs;
             for (int j = 0; j < 6; ++j, i += 3)
             {
                 if (fields[i] != name) throw new NotSupportedException("unexpected attribute path");
                 ordinary &= fields[i + 2] is "unspecified" or "unset";
             }
-            raw[name] = ordinary;
+            conversions[name] = ordinary ? Conversion.Raw : lfs ? Conversion.Lfs : Conversion.Git;
         }
     }
 
     private bool MatchesContent(IndexEntry entry, string path, Stamp stamp)
     {
-        if (!raw[entry.Path])
+        var conversion = conversions[entry.Path];
+        if (conversion != Conversion.Raw)
         {
             // CRLF 和 clean 转换可依赖当前索引. hash-object 并不保证加载相同基线.
-            var status = git.Worktree(
+            var snapshots = conversion == Conversion.Lfs ? watch.LfsChecks() : null;
+            string? token = snapshots?.NextToken();
+            var status = git.Query(null, null, [.. Git.DiskOptions,
                 "--literal-pathspecs", "status", "--porcelain=v2", "-z", "--no-renames",
-                "--no-show-stash", "--untracked-files=no", "--", entry.Path);
+                "--no-show-stash", "--untracked-files=no", "--", entry.Path], token);
             if (status.Code != 0 || status.Error.Length != 0)
                 throw new NotSupportedException("Git clean filter could not confirm content");
-            if (status.Output.Length == 0) return true;
-            if (status.Output.Length <= 4 || status.Output[0] != '1' ||
-                status.Output.AsSpan().IndexOf((byte)0) != status.Output.Length - 1)
+            if (status.Output.Length != 0 && (status.Output.Length <= 4 ||
+                status.Output[0] != '1' ||
+                status.Output.AsSpan().IndexOf((byte)0) != status.Output.Length - 1))
                 throw new NotSupportedException("ambiguous clean filter status");
-            return status.Output[3] == '.';
+            if (token != null) snapshots!.Completed(token);
+            return status.Output.Length == 0 || status.Output[3] == '.';
         }
 
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
