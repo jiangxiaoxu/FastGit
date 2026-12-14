@@ -138,6 +138,9 @@ function Assert-NativeRoutes {
 	Assert-Read (@('-C', 'sub') + $status)
 	Assert-Read (@('-C', 'sub') + $stage)
 	Assert-Read (@('-c', "core.excludesFile=$ignore") + $status)
+	if ((Get-Stats).writerChecks -ne $before.writerChecks) {
+		throw 'Native status overrides requested writer hints'
+	}
 	Assert-Read (@("--work-tree=$linked") + $status)
 
 	# Stage the same path with different bytes in two alternate indexes.

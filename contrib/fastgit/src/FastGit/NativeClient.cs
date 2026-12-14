@@ -9,7 +9,7 @@ namespace FastGit;
 // consumes it, then commit to a request only after repository setup.
 internal static unsafe class NativeClient
 {
-    private static Route? prepared;
+    private static (Route Route, bool Writer)? prepared;
     private static string? publication, writerRoot;
     private static IndexLock.NativeIndex? writerIndex;
     private static string? statusRoot;
@@ -83,13 +83,13 @@ internal static unsafe class NativeClient
                 {
                     if (!writerOptions || Route.ContextBlocker(true) != null)
                         return 0;
-                    prepared = native;
+                    prepared = (native, true);
                     return 2;
                 }
             }
             if (route.Operation == Operation.Forward &&
                 route.Command.Length == 0) return 0;
-            prepared = route;
+            prepared = (route, false);
             return 1;
         }
         catch (Exception)
@@ -120,11 +120,14 @@ internal static unsafe class NativeClient
     public static int Execute(byte* hints, int capacity, byte* worktree,
         byte* indexFile)
     {
-        var route = prepared;
+        if (prepared is not { } request) return -1;
         prepared = null;
-        if (route == null) return -1;
+        var (route, writer) = request;
         IndexLock.NativeIndex? index = null;
-        if (worktree != null && route.Command != "status")
+        // Status also supplies borrowed setup paths. Its first unknown
+        // global option can be the forward route's command, so only
+        // trust the writer classification established during Prepare.
+        if (writer && worktree != null)
         {
             try
             {
