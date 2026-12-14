@@ -201,4 +201,47 @@ test_expect_success 'Fail conflicting merge with matching dirty worktree' '
 	test_cmp expect actual
 '
 
+test_expect_success 'a failed abort keeps the autostash for a retry' '
+	git reset --hard "$pre_merge_head" &&
+	echo before >expect-before &&
+	cp expect-before foo &&
+	git merge --no-commit --autostash clean_branch &&
+	stash=$(git rev-parse --verify MERGE_AUTOSTASH) &&
+	echo after >expect-after &&
+	cp expect-after bar &&
+	test_must_fail git merge --abort &&
+	test_cmp_rev "$stash" MERGE_AUTOSTASH &&
+	test_cmp_rev clean_branch MERGE_HEAD &&
+	test_cmp expect-after bar &&
+	git restore -- bar &&
+	git merge --abort &&
+	test_path_is_missing .git/MERGE_HEAD &&
+	test_path_is_missing .git/MERGE_AUTOSTASH &&
+	test_cmp_rev "$pre_merge_head" HEAD &&
+	git diff-index --quiet --cached HEAD -- &&
+	test_cmp expect-before foo &&
+	git show HEAD:bar >expect-bar &&
+	test_cmp expect-bar bar
+'
+
+test_expect_success 'abort protects a local file at an incoming-only path' '
+	git reset --hard "$pre_merge_head" &&
+	git merge --no-commit clean_branch &&
+	oid=$(git rev-parse clean_branch:bar) &&
+	printf "100644 %s 3\tincoming\n" "$oid" | git update-index --index-info &&
+	echo local >expect-local &&
+	cp expect-local incoming &&
+	test_must_fail git merge --abort &&
+	test_cmp expect-local incoming &&
+	test_cmp_rev clean_branch MERGE_HEAD &&
+	test_cmp_rev "$oid" :3:incoming &&
+	mv incoming saved &&
+	git checkout-index --stage=3 -- incoming &&
+	git merge --abort &&
+	test_cmp expect-local saved &&
+	test_path_is_missing incoming &&
+	test_path_is_missing .git/MERGE_HEAD &&
+	test_cmp_rev "$pre_merge_head" HEAD
+'
+
 test_done

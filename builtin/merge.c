@@ -1424,10 +1424,10 @@ int cmd_merge(int argc,
 		show_progress = 0;
 
 	if (abort_current_merge) {
-		int nargc = 2;
-		const char *nargv[] = {"reset", "--merge", NULL};
+		struct ref_store *refs = get_main_ref_store(the_repository);
 		char stash_oid_hex[GIT_MAX_HEXSZ + 1];
 		struct object_id stash_oid = {0};
+		int have_autostash;
 
 		if (orig_argc != 2)
 			usage_msg_opt(_("--abort expects no arguments"),
@@ -1436,15 +1436,20 @@ int cmd_merge(int argc,
 		if (!file_exists(git_path_merge_head(the_repository)))
 			die(_("There is no merge to abort (MERGE_HEAD missing)."));
 
-		if (!refs_read_ref(get_main_ref_store(the_repository), "MERGE_AUTOSTASH", &stash_oid))
-			refs_delete_ref(get_main_ref_store(the_repository),
-					"", "MERGE_AUTOSTASH", &stash_oid,
-					REF_NO_DEREF);
+		/* A failed reset must leave both merge refs available for a retry. */
+		have_autostash = !refs_read_ref(refs, "MERGE_AUTOSTASH", &stash_oid);
+		ret = reset_for_merge_abort(prefix);
+		if (ret)
+			goto done;
+		if (have_autostash &&
+		    refs_delete_ref(refs, "", "MERGE_AUTOSTASH", &stash_oid,
+				    REF_NO_DEREF)) {
+			ret = 1;
+			goto done;
+		}
+		remove_branch_state(the_repository, 0);
 
-		/* Invoke 'git reset --merge' */
-		ret = cmd_reset(nargc, nargv, prefix, the_repository);
-
-		if (!is_null_oid(&stash_oid)) {
+		if (have_autostash) {
 			oid_to_hex_r(stash_oid_hex, &stash_oid);
 			apply_autostash_oid(stash_oid_hex);
 		}

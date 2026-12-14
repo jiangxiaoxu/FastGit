@@ -129,6 +129,9 @@ void setup_auto_pager(const char *cmd, int def);
 
 int is_builtin(const char *s);
 
+/* Let merge --abort clean up its own state after a successful reset. */
+int reset_for_merge_abort(const char *prefix);
+
 /*
  * Builtins which do not use RUN_SETUP should never see
  * a prefix that is not empty; use this to protect downstream
