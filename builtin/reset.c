@@ -33,6 +33,7 @@
 #include "cache-tree.h"
 #include "setup.h"
 #include "sparse-index.h"
+#include "symlinks.h"
 #include "submodule.h"
 #include "trace.h"
 #include "trace2.h"
@@ -336,10 +337,40 @@ static int git_reset_config(const char *var, const char *value,
 	return git_default_config(var, value, ctx, cb);
 }
 
-int cmd_reset(int argc,
-	      const char **argv,
-	      const char *prefix,
-	      struct repository *repo UNUSED)
+/*
+ * A file may have appeared after read-tree left an incoming-only entry
+ * but before the merge helper could check it out. Once we collapse the
+ * stages, a conflicted entry no longer carries the blob we can compare
+ * with the file on disk. Do this while we still have stage 3.
+ */
+static void check_unmerged_additions(struct index_state *istate)
+{
+	for (unsigned int i = 0; i < istate->cache_nr; i++) {
+		const struct cache_entry *ce = istate->cache[i];
+		struct stat st;
+
+		if (ce_stage(ce) != 3 ||
+		    (i && !strcmp(istate->cache[i - 1]->name, ce->name)))
+			continue;
+		if (check_leading_path(ce->name, ce_namelen(ce), 0) >= 0)
+			continue;
+		if (lstat(ce->name, &st)) {
+			if (errno == ENOENT)
+				continue;
+			die_errno(_("cannot stat '%s'"), ce->name);
+		}
+		/* unpack_trees() checks for untracked children itself. */
+		if (!S_ISDIR(st.st_mode) &&
+		    ie_modified(istate, ce, &st, CE_MATCH_IGNORE_VALID |
+				CE_MATCH_IGNORE_SKIP_WORKTREE |
+				CE_MATCH_IGNORE_FSMONITOR))
+			die(_("move '%s' out of the way before aborting the merge"),
+			    ce->name);
+	}
+}
+
+static int do_reset(int argc, const char **argv, const char *prefix,
+		    int merge_abort)
 {
 	int reset_type = NONE, update_ref_status = 0, quiet = 0;
 	int no_refresh = 0;
@@ -506,6 +537,8 @@ int cmd_reset(int argc,
 		struct lock_file lock = LOCK_INIT;
 		repo_hold_locked_index(the_repository, &lock,
 				       LOCK_DIE_ON_ERROR);
+		if (merge_abort)
+			check_unmerged_additions(the_repository->index);
 		if (reset_type == MIXED) {
 			int flags = quiet ? REFRESH_QUIET : REFRESH_IN_PORCELAIN;
 			if (read_from_tree(&pathspec, &oid, intent_to_add)) {
@@ -555,7 +588,7 @@ int cmd_reset(int argc,
 		if (reset_type == HARD && !update_ref_status && !quiet)
 			print_new_head_line(lookup_commit_reference(the_repository, &oid));
 	}
-	if (!pathspec.nr)
+	if (!pathspec.nr && !merge_abort)
 		remove_branch_state(the_repository, 0);
 
 	discard_index(the_repository->index);
@@ -564,4 +597,19 @@ cleanup:
 	clear_pathspec(&pathspec);
 	free(pathspec_from_file);
 	return update_ref_status;
+}
+
+int cmd_reset(int argc,
+	      const char **argv,
+	      const char *prefix,
+	      struct repository *repo UNUSED)
+{
+	return do_reset(argc, argv, prefix, 0);
+}
+
+int reset_for_merge_abort(const char *prefix)
+{
+	const char *argv[] = { "reset", "--merge", NULL };
+
+	return do_reset(2, argv, prefix, 1);
 }
