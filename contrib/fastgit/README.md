@@ -76,7 +76,11 @@ fastgit self --help
 
 索引支持 V2/V3/V4, SHA-1/SHA-256 和跳过尾部校验的格式. 自主刷新只在已确认的普通条目上修改 stat. 取得独占的 `index.lock` 后复核原始索引, 时间和工作树变化, 写入候选, 刷盘并用同一文件句柄原子发布或回滚. 保留对象 ID, mode, stage 和路径. 保留 TREE, REUC, IEOT, 重算 EOIE 和必要的校验和. 写入时清空旧 UNTR 树并移除 FSMN, 下次原生 Git 重建缓存可能变慢. 对 racy 条目, 特殊 hook, split/sparse index 和未支持的扩展等使用原生 Git.
 
-常规 `status`, 显式刷新及常见写命令如 `add`, `commit` 在启动前遇到已有锁会自动等待, 无需参数. 只读查询仍可读取已发布的索引. 等待可用 Ctrl+C 取消. 自动化可用进程环境变量 `FASTGIT_LOCK_TIMEOUT_MS` 设置上限, 超时退出 75. 设为 0 时普通 Git 命令沿用 Git 原本的锁竞争行为.
+Ordinary status, explicit refreshes and supported writers wait for a
+busy index. Read-only clients can still query the published index.
+Cancel with Ctrl+C or set `FASTGIT_LOCK_TIMEOUT_MS` to a positive number
+of milliseconds. A timeout returns 75. Set it to 0 for Git's original
+behavior.
 
 - Windows 文件共享检查能识别仍被持有的写句柄. Git 也允许关闭句柄后等待编辑器或 hook, 因此一次探测没有写者不足以证明锁已遗留.
 - Recovery requires a confirmed local index on a fixed drive and at least
@@ -86,7 +90,11 @@ fastgit self --help
   Git process cannot own the same observed candidate. A pre-existing Git
   process without these markers may still delay recovery.
 - 确认无人占用后用独占句柄再次核实同一个文件, 在 Git 目录中将原锁保存为 `index.fastgit-stale-*.bak`, 原 PID 文件附加 `.pid`. 备份是未发布的候选, 不能直接当成有效索引. 不删除其它进程持有的锁.
-- 自动回收无法证明未遵守 Git 锁协议的外部程序已退出. 非标准环境, 替代索引和未知命令不做自动接管. Windows 发行版的普通 `add`, `stage`, `rm` 和 `mv` 在读取索引前遇到新的锁竞争时, 可在同一等待时限内重试建锁. 已读取索引后的竞争仍由 Git 报告. 写命令不会被自动重放.
+- The Windows package queues ordinary `add`, `stage`, `rm` and `mv` at
+  their first exclusive create. See [index locks](PORTABLE.md#index-locks)
+  for scope and timeouts. Unrecognized commands, alternate indexes and
+  incompatible environments stay native. No writer is replayed. Recovery
+  assumes other writers observe Git's lock protocol.
 
 ## 服务与诊断
 

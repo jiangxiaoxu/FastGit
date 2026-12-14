@@ -529,6 +529,10 @@ int cmd_add(int argc,
 
 	if (patch_interactive)
 		add_interactive = 1;
+#ifdef WITH_FASTGIT
+	if (!show_only && (add_interactive || edit_interactive))
+		fastgit_wait_interactive(repo);
+#endif
 	if (add_interactive) {
 		if (show_only)
 			die(_("options '%s' and '%s' cannot be used together"), "--dry-run", "--interactive/--patch");
@@ -620,6 +624,10 @@ int cmd_add(int argc,
 		 (!(addremove || take_worktree_changes)
 		  ? ADD_CACHE_IGNORE_REMOVAL : 0));
 
+#ifdef WITH_FASTGIT
+	/* Stdin can block after acquisition. Get hints at the actual read. */
+	fastgit_recheck();
+#endif
 	enable_fscache(0);
 	if (read_index_for_add(repo, &pathspec) < 0)
 		die(_("index file corrupt"));

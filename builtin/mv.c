@@ -259,6 +259,7 @@ int cmd_mv(int argc,
 
 #ifdef WITH_FASTGIT
 	fastgit_lock_index_before_read(the_repository, &lock_file, show_only);
+	fastgit_recheck();
 #else
 	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR);
 #endif

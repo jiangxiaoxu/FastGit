@@ -1,4 +1,5 @@
 #if FASTGIT_CLIENT
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -11,6 +12,10 @@ internal static unsafe class NativeClient
     private static Route? prepared;
     private static string? publication, writerRoot;
     private static IndexLock.NativeIndex? writerIndex;
+    private static string? statusRoot;
+    private static byte* statusWorktree, statusIndex;
+    private static long statusStart, nativeStart;
+    private static bool declined;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     private static string Argument(byte* value) =>
@@ -94,7 +99,24 @@ internal static unsafe class NativeClient
         }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v3")]
+    // Only decode these borrowed paths when a status sees an actual
+    // lock. A mismatch keeps the standalone rev-parse check.
+    internal static string? ConfirmStatusIndex(string root)
+    {
+        if (statusWorktree == null || statusIndex == null) return null;
+        try
+        {
+            string actual = Path.GetFullPath(Argument(statusWorktree));
+            if (Path.TrimEndingDirectorySeparator(actual) != root)
+                return null;
+            string path = Path.GetFullPath(Argument(statusIndex));
+            return IndexLock.DefaultIndex(root) == path ? path : null;
+        }
+        catch (Exception) { return null; }
+    }
+
+    // Only pair deferred index checks with Git's matching lock callback.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_execute_v4")]
     public static int Execute(byte* hints, int capacity, byte* worktree,
         byte* indexFile)
     {
@@ -102,7 +124,7 @@ internal static unsafe class NativeClient
         prepared = null;
         if (route == null) return -1;
         IndexLock.NativeIndex? index = null;
-        if (worktree != null)
+        if (worktree != null && route.Command != "status")
         {
             try
             {
@@ -116,17 +138,52 @@ internal static unsafe class NativeClient
             catch (Exception) { return -1; }
         }
 
+        if (route.Command == "status")
+            statusStart = Stopwatch.GetTimestamp();
         try
         {
-            if (Program.TryRun(route, index) is { } exit) return exit;
+            if (route.Operation == Operation.Status && route.OptionalLocks)
+            {
+                statusWorktree = worktree;
+                statusIndex = indexFile;
+            }
+            if (Program.TryRun(route, index) is { } exit)
+            {
+                index?.LogWait(route.Root, exit);
+                if (statusStart != 0)
+                {
+                    double elapsed = ActivityEntry.Since(statusStart);
+                    if (elapsed >= ActivityEntry.SlowMs)
+                        new ActivityEntry("client", "status", elapsed,
+                            "slow response").Save(route.Root);
+                }
+                return exit;
+            }
         }
         catch (Exception error)
         {
             // Never let a managed exception escape a native entry point.
-            try { return Program.Print(Result.Failure(error.Message, 128)); }
+            try
+            {
+                if (statusStart != 0)
+                    ActivityEntry.StatusFailure(statusStart, error)
+                        .Save(route.Root);
+                return Program.Print(Result.Failure(error.Message, 128));
+            }
             catch (Exception) { return 128; }
         }
+        finally
+        {
+            statusWorktree = null;
+            statusIndex = null;
+        }
 
+        if (statusStart != 0)
+        {
+            statusRoot = route.Root;
+            nativeStart = Stopwatch.GetTimestamp();
+            declined = route.Operation == Operation.Status;
+        }
         if (index != null)
         {
             // Explicit bitmap edits must preserve flags on other paths.
@@ -137,17 +194,33 @@ internal static unsafe class NativeClient
                 return -1;
             writerIndex = index;
             writerRoot = route.Root;
-            FetchHints(hints, capacity);
+            // The early-lock builtins ask immediately before reading
+            // the index, after their queue turn and any pathspec input.
+            if (IndexLock.NativeIndex.EarlyLock(route.Command))
+            {
+                if (capacity >= 2)
+                {
+                    hints[0] = (byte)'/';
+                    hints[1] = 0;
+                }
+            }
+            else FetchHints(hints, capacity);
         }
         return -1;
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_wait_index_v1")]
-    public static int WaitForIndex(byte* file)
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_lock_index_v1")]
+    public static int LockIndex(byte* file,
+        delegate* unmanaged[Cdecl]<void*, int> attempt, void* data)
     {
         try
         {
-            return writerIndex?.Retry(Path.GetFullPath(Argument(file))) ?? -1;
+            if (writerIndex == null) return -1;
+            string path = Path.GetFullPath(Argument(file));
+            var result = writerIndex.Acquire(path,
+                attempt == null ? null : () => attempt(data));
+            writerIndex.TimedOut = result?.Code == 75;
+            return result == null ? -1 : Program.Print(result);
         }
         catch (Exception error)
         {
@@ -183,6 +256,22 @@ internal static unsafe class NativeClient
                 using (signal) signal.Set();
         }
         catch (Exception) { } // A reader always checks the actual index.
+
+        // Run after Git's write and exit handlers. Never delay the
+        // queue handoff or change the builtin's output or exit code.
+        try
+        {
+            if (writerRoot != null) writerIndex?.LogWait(writerRoot);
+            if (statusRoot != null)
+                new ActivityEntry("native", "status",
+                    ActivityEntry.Since(statusStart),
+                    declined ? "service declined or unavailable" :
+                    "native route")
+                {
+                    NativeMs = ActivityEntry.Since(nativeStart)
+                }.Save(statusRoot);
+        }
+        catch (Exception) { }
     }
 }
 #endif

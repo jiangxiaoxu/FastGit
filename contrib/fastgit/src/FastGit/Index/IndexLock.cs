@@ -12,31 +12,77 @@ internal static partial class IndexLock
     private const int ObservationMs = 1000;
     private const int PollMs = 100;
 
-    // A single native command can lose the race between our last probe
-    // and its first O_EXCL. Keep the wait budget across those attempts.
+    // Only queue at the actual first lock, never across option parsing,
+    // pathspec input, hooks, or a request to the worktree service.
     internal sealed class NativeIndex(string path)
     {
         internal readonly Stopwatch Elapsed = new();
         internal bool Observed;
-        private bool mayRetry, missed;
+        internal bool TimedOut, Recovered;
+        private string name = "other";
+        private long queueMs;
+        private static readonly Result Granted = Result.Ok([]);
+        private bool early;
+
+        internal static bool EarlyLock(string command) =>
+            command is "add" or "stage" or "rm" or "mv";
 
         internal Result? Check(string command)
         {
-            mayRetry = command is "add" or "stage" or "rm" or "mv";
-            return File.Exists(path + ".lock") ? Wait(path, false, this) : null;
+            name = command;
+            early = EarlyLock(command);
+            return early ? null : Preflight();
         }
 
-        internal int Retry(string actual)
+        internal void LogWait(string root, int code = 0) =>
+            ActivityEntry.Lock(root, name, Elapsed.ElapsedMilliseconds,
+                queueMs, TimedOut || code == 75, Recovered);
+
+        private Result? Preflight() =>
+            File.Exists(path + ".lock") ? Wait(path, false, this) : null;
+
+        // The callback returns zero on success, one on EEXIST, or a
+        // negative value for a terminal native error. A null callback
+        // keeps the preflight check for interactive add without a ticket.
+        internal Result? Acquire(string actual, Func<int>? attempt)
         {
-            if (!mayRetry || path != actual) return -1;
-            Observed = false;
-            if (Wait(path, false, this) is { } failure)
-                return Program.Print(failure);
-            // A racing writer can finish before the first probe. Do not
-            // spin if Git repeatedly reports a lock we cannot observe.
-            if (missed && !Observed) return -1;
-            missed = !Observed;
-            return 0;
+            if (!early || path != actual) return null;
+            early = false;
+            if (attempt == null) return Preflight() ?? Granted;
+
+            int timeout = WaitLimit();
+            if (timeout == 0) return null;
+            Elapsed.Start();
+            using var turn = IndexQueue.Join(path, Elapsed, timeout);
+            if (turn is { Waiting: true })
+            {
+                using var marker = WaitMarker();
+                if (!turn.WaitTurn(Elapsed, timeout))
+                {
+                    queueMs = Elapsed.ElapsedMilliseconds;
+                    Elapsed.Stop();
+                    return IndexLock.TimedOut(path, Elapsed);
+                }
+            }
+            else if (turn != null)
+                Elapsed.Reset(); // No contention. Do not charge setup.
+            Elapsed.Stop();
+            queueMs = Elapsed.ElapsedMilliseconds;
+            if (timeout > 0 && Elapsed.ElapsedMilliseconds >= timeout)
+                return IndexLock.TimedOut(path, Elapsed);
+
+            if (Preflight() is { } blocked) return blocked;
+            bool missed = false;
+            while (true)
+            {
+                int code = attempt();
+                if (code != 1) return code == 0 ? Granted : null;
+                Observed = false;
+                if (Wait(path, false, this) is { } failure) return failure;
+                // Stop if Git reports a lock we repeatedly cannot see.
+                if (missed && !Observed) return null;
+                missed = !Observed;
+            }
         }
     }
 
@@ -49,7 +95,7 @@ internal static partial class IndexLock
             if (path == null) return Result.Failure("cannot confirm this worktree's index path.");
             return route.Args[1] == "status"
                 ? Result.Text($"{State(path)}: {path}.lock")
-                : Wait(path, true);
+                : Wait(path, true, root: route.Root, command: "lock");
         }
 
         bool writer = route.Operation == Operation.Forward;
@@ -65,8 +111,14 @@ internal static partial class IndexLock
             return null;
         string? root = FindLockedRoot(route.Root);
         if (root == null) return null;
-        string? index = Resolve(root);
-        return index == null ? null : Wait(index, false);
+        string? index = null;
+#if FASTGIT_CLIENT
+        if (route.Operation == Operation.Status)
+            index = NativeClient.ConfirmStatusIndex(root);
+#endif
+        index ??= Resolve(root);
+        return index == null ? null :
+            Wait(index, false, root: root, command: route.Command);
     }
 
     internal static bool MayWrite(Route route)
@@ -136,48 +188,106 @@ internal static partial class IndexLock
         return missing ? "absent" : file.IsInvalid ? "occupied" : "unclaimed";
     }
 
-	private const string WaitPrefix = @"Local\FastGit.index-wait.";
+    private const string WaitPrefix = @"Local\FastGit.index-wait.";
 
-	private static Result? Wait(string index, bool explain, NativeIndex? target = null)
-	{
-		// A native Git process may write as soon as this returns.
-		// Reset even if another probe still holds the event open.
-		using var marker = Git.InstallRoot == null ? null :
-			new EventWaitHandle(false,
-				EventResetMode.ManualReset,
-				WaitPrefix + Environment.ProcessId);
-		var timer = target?.Elapsed ?? new Stopwatch();
-		timer.Start();
-		try { return WaitForRelease(index, explain, marker, timer, target); }
-		finally
-		{
-			timer.Stop();
-			marker?.Reset();
-		}
-	}
+    private static EventWaitHandle? WaitMarker() =>
+        Git.InstallRoot == null ? null : new EventWaitHandle(false,
+            EventResetMode.ManualReset, WaitPrefix + Environment.ProcessId);
+
+    private static int WaitLimit()
+    {
+        string? value = Environment.GetEnvironmentVariable(
+            "FASTGIT_LOCK_TIMEOUT_MS");
+        return int.TryParse(value, out int ms) && ms >= 0 ?
+            ms : Timeout.Infinite;
+    }
+
+    private static Result TimedOut(string index, Stopwatch timer) =>
+        Result.Failure($"timed out waiting for {index}.lock after " +
+            $"{timer.ElapsedMilliseconds} ms. No index changes were made.",
+            75);
+
+    private static Result? Wait(string index, bool explain,
+        NativeIndex? target = null, string? root = null,
+        string command = "lock")
+    {
+        // Reset before a native command can write, even if an observer
+        // still holds its copy of the event.
+        using var marker = WaitMarker();
+        var timer = target?.Elapsed ?? new Stopwatch();
+        timer.Start();
+        bool recovered = false;
+        Result? result;
+        try
+        {
+            result = WaitForRelease(index, explain, marker, timer, target,
+                out recovered);
+        }
+        finally
+        {
+            timer.Stop();
+            marker?.Reset();
+        }
+        if (target != null) target.Recovered |= recovered;
+        else if (root != null)
+            ActivityEntry.Lock(root, command, timer.ElapsedMilliseconds,
+                0, result?.Code == 75, recovered);
+        return result;
+    }
+
+    private static DirectoryWatch? WatchLock(string index)
+    {
+        // A close can report LastWrite just before a rename or delete.
+        // Probing at that point can interfere with the actual removal.
+        try
+        {
+            return new(Path.GetDirectoryName(index)!, false,
+                NotifyFilters.FileName);
+        }
+        catch (Exception e) when (e is IOException or Win32Exception or
+            UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static SafeFileHandle Probe(string path, out bool missing)
+    {
+        try { return Open(path, false, out missing); }
+        catch (Win32Exception e) when (e.NativeErrorCode is 5 or 303)
+        {
+            // A delete-pending name can briefly reject CreateFile.
+            // Reopen once. Never infer absence from a permission error.
+            Thread.Sleep(1);
+            return Open(path, false, out missing);
+        }
+    }
 
     private static Result? WaitForRelease(string index, bool explain,
-        EventWaitHandle? marker, Stopwatch timer, NativeIndex? target)
+        EventWaitHandle? marker, Stopwatch timer, NativeIndex? target,
+        out bool recovered)
     {
+        recovered = false;
         string path = index + ".lock";
         string owner = index + "~pid.lock";
-        string? option = Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS");
-        if (!int.TryParse(option, out int timeout) || timeout < 0) timeout = Timeout.Infinite;
+        int timeout = WaitLimit();
         string volume = Path.GetPathRoot(path)!;
         bool local = volume.Length == 3 && new DriveInfo(volume).DriveType == DriveType.Fixed;
         Sample? previous = null;
         string possibleOwners = "";
         long since = 0;
         string? backup = null;
-        Result TimedOut() => Result.Failure(
-            $"timed out waiting for {path} after {timer.ElapsedMilliseconds} ms. No index changes were made.", 75);
+        // Arm before probing. A rename or deletion is only a wake-up
+        // hint, never evidence of abandonment or permission to write.
+        using var watch = local ? WatchLock(index) : null;
+        List<PathChange>? changes = watch == null ? null : [];
         while (true)
         {
             Sample? sample = null;
-            using (var file = Open(path, false, out bool missing))
+            using (var file = Probe(path, out bool missing))
             {
                 if (target != null && timeout > 0 && timer.ElapsedMilliseconds >= timeout)
-                    return TimedOut();
+                    return TimedOut(index, timer);
                 if (missing)
                     return explain ? Result.Text(backup == null ? "ready" : $"recovered: {backup}") : null;
                 if (target != null) target.Observed = true;
@@ -185,7 +295,8 @@ internal static partial class IndexLock
                     sample = new(Identify(file), Stamp.Read(index), Stamp.Read(owner));
             }
             long now = timer.ElapsedMilliseconds;
-            if (timeout != Timeout.Infinite && now >= timeout) return TimedOut();
+            if (timeout >= 0 && now >= timeout)
+                return TimedOut(index, timer);
             if (sample != previous || sample == null)
             {
                 previous = sample;
@@ -195,6 +306,8 @@ internal static partial class IndexLock
                 {
                     possibleOwners = GitProcesses();
                     marker?.Set();
+                    // The writer may have published during enumeration.
+                    if (!File.Exists(path)) continue;
                 }
                 since = now;
             }
@@ -208,12 +321,29 @@ internal static partial class IndexLock
                     TryPreserve(index, sample.Value, out string? saved))
                 {
                     backup = saved;
+                    recovered = true;
                     previous = null;
                     continue;
                 }
                 since = timer.ElapsedMilliseconds;
             }
-            Thread.Sleep(timeout < 0 ? PollMs : (int)Math.Clamp(timeout - timer.ElapsedMilliseconds, 1, PollMs));
+            int delay = timeout < 0 ? PollMs : (int)Math.Clamp(
+                timeout - timer.ElapsedMilliseconds, 1, PollMs);
+            if (changes == null)
+                Thread.Sleep(delay);
+            else if (watch!.Signal.WaitOne(delay))
+            {
+                changes.Clear();
+                try
+                {
+                    if (!watch.Drain(changes)) changes = null;
+                }
+                catch (Exception e) when (e is IOException or
+                    Win32Exception or UnauthorizedAccessException)
+                {
+                    changes = null;
+                }
+            }
         }
     }
 

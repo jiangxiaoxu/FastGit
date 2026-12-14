@@ -142,6 +142,87 @@ function Assert-Rejected([string[]]$Command, $Before) {
 	}
 }
 
+function Test-DelayedPathspec([string]$Verb) {
+	# Reuse the isolated reader's environment but keep stdin open.
+	$probe = @{}
+	$before = Get-HotReadStats {
+		$read = Invoke-Program $git $query -OnStarted {
+			param($reader)
+			$probe.Start = $reader.StartInfo
+		}
+		if ($read.Stdout.Length -or $read.Stderr.Length) {
+			throw "Expected a clean tree before delayed $Verb"
+		}
+		Get-Stats
+	}
+	$start = $probe.Start
+	$start.ArgumentList.Clear()
+	$command = $Verb, '--pathspec-from-file=-', '--pathspec-file-nul'
+	foreach ($arg in $command) { $start.ArgumentList.Add($arg) }
+	$ref = $bypass + @{ GIT_INDEX_FILE = "$sandbox/$Verb.index" }
+	[File]::Copy("$repo/.git/index", $ref.GIT_INDEX_FILE)
+	$edit = "edited during $Verb"
+	$data = $utf8.GetBytes("late file`0" * 16384)
+	$writer = [Diagnostics.Process]::Start($start)
+	$stdout = [MemoryStream]::new()
+	$stderr = [MemoryStream]::new()
+	try {
+		$out = $writer.StandardOutput.BaseStream.CopyToAsync($stdout)
+		$err = $writer.StandardError.BaseStream.CopyToAsync($stderr)
+		# Exceed the pipe buffer to prove Git is reading pathspecs.
+		$pipe = $writer.StandardInput.BaseStream
+		if (!$pipe.WriteAsync($data, 0, $data.Length).Wait(5000)) {
+			throw "$Verb did not consume the pathspec pipe"
+		}
+		$pending = Get-Stats
+		if (!$pending.running -or $pending.pid -ne $before.pid) {
+			throw "Lost the hot daemon during $Verb"
+		}
+		[File]::WriteAllText("$repo/late file", $edit)
+		if ((Get-NativeText $query) -or $writer.HasExited) {
+			throw "Expected a hidden edit before $Verb received EOF"
+		}
+		$writer.StandardInput.Close()
+		if (!$writer.WaitForExit(10000) -or !$out.Wait(5000) -or
+			!$err.Wait(5000)) {
+			throw "$Verb did not finish after pathspec EOF"
+		}
+		$got = [pscustomobject]@{
+			ExitCode = $writer.ExitCode
+			Stdout = $stdout.ToArray()
+			Stderr = $stderr.ToArray()
+		}
+	} finally {
+		if (!$writer.HasExited) {
+			$writer.Kill($true)
+			[void]$writer.WaitForExit(5000)
+		}
+		$writer.Dispose()
+		$stdout.Dispose()
+		$stderr.Dispose()
+	}
+	if ([File]::Exists("$repo/.git/index.lock")) {
+		throw "$Verb left index.lock after reading pathspecs"
+	}
+	if (![File]::Exists("$repo/late file") -or
+		[File]::ReadAllText("$repo/late file") -cne $edit) {
+		throw ("$Verb lost the edit (exit $($got.ExitCode)) " +
+			$utf8.GetString($got.Stderr))
+	}
+	$code = [int]($Verb -eq 'rm')
+	$want = Invoke-Program $git ($scan + $command) -Environment $ref `
+		-StdinBytes $data -ExpectedExit $code
+	Assert-ProgramEqual $got $want "delayed $Verb"
+	$list = 'ls-files', '--stage', '-z'
+	$want = Invoke-Program $git $list -Environment $ref
+	$got = Invoke-Program $git $list -Environment $bypass
+	Assert-ProgramEqual $got $want "staged entries after delayed $Verb"
+	Assert-Writer $pending "$Verb after pathspec EOF"
+	$reset = 'checkout', 'HEAD', '--', 'late file'
+	$null = Get-NativeText ($scan + $reset)
+	Initialize-FrozenIndex
+}
+
 $sandbox = New-TestSandbox
 $repo = "$sandbox/writer hints"
 $add = 'add', '-u'
@@ -220,6 +301,9 @@ try {
 	if ($blob -cne 'plain edit') { throw 'Plain status lost the edit' }
 	$null = Invoke-Program $git @('checkout', 'HEAD', '--', 'only-exact')
 	Initialize-FrozenIndex
+
+	Test-DelayedPathspec 'add'
+	Test-DelayedPathspec 'rm'
 
 	# The target is still a fast-forward from main.
 	$base = Get-NativeText @('rev-parse', 'HEAD')

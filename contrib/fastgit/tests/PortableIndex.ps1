@@ -171,6 +171,16 @@ try {
 	$repos += $repo
 	[void][Directory]::CreateDirectory($repo)
 	$null = Invoke-Program $git @('init', '-q', '-b', 'main')
+	if ([DriveInfo]::new($repo).DriveType -eq [DriveType]::Fixed) {
+		$check = 'fastgit', 'doctor', '--json'
+		$result = Invoke-Program $git $check
+		$watch = $utf8.GetString($result.Stdout) | ConvertFrom-Json
+		if ($watch.watchBufferBytes -ne 16MB -or
+			[File]::Exists("$repo/.git/index")) {
+			throw 'Missing full watch before the first index'
+		}
+		$null = Invoke-Program $git @('fastgit', 'stop')
+	}
 	Test-TrackedAdd
 	Write-Output 'Portable index, SHA1DC, tracked add and commit passed.'
 } finally {

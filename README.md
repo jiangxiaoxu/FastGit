@@ -60,6 +60,9 @@ offline. The installer does not schedule automatic updates.
 - **Git owns staging.** `git add` and `git commit` still choose which
   content enters the index and history. Ordinary `status` can refresh
   verified file metadata. Use `--no-optional-locks` for read-only status.
+- **Concurrent writers can queue.** Ordinary `add`, `stage`, `rm` and
+  `mv` take turns acquiring the [index lock][locks]. Linked worktrees
+  with different indexes can write independently.
 - **Results must stay verifiable.** A monitoring gap, an incompatible
   configuration or an ambiguous directory change can require a new
   scan or direct execution by Git. The daemon does not persist a second
@@ -70,14 +73,16 @@ Run these commands at a worktree root with FastGit on your PATH.
 | Command | When to use it |
 | --- | --- |
 | `git fastgit stats --json` | Check hits, scans and fallback reasons. |
+| `git fastgit logs` | See recent scans, slow requests and lock waits. |
 | `git ls-files --others --exclude-standard` | List untracked files. |
 | `git fastgit verify --full` | Compare the index and status with Git. |
 | `git fastgit restart` | Reopen the service with the current environment. |
 | `git fastgit stop` | Release the worktree's cached data. |
 
-To investigate a slow query, compare `fullScans`, `untrackedScans`,
-`incrementalScans` and `forwarded` before and after it. See the
-[counter guide](contrib/fastgit/PORTABLE.md#worktree-cache) for details.
+For a slow `status`, start with the [activity log][logs]. It survives
+daemon restarts. To measure cache reuse across repeated queries, compare
+the [counters](contrib/fastgit/PORTABLE.md#worktree-cache) in the same
+daemon process.
 If a file is missing, try `git check-ignore -v -- <path>` first. A full
 verification can take as long as a fresh disk scan.
 
@@ -116,3 +121,5 @@ The Windows packages include matching source and runtime notices under
 
 [upstream]: https://github.com/git-for-windows/git
 [releases]: https://github.com/jiangxiaoxu/FastGit/releases/latest
+[locks]: contrib/fastgit/PORTABLE.md#index-locks
+[logs]: contrib/fastgit/PORTABLE.md#activity-logs

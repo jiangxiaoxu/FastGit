@@ -7,6 +7,7 @@ extern char fastgit_dirty_paths[];
 struct lock_file;
 struct repository;
 void fastgit_recheck(void);
+void fastgit_wait_interactive(struct repository *repo);
 void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run);
 

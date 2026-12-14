@@ -8,14 +8,16 @@
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
 				  int, const char **, int);
 typedef int (__cdecl *execute_fn)(char *, int, const char *, const char *);
-typedef int (__cdecl *wait_index_fn)(const char *);
+typedef int (__cdecl *try_index_fn)(void *);
+typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
 typedef void (__cdecl *recheck_fn)(char *, int);
 typedef void (__cdecl *published_fn)(void);
 static execute_fn execute;
-static wait_index_fn wait_index;
+static lock_index_fn lock_index;
 static published_fn published;
 static recheck_fn recheck;
 static int writer;
+static int status_query;
 static int bypassed;
 static HANDLE index_protocol;
 int fastgit_active;
@@ -216,20 +218,21 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	prepare = (prepare_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_prepare_v2");
 	run = (execute_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_execute_v3");
-	wait_index = (wait_index_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_wait_index_v1");
+		GetProcAddress(module, "fastgit_execute_v4");
+	lock_index = (lock_index_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_lock_index_v1");
 	recheck = (recheck_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_recheck_v1");
 	published = (published_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_published_v1");
-	if (!prepare || !run || !published || !recheck)
+	if (!prepare || !run || !lock_index || !published || !recheck)
 		return -1;
 	kind = prepare(path, global_argc, global_argv, argc, argv, isatty(1));
 	if (kind != 1 && kind != 2)
 		return -1;
 
 	writer = kind == 2;
+	status_query = !strcmp(argv[0], "status");
 	execute = run;
 	return management ? fastgit_execute(NULL, NULL) : -1;
 }
@@ -249,6 +252,10 @@ int fastgit_execute(struct repository *repo, const char *prefix)
 		index_path = repo_get_index_file(repo);
 	} else if (prefix) {
 		return -1;
+	} else if (status_query && repo) {
+		/* Borrow Git's setup result for a contended status only. */
+		root = repo_get_work_tree(repo);
+		index_path = repo_get_index_file(repo);
 	}
 	result = run(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1,
 		     root, index_path);
@@ -256,7 +263,8 @@ int fastgit_execute(struct repository *repo, const char *prefix)
 	 * A sequencer can publish conflicts before returning nonzero or
 	 * calling exit(). Check the final file, once, even in those cases.
 	 */
-	if (writer && result < 0)
+	/* A declined status measures its native work in the same callback. */
+	if ((writer || status_query) && result < 0)
 		atexit(published);
 	return result >= 0 && result <= 255 ? result : -1;
 }
@@ -267,31 +275,52 @@ void fastgit_recheck(void)
 		recheck(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1);
 }
 
-/*
- * Only for builtins which take their first lock before reading the index.
- * Never wait here with a snapshot that could predate another publication.
- */
+struct index_attempt {
+	struct repository *repo;
+	struct lock_file *lock;
+	int error;
+};
+
+/* The client orders attempts. Only Git can create the actual lock. */
+static int __cdecl try_index(void *data)
+{
+	struct index_attempt *attempt = data;
+
+	if (repo_hold_locked_index(attempt->repo, attempt->lock, 0) >= 0)
+		return 0;
+	attempt->error = errno;
+	return errno == EEXIST ? 1 : -1;
+}
+
+/* Interactive add has no single early lock. Never queue its editor. */
+void fastgit_wait_interactive(struct repository *repo)
+{
+	if (writer && lock_index) {
+		const char *path = repo_get_index_file(repo);
+		int status = lock_index(path, NULL, NULL);
+
+		if (status > 0)
+			exit(status);
+		fastgit_recheck();
+	}
+}
+
+/* Never retry a lock once the caller has read its index. */
 void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run)
 {
-	if (dry_run || !writer || !wait_index ||
-	    (repo->index && repo->index->initialized)) {
-		repo_hold_locked_index(repo, lock, LOCK_DIE_ON_ERROR);
-		return;
-	}
-
-	while (repo_hold_locked_index(repo, lock, 0) < 0) {
-		int err = errno;
+	if (!dry_run && writer && lock_index &&
+	    (!repo->index || !repo->index->initialized)) {
+		struct index_attempt attempt = { repo, lock, 0 };
 		const char *path = repo_get_index_file(repo);
-		int status = err == EEXIST ? wait_index(path) : -1;
+		int status = lock_index(path, try_index, &attempt);
 
-		if (status < 0 || status > 255)
-			unable_to_lock_die(path, err);
-		if (status)
+		if (!status)
+			return;
+		if (status > 0)
 			exit(status);
-
-		/* Another writer may have published since the first probe. */
-		fastgit_dirty_paths[0] = '/';
-		fastgit_dirty_paths[1] = '\0';
+		if (attempt.error)
+			unable_to_lock_die(path, attempt.error);
 	}
+	repo_hold_locked_index(repo, lock, LOCK_DIE_ON_ERROR);
 }

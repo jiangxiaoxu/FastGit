@@ -33,14 +33,14 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.5)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.6)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.5`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.6`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -228,6 +228,8 @@ outside the watched directories. In these repositories the daemon
 recomputes exact output such as `git diff --cached --raw`. Ordinary
 porcelain records and index listings can still be reused.
 
+## Index locks
+
 `git --no-optional-locks status` leaves the index unchanged. Ordinary
 `status` can refresh file metadata. Supported index writers wait for a
 busy lock. On a local fixed drive the fork backs up an abandoned
@@ -246,11 +248,20 @@ set `FASTGIT_LOCK_TIMEOUT_MS` to a positive millisecond count. A timeout
 returns 75 without changing the index. A value of `0` restores Git's
 original lock behavior for ordinary commands.
 
-Several writers can wake up together. Ordinary `add`, `stage`, `rm` and
-`mv` can wait again if another writer takes the lock before they read
-the index. These waits share the original time limit. Commands that
-already read the index can still report a late lock conflict. Retrying
-them with a stale index could overwrite another writer's changes.
+Ordinary `add`, `stage`, `rm` and `mv` join a first-in, first-out (FIFO)
+queue when they reach the first lock attempt for the same default index
+in a Windows session. Only the head tries to acquire the lock. On a local
+fixed drive, directory notifications wake it to check again. The next
+writer gets a turn as soon as its predecessor takes the lock or leaves
+the queue. Waiters skip clients that exit. Queue time and lock retries
+share the same limit. Linked worktrees with separate indexes can proceed
+independently, even without a daemon.
+
+Registration order can differ from process start or completion order.
+Interactive add, other Git builds and commands using alternate indexes
+do not participate. If coordination is unavailable, Git's exclusive
+lock still applies. Commands that already read the index can still
+report a late conflict. FastGit never replays a write to resolve one.
 
 ## Index changes
 
@@ -263,8 +274,10 @@ Common overrides such as `-c user.name=...`, `-c user.email=...` and
 `-c core.hooksPath=...` stay with the command. Explicit alternate indexes
 and unsupported overrides stay on the native path.
 
-Reported edits can invalidate stale FSMonitor results. The daemon
-cannot mark a file clean for a writer. A cold or empty service and an
+Queued commands request FSMonitor hints just before reading the index,
+after acquiring the lock and finishing any `--pathspec-from-file=-`
+input. Reported edits can invalidate stale FSMonitor results. The
+daemon cannot mark a file clean for a writer. An empty service or an
 index listing alone cannot account for edits made before the watch.
 In these cases supported writers recheck the working files they need.
 This can cost more on a large FSMonitor-enabled tree. Run a read-only

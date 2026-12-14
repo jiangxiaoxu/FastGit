@@ -69,6 +69,28 @@ function Invoke-Program {
     }
 }
 
+function Wait-IndexClient([Diagnostics.Process]$Waiter, [switch]$Observed) {
+	$name = "Local\FastGit.index-wait.$($Waiter.Id)"
+	$signal = $null
+	$timer = [Diagnostics.Stopwatch]::StartNew()
+	while (![Threading.EventWaitHandle]::TryOpenExisting(
+		$name, [ref]$signal)) {
+		if ($Waiter.WaitForExit(10) -or
+			$timer.ElapsedMilliseconds -gt 5000) {
+			throw "No waiting client for PID $($Waiter.Id)"
+		}
+	}
+	try {
+		# An open writer prevents sampling. Only a closed lock can
+		# signal the event after the client records possible owners.
+		if ($Observed -and !$signal.WaitOne(5000)) {
+			throw 'Waiter did not observe the stale lock'
+		}
+	} finally {
+		$signal.Dispose()
+	}
+}
+
 function Assert-ProgramEqual($actual, $expected, [string]$Context) {
     foreach ($stream in 'Stdout', 'Stderr') {
         if ([Convert]::ToBase64String($actual.$stream) -cne [Convert]::ToBase64String($expected.$stream)) {

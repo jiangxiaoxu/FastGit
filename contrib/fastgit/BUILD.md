@@ -31,15 +31,15 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.5 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.6 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.5-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.5-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.5-SHA256SUMS` with both hashes
+- `FastGit-0.5.6-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.6-SHA256SUMS` with both hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.5-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.6-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -128,7 +128,7 @@ copy checked against the expected SHA-256 before publication.
 - `src/FastGit/NativeClient.cs` exports the NativeAOT entry points for
   preparation, execution, writer rechecks and exit notification.
   `fastgit_prepare_v2` distinguishes readers from native writers.
-  `fastgit_execute_v3` checks Git's worktree root and default index
+  `fastgit_execute_v4` checks Git's worktree root and default index
   after setup, including linked worktrees and subdirectory writers.
   `Commands/Route.cs` limits read-only status overrides. Exact snapshots
   are keyed by arguments and overrides. The separate writer allowlist
@@ -159,7 +159,22 @@ copy checked against the expected SHA-256 before publication.
   Git commands and index writes stay on the request path. Before using
   a preview, `Index/WorktreeFiles.cs` verifies the current type and
   stamp and batches attributes only for files needing a content check.
-- `WriterHints.cs` reports observed paths to writers before locking.
+  During large baseline reads, `ScanWithNotifications` waits for both
+  the worker and Windows completions. The owner rearms the watches
+  and joins the worker before interpreting events or reusing buffers.
+  Each fixed local worktree gets the same notification budget,
+  including before the first index exists. See the
+  [worktree cache](PORTABLE.md#worktree-cache) for fallback sizes.
+- `QueryActivity.cs` records per-request counter changes in the daemon.
+  `WorktreeEvents.cs` also reports background watch failures.
+  `NativeClient.cs` times status in the client and on the native path.
+  `ActivityEntry.cs` limits command names and reasons to known values.
+  Keep arguments, paths, output and exception text out of these records.
+  `ActivityLog.cs` serializes access across processes and bounds storage.
+  `Commands/LogCommand.cs` reads the [activity log](PORTABLE.md#activity-logs)
+  locally through either management entry point.
+- `WriterHints.cs` reports observed paths to writers. Most writers ask
+  before locking. The early-lock builtins below defer that request.
   `fsmonitor.c` uses them only to invalidate native cache entries.
   `unpack-trees.c` rechecks monitored files at risk of replacement.
   Writers check for an existing daemon without starting one. Waiting
@@ -295,12 +310,24 @@ copy checked against the expected SHA-256 before publication.
   recovery. The query returns process metadata without command lines.
   Recheck the exact candidate through an exclusive handle before
   renaming it to a backup.
-  Only the early index locks in `add`, `stage`, `rm` and `mv` can retry
-  `EEXIST` via `fastgit_wait_index_v1`. The client verifies the default
-  index and shares the preflight wait budget. Git must still win the
-  exclusive create before reading any index. Never move this retry into
-  generic locking code that can run after reading the index.
-  `Index/IndexWriter.cs` writes verified stat changes without changing
+  A nonrecursive watch on the index directory wakes the client after
+  changes. The client still checks the file on a timer and continues
+  polling if the watch is lost.
+- `Index/IndexQueue.cs` orders ordinary `add`, `stage`, `rm` and `mv`
+  in the client, including cold worktrees. The index directory's volume
+  and file ID identify a session-local queue. A short mutex protects
+  two shared counters. Each live ticket holds its own event. Waiters
+  recheck the head after a signal or a timeout to skip exited clients.
+  No queue state is stored in the worktree.
+  `fastgit_lock_index_v1` calls Git's exclusive create synchronously.
+  Only the head waits for the lock or retries an early `EEXIST`. Both
+  waits share the queue timeout. Release the ticket on acquisition.
+  Then call `fastgit_recheck()` just before the index read, after any
+  pathspec input. `add` reads that input while holding the lock and
+  `rm` reads it before joining the queue. Never retry a write after
+  Git has read its index. Interactive add keeps the preflight check
+  without a ticket.
+- `Index/IndexWriter.cs` writes verified stat changes without changing
   staged object IDs.
 
 ## Validation
@@ -324,18 +351,27 @@ The first two tests exercise the development and published backends in
 isolated repositories. The packaged suite checks the Git entry point
 against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
-client among PowerShell, an IDE and Codex. The packaged run also
-alternates launchers and checks a change to `HOME\bin`.
-`WarmStatus.ps1` checks mode
-changes, staged files, renames, racy timestamps and large edit batches.
-`PortableLockScope.ps1` checks recovery
-while a different repository has a commit waiting in a hook. It also
-checks alternate indexes, hook replacements, a long-lived stock reader
-and a forcibly interrupted test commit. The suite exercises LFS through
-a local bare remote and tests a live portable upgrade. Lifecycle tests
-cover lazy initialization, linked worktrees, nonstandard inherited handles,
-directory replacement, deletion and automatic shutdown. Index tests check
-complete bytes against the bypass path, staged and unstaged changes,
+client among shells, IDEs and Codex, including Chinese UTF-8 locales.
+The packaged run also alternates launchers and checks a change to
+`HOME\bin`. `WarmStatus.ps1` checks mode changes, staged files, renames,
+racy timestamps and large edit batches.
+
+`PortableLogs.ps1` checks event selection, fallback correlation, lock
+timeouts and redaction. It verifies that logs remain readable after
+shutdown and that clearing one worktree leaves linked worktrees intact.
+`PortableLockScope.ps1` checks recovery while a different repository
+has a commit waiting in a hook. It also checks alternate indexes,
+hook replacements, a long-lived stock reader, an interrupted commit
+and FIFO order across timeouts and forced exits.
+`PortableIndexQueue.ps1` exercises nested writes in a post-index hook,
+delayed pathspec input, linked worktrees and readers during contention.
+`PortableWriter.ps1` covers edits while `add` and `rm` wait for stdin.
+
+The suite exercises LFS through a local bare remote and tests a live
+portable upgrade. Lifecycle tests cover lazy initialization, linked
+worktrees, nonstandard inherited handles, directory replacement,
+deletion and automatic shutdown. Index tests check complete bytes
+against the bypass path, staged and unstaged changes,
 external index replacement and writer behavior with a frozen FSMonitor.
 Writer route and sequencer tests cover subdirectories, temporary
 configuration, alternate indexes, interactive and apply-based rebase,

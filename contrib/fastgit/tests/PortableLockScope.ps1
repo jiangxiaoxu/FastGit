@@ -17,6 +17,7 @@ $client = "$Root/ucrt64/bin/git.exe"
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 $utf8 = [Text.Encoding]::UTF8
 $backups = 'index.fastgit-stale-*.bak'
+$timeout = '^fastgit: timed out waiting for .+index\.lock after (\d+) ms\.'
 
 function Assert-Blob([string]$TreePath, [string]$Value,
 	[string]$Worktree = $repo, [hashtable]$Context = @{}) {
@@ -47,28 +48,6 @@ function Assert-IndependentRecovery([string]$Label) {
 		[Convert]::ToBase64String([File]::ReadAllBytes($saved[0])) -cne
 		[Convert]::ToBase64String($marker)) {
 		throw 'Expected one byte-exact backup in the other repository'
-	}
-}
-
-function Wait-IndexClient([Diagnostics.Process]$Waiter, [switch]$Observed) {
-	$name = "Local\FastGit.index-wait.$($Waiter.Id)"
-	$signal = $null
-	$timer = [Diagnostics.Stopwatch]::StartNew()
-	while (![Threading.EventWaitHandle]::TryOpenExisting(
-		$name, [ref]$signal)) {
-		if ($Waiter.WaitForExit(10) -or
-			$timer.ElapsedMilliseconds -gt 5000) {
-			throw "No waiting client for PID $($Waiter.Id)"
-		}
-	}
-	try {
-		# An open writer prevents sampling. Only a closed lock can
-		# signal the event after the client records possible owners.
-		if ($Observed -and !$signal.WaitOne(5000)) {
-			throw 'Waiter did not observe the stale lock'
-		}
-	} finally {
-		$signal.Dispose()
 	}
 }
 
@@ -162,7 +141,6 @@ sleep 0.2 && cat
 	finally { $gate.Dispose() }
 
 	$staged = @()
-	$timeout = '^fastgit: timed out waiting for .+index\.lock after (\d+) ms\.'
 	for ($i = 0; $i -lt $commands.Length; $i++) {
 		$result = $results[$i]
 		$errorText = $utf8.GetString($result.Stderr)
@@ -199,12 +177,110 @@ sleep 0.2 && cat
 		Assert-Blob ':moved' 'move me' $Target
 		$staged += 'moved'
 	}
+	Assert-WriterIndex $Target $staged
+}
+
+function Assert-WriterIndex([string]$Target, [string[]]$Staged) {
+	$admin = "$Target/.git"
 	$list = Invoke-Program $Git @('ls-files', '-z') $Target
-	$expected = (($staged | Sort-Object) -join "`0") + "`0"
+	$expected = (($Staged | Sort-Object) -join "`0") + "`0"
 	if ($utf8.GetString($list.Stdout) -cne $expected -or
 		[Directory]::GetFiles($admin, 'index*.lock').Length -or
 		[Directory]::GetFiles($admin, $backups).Length) {
 		throw "Unexpected index entries, lock or backup in $Target"
+	}
+}
+
+function Test-QueuedWriters([string]$Target, [switch]$Interrupt) {
+	[void][Directory]::CreateDirectory($Target)
+	$null = Invoke-Program $Git @('init', '-q', '-b', 'main') $Target
+	$admin = "$Target/.git"
+	$files = 'head.q', 'second.q', 'middle.q', 'stdin path.q', 'last.q'
+	foreach ($file in $files) {
+		$path = "$Target/$file"
+		[File]::WriteAllText($path, "content of $file")
+		[File]::SetLastWriteTimeUtc($path, [DateTime]::UnixEpoch)
+	}
+	# The filter runs inside Git's index transaction. Completion
+	# times of the processes themselves need not be in FIFO order.
+	[File]::WriteAllText("$Target/.gitattributes", "*.q filter=q`n")
+	$clean = 'test -f .git/index.lock && ' +
+		'printf "%s\n" %f >>.git/order && cat'
+	$filter = 'config', 'filter.q.clean', $clean
+	$null = Invoke-Program $Git $filter $Target
+	$required = 'config', 'filter.q.required', 'true'
+	$null = Invoke-Program $Git $required $Target
+	$writers = [Collections.Generic.List[Diagnostics.Process]]::new()
+	function Invoke-Ticket([int]$Slot) {
+		$file = $files[$Slot]
+		$expires = $Interrupt -and $Slot -eq 2
+		$budget = if ($expires) { 1500 } else { 15000 }
+		$limits = @{
+			FASTGIT_LOCK_TIMEOUT_MS = "$budget"
+			PATH = "$Root\ucrt64\bin;$Root\usr\bin;$env:PATH"
+		}
+		$cmd = 'add', '--pathspec-from-file=-', '--pathspec-file-nul'
+		if ($Slot -eq 1) { $cmd[0] = 'stage' }
+		$bytes = $utf8.GetBytes("$file`0")
+		$result = Invoke-Program $client $cmd $Target $limits `
+			-StdinBytes $bytes -ExpectedExit -1 -OnStarted {
+			param($child)
+			$writers.Add($child)
+			# Registration precedes creation of the wait marker.
+			Wait-IndexClient $child
+			if ($writers.Count -lt $files.Length) {
+				Invoke-Ticket ($Slot + 1)
+				return
+			}
+			if ($Interrupt) {
+				if (!$writers[2].WaitForExit(6000)) {
+					throw 'Middle writer did not time out'
+				}
+				if ($writers[0].HasExited) {
+					throw 'Head writer exited early'
+				}
+				$writers[0].Kill($true)
+				if (!$writers[0].WaitForExit(5000)) {
+					throw 'Head writer did not exit'
+				}
+			}
+			if ([File]::Exists("$admin/order")) {
+				throw 'Filter ran before gate release'
+			}
+			$gate.Dispose()
+			[File]::Delete("$admin/index.lock")
+		}
+		$errorText = $utf8.GetString($result.Stderr)
+		if ($Interrupt -and $Slot -eq 0) {
+			if (!$result.ExitCode) { throw 'Head survived' }
+		} elseif ($expires) {
+			if ($result.ExitCode -ne 75 -or
+				$result.Stdout.Length -or
+				$errorText -cnotmatch $timeout -or
+				[long]$Matches[1] -lt $budget) {
+				throw "Invalid queued timeout: $errorText"
+			}
+		} elseif ($result.ExitCode -or $result.Stdout.Length -or
+			$result.Stderr.Length) {
+			throw "$file exited $($result.ExitCode): $errorText"
+		}
+	}
+
+	$gate = [File]::Open("$admin/index.lock", 'CreateNew', 'Write', 'None')
+	try { Invoke-Ticket 0 }
+	finally { $gate.Dispose() }
+
+	$staged = if ($Interrupt) { $files[1, 3, 4] } else { $files }
+	foreach ($file in $staged) {
+		Assert-Blob ":$file" "content of $file" $Target
+	}
+	Assert-WriterIndex $Target $staged
+	if ((Get-Stats $Target).running) {
+		throw 'Queued writers started a daemon'
+	}
+	$order = [File]::ReadAllLines("$admin/order")
+	if (($order -join "`n") -cne ($staged -join "`n")) {
+		throw "Expected filter order [$staged], got [$order]"
 	}
 }
 
@@ -348,6 +424,8 @@ $other = "$sandbox/other repo"
 $linked = "$sandbox/alternate index"
 $concurrent = "$sandbox/concurrent writers"
 $timed = "$sandbox/timed writers"
+$queued = "$sandbox/queued writers"
+$interrupted = "$sandbox/interrupted queue"
 try {
 	foreach ($path in $repo, $other) {
 		[void][Directory]::CreateDirectory($path)
@@ -452,7 +530,10 @@ done
 	}
 	Test-ConcurrentWriters $concurrent
 	Test-ConcurrentWriters $timed -Limited
+	Test-QueuedWriters $queued
+	Test-QueuedWriters $interrupted -Interrupt
 	Write-Host 'Portable lock scope tests passed.'
 } finally {
-	Remove-TestSandbox @($repo, $other, $linked, $concurrent, $timed)
+	Remove-TestSandbox @($repo, $other, $linked, $concurrent, $timed,
+		$queued, $interrupted)
 }

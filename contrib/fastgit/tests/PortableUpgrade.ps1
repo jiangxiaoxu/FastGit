@@ -63,6 +63,34 @@ function Test-LiveUpgrade([int]$OldId) {
 	}
 }
 
+function Test-StatusLock {
+	# In this private extraction, hide the executable used for
+	# rev-parse. The other Git entry point already knows its index.
+	$reader = "$root/ucrt64/bin/git.exe"
+	$builtin = "$root/ucrt64/libexec/git-core/git.exe"
+	$lock = "$repo/.git/index.lock"
+	$wait = $isolated + @{ FASTGIT_LOCK_TIMEOUT_MS = '100' }
+	$cmd = 'status', '--porcelain=v2', '-z'
+	[File]::Move($reader, "$reader.saved")
+	try {
+		$gate = [File]::Open($lock, 'CreateNew', 'Write', 'None')
+		try {
+			$result = Invoke-Program $builtin $cmd $repo $wait `
+				-ExpectedExit 75 -TimeoutMs 5000
+			$text = [Text.Encoding]::UTF8.GetString($result.Stderr)
+			$prefix = '^fastgit: timed out waiting for '
+			if ($result.Stdout.Length -or $text -cnotmatch $prefix) {
+				throw 'Expected a status lock timeout'
+			}
+		} finally {
+			$gate.Dispose()
+			[File]::Delete($lock)
+		}
+	} finally {
+		[File]::Move("$reader.saved", $reader)
+	}
+}
+
 $sandbox = New-TestSandbox
 $repo = Join-Path $sandbox 'worktree'
 $root = Join-Path $sandbox 'fresh portable'
@@ -144,6 +172,7 @@ try {
 		$null = Invoke-GitText @('fastgit', 'stop')
 	}
 
+	Test-StatusLock
 	[File]::Delete("$root/ucrt64/bin/fastgit-client.dll")
 	$fallback = Invoke-Program $git $query $repo $isolated
 	Assert-ProgramEqual $fallback $expected 'status without client DLL'
