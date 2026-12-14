@@ -35,6 +35,9 @@ internal static partial class Service
     {
         if (route.Operation is Operation.Files or Operation.Others)
             return InputKind.Records;
+        if (route.Operation == Operation.Self &&
+            route.Args is ["verify", ..] or ["index", "verify"])
+            return InputKind.Records;
         if (route.Operation != Operation.Status) return InputKind.Strict;
         var options = route.Args.TakeWhile(x => x != "--");
         // A mixed format can still select the colored short printer.

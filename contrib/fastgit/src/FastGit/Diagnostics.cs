@@ -75,6 +75,10 @@ internal sealed partial class Repository
             args[0] != "doctor")
             return Result.Failure("filter environment changed. " +
                 $"Run '{Help.Command} restart'.");
+        if (!sameEnvironment && args is ["verify", ..] &&
+            !CanShareStatusEnvironment())
+            return Result.Failure("verification requires the original " +
+                $"environment. Run '{Help.Command} restart'.");
         var result = args switch
         {
             ["doctor", ..] => Stats(args.Contains("--json")),

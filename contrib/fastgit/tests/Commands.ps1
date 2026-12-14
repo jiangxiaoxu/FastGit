@@ -87,6 +87,42 @@ function Test-JournalFallback($Before, $After) {
 		$After.overflows -gt $Before.overflows
 }
 
+# Call only after confirming the output and index invariants. A denied
+# parent on a busy volume requires a rebuild, not an incremental hit.
+function Assert-ReadContinuity($Before, $After, [string]$Context,
+	[switch]$IndexOnly) {
+	if (!(Test-JournalFallback $Before $After) -or
+		$After.lastGap -ne 'USN parent open failed: 5') { return }
+	if ($After.overflows -ne $Before.overflows + 1 -or
+		$After.baselineStarts -ne $Before.baselineStarts + 1 -or
+		$After.forwarded -ne $Before.forwarded -or
+		$After.hits + $After.misses -le $Before.hits + $Before.misses -or
+		(!$IndexOnly -and (!$After.observedAt -or
+		 $After.fullScans -le $Before.fullScans))) {
+		throw "$Context did not rebuild safely after $($After.lastGap)"
+	}
+	$gap = [InvalidOperationException]::new(
+		"$Context reopened its watch after $($After.lastGap)")
+	$gap.Data['FastGitReadGap'] = $true
+	$gap.Data['FastGitPid'] = $After.pid
+	throw $gap
+}
+
+# Repeat the complete read sequence once, retaining the same daemon.
+# The caller restores only its test files. Never wrap a Git writer.
+function Invoke-MonitoredTrial([scriptblock]$Trial) {
+	try { & $Trial $false }
+	catch [InvalidOperationException] {
+		if (!$_.Exception.Data['FastGitReadGap']) { throw }
+		$original = $_.Exception.Data['FastGitPid']
+		Write-Host "$($_.Exception.Message). Rechecking the entire case."
+		& $Trial $true
+		if ((Get-Stats).pid -ne $original) {
+			throw 'Daemon changed during the recovery check'
+		}
+	}
+}
+
 # Each sample checks the read result and returns its daemon stats.
 # Never run a writer in this block.
 function Get-HotReadStats([scriptblock]$Sample) {

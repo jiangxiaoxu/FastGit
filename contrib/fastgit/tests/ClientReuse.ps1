@@ -10,7 +10,9 @@ if (!$Exe) {
 	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
 }
 $client = $Exe = (Get-Item -LiteralPath $Exe).FullName
+$manage = 'self'
 if ([Path]::GetFileName($client) -eq 'git.exe') {
+	$manage = 'fastgit'
 	# Commands.ps1 expects the independent manager for cleanup.
 	$root = Split-Path (Split-Path $client)
 	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
@@ -65,6 +67,9 @@ function Assert-Shared(
 		$after.pid -ne $before.pid) {
 		throw "$first -> $Caller lost PID $($before.pid) on $Command"
 	}
+	Assert-ReadContinuity $before $after "$first -> $Caller $Command" `
+		-IndexOnly:($Command[0] -eq 'ls-files' -and
+			$Command -notcontains '--others')
 	# A native bypass can leave fullScans and forwarded unchanged.
 	$hits = $after.hits - $before.hits
 	$misses = $after.misses - $before.misses
@@ -172,52 +177,75 @@ try {
 
 	# Reverse who seeds the daemon. Every query uses redirected streams.
 	foreach ($first in 'PowerShell', 'IDE', 'Codex') {
-		$last = Get-HotReadStats { Read-Client $first $porcelain }
-		if (!$last.nativeScans -or $last.forwarded) {
-			throw "No native scan: $first. $($last.scanFallback)"
-		}
-		$warm = $last
-		Assert-Shared IDE $editor
-		Assert-Shared PowerShell $short
-		Assert-Shared Codex $branch -NewView
-		Assert-Shared IDE $branch
-		Assert-Shared PowerShell $tracked -NewView
-		Assert-Shared Codex $tracked
-		Assert-Shared IDE $others
-		Assert-Shared PowerShell $normal -NewView
-		# Different display environments share the same worktree
-		# records. Each gets its own exact long-format reply.
-		foreach ($caller in 'PowerShell', 'Codex', 'IDE') {
-			Assert-Shared $caller $long -NewView
-		}
-		foreach ($caller in 'IDE', 'PowerShell', 'Codex') {
-			Assert-Shared $caller $long
-		}
+		Invoke-MonitoredTrial {
+			param($retry)
+			if ($retry) {
+				[File]::Delete($loose)
+				$reset = 'self', 'cache', 'invalidate'
+				$null = Invoke-Program $Exe $reset $repo $clients[$first]
+			}
+			$script:last = Get-HotReadStats {
+				Read-Client $first $porcelain
+			}
+			if (!$last.nativeScans -or $last.forwarded) {
+				throw "No native scan: $first. $($last.scanFallback)"
+			}
+			$warm = $last
+			Assert-Shared IDE $editor
+			Assert-Shared PowerShell $short
+			Assert-Shared Codex $branch -NewView
+			Assert-Shared IDE $branch
+			Assert-Shared PowerShell $tracked -NewView
+			Assert-Shared Codex $tracked
+			Assert-Shared IDE $others
+			Assert-Shared PowerShell $normal -NewView
+			# Different display environments share the same worktree
+			# records. Each gets its own exact long-format reply.
+			foreach ($caller in 'PowerShell', 'Codex', 'IDE') {
+				Assert-Shared $caller $long -NewView
+			}
+			foreach ($caller in 'IDE', 'PowerShell', 'Codex') {
+				Assert-Shared $caller $long
+			}
 
-		[File]::WriteAllText($loose, 'new')
-		$prior = $last
-		Assert-Shared IDE $editor -Edit
-		if ($last.gitCalls -gt $prior.gitCalls + 1) {
-			throw 'Two modes should share one local untracked listing'
-		}
-		Assert-Shared Codex $normal
-		Assert-Shared PowerShell $others
-		Assert-Shared Codex $branch -NewView
-		Assert-Shared PowerShell $short
-		Assert-Shared Codex $porcelain
+			[File]::WriteAllText($loose, 'new')
+			$prior = $last
+			Assert-Shared IDE $editor -Edit
+			# A late notification can trigger one more verified pass.
+			# Each pass must serve both views from a single listing.
+			$passes = $last.incrementalScans - $prior.incrementalScans
+			if ($passes -notin 1, 2 -or
+				$last.hits -ne $prior.hits + $passes -or
+				$last.gitCalls -ne $prior.gitCalls + $passes) {
+				$info = @($prior, $last) | ConvertTo-Json -Compress
+				throw "Expected one shared untracked listing. $info"
+			}
+			Assert-Shared Codex $normal
+			Assert-Shared PowerShell $others
+			Assert-Shared Codex $branch -NewView
+			Assert-Shared PowerShell $short
+			Assert-Shared Codex $porcelain
 
-		[File]::Delete($loose)
-		Assert-Shared Codex $others -Edit
-		Assert-Shared IDE $normal
-		Assert-Shared PowerShell $short
-		Assert-Shared IDE $tracked
-		if ($last.sharedReads -le $warm.sharedReads) {
-			throw 'Missing cross-client reads in stats'
+			[File]::Delete($loose)
+			Assert-Shared Codex $others -Edit
+			Assert-Shared IDE $normal
+			Assert-Shared PowerShell $short
+			Assert-Shared IDE $tracked
+			if ($last.sharedReads -le $warm.sharedReads) {
+				throw 'Missing cross-client reads in stats'
+			}
+			$other = if ($first -eq 'Codex') { 'IDE' } else { 'Codex' }
+			$verify = Invoke-Program $client @($manage, 'verify', '--full') `
+				-Environment $clients[$other]
+			if (!$utf8.GetString($verify.Stdout).StartsWith(
+				'Verified 4097 index entries and all status')) {
+				throw "$first -> $other failed full verification"
+			}
+			$updates = $last.incrementalScans - $warm.incrementalScans
+			Write-Host "$first seeded PID $($last.pid)," `
+				"$($last.hits - $warm.hits) hits," `
+				"$updates updates."
 		}
-		$updates = $last.incrementalScans - $warm.incrementalScans
-		Write-Host "$first seeded PID $($last.pid)," `
-			"$($last.hits - $warm.hits) hits," `
-			"$updates updates."
 		$null = Invoke-Program $Exe @('self', 'stop') $repo $shell
 	}
 } finally {

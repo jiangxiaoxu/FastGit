@@ -72,6 +72,7 @@ function Assert-ToolsStatus([string]$Step, [string]$Marker, $Before) {
         throw "Missing $Marker for $context"
     }
     $after = Get-Stats
+    if ($Before) { Assert-ReadContinuity $Before $after $context }
     if ($Before -and (!$after.watching -or $after.pid -ne $Before.pid -or
         $after.fullScans -ne $Before.fullScans -or
         $after.forwarded -ne $Before.forwarded -or
@@ -179,30 +180,38 @@ try {
             'config', 'core.fsmonitor', $monitor
         ) -Environment $native
         $null = Invoke-Program $git @('status') -Environment $native
-        $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
-        $before = Get-Stats
-        $warm = Get-HotReadStats {
-            Assert-ToolsStatus 'warm' 'working tree clean'
+        Invoke-MonitoredTrial {
+            param($retry)
+            if ($retry) {
+                [IO.File]::Delete("$repo/Tools/new.txt")
+                [IO.File]::Delete("$repo/Script/build-129/keep.tmp")
+                Set-FixtureFiles @{ 'Script/empty-282.as' = '' }
+            }
+            $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+            $before = Get-Stats
+            $warm = Get-HotReadStats {
+                Assert-ToolsStatus 'warm' 'working tree clean'
+            }
+            if ($warm.nativeScans -le $before.nativeScans -or
+                $warm.untrackedCandidates -lt 8200 -or
+                $warm.untrackedScans -ne $before.untrackedScans) {
+                $stats = @($before, $warm) | ConvertTo-Json -Compress
+                throw "Expected bounded untracked discovery. $stats"
+            }
+            Set-FixtureFiles @{ 'Tools/new.txt' = 'new' }
+            $added = Assert-ToolsStatus 'add' 'Tools/' $warm
+            Set-FixtureFiles @{
+                'Tools/new.txt' = 'changed'
+                'Script/empty-282.as' = 'changed'
+                'Script/build-129/keep.tmp' = 'visible'
+            }
+            $edited = Assert-ToolsStatus 'edit' 'Script/empty-282.as' $added
+            [IO.File]::Delete("$repo/Script/build-129/keep.tmp")
+            Set-FixtureFiles @{ 'Script/empty-282.as' = '' }
+            $restored = Assert-ToolsStatus 'restore' 'Tools/' $edited
+            [IO.File]::Delete("$repo/Tools/new.txt")
+            $null = Assert-ToolsStatus 'delete' 'working tree clean' $restored
         }
-        if ($warm.nativeScans -le $before.nativeScans -or
-            $warm.untrackedCandidates -lt 8200 -or
-            $warm.untrackedScans -ne $before.untrackedScans) {
-            $stats = @($before, $warm) | ConvertTo-Json -Compress
-            throw "Expected bounded untracked discovery. $stats"
-        }
-        Set-FixtureFiles @{ 'Tools/new.txt' = 'new' }
-        $added = Assert-ToolsStatus 'add' 'Tools/' $warm
-        Set-FixtureFiles @{
-            'Tools/new.txt' = 'changed'
-            'Script/empty-282.as' = 'changed'
-            'Script/build-129/keep.tmp' = 'visible'
-        }
-        $edited = Assert-ToolsStatus 'edit' 'Script/empty-282.as' $added
-        [IO.File]::Delete("$repo/Script/build-129/keep.tmp")
-        Set-FixtureFiles @{ 'Script/empty-282.as' = '' }
-        $restored = Assert-ToolsStatus 'restore' 'Tools/' $edited
-        [IO.File]::Delete("$repo/Tools/new.txt")
-        $null = Assert-ToolsStatus 'delete' 'working tree clean' $restored
     }
     Write-Host 'Discovery and incremental Tools edits matched uncached Git.'
 } finally {
