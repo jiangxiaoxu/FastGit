@@ -99,6 +99,10 @@ Compatible clients can also run `git fastgit verify --full` against
 that shared snapshot. Custom filters, partial clones, submodules and
 different configuration paths can require the original environment.
 Keep clients on the same installation and worktree root.
+The `cmd\git.exe` launcher and `ucrt64\bin\git.exe` can share reads
+when the only difference before the bundled tools is a missing
+`HOME\bin` directory. A new directory there can change helper lookup,
+so the service checks again before using that shortcut.
 
 Compare two `git fastgit stats --json` reports with the same `pid`.
 Counters accumulate for the lifetime of the process.

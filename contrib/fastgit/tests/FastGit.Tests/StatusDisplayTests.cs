@@ -5,6 +5,32 @@ namespace FastGit;
 public sealed class StatusDisplayTests
 {
     [Fact]
+    public void OnlyTheAbsentDirectLaunchPrefixIsInterchangeable()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("fastgit-tools-");
+        try
+        {
+            string home = dir.FullName;
+            string root = @"D:\Program Files\Git";
+            string prefix = Path.Combine(home, "bin");
+            string tools = root + @"\ucrt64\bin;D:\IDE";
+            string path = prefix + ";" + tools;
+            Assert.Equal(prefix, Service.MissingHomeBin(home, path, root));
+            Assert.Null(Service.MissingHomeBin(home, tools, root));
+            Assert.Null(Service.MissingHomeBin(home, "x;" + path, root));
+            Assert.Null(Service.MissingHomeBin(home,
+                prefix + @";D:\other;" + tools, root));
+            Assert.Null(Service.MissingHomeBin(home, path, root + "-alt"));
+            Assert.Null(Service.MissingHomeBin(null, path, root));
+            Assert.Null(Service.MissingHomeBin(home, null, root));
+            Directory.CreateDirectory(prefix);
+            Assert.Null(Service.MissingHomeBin(home, path, root));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
     public void IgnoresOnlyToolPathsFollowingTheBundledBinaries()
     {
         if (!OperatingSystem.IsWindows()) return;

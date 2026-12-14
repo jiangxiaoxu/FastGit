@@ -49,7 +49,8 @@ function Invoke-Reference([string[]]$Command, [hashtable]$Settings = $shell) {
 
 function Read-Client([string]$Caller, [string[]]$Command) {
 	$settings = $clients[$Caller]
-	$actual = Invoke-Program $client $Command -Environment $settings `
+	$program = if ($Caller -eq 'Direct') { $direct } else { $client }
+	$actual = Invoke-Program $program $Command -Environment $settings `
 		-ExpectedExit -1
 	$expected = Invoke-Reference $Command $settings
 	Assert-ProgramEqual $actual $expected "$Caller $Command"
@@ -176,7 +177,13 @@ try {
 	}
 
 	# Reverse who seeds the daemon. Every query uses redirected streams.
-	foreach ($first in 'PowerShell', 'IDE', 'Codex') {
+	$seeds = 'PowerShell', 'IDE', 'Codex'
+	if ($manage -eq 'fastgit') {
+		$direct = "$root/ucrt64/bin/git.exe"
+		$clients.Direct = $shell
+		$seeds += 'Direct'
+	}
+	foreach ($first in $seeds) {
 		Invoke-MonitoredTrial {
 			param($retry)
 			if ($retry) {
@@ -191,6 +198,10 @@ try {
 				throw "No native scan: $first. $($last.scanFallback)"
 			}
 			$warm = $last
+			if ($manage -eq 'fastgit') {
+				Assert-Shared Direct $porcelain
+				Assert-Shared PowerShell $porcelain
+			}
 			Assert-Shared IDE $editor
 			Assert-Shared PowerShell $short
 			Assert-Shared Codex $branch -NewView
@@ -245,6 +256,19 @@ try {
 			Write-Host "$first seeded PID $($last.pid)," `
 				"$($last.hits - $warm.hits) hits," `
 				"$updates updates."
+		}
+		if ($first -eq 'Direct') {
+			# A new HOME\bin takes priority only on a direct launch.
+			# Its daemon must no longer answer the wrapper's reads.
+			[void][Directory]::CreateDirectory("$sandbox/bin")
+			$after = Read-Client PowerShell $porcelain
+			if (!$after.running -or $after.pid -eq $last.pid) {
+				throw 'Direct launch kept a stale PATH after bin appeared'
+			}
+			$next = Read-Client Direct $porcelain
+			if ($next.forwarded -ne $after.forwarded + 1) {
+				throw 'Direct launch ignored an existing HOME\bin'
+			}
 		}
 		$null = Invoke-Program $Exe @('self', 'stop') $repo $shell
 	}

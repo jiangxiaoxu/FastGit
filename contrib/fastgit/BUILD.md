@@ -246,7 +246,9 @@ The first two tests exercise the development and published backends in
 isolated repositories. The packaged suite checks the Git entry point
 against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
-client among PowerShell, an IDE and Codex. `WarmStatus.ps1` checks mode
+client among PowerShell, an IDE and Codex. The packaged run also
+alternates launchers and checks a change to `HOME\bin`.
+`WarmStatus.ps1` checks mode
 changes, staged files, renames, racy timestamps and large edit batches.
 `PortableLockScope.ps1` checks recovery
 while a different repository has a commit waiting in a hook. It also

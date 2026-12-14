@@ -49,7 +49,8 @@ internal static partial class Service
         return InputKind.Display;
     }
 
-    private static string Context(InputKind kind = InputKind.Strict)
+    private static string Context(InputKind kind = InputKind.Strict,
+        string? missingBin = null)
     {
         // 外部 clean filter 可以依赖任意环境变量. 只比较本地摘要, 不传递或记录环境值.
         var environment = Git.CallerEnvironment;
@@ -57,8 +58,8 @@ internal static partial class Service
             StringComparison.OrdinalIgnoreCase) && !x.Equals("FASTGIT_LOCK_TIMEOUT_MS", StringComparison.OrdinalIgnoreCase))
             .Order(StringComparer.OrdinalIgnoreCase);
         var file = new FileInfo(Git.ServiceExecutable);
-        // ZIP timestamps have only two-second precision. Check the three
-        // packaged binary digests as well, even for same-size updates.
+        // ZIP timestamps have only two-second precision. Check packaged
+        // binary digests as well, even for same-size updates.
         var release = Git.InstallRoot == null ? "" :
             File.ReadAllText(Git.BuildFile);
         string build = Digest($"{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
@@ -89,8 +90,12 @@ internal static partial class Service
             {
                 // Standalone readers always enter the cmd launcher.
                 if (Git.InstallRoot != null)
-                    git.Append('\0').Append("PATH=").Append(ToolSearchPath(
-                        environment[key] ?? "", Git.InstallRoot));
+                {
+                    string path = environment[key] ?? "";
+                    if (missingBin != null) path = path[(missingBin.Length + 1)..];
+                    git.Append('\0').Append("PATH=").Append(
+                        ToolSearchPath(path, Git.InstallRoot));
+                }
                 continue;
             }
             if (name.StartsWith("GIT_", StringComparison.Ordinal) ||
@@ -117,6 +122,38 @@ internal static partial class Service
         }
         return path;
     }
+
+    // setup_windows_environment() puts HOME\bin before the bundled
+    // tools on a direct launch. Ignore only this exact, absent prefix.
+    // A directory created later can start shadowing the bundled tools.
+    private static string? MissingHomeBin()
+    {
+        var env = Git.CallerEnvironment;
+        return Git.InstallRoot is { } root &&
+            env.TryGetValue("HOME", out string? home) &&
+            env.TryGetValue("PATH", out string? path)
+            ? MissingHomeBin(home, path, root) : null;
+    }
+
+    internal static string? MissingHomeBin(string? home, string? path,
+        string root)
+    {
+        if (home is not [_, ':', '\\' or '/', ..] || home.Contains(';') ||
+            path == null || !path.StartsWith(home, StringComparison.Ordinal))
+            return null;
+        string user = home + @"\bin";
+        string prefix = user + ";" + Path.Combine(root, "ucrt64", "bin") + ";";
+        return path.StartsWith(prefix, StringComparison.Ordinal) &&
+            Missing(user) ? user : null;
+    }
+
+    private static bool Missing(string path) =>
+        GetFileAttributesW(path) == uint.MaxValue &&
+        Marshal.GetLastPInvokeError() is 2 or 3;
+
+    [LibraryImport("kernel32.dll", SetLastError = true,
+        StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint GetFileAttributesW(string path);
 
     // This private request neither starts a service nor executes Git.
     // A positive reply also identifies the event for the published index.
@@ -180,7 +217,8 @@ internal static partial class Service
         var kind = Inputs(route);
         var display = kind == InputKind.Display
             ? StatusDisplay.Capture(Git.CallerEnvironment) : null;
-        string context = Context(display != null ? InputKind.Records : kind);
+        string context = Context(display != null ? InputKind.Records : kind,
+            kind == InputKind.Strict ? null : MissingHomeBin());
         string output = (route.Terminal ? "1" : "0") + display?.Key;
         byte[] request = Encoding.UTF8.GetBytes(string.Join('\0',
             [context, output,
@@ -333,13 +371,15 @@ internal static partial class Service
         using var published = new EventWaitHandle(false,
             EventResetMode.AutoReset, name + ".published");
         string context = Context();
-        string statusContext = Context(InputKind.Display);
-        string recordContext = Context(InputKind.Records);
+        string? missingBin = MissingHomeBin();
+        string statusContext = Context(InputKind.Display, missingBin);
+        string recordContext = Context(InputKind.Records, missingBin);
 
         // Directory notifications cover children, not a move of the root.
         // Check identity without scanning the tree or keeping files open.
         bool Attached() => FileIdentity.At(marker) == gitId &&
-            repository.IsAttached(rootId);
+            repository.IsAttached(rootId) &&
+            (missingBin == null || Missing(missingBin));
 
         // 快照发布后不再改变返回的字节数组. 大型 ls-files 的慢读方不阻塞后续状态查询.
         List<Task> transfers = [];
