@@ -126,10 +126,10 @@ int cmd_merge_file(int argc,
 			if (repo_get_oid(the_repository, argv[i], &oid))
 				ret = error(_("object '%s' does not exist"),
 					      argv[i]);
-			else if (!oideq(&oid, the_hash_algo->empty_blob))
-				read_mmblob(mmf, the_repository->objects, &oid);
 			else
-				read_mmfile(mmf, "/dev/null");
+				read_mmblob(mmf, the_repository->objects,
+					    is_empty_blob_oid(&oid, the_hash_algo) ?
+					    null_oid(the_hash_algo) : &oid);
 		} else if (read_mmfile(mmf, fname)) {
 			ret = -1;
 		}

@@ -143,7 +143,9 @@ test_expect_success 'merge without conflict with --object-id' '
 '
 
 test_expect_success 'can accept object ID with --object-id' '
-	git merge-file --object-id $(test_oid empty_blob) $(test_oid empty_blob) :new2.txt >actual &&
+	empty=$(test_oid empty_blob) &&
+	git merge-file --object-id "$empty" "$empty" :new2.txt >actual 2>err &&
+	test_must_be_empty err &&
 	git rev-parse :new2.txt >expected &&
 	test_cmp actual expected
 '
