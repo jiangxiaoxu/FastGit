@@ -57,19 +57,20 @@ fastgit self --help
 - 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. FastGit 的磁盘核验只对相应只读子进程关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`, 避免把旧有效位或目录结果当作干净状态. 首次扫描和失效后的重建可能慢于启用缓存的 Git. 直接透传的其它命令保留用户配置.
 - 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项保留对应的关闭缓存的 Git 输出. 热查询在可信状态下不再启动 Git.
 - Windows `ReadDirectoryChangesW` watches the worktree and Git metadata.
-  The service checks the USN journal when available. Index and ref updates
-  can reuse a continuous observation. Lost events, changed rules and
-  ambiguous paths trigger a fresh baseline. No idle directory scans.
+  The daemon collects notifications, merges duplicate edits and checks
+  ordinary file metadata while it waits. The next request checks file
+  types, timestamps, new events and the USN journal when available.
+  Lost events and ambiguous paths can require a fresh baseline.
 - 普通文件内容变化按路径检查. 文件属性由 Git 解释, 涉及 CRLF, LFS 或 clean filter 时交给 Git 复核. 纯未跟踪子树由 Git 重新列举, 替换旧结果. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
 - Notifications can arrive late. A query retries once if its inputs
   change during the scan. Continuing activity falls back to Git.
   Watch-only snapshots expire after 30 seconds. With continuous USN
-  coverage the first query after five minutes can renew a quiet snapshot
-  after checking index identity, rule contents and HEAD. Git's own
-  FSMonitor cookies and recognized prefetch activity can preserve a
-  quiet period. Pack and ref updates still invalidate cached command
-  output. Use `fastgit self verify --full` for an independent disk
-  comparison.
+  coverage the first query after five minutes can renew a snapshot
+  across ordinary edits after checking index identity, rule contents
+  and HEAD. Pack and ref updates still invalidate cached output.
+  Use `fastgit self verify --full` for an independent disk comparison.
+  The [counter guide](PORTABLE.md#worktree-cache) covers shared reads,
+  background work and separate scan counters.
 
 ### 写入与锁
 

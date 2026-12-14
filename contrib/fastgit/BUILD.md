@@ -30,15 +30,15 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.2 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.3 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.2-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.2-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.2-SHA256SUMS` with both hashes
+- `FastGit-0.5.3-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.3-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.3-SHA256SUMS` with both hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.2-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.3-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Build inputs
@@ -92,6 +92,18 @@ The root `git.exe` is an unstripped build product. Test the assembled
   without inheriting caller handles. The server checks volume and file
   identities at idle intervals and before handling requests. Native child
   queries have `FASTGIT_BYPASS=1` to prevent re-entry.
+  `Commands/StatusDisplay.cs` encodes a small set of display presets.
+  The cache key includes the display preset and bounded column width.
+  Scoped text can survive an untracked edit when its complete list of
+  names still matches. Ordinary tracked changes invalidate this text.
+  Configuration paths, the selected Git executable and inputs to
+  external commands still have to match. No arbitrary environment
+  value is sent over the pipe.
+- `WorktreeEvents.cs` consumes watch completions, prepares path lookups
+  and checks ordinary file metadata in small batches. File content,
+  Git commands and index writes stay on the request path. Before using
+  a preview, `Index/WorktreeFiles.cs` verifies the current type and
+  stamp and batches attributes only for files needing a content check.
 - `WriterHints.cs` reports observed paths to writers before locking.
   `fsmonitor.c` uses them only to invalidate native cache entries.
   `unpack-trees.c` rechecks monitored files at risk of replacement.
@@ -140,17 +152,23 @@ The root `git.exe` is an unstripped build product. Test the assembled
   A stage-zero symlink can participate in scoped status. Git checks
   its target text. The daemon only refreshes stat data for regular
   files. Gitlinks still need a full submodule check.
+- `Index/UntrackedDirectories.cs` enumerates candidate subtrees under
+  a byte budget. Git checks the ignore rules in bounded batches. A
+  partial enumeration never proves a subtree empty. Uncertain roots
+  go to Git. `Commands/UntrackedPaths.cs` folds an all-files listing
+  only at verified index boundaries. Directory replacements and
+  submodules can require separate views.
 - `Repository.cs` discards a query result when notifications arrive
-  during the read. If only refs or sequencer state changed, it can
-  keep the worktree watch and compare against HEAD again. Object
+  during the read. It can retain the watch and reconcile ordinary
+  paths or compare against HEAD again on a bounded retry. Object
   changes alone can require longer abbreviations in raw diffs and
   status output. Invalidate those replies separately from the tracked
   worktree records. When `objects/info/alternates` exists, the service
   cannot watch all object stores and does not cache exact replies.
   An index replacement can change the untracked set even if the old
-  bytes are restored. That case, mixed changes and custom filters
-  require a new baseline. A second change during the retry sends the
-  query to Git.
+  bytes are restored. Index changes during the query, monitoring gaps
+  and ambiguous filter inputs can require a new baseline. A second
+  change during the retry sends the query to Git.
 - `read-cache.c` can reserve a whole v2 or v3 entry in the hash buffer.
   `sha1dc_git.c` prefers the accelerated collision-detecting SHA-1
   backend for eligible builtins. Explicit backend selection still wins.
@@ -159,7 +177,9 @@ The root `git.exe` is an unstripped build product. Test the assembled
   `help.c` appends it to the Git version shown to users.
 - `scripts/Build-Setup.ps1` generates the release file list and defaults.
   `scripts/Customize-Setup.ps1` checks and edits a temporary copy of
-  the upstream template. `setup/ProcessPage.iss` connects its installer
+  the upstream template. `setup/Product.iss` supplies the wizard titles,
+  publisher and executable metadata while retaining the Git upgrade ID.
+  `setup/ProcessPage.iss` connects its installer
   and uninstaller controls to `setup/Processes.iss`. The daemon's stop
   event is scoped to the installation and PID. The native FSMonitor
   client checks the server process before sending a quit packet.
@@ -167,10 +187,10 @@ The root `git.exe` is an unstripped build product. Test the assembled
   caches. The file watcher and optional USN journal invalidate stale data.
   `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
   With a continuous journal it checks for renewal after five minutes.
-  Only a quiet period with the same index identity, rule digests and
-  HEAD can renew. FSMonitor cookies under Git metadata are ignored.
+  Ordinary edits can renew with the same index identity, rule digests
+  and HEAD. FSMonitor cookies under Git metadata are ignored.
   `Monitoring/PrefetchBatch.cs` recognizes prefetch notifications within
-  one drain. They can keep a quiet snapshot eligible for renewal.
+  one drain. They can keep the snapshot eligible for renewal.
   A prefetch ref update still requests a new comparison against HEAD.
   Unmatched metadata or USN parents prevent renewal.
   A renewal reads up to 4 MiB of rule files in total. Unknown filters,
@@ -202,7 +222,12 @@ The root `git.exe` is an unstripped build product. Test the assembled
 
 ## Validation
 
+Use the matching stock Git first on the test process's PATH. After
+`just prepare`, run these commands from the checkout root.
+
 ```powershell
+$stock = "$PWD\artifacts\portable-base\PortableGit-2.56.1.2-64-bit"
+$env:Path = "$stock\cmd;$env:Path"
 just test
 just test-publish
 just test-portable
@@ -211,10 +236,13 @@ just benchmark D:\Repos\Example 30
 just benchmark-writes 20000 3
 ```
 
-The first two commands exercise the development and published backends in
+The first two tests exercise the development and published backends in
 isolated repositories. The packaged suite checks the Git entry point
 against the official build, including binary streams, lock contention,
-metadata refreshes and aliases. `PortableLockScope.ps1` checks recovery
+metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
+client among PowerShell, an IDE and Codex. `WarmStatus.ps1` checks mode
+changes, staged files, renames, racy timestamps and large edit batches.
+`PortableLockScope.ps1` checks recovery
 while a different repository has a commit waiting in a hook. It also
 checks alternate indexes, hook replacements, a long-lived stock reader
 and a forcibly interrupted test commit. The suite exercises LFS through

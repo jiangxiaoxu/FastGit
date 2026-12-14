@@ -1,14 +1,15 @@
-# Git for Windows
+# FastGit for Windows
 
-This Windows x64 build includes the FastGit accelerator and Git LFS.
+This independent Windows x64 build by jiangxiaoxu includes Git for
+Windows, the FastGit accelerator and Git LFS.
 Git runs directly from the installed or extracted directory. It needs
 neither a separate Git installation nor a .NET runtime.
 
 ## Choose a package
 
 - **Installer**. Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
-  It uses the Git for Windows setup wizard, the usual Git app identity,
-  Git Bash, Git CMD and PATH choices. Setup can upgrade a registered Git
+  The FastGit wizard keeps Git's upgrade identity, Git Bash, Git CMD
+  and PATH choices. Setup can upgrade a registered Git
   installation. It omits Explorer context menu commands. Updates to this
   fork are distributed as new packages. Setup does not schedule the
   upstream updater.
@@ -27,7 +28,7 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.2)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.3)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
@@ -57,9 +58,12 @@ Moving, deleting or replacing a worktree retires the old process. The
 private executable lives under `%LOCALAPPDATA%\FastGit\runtime`. Cached
 worktree data stays in process memory.
 
-Windows queues file notifications while the daemon waits. On the next
-query, it checks notifications, index and configuration changes, plus the
-USN journal where available. Gaps, overflow and expired snapshots can
+The daemon collects Windows notifications between commands. It combines
+repeated edits, keeps both names of a rename and checks metadata for
+ordinary tracked files. It runs no background content filters. The next
+query verifies the file type and timestamps, applies pending changes
+and checks the USN journal where available. Queries never rely on a
+preliminary file check alone. Gaps, overflow and expired snapshots can
 require a new scan. The JSON report shows `overflows` and `lastGap` for
 watch failures. Check `lastInvalidation` for the last snapshot reset,
 including rule changes and expiry.
@@ -70,16 +74,47 @@ its read budget or a parent denies access, the service discards the
 snapshot and uses directory notifications for up to 30 seconds. The
 next baseline retries the journal.
 
-With a continuous journal, the first query after five minutes checks
-whether the worktree stayed quiet. To renew the snapshot it verifies
-the original index identity, configuration and rule files, and HEAD.
+With a continuous journal, the first query after five minutes can
+reuse a snapshot across ordinary file edits. The service verifies the
+original index identity, configuration and rule files, and HEAD.
 Git's FSMonitor synchronization cookies do not count as edits. A
 background `git maintenance` prefetch can also keep the worktree
 snapshot warm. New packs still invalidate cached command output,
 and ref updates trigger a fresh comparison against HEAD.
-Worktree edits, branch changes or unrecognized activity prevent
-renewal. Files changing during a query can affect the result.
+Ambiguous changes, rule edits or branch changes can prevent renewal.
+The service retries a read once if files change during the query.
 Use `git fastgit verify --full` to check against a disk scan.
+
+Compatible editor, Codex and terminal queries can share file records.
+Human-readable output has separate entries for common Windows, C and
+UTF-8 display settings and column widths. Other locales require a
+matching environment. Git handles long status directly on a terminal
+when column layout is configured.
+Custom filters, partial clones, submodules and different configuration
+paths can require a direct Git query. Keep clients on the same FastGit
+installation and point them at the same worktree root.
+
+Compare two `git fastgit stats --json` reports with the same `pid`.
+Counters accumulate for the lifetime of the process.
+
+| Counter | What changed |
+| --- | --- |
+| `hits` | A request reused a cached view, possibly after checking edits. |
+| `sharedReads` | A read used a compatible but different environment. |
+| `backgroundBatches` | The daemon collected queued notifications. |
+| `backgroundStats` | It checked ordinary files before the next query. |
+| `coalescedEvents` | Repeated notifications were combined. |
+| `baselineStarts` | Monitoring was initialized or reopened. |
+| `incrementalScans` | A set of changes was checked locally. |
+| `fullScans` | A baseline or an unrestricted Git query was needed. |
+| `untrackedScans` | Git was asked for an unrestricted untracked list. |
+| `statScans` | A complete stat check was requested. |
+| `forwarded` | The daemon declined a request. See `lastFallback`. |
+
+`gitElapsedSeconds` measures wall time spent on Git queries, including
+`ignoreSeconds` for batched ignore checks. `treeScanSeconds` tracks
+FastGit's enumeration of directories containing tracked files. Commands
+handled by Git before reaching the daemon do not change its counters.
 
 Git can lengthen abbreviated object names as more objects arrive.
 Repositories with `objects/info/alternates` can also receive objects
