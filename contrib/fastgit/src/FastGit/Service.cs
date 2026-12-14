@@ -29,14 +29,30 @@ internal static partial class Service
 
     private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-    // 缓存不能跨配置来源, 语言和不同可执行程序复用.
-    private static string Context()
+    private enum InputKind { Strict, Display, Records }
+
+    private static InputKind Inputs(Route route)
+    {
+        if (route.Operation is Operation.Files or Operation.Others)
+            return InputKind.Records;
+        if (route.Operation != Operation.Status) return InputKind.Strict;
+        var options = route.Args.TakeWhile(x => x != "--");
+        // A mixed format can still select the colored short printer.
+        if (options.Any(x => x is "--long" or "--short" or "-s" or
+            "-bs" or "-sb"))
+            return InputKind.Display;
+        if (options.Any(x => x is "-z" or "--porcelain" or
+            "--porcelain=v1" or "--porcelain=v2")) return InputKind.Records;
+        return InputKind.Display;
+    }
+
+    private static string Context(InputKind kind = InputKind.Strict)
     {
         // 外部 clean filter 可以依赖任意环境变量. 只比较本地摘要, 不传递或记录环境值.
         var environment = Git.CallerEnvironment;
         var keys = environment.Keys.Cast<string>().Where(x => !x.Equals("GIT_OPTIONAL_LOCKS",
             StringComparison.OrdinalIgnoreCase) && !x.Equals("FASTGIT_LOCK_TIMEOUT_MS", StringComparison.OrdinalIgnoreCase))
-            .Order(StringComparer.Ordinal);
+            .Order(StringComparer.OrdinalIgnoreCase);
         var file = new FileInfo(Git.ServiceExecutable);
         // ZIP timestamps have only two-second precision. Check the three
         // packaged binary digests as well, even for same-size updates.
@@ -49,13 +65,54 @@ internal static partial class Service
         {
             // 调用者每次都可能携带新的会话标识. Git 本身的输入与外部过滤器的环境分开核对.
             string name = key.ToUpperInvariant();
-            if (name.StartsWith("GIT_", StringComparison.Ordinal) || name.StartsWith("LC_", StringComparison.Ordinal)
-                || name is "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH" or "XDG_CONFIG_HOME"
-                    or "PATH" or "PATHEXT" or "SYSTEMROOT" or "LANG" or "LANGUAGE" or "TERM" or "NO_COLOR")
-                git.Append('\0').Append(name).Append('=').Append(environment[key]);
+            // Keep the original inputs for external commands. The
+            // normalized digest only applies to compatible local reads.
             all.Append('\0').Append(key).Append('=').Append(environment[key]);
+            if (kind != InputKind.Strict && name is
+                ("GIT_EDITOR" or "GIT_SEQUENCE_EDITOR" or "GIT_ASKPASS"))
+                continue;
+            // These change presentation in a terminal, not the bytes
+            // of porcelain records or index and untracked path lists.
+            if (kind == InputKind.Records &&
+                (name.StartsWith("LC_", StringComparison.Ordinal) ||
+                 name is "GIT_PAGER" or "LANG" or "LANGUAGE" or
+                     "TERM" or "NO_COLOR" or "GIT_TERMINAL_PROMPT"))
+                continue;
+            // Keep the search order through the bundled tools. A client
+            // invoking the real Git directly may put another helper
+            // first. Only the trailing editor paths are immaterial.
+            if (name == "PATH" && kind != InputKind.Strict &&
+                Git.HasBundledTools)
+            {
+                // Standalone readers always enter the cmd launcher.
+                if (Git.InstallRoot != null)
+                    git.Append('\0').Append("PATH=").Append(ToolSearchPath(
+                        environment[key] ?? "", Git.InstallRoot));
+                continue;
+            }
+            if (name.StartsWith("GIT_", StringComparison.Ordinal) ||
+                name.StartsWith("LC_", StringComparison.Ordinal) ||
+                kind == InputKind.Display && name == "COLUMNS" ||
+                name is "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH"
+                    or "XDG_CONFIG_HOME" or "PATH" or "PATHEXT" or "SYSTEMROOT"
+                    or "LANG" or "LANGUAGE" or "TERM" or "NO_COLOR")
+                git.Append('\0').Append(name).Append('=')
+                    .Append(environment[key]);
         }
         return build + Digest(git.ToString()) + Digest(all.ToString());
+    }
+
+    internal static string ToolSearchPath(string path, string root)
+    {
+        string bin = Path.Combine(root, "ucrt64", "bin");
+        foreach (var range in path.AsSpan().Split(Path.PathSeparator))
+        {
+            string item = path[range].Trim('"').Replace('/', '\\');
+            if (Path.TrimEndingDirectorySeparator(item).Equals(
+                bin, StringComparison.OrdinalIgnoreCase))
+                return path[..range.Start] + bin;
+        }
+        return path;
     }
 
     // This private request neither starts a service nor executes Git.
@@ -117,8 +174,15 @@ internal static partial class Service
             return route.Passive ? Stopped() : null;
         var name = Id(route.Root, rootId);
         bool self = route.Operation == Operation.Self;
-        byte[] request = Encoding.UTF8.GetBytes(string.Join('\0', [Context(), route.Terminal ? "1" : "0",
-            route.OptionalLocks ? "1" : "0", .. route.Config, route.Command, .. route.Args]));
+        var kind = Inputs(route);
+        var display = kind == InputKind.Display
+            ? StatusDisplay.Capture(Git.CallerEnvironment) : null;
+        string context = Context(display != null ? InputKind.Records : kind);
+        string output = (route.Terminal ? "1" : "0") + display?.Key;
+        byte[] request = Encoding.UTF8.GetBytes(string.Join('\0',
+            [context, output,
+             route.OptionalLocks ? "1" : "0", .. route.Config,
+             route.Command, .. route.Args]));
         if (request.Length > RequestLimit) return null;
 
         using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.CurrentUserOnly);
@@ -266,6 +330,8 @@ internal static partial class Service
         using var published = new EventWaitHandle(false,
             EventResetMode.AutoReset, name + ".published");
         string context = Context();
+        string statusContext = Context(InputKind.Display);
+        string recordContext = Context(InputKind.Records);
 
         // Directory notifications cover children, not a move of the root.
         // Check identity without scanning the tree or keeping files open.
@@ -289,13 +355,41 @@ internal static partial class Service
             try
             {
                 var connected = pipe.WaitForConnectionAsync();
-                WaitHandle[] handles =
+                WaitHandle[] foreground =
                     [((IAsyncResult)connected).AsyncWaitHandle,
                      stop, published];
+                WaitHandle[]? subscribed = null;
+                WaitHandle[] handles = foreground;
+                long checkAt = Environment.TickCount64 + HealthIntervalMs;
                 while (true)
                 {
-                    int ready = WaitHandle.WaitAny(handles, HealthIntervalMs);
-                    if (ready == 0 || ready == 1 || !Attached()) break;
+                    var signals = repository.WatchSignals;
+                    if (signals != subscribed)
+                    {
+                        handles = signals == null ? foreground :
+                            [.. foreground, .. signals];
+                        subscribed = signals;
+                    }
+                    bool warm = repository.CanWarmPaths;
+                    int ready = WaitHandle.WaitAny(handles,
+                        warm ? 0 : HealthIntervalMs);
+                    if (ready == 0 || ready == 1) break;
+                    if (ready == WaitHandle.WaitTimeout && warm)
+                    {
+                        repository.WarmPaths();
+                        continue;
+                    }
+                    if (ready >= foreground.Length &&
+                        ready != WaitHandle.WaitTimeout)
+                    {
+                        // An editor can fill a 64 KiB buffer in less
+                        // than one timer tick. Rearm first. Foreground
+                        // handles win the next wait if both are ready.
+                        repository.CollectNotifications();
+                        if (Environment.TickCount64 < checkAt) continue;
+                    }
+                    if (!Attached()) break;
+                    checkAt = Environment.TickCount64 + HealthIntervalMs;
                     if (ready == 2) repository.Prefetch();
                 }
                 if (!connected.IsCompleted) break;
@@ -311,7 +405,16 @@ internal static partial class Service
                 string[] fields = Encoding.UTF8.GetString(request).Split('\0');
                 if (fields.Length < 4) continue;
                 string[] prefix = fields[2] == "1" ? ["-C", root] : ["--no-optional-locks", "-C", root];
-                var route = Route.Parse([.. prefix, .. fields[3..]], fields[1] == "1");
+                if (fields[1] is not ['0' or '1', ..]) continue;
+                var route = Route.Parse([.. prefix, .. fields[3..]],
+                    fields[1][0] == '1');
+                if (fields[1].Length != 1)
+                {
+                    if (Inputs(route) != InputKind.Display ||
+                        StatusDisplay.Decode(fields[1][1..]) is not { } style)
+                        continue;
+                    route = route with { Display = style };
+                }
                 bool self = route.Operation == Operation.Self;
                 if (self && route.Args is ["stop"])
                 {
@@ -341,12 +444,24 @@ internal static partial class Service
                     Respond(pipe, new Result(Retire, [], []));
                     return 0;
                 }
-                bool sameGit = fields[0].AsSpan(64, 64).SequenceEqual(context.AsSpan(64, 64));
-                if ((sameGit || self && route.Args is ["stats" or "status", ..]) && route.Root == root)
-                    reply = repository.Execute(route, fields[0] == context);
+                string expected = route.Display != null
+                    ? recordContext : Inputs(route) switch
+                {
+                    InputKind.Display => statusContext,
+                    InputKind.Records => recordContext,
+                    _ => context
+                };
+                bool sameGit = fields[0].AsSpan(64, 64)
+                    .SequenceEqual(expected.AsSpan(64, 64));
+                if ((sameGit ||
+                    self && route.Args is ["stats" or "status", ..]) &&
+                    route.Root == root)
+                    reply = repository.Execute(route, fields[0] == expected);
                 else if (self)
                     reply = Result.Failure("daemon environment changed. " +
                         $"Run '{Help.Command} restart'.");
+                else
+                    reply = repository.EnvironmentFallback();
                 if (reply is { Output.Length: > 128 * 1024 })
                 {
                     var stream = pipe;

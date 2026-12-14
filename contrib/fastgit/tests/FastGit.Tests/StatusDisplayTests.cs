@@ -5,6 +5,20 @@ namespace FastGit;
 public sealed class StatusDisplayTests
 {
     [Fact]
+    public void IgnoresOnlyToolPathsFollowingTheBundledBinaries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string root = @"D:\Program Files\Git";
+        string bin = root + @"\ucrt64\bin";
+        Assert.Equal(bin, Service.ToolSearchPath(
+            "\"" + bin + "\";D:\\IDE", root));
+        Assert.Equal(@"D:\other;" + bin, Service.ToolSearchPath(
+            @"D:\other;" + bin + @";D:\IDE", root));
+        string different = bin + @"-other;D:\IDE";
+        Assert.Equal(different, Service.ToolSearchPath(different, root));
+    }
+
+    [Fact]
     public void OnlyLongStatusNeedsNativeTerminalColumns()
     {
         Assert.True(StatusRequest.MayUseColumns([]));

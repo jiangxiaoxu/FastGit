@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Text;
 
 namespace FastGit;
@@ -14,13 +15,15 @@ internal sealed partial class Repository(string root) : IDisposable
     private UntrackedPaths? untracked;
     private RefreshPlan? refresh;
     private readonly Dictionary<string, StatusRecords> records = new();
-    private readonly Dictionary<string, Result> exact = new();
+    private readonly Dictionary<(string Request, string? Names), Result>
+        exact = new();
     private (string Key, byte[] Data)? listing;
     private long hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites, generation, forwarded;
     private long indexTransitions;
     private bool scopedStatus;
     private string? scanFallback;
     private int scannedDirectories, untrackedCandidates;
+    private double treeScanSeconds;
     private DateTime? observedAt, verifiedAt;
     private string? lastFallback;
     private string? lastGap;
@@ -38,9 +41,15 @@ internal sealed partial class Repository(string root) : IDisposable
         try
         {
             if (watch != null && !sameEnvironment &&
-                layout.NeedsExactEnvironment &&
-                route.Operation != Operation.Self)
-                return Fallback("external filter environment changed");
+                route.Operation != Operation.Self && !layout.HasChanged)
+            {
+                if (layout.NeedsExactEnvironment)
+                    return Fallback("external filter environment changed");
+                if (route.Operation is Operation.Status or Operation.Others &&
+                    layout.HasPromisor)
+                    return EnvironmentFallback(
+                        "status requires the original environment");
+            }
             if (route.Operation == Operation.Self)
                 return Self(route.Args, sameEnvironment);
             if (route.Operation == Operation.Forward) return null;
@@ -50,28 +59,40 @@ internal sealed partial class Repository(string root) : IDisposable
             {
                 EnsureFresh();
                 if (!sameEnvironment && layout.NeedsExactEnvironment) return Fallback("external filter environment changed");
+                if (!sameEnvironment &&
+                    route.Operation is Operation.Status or Operation.Others &&
+                    !CanShareStatusEnvironment())
+                    return EnvironmentFallback(
+                        "status requires the original environment");
                 if (route.Terminal && layout.HasPager) return Fallback("configured pager");
+                if (route.Terminal && layout.HasColumns &&
+                    route.Operation == Operation.Status &&
+                    StatusRequest.MayUseColumns(route.Args))
+                    return Fallback("terminal column layout");
                 var result = Query(route);
                 if (result == null) return Fallback("unsupported output or arguments");
                 var concurrent = DrainChanges();
                 if (!concurrent.Any)
                 {
+                    if (!sameEnvironment && route.Operation is
+                        Operation.Files or Operation.Others or Operation.Status)
+                        sharedReads++;
                     if (route.Operation == Operation.Status && route.OptionalLocks && !route.Args.Contains("--") ||
                         route.Operation == Operation.Refresh)
                         return Refresh(route, result);
                     return result;
                 }
-                // Recheck late refs or abbreviated object names. An
-                // intervening index can change which files are untracked,
-                // even if its bytes are later restored.
-                if (attempt == 0 && concurrent.RefsOrObjectsOnly &&
-                    !layout.NeedsExactEnvironment)
-                {
-                    pending = concurrent;
-                    continue;
-                }
+                // Keep late file notifications for a bounded retry. Do
+                // not reuse a partial read across a monitoring gap, an
+                // intervening index, or a change in the active rules.
                 string reason = "working tree changed during query: " +
                     concurrent.Reason;
+                if (CanReconcile(concurrent))
+                {
+                    pending = concurrent;
+                    if (attempt != 0) return Fallback(reason);
+                    continue;
+                }
                 Reset(reason);
                 if (attempt != 0) return Fallback(reason);
             }
@@ -93,8 +114,15 @@ internal sealed partial class Repository(string root) : IDisposable
         return null;
     }
 
+    private bool CanReconcile(Changes changes) =>
+        !changes.Metadata && !changes.Lost && !changes.Index &&
+        !layout.NeedsExactEnvironment;
+
     private Changes DrainChanges()
     {
+        // Only the immediate foreground read may use this batch's
+        // speculative stat information. Writers and retries drop it.
+        ClearPreviews();
         var changes = watch!.Drain(cachedOutput: exact.Count != 0);
         if (changes.Lost)
         {
@@ -107,17 +135,24 @@ internal sealed partial class Repository(string root) : IDisposable
             spare = prefetched.Index;
             prefetched = null;
         }
-        if (pending == null) return changes;
+        if (pending == null)
+        {
+            Coalesce(changes.Paths);
+            return changes;
+        }
 
         // Writer probes can observe several commands before the next
         // status. Preserve all invalidations since the cached snapshot.
         var first = pending;
         pending = null;
-        bool large = first.Paths.Count + changes.Paths.Count > 512;
-        if (!large) first.Paths.AddRange(changes.Paths);
+        first.Paths.AddRange(changes.Paths);
+        Coalesce(first.Paths);
+        // Bound the queue across writers even when no reader arrives.
+        bool large = first.Paths.Count > 8192;
         return new Changes(first.Metadata || changes.Metadata || large,
             first.Lost || changes.Lost, large ? [] : first.Paths,
-            changes.Reason ?? first.Reason, first.Index || changes.Index,
+            large ? "pending path budget" : changes.Reason ?? first.Reason,
+            first.Index || changes.Index,
             first.Refs || changes.Refs, first.Objects || changes.Objects,
             first.PreviousIndex);
     }
@@ -126,6 +161,7 @@ internal sealed partial class Repository(string root) : IDisposable
     {
         if (watch != null)
         {
+            var previews = statPreviews;
             var changes = DrainChanges();
             if (changes.Metadata || changes.Lost)
                 Reset(changes.Reason);
@@ -144,14 +180,18 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             else if (changes.Paths.Count > 0)
             {
-                exact.Clear();
-                if (!Incremental(changes.Paths) && !Advance(changes))
+                if (changes.Objects) exact.Clear();
+                if (!Incremental(changes.Paths, previews))
                 {
-                    records.Clear();
-                    refresh = null;
-                    files = null;
-                    observedAt = null;
-                    scopedStatus = false;
+                    exact.Clear();
+                    if (!Advance(changes))
+                    {
+                        records.Clear();
+                        refresh = null;
+                        files = null;
+                        observedAt = null;
+                        scopedStatus = false;
+                    }
                 }
                 generation++;
             }
@@ -162,49 +202,111 @@ internal sealed partial class Repository(string root) : IDisposable
         layout = new RepositoryLayout(root, git);
         watch = new Observation(layout,
             Environment.TickCount64 >= retryJournalAt);
+        baselineStarts++;
         generation++;
     }
 
     private GitIndex Index => index ??= GitIndex.Read(layout.IndexPath, layout.HashLength);
     private WorktreeFiles Files => files ??= new(layout, Index, git, watch!.IndexStamp);
+    private UntrackedPaths Boundaries =>
+        (untracked ??= new UntrackedPaths(Index)).Prepare(Index);
 
-    private bool Incremental(List<PathChange> changes)
+    private static bool IsRule(string path) =>
+        Path.GetFileName(path).ToLowerInvariant() is
+            ".gitignore" or ".gitattributes" or ".gitmodules" or ".git";
+
+    private bool Incremental(List<PathChange> changes,
+        Dictionary<string, WorktreeFiles.Probe>? previews)
     {
-        if (index is null || changes.Count > 512 || (records.Count == 0 && refresh == null)) return false;
+        if (index == null || (records.Count == 0 && refresh == null))
+            return false;
         var entries = new Dictionary<string, IndexEntry>(StringComparer.Ordinal);
         var scopes = new HashSet<string>(StringComparer.Ordinal);
+        bool listAll = false;
         foreach (var item in changes)
         {
-            if (Path.GetFileName(item.Path).ToLowerInvariant() is ".gitignore" or ".gitattributes" or ".gitmodules" or ".git")
-                return false;
-            if (Files.TryFind(item.Path, out var entry))
+            bool tracked = Files.TryFind(item.Path, out var entry);
+            bool ignore = Path.GetFileName(item.Path).Equals(
+                ".gitignore", StringComparison.OrdinalIgnoreCase);
+            if (tracked)
             {
-                if (item.Kind != ChangeKind.Modified || !Files.IsRegular(entry)) return false;
+                if (IsRule(item.Path) && !ignore ||
+                    item.Kind != ChangeKind.Modified ||
+                    !Files.IsRegular(entry)) return false;
                 entries[item.Path] = entry;
             }
             else
             {
-                var boundary = (untracked ??= new UntrackedPaths(index)).Boundary(item.Path);
-                if (boundary == null) return false;
-                scopes.Add(boundary);
+                var boundary = Boundaries.Boundary(item.Path);
+                // A rule under a wholly untracked directory cannot
+                // affect tracked siblings. Relist that whole directory.
+                if (boundary == null || (boundary == item.Path &&
+                    !ignore && IsRule(item.Path)))
+                    return false;
+                if (boundary != item.Path || !ignore)
+                {
+                    scopes.Add(boundary);
+                    ignore = false;
+                }
             }
+            // A changed ignore rule can affect every sibling below
+            // its parent. Git applies the new rules to that subtree.
+            if (ignore)
+            {
+                int slash = item.Path.LastIndexOf('/');
+                if (slash < 0) listAll = true;
+                else scopes.Add(item.Path[..slash]);
+            }
+            if (entries.Count > 512) return false;
         }
-        if (scopes.Count > 0)
-            foreach (var (mode, snapshot) in records)
-                if (!UntrackedPaths.Refresh(git, snapshot, mode, scopes)) return false;
-        if (entries.Count > 1) Files.LoadAttributes(entries.Keys);
-        foreach (var entry in entries.Values)
+        if ((listAll || scopes.Count > 0) &&
+            !RefreshOthers(listAll ? null : scopes)) return false;
+        if (entries.Count != 0) exact.Clear();
+        else
         {
-            Files.Forget(entry.Path);
-            var state = Files.Inspect(entry);
+            // A verified untracked-only edit can reuse Git's text for
+            // the same file list. Never carry diffs, ignored output or
+            // unrestricted results across a filesystem change.
+            foreach (var key in exact.Keys)
+                if (key.Names == null) exact.Remove(key);
+        }
+        foreach (var (entry, state) in Files.Inspect(
+            entries.Values, false, previews))
+        {
             foreach (var snapshot in records.Values)
                 if (!snapshot.TrySetModified(Index, entry, state.Dirty)) return false;
             refresh?.Set(entry, state);
-            if (state.Update.HasValue) scopedStatus = false;
+            // A scoped view has no complete refresh plan. A stat touch
+            // on one file must not schedule another full index scan.
+            if (state.Update.HasValue && Index.Entries.Length <= 4096)
+                scopedStatus = false;
         }
         incrementalScans++;
         observedAt = DateTime.UtcNow;
         return true;
+    }
+
+    private bool RefreshOthers(HashSet<string>? scopes)
+    {
+        records.TryGetValue("all", out var all);
+        if (all != null && !Update(all, "all")) return false;
+        if (!records.TryGetValue("normal", out var normal)) return true;
+        if (all != null && TryFold(all, normal)) return true;
+        return Update(normal, "normal");
+
+        bool Update(StatusRecords view, string mode) =>
+            !view.HasDirectoryReplacements && (scopes == null
+                ? UntrackedPaths.ListOthers(git, view, mode, null)
+                : UntrackedPaths.Refresh(git, view, mode, scopes));
+    }
+
+    private bool TryFold(StatusRecords all, StatusRecords normal)
+    {
+        if (all.HasDirectoryReplacements ||
+            normal.HasDirectoryReplacements || !Index.CanScopeStatus)
+            return false;
+        return all.HasUntracked ? Boundaries.Fold(all, normal)
+            : normal.ReplaceUntracked(null, []);
     }
 
     private Result? Query(Route route)
@@ -231,7 +333,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 return Result.Ok(bytes);
             }
             case Operation.Others:
-                return Result.Ok(Records("all").Others(args.Contains("-z"), layout.QuotePath));
+                return Result.Ok(Records("all").Others(
+                    args.Contains("-z"), layout.QuotePath, allFiles: true));
             case Operation.Status:
             {
                 var request = StatusRequest.Parse(args, layout.Untracked, route.Terminal);
@@ -253,13 +356,20 @@ internal sealed partial class Repository(string root) : IDisposable
             return snapshot;
         }
         misses++;
-        if (TryNative(mode) is { } native) return native;
-        var result = git.Worktree("status", "--porcelain=v2", "-z", $"--untracked-files={mode}");
+        return TryNative(mode) ?? ReadBaseline(mode);
+    }
+
+    private StatusRecords ReadBaseline(string mode)
+    {
+        var result = git.Worktree("status", "--porcelain=v2", "-z",
+            "--no-show-stash", $"--untracked-files={mode}");
         if (result.Code != 0 || result.Error.Length > 0 || result.Output.Length > 16 * 1024 * 1024)
             throw new NotSupportedException("Git status requires direct execution");
-        snapshot = StatusRecords.Parse(result.Output);
+        var snapshot = StatusRecords.Parse(result.Output);
         snapshot.ConfirmDeletions(root);
         records.Add(mode, snapshot);
+        if (Index.Entries.Length > 4096 && refresh == null)
+            scopedStatus = true;
         fullScans++;
         observedAt = DateTime.UtcNow;
         return snapshot;
@@ -268,12 +378,30 @@ internal sealed partial class Repository(string root) : IDisposable
     private StatusRecords? TryNative(string mode)
     {
         StatusRecords snapshot;
-        // 已经枚举全部新文件且结果为空时, normal 和 no 的普通文件状态一致.
-        // 保留各自的快照, 以便后续按不同的目录折叠语义更新.
-        if (mode != "all" && records.TryGetValue("all", out var all) && !all.HasUntracked &&
-            !Index.Entries.Any(e => e.Mode == 0xe000))
+        // Only the untracked listing differs across -uno, -unormal
+        // and -uall. Submodules also encode dirtiness in tracked data.
+        if (records.Count != 0 && !Index.HasGitlinks)
         {
-            snapshot = all.CopyTracked(layout.QuotePath);
+            var source = records.FirstOrDefault(kv => kv.Key == "all");
+            if (source.Value == null)
+                source = records.FirstOrDefault(kv => kv.Key == "normal");
+            if (source.Value == null) source = records.First();
+            // Normal status can hide files below a replaced or
+            // conflicted index entry. Only expand a verified view.
+            if (source.Value.HasDirectoryReplacements) return null;
+            snapshot = source.Value.CopyTracked();
+            if (mode != "no")
+            {
+                bool complete = source.Key == "all" &&
+                    TryFold(source.Value, snapshot);
+                if (source.Key == "normal" && source.Value.CanExpand &&
+                    Index.CanScopeStatus)
+                    complete = !source.Value.HasUntracked ||
+                        Boundaries.Expand(git, source.Value, snapshot);
+                if (!complete &&
+                    !UntrackedPaths.ListOthers(git, snapshot, mode, null))
+                    return null;
+            }
             records.Add(mode, snapshot);
             return snapshot;
         }
@@ -306,10 +434,18 @@ internal sealed partial class Repository(string root) : IDisposable
         if (head.Code != 0 || head.Error.Length != 0)
             throw new NotSupportedException("index differs from HEAD or HEAD unavailable");
 
-        TreeScan? tree = mode == "no" ? null :
-            TreeScan.Read(root, Index, layout.TrustCTime, new DateTimeOffset(watch!.IndexStamp.Modified).ToUnixTimeSeconds());
+        TreeScan? tree = null;
+        if (mode != "no")
+        {
+            long start = Stopwatch.GetTimestamp();
+            tree = TreeScan.Read(root, Index, layout.TrustCTime,
+                new DateTimeOffset(watch!.IndexStamp.Modified)
+                    .ToUnixTimeSeconds());
+            treeScanSeconds += Stopwatch.GetElapsedTime(start).TotalSeconds;
+        }
         scannedDirectories = tree?.Directories ?? 0;
         untrackedCandidates = tree?.OtherCount ?? 0;
+        if (tree == null) statScans++;
         var plan = Files.Prepare(tree?.Candidates);
         var snapshot = StatusRecords.FromWorktree(Index, Files, plan);
         if (tree != null && !UntrackedPaths.Discover(git, snapshot, mode, tree))
@@ -322,30 +458,48 @@ internal sealed partial class Repository(string root) : IDisposable
     private Result? Exact(Route route, string[] command, StatusRequest? status = null)
     {
         string key = (route.Terminal ? "tty" : "pipe") + "\0" +
+            route.Display?.Key + "\0" +
             string.Join('\0', route.Config) + "\0" + string.Join('\0', command);
-        if (exact.TryGetValue(key, out var output))
+        if (exact.TryGetValue((key, null), out var output) ||
+            status != null && records.TryGetValue(status.Mode, out var prior)
+            && prior.UntrackedKey is { } names &&
+            exact.TryGetValue((key, names), out output))
         {
             hits++;
             return output;
         }
         misses++;
         // 传输管道会改变 isatty. 自动配色取决于调用者的终端, 显式配置由 Git 解释.
-        string[] color = route.Terminal && layout.AutoColor && Environment.GetEnvironmentVariable("TERM") != "dumb"
+        bool dumb = route.Display?.Dumb ??
+            Environment.GetEnvironmentVariable("TERM") == "dumb";
+        string[] color = route.Terminal && layout.AutoColor && !dumb
             ? ["-c", "color.status=always"] : [];
         bool narrowed = false;
+        string? untrackedKey = null;
         if (status != null && !route.Args.Any(x => x == "--" || x.StartsWith("--ignored", StringComparison.Ordinal))
             && File.Exists(layout.IndexPath))
         {
-            var view = records.TryGetValue(status.Mode, out var known) ? known : TryNative(status.Mode);
+            var view = records.TryGetValue(status.Mode, out var known)
+                ? known : TryNative(status.Mode);
+            // On a large checkout, keep Git's verified records if the
+            // native discovery declined a staged or racy index. Without
+            // them every change invalidates the only cached text.
+            if (view == null && Index.Entries.Length > 4096 &&
+                Index.CanScopeStatus)
+                view = ReadBaseline(status.Mode);
             if (view?.FormattingPaths(Index) is { } paths)
             {
                 command = ["--literal-pathspecs", .. command, "--", .. paths];
                 narrowed = true;
+                if (Index.CanScopeStatus && !layout.HasPromisor &&
+                    !layout.NeedsExactEnvironment)
+                    untrackedKey = view.UntrackedKey;
             }
         }
         // The final disk-validation options also disable stale FSMonitor
         // bits for clients which explicitly enabled the built-in monitor.
-        var result = git.Read([.. route.Config, .. Git.DiskOptions, .. color, .. command]);
+        var result = git.Query(null, route.Display,
+            [.. route.Config, .. Git.DiskOptions, .. color, .. command]);
         bool difference = route.Operation == Operation.Diff && result.Code == 1 &&
             command.TakeWhile(x => x != "--").Any(x => x is "--quiet" or "--exit-code");
         if ((result.Code != 0 && !difference) || result.Error.Length > 0) return null;
@@ -356,7 +510,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 "alternates")))
         {
             if (exact.Count == 8) exact.Clear();
-            exact.Add(key, result);
+            exact.Add((key, untrackedKey), result);
         }
         if (!narrowed) fullScans++;
         observedAt = DateTime.UtcNow;
@@ -370,18 +524,30 @@ internal sealed partial class Repository(string root) : IDisposable
         // explicit refresh still prepares and verifies the whole index.
         if (optional && scopedStatus && refresh == null) return status;
         if (!optional && File.Exists(layout.IndexPath + ".lock")) return new(Service.WaitForIndex, [], []);
-        try { refresh ??= Files.Prepare(); }
-        catch (NotSupportedException e) when (optional && layout.MonitorConfigured)
+        try
+        {
+            if (refresh == null)
+            {
+                statScans++;
+                refresh = Files.Prepare();
+            }
+        }
+        catch (NotSupportedException e) when (optional &&
+            (layout.MonitorConfigured || Index.Entries.Length > 4096))
         {
             // 原生可选写回不可用时, 不能让一次带旧 FSMonitor 位图的重查覆盖已核验状态.
             lastFallback = "optional write skipped: " + e.Message;
+            if (Index.Entries.Length > 4096) scopedStatus = true;
             return status;
         }
         Result reply = optional ? status : refresh.Report(route.Args.Contains("-q"));
         var updates = refresh.Updates;
-        if (DrainChanges().Any || !refresh.StillValid(root))
+        var concurrent = DrainChanges();
+        if (concurrent.Any || !refresh.StillValid(root))
         {
-            Reset();
+            if (concurrent.Any && CanReconcile(concurrent))
+                pending = concurrent;
+            else Reset(concurrent.Reason);
             return Fallback("refresh baseline changed");
         }
         if (updates.Length == 0) return reply;
@@ -435,6 +601,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 Observation.WatchOnlyLifetimeMs;
         watch?.Dispose();
         watch = null;
+        ClearPreviews();
         pending = null;
         prefetched = null;
         spare = null;

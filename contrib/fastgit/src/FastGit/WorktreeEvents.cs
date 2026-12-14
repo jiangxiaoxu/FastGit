@@ -1,0 +1,117 @@
+using System.ComponentModel;
+
+namespace FastGit;
+
+internal sealed partial class Repository
+{
+    private long backgroundBatches, backgroundStats, coalescedEvents;
+    private long statScans, baselineStarts, sharedReads;
+    private readonly DateTime startedAt = DateTime.UtcNow;
+
+    // The service thread owns the handles. No worker can outlive a
+    // replaced index or watch. Always ask again after a foreground call.
+    public WaitHandle[]? WatchSignals =>
+        watch is { CanCollect: true } ? watch.Signals : null;
+
+    public void CollectNotifications()
+    {
+        if (watch == null) return;
+        try
+        {
+            coalescedEvents += watch.Collect();
+            backgroundBatches++;
+        }
+        catch (Exception e) when (e is IOException or Win32Exception or
+            UnauthorizedAccessException)
+        {
+            // Abandon the baseline before accepting another query.
+            lastGap = "background notification read failed";
+            overflows++;
+            Reset(lastGap);
+        }
+    }
+
+    private Dictionary<string, WorktreeFiles.Probe>? statPreviews;
+    private int previewed;
+
+    private void ClearPreviews()
+    {
+        statPreviews = null;
+        previewed = 0;
+    }
+
+    private bool CanInspect => watch != null &&
+        previewed < watch.CollectedPaths.Length &&
+        statPreviews is not { Count: >= 512 };
+
+    // Work in small slices. The service checks for readers, writers,
+    // shutdown and new notifications between consecutive slices.
+    public bool CanWarmPaths =>
+        index != null && records.Count != 0 && pending == null &&
+        (CanInspect || index.Entries.Length > 4096 &&
+            untracked is not { Ready: true });
+
+    public void WarmPaths()
+    {
+        if (!CanWarmPaths) return;
+        if (CanInspect)
+        {
+            PreviewChanges();
+            return;
+        }
+        untracked ??= new UntrackedPaths(Index, defer: true);
+        untracked.Prepare(Index, 2048);
+    }
+
+    // Only inspect file metadata. No Git, content reads, filter
+    // execution or changes to a published snapshot on the idle path.
+    private void PreviewChanges()
+    {
+        var paths = watch!.CollectedPaths;
+        int end = Math.Min(previewed + 32, paths.Length);
+        int remaining = 4;
+        while (previewed < end && remaining != 0 && CanInspect)
+        {
+            var item = paths[previewed++];
+            if (item.Kind != ChangeKind.Modified ||
+                statPreviews?.ContainsKey(item.Path) == true ||
+                !Files.TryFind(item.Path, out var entry) ||
+                !Files.IsRegular(entry)) continue;
+            remaining--;
+            try
+            {
+                var stat = Files.InspectStat(entry);
+                statPreviews ??= new(StringComparer.Ordinal);
+                statPreviews.Add(item.Path, stat);
+                backgroundStats++;
+            }
+            catch (Exception e) when (e is IOException or
+                UnauthorizedAccessException or NotSupportedException or
+                ArgumentException or Win32Exception)
+            {
+                // The foreground still has the original notification.
+            }
+        }
+    }
+
+    // After the journal check, combine structural changes as well.
+    // Retain the strongest evidence for each exact spelling. A rename
+    // or replacement must never turn into an in-place content edit.
+    private void Coalesce(List<PathChange> paths)
+    {
+        if (paths.Count < 2) return;
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+        int kept = 0;
+        for (int i = 0; i < paths.Count; i++)
+        {
+            var item = paths[i];
+            if (positions.TryAdd(item.Path, kept))
+                paths[kept++] = item;
+            else if (item.Kind != ChangeKind.Modified)
+                paths[positions[item.Path]] = item;
+        }
+        int duplicates = paths.Count - kept;
+        coalescedEvents += duplicates;
+        paths.RemoveRange(kept, duplicates);
+    }
+}

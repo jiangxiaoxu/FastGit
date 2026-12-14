@@ -64,11 +64,16 @@ public sealed class StatusRecordsTests
     public void OthersOnlyListsUntrackedFilesUsingLsFilesQuoting()
     {
         var records = StatusRecords.Parse(Bytes($"{Modified}dir/é\0? a a\0? é\0"));
-        Assert.Equal(Bytes("a a\0é\0"), records.Others(true, true));
-        Assert.Equal(Bytes("a a\n\"\\303\\251\"\n"), records.Others(false, true));
-        Assert.Equal(Bytes("a a\né\n"), records.Others(false, false));
+        Assert.Equal(Bytes("a a\0\u00e9\0"), records.Others(true, true, true));
+        Assert.Equal(Bytes("a a\n\"\\303\\251\"\n"),
+            records.Others(false, true, true));
+        Assert.Equal(Bytes("a a\n\u00e9\n"),
+            records.Others(false, false, true));
         var nested = StatusRecords.Parse("? repo/\0"u8.ToArray());
-        Assert.Throws<NotSupportedException>(() => nested.Others(true, true));
+        Assert.Throws<NotSupportedException>(() =>
+            nested.Others(true, true, allFiles: false));
+        Assert.Equal("repo/\0"u8.ToArray(),
+            nested.Others(true, true, allFiles: true));
         Assert.Equal("?? repo/\n"u8.ToArray(), nested.Render(StatusFormat.Short, false, true));
     }
 
@@ -86,7 +91,7 @@ public sealed class StatusRecordsTests
         Assert.True(records.TrySetModified(index, index.Entries[1], false));
         Assert.True(records.TrySetModified(index, index.Entries[1], false));
         Assert.Equal(Bytes("UU a\n M b\nR  old -> z\n?? f\n"), records.Render(StatusFormat.V1, false, false));
-        Assert.Equal("f\0"u8.ToArray(), records.Others(true, true));
+        Assert.Equal("f\0"u8.ToArray(), records.Others(true, true, true));
     }
 
     [Fact]

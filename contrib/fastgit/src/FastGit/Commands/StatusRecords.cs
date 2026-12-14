@@ -21,8 +21,19 @@ internal sealed class StatusRecords
     private bool _hasWorktreeDestination;
     private int _hashWidth;
     private byte[]? _v2Z;
+    private string? names;
 
     public bool HasUntracked => _others.Count > 0;
+    public IReadOnlyList<string> Untracked => _others;
+    // An exact, bounded identity for a Git-formatted untracked list.
+    // A path cannot contain NUL. No lossy hash or path normalization.
+    public string? UntrackedKey => names ??= _others.Count <= 128 &&
+        _others.Sum(x => x.Length + 1) <= 16000
+        ? string.Join('\0', _others) : null;
+    public bool CanExpand => !HasDirectoryReplacements &&
+        _changes.Values.All(c => c.Prefix[0] != 'u' &&
+            c.Prefix[5] == 'N' && c.Prefix[3] is '.' or 'M');
+    public bool HasDirectoryReplacements => _directoryReplacements != null;
     public bool Native { get; private set; }
 
     public IEnumerable<string> TrackedPaths(bool worktreeOnly = false)
@@ -38,11 +49,67 @@ internal sealed class StatusRecords
 
     public string[]? FormattingPaths(GitIndex index)
     {
-        if (!Native || _changes.Count + _others.Count > 128) return null;
+        // A verified Git baseline is useful even without a writable stat
+        // plan. Keep complex pairings and submodules with the full query.
+        if (_directoryReplacements != null || !Native &&
+            (!index.CanScopeStatus || !_changes.Values.All(CanFormat)))
+            return null;
         if (_changes.Count + _others.Count == 0)
             return index.Entries.Length == 0 ? null : [index.Entries[0].Path];
-        string[] paths = [.. TrackedPaths(), .. _others];
-        return paths.Sum(x => x.Length + 3) <= 16000 ? paths : null;
+        return Compact(TrackedPaths().Concat(_others));
+
+        // TrackedPaths includes both sides of a staged rename. Do not
+        // narrow copies, conflicts or worktree rename candidates.
+        static bool CanFormat(Change c) => c.Prefix[5] == 'N' &&
+            (c.Prefix[0] == '1' && c.Prefix[3] is not ('A' or 'C' or 'R')
+             || c.Prefix.StartsWith("2 R. ", StringComparison.Ordinal));
+    }
+
+    internal static bool Fits(HashSet<string> paths) =>
+        paths.Count <= 128 && paths.Sum(x => x.Length + 3) <= 16000;
+
+    // Passing both a directory and a descendant makes Git descend
+    // into a directory that normal status would otherwise fold.
+    internal static void RemoveDescendants(HashSet<string> paths)
+    {
+        if (paths.Count < 2) return;
+        var names = paths.GetAlternateLookup<ReadOnlySpan<char>>();
+        paths.RemoveWhere(path =>
+        {
+            int slash = path.IndexOf('/');
+            while (slash > 0)
+            {
+                if (names.Contains(path.AsSpan(0, slash))) return true;
+                slash = path.IndexOf('/', slash + 1);
+            }
+            return false;
+        });
+    }
+
+    // An explicit directory pathspec covers all its descendants. Retain
+    // every root file and never expand an over-budget set to ".".
+    internal static string[]? Compact(IEnumerable<string> source)
+    {
+        var paths = new HashSet<string>(source, StringComparer.Ordinal);
+        RemoveDescendants(paths);
+        if (Fits(paths)) return [.. paths];
+        var parents = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string path in paths)
+        {
+            int slash = path.LastIndexOf('/');
+            parents.Add(slash > 0 ? path[..slash] : path);
+        }
+        paths = parents;
+        RemoveDescendants(paths);
+        if (Fits(paths)) return [.. paths];
+        var roots = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string path in paths)
+        {
+            int slash = path.IndexOf('/');
+            roots.Add(slash > 0 ? path[..slash] : path);
+        }
+        paths = roots;
+        return Fits(paths) ? [.. paths] : null;
     }
 
     // Keep each mode's own directory folding. A later event can mutate
@@ -61,12 +128,19 @@ internal sealed class StatusRecords
         return next;
     }
 
-    public StatusRecords CopyTracked(bool quotePath)
+    public StatusRecords CopyTracked()
     {
-        if (HasUntracked) throw new InvalidOperationException("Snapshot has untracked entries.");
-        var copy = Parse(Render(StatusFormat.V2, true, quotePath));
-        copy.Native = Native;
-        copy._directoryReplacements = _directoryReplacements;
+        var copy = new StatusRecords
+        {
+            Native = Native,
+            _hashWidth = _hashWidth,
+            _directoryReplacements = _directoryReplacements,
+            _hasWorktreeDestination = _hasWorktreeDestination,
+            _v2Z = HasUntracked ? null : _v2Z
+        };
+        foreach (var (path, change) in _changes)
+            copy._changes.Add(path, change);
+        copy._renamePaths.UnionWith(_renamePaths);
         return copy;
     }
 
@@ -330,10 +404,12 @@ internal sealed class StatusRecords
     {
         if (scopes == null)
         {
+            if (_others.Count == 0 && found.Length == 0) return true;
             _others.Clear();
             _others.AddRange(found);
             _others.Sort(PathOrder);
             _v2Z = null;
+            names = null;
             return true;
         }
 
@@ -350,11 +426,16 @@ internal sealed class StatusRecords
         _others.AddRange(found);
         _others.Sort(PathOrder);
         _v2Z = null;
+        names = null;
         return true;
     }
 
-    public byte[] Others(bool nul, bool quotePath)
+    public byte[] Others(bool nul, bool quotePath, bool allFiles)
     {
+        // In -uall, a trailing slash denotes a nested repository.
+        // Only a folded view could hide ordinary files beneath it.
+        if (!allFiles && _others.Any(x => x.EndsWith('/')))
+            throw new NotSupportedException("Folded untracked directory.");
         var output = new ArrayBufferWriter<byte>();
         WriteOthers(output, null, nul, quotePath);
         return output.WrittenSpan.ToArray();
@@ -366,8 +447,6 @@ internal sealed class StatusRecords
         {
             if (format != null)
                 output.Write(format == StatusFormat.V2 ? "? "u8 : "?? "u8);
-            else if (path.EndsWith('/'))
-                throw new NotSupportedException("An untracked directory needs git ls-files.");
             WritePath(output, path, nul, quotePath, format is StatusFormat.V1 or StatusFormat.Short);
             output.Write(nul ? "\0"u8 : "\n"u8);
         }

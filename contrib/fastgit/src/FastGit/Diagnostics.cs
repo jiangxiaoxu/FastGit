@@ -12,7 +12,20 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     long Generation, long Forwarded, string? LastFallback, string? LastGap,
     string? LastInvalidation, long GitCalls, double GitCpuSeconds,
     double DaemonCpuSeconds, long WorkingSetBytes, long PrivateBytes, long AllocatedBytes,
-    DateTime? ObservedAt, DateTime? VerifiedAt);
+    DateTime? ObservedAt, DateTime? VerifiedAt)
+{
+    public DateTime StartedAt { get; init; }
+    public long BaselineStarts { get; init; }
+    public long BackgroundBatches { get; init; }
+    public long BackgroundStats { get; init; }
+    public long CoalescedEvents { get; init; }
+    public long StatScans { get; init; }
+    public long UntrackedScans { get; init; }
+    public long SharedReads { get; init; }
+    public double GitElapsedSeconds { get; init; }
+    public double IgnoreSeconds { get; init; }
+    public double TreeScanSeconds { get; init; }
+}
 internal sealed record IndexReport(int Version, string Hash, bool ChecksumPresent, int Entries, string[] Extensions);
 
 internal sealed record Capabilities(string Platform, string Fallback, string[] Candidates, string[] Self);
@@ -25,8 +38,20 @@ internal sealed partial class Reports : JsonSerializerContext;
 
 internal sealed partial class Repository
 {
+    // The service can decline a request before Execute reaches Query.
+    // Count it like any other fallback and never log environment values.
+    public Result? EnvironmentFallback(
+        string reason = "Git environment changed") =>
+        Fallback($"{reason}. Run '{Help.Command} restart'.");
+
+    // An otherwise local status can fetch missing objects, or run Git
+    // with a submodule's own configuration and arbitrary clean filters.
+    private bool CanShareStatusEnvironment() =>
+        !layout.HasPromisor &&
+        (watch!.IndexStamp == default || !Index.HasGitlinks);
+
     private Result Self(string[] args, bool sameEnvironment,
-        bool retryGap = true)
+        bool retry = true)
     {
         if (args is ["stats" or "status", ..]) return Stats(args.Contains("--json"));
         if (args is ["start"])
@@ -63,12 +88,16 @@ internal sealed partial class Repository
         };
         if (watch != null && DrainChanges() is { Any: true } changes)
         {
-            bool retry = retryGap && changes.Lost &&
-                changes.Paths.Count == 0 && !changes.Metadata;
-            Reset();
-            if (retry) return Self(args, sameEnvironment, false);
+            bool keep = CanReconcile(changes);
+            if (keep) pending = changes;
+            else Reset(changes.Reason);
+            if (retry && (keep || changes.Lost &&
+                changes.Paths.Count == 0 && !changes.Metadata))
+                return Self(args, sameEnvironment, false);
             return Result.Failure("worktree changed during inspection. Try again.");
         }
+        if (result.Code == 0 && args is ["verify", ..] or ["index", "verify"])
+            verifiedAt = DateTime.UtcNow;
         return result;
     }
 
@@ -128,7 +157,21 @@ internal sealed partial class Repository
             forwarded, lastFallback, lastGap, lastInvalidation,
             git.Calls, git.CpuSeconds,
             process.TotalProcessorTime.TotalSeconds, process.WorkingSet64,
-            process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(), observedAt, verifiedAt);
+            process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(),
+            observedAt, verifiedAt)
+        {
+            StartedAt = startedAt,
+            BaselineStarts = baselineStarts,
+            BackgroundBatches = backgroundBatches,
+            BackgroundStats = backgroundStats,
+            CoalescedEvents = coalescedEvents,
+            StatScans = statScans,
+            UntrackedScans = git.UntrackedScans,
+            SharedReads = sharedReads,
+            GitElapsedSeconds = git.ElapsedSeconds,
+            IgnoreSeconds = git.IgnoreSeconds,
+            TreeScanSeconds = treeScanSeconds
+        };
         if (json) return Result.Text(JsonSerializer.Serialize(stats, Reports.Default.ServiceStats));
         return Result.Text($"""
             FastGit running (PID {stats.Pid})
@@ -146,6 +189,12 @@ internal sealed partial class Repository
             Index transitions: {indexTransitions}
             Writer checks: {writerChecks}, index prefetches: {indexPrefetches}
             Index writes: {indexWrites}, Git calls: {git.Calls}, delegated: {forwarded}
+            Notification batches: {backgroundBatches}
+            Coalesced events: {coalescedEvents}
+            Background file checks: {backgroundStats}
+            Baselines: {baselineStarts}, stat scans: {statScans}
+            Shared reads: {sharedReads}
+            Full untracked listings: {git.UntrackedScans}
             Last fallback: {lastFallback ?? "-"}
             Worktree observed (UTC): {observedAt:O}
             Last verification (UTC): {verifiedAt:O}
@@ -206,19 +255,20 @@ internal sealed partial class Repository
             var snapshot = Records(mode);
             snapshot.ConfirmDeletions(root);
             var cached = snapshot.Render(StatusFormat.V2, true, layout.QuotePath);
-            var official = git.Worktree("status", "--porcelain=v2", "-z", $"--untracked-files={mode}");
+            var official = git.Worktree("status", "--porcelain=v2", "-z",
+                "--no-show-stash", $"--untracked-files={mode}");
             if (official.Code != 0 || official.Error.Length != 0 || !cached.AsSpan().SequenceEqual(official.Output))
                 return Mismatch("status");
             if (full)
             {
-                var configured = git.Read("status", "--porcelain=v2", "-z", "--untracked-files=all");
+                var configured = git.Read("status", "--porcelain=v2", "-z",
+                    "--no-show-stash", "--untracked-files=all");
                 if (configured.Code != 0 || configured.Error.Length > 0)
                     return Result.Failure("configured Git failed while checking the disk result.");
                 if (!cached.AsSpan().SequenceEqual(configured.Output))
                     note = DescribeDifference(cached, configured.Output);
             }
         }
-        verifiedAt = DateTime.UtcNow;
         return Result.Text($"Verified {Index.Entries.Length} index entries" + (status ? $" and {(full ? "all" : layout.Untracked)} status against uncached Git." : ".") + note);
 
         Result Mismatch(string target)

@@ -43,7 +43,13 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
 
     public readonly record struct FileCheck(Stamp Stamp, bool Dirty, StatUpdate? Update);
 
-    public FileCheck Inspect(IndexEntry entry, bool refreshing = false)
+    // A null Dirty value still needs an index-aware content check.
+    // No file bytes or filter results enter a background preview.
+    internal readonly record struct Probe(
+        Stamp Stamp, bool? Dirty, StatUpdate? Update);
+
+    public Probe InspectStat(IndexEntry entry, bool refreshing = false,
+        Probe? preview = null)
     {
         if (!IsRegular(entry)) throw new NotSupportedException("non-regular cache entry");
         string path = Path.Combine(layout.Root, entry.Path);
@@ -65,8 +71,11 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
             throw new NotSupportedException("non-regular file");
         var stamp = new Stamp(info.Length, info.LastWriteTimeUtc, info.CreationTimeUtc);
-        if (checkedPaths.TryGetValue(entry.Path, out var previous) && previous.Stamp == stamp)
-            return previous;
+        if (preview is { } early && early.Stamp == stamp)
+            return early;
+        if (refreshing && checkedPaths.TryGetValue(entry.Path,
+            out var previous) && previous.Stamp == stamp)
+            return new(stamp, previous.Dirty, previous.Update);
 
         var next = StatScan.Current(entry, stamp.Length, stamp.Created.ToFileTimeUtc(), stamp.Modified.ToFileTimeUtc());
         bool same = StatScan.Matches(index, next, layout.TrustCTime);
@@ -75,15 +84,45 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         if (same && !IsRacy(entry.MTimeSeconds) &&
             !IsSmudged(index, entry))
             return new(stamp, false, null);
-        bool dirty = (entry.Size != 0 && entry.Size != size) || !MatchesContent(entry, path, stamp);
-        var result = new FileCheck(stamp, dirty, dirty || same ? null : next);
-        checkedPaths[entry.Path] = result;
-        return result;
+        if (entry.Size != 0 && entry.Size != size)
+            return new(stamp, true, null);
+        return new(stamp, null, same ? null : next);
     }
 
-    public void Forget(string path) => checkedPaths.Remove(path);
+    // Resolve size changes and clean stat hits before batching the
+    // remaining attribute lookups. Re-read the file type and stamp for
+    // every preview, even if no second notification has arrived.
+    public IEnumerable<(IndexEntry Entry, FileCheck State)> Inspect(
+        IEnumerable<IndexEntry> entries, bool refreshing,
+        Dictionary<string, Probe>? previews = null)
+    {
+        List<(IndexEntry Entry, Probe Stat)>? pending = null;
+        foreach (var entry in entries)
+        {
+            if (!refreshing) checkedPaths.Remove(entry.Path);
+            var stat = InspectStat(entry, refreshing,
+                previews != null && previews.TryGetValue(entry.Path,
+                    out var preview) ? preview : null);
+            if (stat.Dirty is { } dirty)
+                yield return (entry,
+                    new FileCheck(stat.Stamp, dirty, stat.Update));
+            else
+                (pending ??= []).Add((entry, stat));
+        }
+        if (pending == null) yield break;
+        LoadAttributes(pending.Select(x => x.Entry.Path));
+        foreach (var (entry, stat) in pending)
+        {
+            bool dirty = !MatchesContent(entry,
+                Path.Combine(layout.Root, entry.Path), stat.Stamp);
+            var result = new FileCheck(stat.Stamp, dirty,
+                dirty ? null : stat.Update);
+            checkedPaths[entry.Path] = result;
+            yield return (entry, result);
+        }
+    }
 
-    public void LoadAttributes(IEnumerable<string> paths)
+    private void LoadAttributes(IEnumerable<string> paths)
     {
         // 小索引首次内容复核时一次取齐, 避免连续编辑不同文件时逐个重复启动 Git.
         // 大索引只读取已变化路径, 不为几十万条记录分配属性文本.
@@ -112,13 +151,12 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
 
     private bool MatchesContent(IndexEntry entry, string path, Stamp stamp)
     {
-        if (!raw.ContainsKey(entry.Path)) LoadAttributes([entry.Path]);
         if (!raw[entry.Path])
         {
             // CRLF 和 clean 转换可依赖当前索引. hash-object 并不保证加载相同基线.
             var status = git.Worktree(
                 "--literal-pathspecs", "status", "--porcelain=v2", "-z", "--no-renames",
-                "--untracked-files=no", "--", entry.Path);
+                "--no-show-stash", "--untracked-files=no", "--", entry.Path);
             if (status.Code != 0 || status.Error.Length != 0)
                 throw new NotSupportedException("Git clean filter could not confirm content");
             if (status.Output.Length == 0) return true;
@@ -155,7 +193,8 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         var plan = new RefreshPlan();
         if (index.Entries.Length <= 4096)
         {
-            foreach (var e in index.Entries) plan.Set(e, Inspect(e, refreshing: true));
+            foreach (var (e, check) in Inspect(index.Entries, true))
+                plan.Set(e, check);
         }
         else
         {
@@ -169,9 +208,8 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
                 if (check.Code != 0 || check.Output.Length != 0 || check.Error.Length != 0)
                     throw new NotSupportedException("special file requires Git");
             }
-            var regular = candidates.Where(IsRegular).ToArray();
-            if (regular.Length > 1) LoadAttributes(regular.Where(e => e.Size != 0).Select(e => e.Path));
-            foreach (var entry in regular) plan.Set(entry, Inspect(entry, refreshing: true));
+            foreach (var (entry, state) in Inspect(
+                candidates.Where(IsRegular), true)) plan.Set(entry, state);
         }
         return plan;
     }

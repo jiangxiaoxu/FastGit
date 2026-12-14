@@ -6,7 +6,7 @@ internal sealed partial class Repository
     // No caller supplies the staged objects or a list of "clean" paths.
     private bool Advance(Changes changes)
     {
-        if (index == null || changes.Paths.Count > 512) return false;
+        if (index == null || changes.Paths.Count > 8192) return false;
         if (records.Count == 0 && !changes.Index && !changes.Refs)
             return false;
 
@@ -69,8 +69,7 @@ internal sealed partial class Repository
         foreach (string path in
             delta.Concat(changes.Paths.Select(x => x.Path)))
         {
-            if (Path.GetFileName(path).ToLowerInvariant() is ".gitignore" or
-                ".gitattributes" or ".gitmodules" or ".git") return false;
+            if (IsRule(path)) return false;
 
             // An unmerged name remains tracked through its stages.
             // Only Git interprets the stages and conflict status.
@@ -91,8 +90,17 @@ internal sealed partial class Repository
             }
             if (!oldFile)
             {
-                untracked ??= new UntrackedPaths(index);
-                if (untracked.Boundary(path) is not { } before) return false;
+                var lookup = Boundaries;
+                if (!changes.Index && lookup.IsTrackedDirectory(path))
+                {
+                    // A directory can be the sole notification for a
+                    // whole subtree. Recheck both sides of the boundary.
+                    if (!HasExactSpelling(path)) return false;
+                    paths.Add(path);
+                    scopes.Add(path);
+                    continue;
+                }
+                if (lookup.Boundary(path) is not { } before) return false;
                 scopes.Add(before);
             }
             if (!newFile && changes.Index)
@@ -112,7 +120,7 @@ internal sealed partial class Repository
                 snapshot.TrackedPaths(native || changes.Refs))
             {
                 paths.Add(path);
-                if (paths.Count > 512) return false;
+                if (paths.Count > 8192) return false;
             }
         }
         if (!native && changes.Refs)
@@ -132,16 +140,21 @@ internal sealed partial class Repository
             if (next.Entries.Length == 0) return false;
             paths.Add(next.Entries[0].Path);
         }
-        if (paths.Count > 512 || paths.Sum(x => x.Length + 3) > 16000)
-            return false;
-
         byte[] tracked = [];
         if (paths.Count > 0)
         {
+            string[]? selected = StatusRecords.Compact(paths);
+            if (selected == null)
+            {
+                if (paths.Count > 512 ||
+                    paths.Sum(x => x.Length + 3) > 16000) return false;
+                selected = [.. paths];
+            }
             // One pathspec preserves global rename/copy pairing.
             string[] scope = native ? ["--internal-worktree-paths"] : [];
             var status = git.Worktree(["--literal-pathspecs", "status",
-                .. scope, "--porcelain=v2", "-z", "-uno", "--", .. paths]);
+                .. scope, "--porcelain=v2", "-z", "--no-show-stash",
+                "-uno", "--", .. selected]);
             if (status.Code != 0 || status.Error.Length != 0 ||
                 status.Output.Length > 16 * 1024 * 1024) return false;
             tracked = status.Output;
@@ -160,7 +173,7 @@ internal sealed partial class Repository
         if (changes.Index)
         {
             listing = null;
-            if (moved) untracked = after;
+            if (moved || untracked is { Ready: false }) untracked = after;
             // All dependent views now refer to the new table. No response
             // exposes the old index buffer directly.
             spare = index;

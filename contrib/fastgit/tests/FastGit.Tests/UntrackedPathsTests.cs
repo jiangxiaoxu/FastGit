@@ -22,6 +22,43 @@ public sealed class UntrackedPathsTests
         Assert.Equal(expected, Scope.Boundary(path));
 
     [Fact]
+    public void FoldsOnlyWhollyUntrackedSubtrees()
+    {
+        var all = StatusRecords.Parse(
+            "? Content/Maps/new\0? Other/a\0? Other/b\0? nested/\0"u8
+                .ToArray());
+        var normal = StatusRecords.Parse([]);
+        Assert.True(Scope.Fold(all, normal));
+        Assert.Equal(new[] { "Content/Maps/new", "Other/", "nested/" },
+            normal.Untracked);
+        var conflict = StatusRecords.Parse(
+            "? Content/Maps/existing.umap/child\0"u8.ToArray());
+        Assert.False(Scope.Fold(conflict, normal));
+        Assert.Equal(3, normal.Untracked.Count);
+    }
+
+    [Fact]
+    public void RemovesOverlappingSpecsBeforeAskingGitToCollapse()
+    {
+        HashSet<string> paths =
+            ["Dir/Sub/file", "Dir/Sub", "Dir", "Dir.suffix", "dir/a"];
+        StatusRecords.RemoveDescendants(paths);
+        Assert.True(paths.SetEquals(["Dir", "Dir.suffix", "dir/a"]));
+    }
+
+    [Fact]
+    public void ShrinksWideLeavesWithoutWideningToTheRoot()
+    {
+        var files = Enumerable.Range(0, 300).Select(i => $"Dir/Sub/{i}");
+        var compact = StatusRecords.Compact(files.Append("unrelated"));
+        Assert.NotNull(compact);
+        Assert.Equal(new[] { "Dir/Sub", "unrelated" },
+            compact.Order(StringComparer.Ordinal));
+        Assert.Null(StatusRecords.Compact(
+            Enumerable.Range(0, 300).Select(i => $"root-{i}")));
+    }
+
+    [Fact]
     public void ReplacesOnlySelectedSubtreesAndRegeneratesCachedBytes()
     {
         var records = StatusRecords.Parse(Encoding.UTF8.GetBytes("? A.long\0? A/one\0? A/two\0? Z\0"));
