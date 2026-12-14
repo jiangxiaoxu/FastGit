@@ -24,6 +24,7 @@ function Invoke-Program {
         if ($key -match '^(FAST)?GIT_') { [void]$start.Environment.Remove($key) }
     }
     $start.Environment['HOME'] = $sandbox
+    $start.Environment['LOCALAPPDATA'] = $sandbox
     $start.Environment['XDG_CONFIG_HOME'] = $sandbox
     $start.Environment['GIT_CONFIG_GLOBAL'] = "$sandbox/empty.config"
     $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 
 namespace FastGit;
 
@@ -17,6 +18,7 @@ internal sealed partial class Repository
     public void CollectNotifications()
     {
         if (watch == null) return;
+        long start = Stopwatch.GetTimestamp();
         try
         {
             coalescedEvents += watch.Collect();
@@ -26,9 +28,12 @@ internal sealed partial class Repository
             UnauthorizedAccessException)
         {
             // Abandon the baseline before accepting another query.
-            lastGap = "background notification read failed";
+            const string reason = "background notification read failed";
+            lastGap = reason;
             overflows++;
-            Reset(lastGap);
+            Reset(reason);
+            new ActivityEntry("gap", "watch", ActivityEntry.Since(start),
+                reason) { Gap = reason, Gaps = 1 }.Save(root);
         }
     }
 

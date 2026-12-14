@@ -359,6 +359,63 @@ extraction. The next query detects a changed build and starts a new
 process. A running Git shell or Git's own FSMonitor can still have files
 in use. Stop FSMonitor with `git fsmonitor--daemon stop` in its worktree.
 
+## Activity logs
+
+At the worktree root, run `git fastgit logs` to see the last 20 events
+in recording order. You can also use `git -C <root> fastgit logs`.
+These commands work with the daemon stopped and do not start it.
+
+To investigate a slow `status`, reproduce it and check recent events
+in PowerShell. Match the time of your query to avoid picking up an IDE
+request or an older scan.
+
+```powershell
+git --no-optional-locks status --short -uall
+$events = git fastgit logs --json --limit 50 | ConvertFrom-Json
+$events | Where-Object command -eq status | Select-Object -Last 5 |
+    Format-List timeUtc,kind,reason,pid,clientPid,context,*Ms
+```
+
+`--json` returns an array. `--limit` selects the last 1 to 1000 events
+before PowerShell filters them. Each row includes the event type
+(`kind`), UTC timestamp (`timeUtc`) and duration (`elapsedMs`).
+
+- For a daemon query, check `reason` for a cold start or fallback.
+  `context` identifies the original, shared or incompatible environment.
+  `invalidation` explains a reset, `gap` a loss of monitoring coverage
+  and `scanFallback` a failed FastGit scan. A background watch failure
+  appears separately as `command=watch`.
+- `fullScans`, `incrementalScans`, `gaps` and `gitCalls` are per-request
+  counts. `gitMs` measures time in Git subprocesses and `treeMs` covers
+  the FastGit tree scan. `cpuMs` measures daemon CPU time. Look for
+  `watcher overflow` or a queue limit in `gap` before attributing a
+  slow request to insufficient buffer space.
+- Match the daemon's `clientPid` to a nearby `client` or `native` event's
+  `pid`. A `client` event measures a slow status response. A `native`
+  event reports the time Git spent running status as `nativeMs`.
+  The `elapsedMs` values can overlap. A short `fallback` followed by a
+  large `nativeMs` points to time spent in Git.
+- For a `lock` event, `elapsedMs` covers the wait for the index and
+  includes `queueMs`, the time spent waiting for a turn.
+
+The slow request and lock wait threshold is 500 ms. Shorter events can
+include baseline starts, full scans, monitoring gaps, fallbacks, native
+status after client routing, errors, lock timeouts and stale lock
+recovery. A normal fast cache hit leaves no entry. Logging is best
+effort. Contention or I/O errors can drop events without changing Git's
+output or exit code.
+
+`git fastgit logs --path` prints the current file path, even before
+the first event. Under `%LOCALAPPDATA%\FastGit\Logs`, each worktree
+has a `fastgit-<hash>.jsonl` file and at most one previous segment
+ending in `.1.jsonl`. The hash identifies the worktree. Events omit
+paths, arguments, environment values, Git output and exception text.
+
+On append, the log rotates at 4 MiB or seven days. Reads and writes
+prune segments created or last written at least 14 days ago. A shared
+128 MiB limit across worktrees can remove older segments sooner.
+`git fastgit logs --clear` removes both segments for this worktree only.
+
 ## Diagnostics
 
 Set `FASTGIT_BYPASS=1` to run native Git in this

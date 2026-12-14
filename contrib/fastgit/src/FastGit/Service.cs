@@ -528,15 +528,16 @@ internal static partial class Service
                 };
                 bool sameGit = fields[0].AsSpan(64, 64)
                     .SequenceEqual(expected.AsSpan(64, 64));
-                if ((sameGit ||
-                    self && route.Args is ["stats" or "status", ..]) &&
+                if (!self)
+                    reply = repository.QueryWithActivity(route,
+                        sameGit && route.Root == root,
+                        fields[0] == expected, pipe);
+                else if ((sameGit || route.Args is ["stats" or "status", ..]) &&
                     route.Root == root)
                     reply = repository.Execute(route, fields[0] == expected);
-                else if (self)
+                else
                     reply = Result.Failure("daemon environment changed. " +
                         $"Run '{Help.Command} restart'.");
-                else
-                    reply = repository.EnvironmentFallback();
                 if (reply is { Output.Length: > 128 * 1024 })
                 {
                     var stream = pipe;

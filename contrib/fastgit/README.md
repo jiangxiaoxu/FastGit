@@ -97,10 +97,15 @@ its snapshots until invalidated or stopped. Every two seconds while idle,
 it checks for a moved, deleted or replaced worktree and exits if the
 original directory is gone. Use `self stop` to free the memory earlier.
 
+`fastgit self logs` reads the local [activity log](PORTABLE.md#activity-logs)
+even with the service stopped. The Windows package also accepts
+`git fastgit logs`.
+
 ```powershell
 fastgit self status
 fastgit self start
 fastgit self stats --json
+fastgit self logs --json --limit 50
 fastgit self doctor
 fastgit self capabilities --json
 fastgit self explain -- --no-optional-locks status -uall

@@ -1,0 +1,128 @@
+using System.Text;
+using System.Text.Json;
+
+namespace FastGit;
+
+public sealed class LogCommandTests
+{
+	[Fact]
+	public void ReadsUseBoundedLimitsInEitherOptionOrder()
+	{
+		Assert.Equal((false, 20), LogCommand.Query([]));
+		Assert.Equal((true, 20), LogCommand.Query(["--json"]));
+		Assert.Equal((false, 37), LogCommand.Query(["--limit", "37"]));
+		Assert.Equal((true, 1),
+			LogCommand.Query(["--json", "--limit", "1"]));
+		Assert.Equal((true, 1000),
+			LogCommand.Query(["--limit", "1000", "--json"]));
+	}
+
+	[Theory]
+	[InlineData("--limit")]
+	[InlineData("--limit 0")]
+	[InlineData("--limit -1")]
+	[InlineData("--limit +1")]
+	[InlineData("--limit 1001")]
+	[InlineData("--limit 4294967297")]
+	[InlineData("--limit xyz")]
+	[InlineData("--limit 1 --limit 1")]
+	[InlineData("--json --json")]
+	[InlineData("--clear --json")]
+	[InlineData("--json --path")]
+	[InlineData("--path --clear")]
+	[InlineData("--limit 10 --clear")]
+	[InlineData("--clear --clear")]
+	[InlineData("--all")]
+	public void InvalidArgumentsFailLocallyBeforeOpeningLogs(string args)
+	{
+		var result = Local("logs", args.Split(' '));
+		Assert.Equal(2, result.Code);
+		Assert.Empty(result.Output);
+		Assert.Contains("logs --help",
+			Encoding.UTF8.GetString(result.Error));
+	}
+
+	[Fact]
+	public void OnlyHelpWorksOutsideAWorktree()
+	{
+		var help = Local("logs", "--help");
+		Assert.Equal(0, help.Code);
+		Assert.Contains("--limit", help.Utf8);
+		Assert.Contains("--path", help.Utf8);
+		Assert.Contains("--clear", help.Utf8);
+		Assert.Equal(help.Utf8, Local("help", "logs").Utf8);
+		Assert.Contains("logs", Local("capabilities").Utf8);
+		foreach (var option in new[] { "--json", "--path", "--clear" })
+		{
+			var result = Local("logs", option);
+			Assert.Equal(1, result.Code);
+			Assert.Empty(result.Output);
+			Assert.Contains("worktree root",
+				Encoding.UTF8.GetString(result.Error));
+		}
+	}
+
+	private static Result Local(string topic, params string[] args)
+	{
+		string missing = Path.Combine(Path.GetTempPath(),
+			Guid.NewGuid().ToString("N"));
+		var route = Route.Parse(["-C", missing, "self", topic, .. args],
+			false);
+		return Assert.IsType<Result>(Help.Local(route));
+	}
+
+	[Fact]
+	public void JsonPreservesOrderAndSkipsBrokenRows()
+	{
+		string[] lines =
+		[
+			"""{"pid":3,"note":"\u001b[31m"}""", "null", "1", "[]",
+			"""{"bad":"\ud800"}""", "{}{}", "{\"partial\":",
+			"{\"pid\":7,\"note\":\"\u009b31m\"}"
+		];
+		var result = LogCommand.Format(lines, true);
+		Assert.Equal(0, result.Code);
+		Assert.Empty(result.Error);
+		Assert.DoesNotContain('\u001b', result.Utf8);
+		Assert.DoesNotContain('\u009b', result.Utf8);
+		using var doc = JsonDocument.Parse(result.Output);
+		var items = doc.RootElement;
+		Assert.Equal(2, items.GetArrayLength());
+		Assert.Equal(3, items[0].GetProperty("pid").GetInt32());
+		Assert.Equal(7, items[1].GetProperty("pid").GetInt32());
+		Assert.Equal("\u009b31m",
+			items[1].GetProperty("note").GetString());
+		Assert.Equal("[]\n", LogCommand.Format([], true).Utf8);
+	}
+
+	[Fact]
+	public void HumanOutputShowsTimingsWithoutTerminalControls()
+	{
+		string[] lines =
+		[
+			"{\"timeUtc\":\"2026-12-14T00:00:00Z\"," +
+				"\"elapsedMs\":42,\"kind\":\"slow\"," +
+				"\"command\":\"status\",\"reason\":\"gap\"}",
+			"""{"kind":"bad\u001b[31m","command":"foo\nbar"}""",
+			"truncated"
+		];
+		var result = LogCommand.Format(lines, false);
+		Assert.Equal("2026-12-14T00:00:00Z       42 ms  " +
+			"slow status  gap\n-        - ms  ? ?\n", result.Utf8);
+		Assert.Contains("No events", LogCommand.Format([], false).Utf8);
+	}
+
+	[Fact]
+	public void HumanOutputBoundsFieldsAndToleratesSchemaChanges()
+	{
+		string longText = new('Q', 1024);
+		string[] lines =
+		[
+			"{\"reason\":\"" + longText + "\",\"kind\":\"ok\"," +
+				"\"command\":{},\"elapsedMs\":null}",
+			"""{"command":"a\u2028b","reason":"\u009b31m"}"""
+		];
+		Assert.Equal("-        - ms  ok -  ?\n-        - ms  - ?  ?\n",
+			LogCommand.Format(lines, false).Utf8);
+	}
+}
