@@ -37,7 +37,9 @@ begin
         if GitProcesses[I].Daemon then
             Caption := Caption + ' - Git cache service'
         else if GitProcesses[I].Image <> '' then
-            Caption := Caption + ' - ' + GitProcesses[I].Image;
+            Caption := Caption + ' - ' + GitProcesses[I].Image
+        else
+            Caption := Caption + ' - close manually';
         ProcessesListBox.Items.Append(Caption);
     end;
     if ContinueButton <> nil then
@@ -45,43 +47,39 @@ begin
 end;
 
 procedure StopDaemonsClick(Sender: TObject);
-var
-    I: Integer;
 begin
     StopGitDaemons();
-    // A busy daemon finishes its current request before leaving.
-    for I := 1 to 10 do begin
-        Sleep(150);
-        RefreshProcessList(nil);
-        if GetArrayLength(Processes) = 0 then Exit;
-    end;
+    RefreshProcessList(nil);
 end;
 
-procedure EndSelectedGitClick(Sender: TObject);
+procedure EndAllGitClick(Sender: TObject);
 var
-    I: Integer;
+    I, Count: Integer;
     Question: String;
 begin
-    I := ProcessesListBox.ItemIndex;
-    if I < 0 then begin
-        MsgBox('Select a git.exe process first.', mbInformation, MB_OK);
-        Exit;
-    end;
-    if not IsListedGit(Processes[I].ID) then begin
-        MsgBox('Select a git.exe process from this installation.',
+    Count := 0;
+    for I := 0 to GetArrayLength(GitProcesses) - 1 do
+        if GitProcesses[I].Daemon or GitImage(GitProcesses[I].Image) then
+            Count := Count + 1;
+    if Count = 0 then begin
+        MsgBox('No Git commands or daemons from this installation listed.',
             mbInformation, MB_OK);
         Exit;
     end;
-    Question := 'End git.exe (PID ' + IntToStr(Processes[I].ID) + ')?' + #13 +
-        GitProcesses[I].Image + #13 + #13 +
+    Question := 'Stop all listed Git daemons and force any remaining ' +
+        'listed git.exe processes to exit?' + #13 + #13 +
+        'Git processes: ' + IntToStr(Count) + #13 + AppDir + #13 + #13 +
         'This can interrupt a commit, merge, or other operation and leave ' +
         'unfinished changes or lock files. Let active commands finish ' +
         'whenever possible.';
-    if MsgBox(Question, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        if not EndGitProcess(I) then
-            MsgBox('The process changed or could not be ended. ' +
-                'Close it manually if it is still running.', mbError, MB_OK);
+    if MsgBox(Question, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES
+        then Exit;
+    EndAllGitProcesses();
     RefreshProcessList(nil);
+    if GetArrayLength(Processes) > 0 then
+        MsgBox('Some applications are still running. Wait for busy ' +
+            'daemons to exit, or close the remaining applications ' +
+            'and refresh the list.', mbInformation, MB_OK);
 end;
 
 procedure AddProcessButtons;
@@ -104,10 +102,10 @@ begin
         Parent := ProcessesListBox.Parent;
         Left := StopButton.Left + StopButton.Width + ScaleX(6);
         Top := StopButton.Top;
-        Width := ScaleX(156);
+        Width := ScaleX(176);
         Height := StopButton.Height;
-        Caption := '&End selected Git process...';
-        OnClick := @EndSelectedGitClick;
+        Caption := '&End all Git and daemons...';
+        OnClick := @EndAllGitClick;
     end;
 end;
 

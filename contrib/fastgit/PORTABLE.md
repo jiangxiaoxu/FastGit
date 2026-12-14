@@ -26,7 +26,7 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.1)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.2)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
@@ -196,9 +196,11 @@ reapplies it. An explicit `git reset --merge` saves it in the stash list.
 Close active Git commands before replacing files. For an installed copy,
 use the new installer. On the in-use files page, **Stop daemons** asks
 the cache and built-in FSMonitor services of that installation to exit.
-**End selected Git process** requires confirmation. Interrupting a Git
-command can leave a lock or unfinished work. Silent setup does not force
-an active Git command to exit.
+**End all Git and daemons...** asks once for the entire list. It requests
+shutdown of both services and ends remaining listed Git commands from
+this installation. Busy cache services can finish their current request.
+Interrupting a Git command can leave a lock or unfinished work. Silent
+setup does not force an active Git command to exit.
 
 For the portable edition, extract the full new ZIP over the old portable
 directory. Keep local configuration outside the distribution directory.

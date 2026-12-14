@@ -41,9 +41,8 @@ function Build-ProcessProbe {
 	$null = Invoke-Program $compiler $flags $sandbox $isolated
 }
 
-function Initialize-ProbeFixture($Fixture) {
+function Copy-ProbeGit($app) {
 	# Copy the real binaries and their DLLs into two disjoint installations.
-	$app = $Fixture.App
 	$dirs = 'cmd', 'ucrt64/bin', 'ucrt64/libexec/git-core',
 		'ucrt64/libexec/fastgit'
 	$images = '^(git\.exe|.*\.dll|fastgit-daemon\.(exe|build))$'
@@ -56,22 +55,33 @@ function Initialize-ProbeFixture($Fixture) {
 		}
 	}
 
+}
+
+function Start-ProbeDaemons($Fixture) {
+	$app = $Fixture.App
 	$git = $Fixture.Git
-	[void][Directory]::CreateDirectory($git.Directory)
-	$null = Invoke-Program @git -Arguments 'init', '-q', '--template='
 	$null = Invoke-Program @git -Arguments 'fastgit', 'start'
 	$stats = Invoke-Program @git -Arguments 'fastgit', 'stats', '--json'
 	$json = [Text.Encoding]::UTF8.GetString($stats.Stdout)
 	$info = $json | ConvertFrom-Json
 	$Fixture.Daemon = Get-Process -Id $info.pid
 
+	$paths = $git.Program, "$app\ucrt64\libexec\git-core\git.exe"
+	$prior = @(Get-Process -Name git -ErrorAction SilentlyContinue |
+		Where-Object Path -in $paths | ForEach-Object Id)
 	$null = Invoke-Program @git -Arguments 'fsmonitor--daemon', 'start'
 	$null = Invoke-Program @git -Arguments 'fsmonitor--daemon', 'status'
-	$paths = $git.Program, "$app\ucrt64\libexec\git-core\git.exe"
-	$found = @(Get-Process -Name git | Where-Object Path -in $paths)
+	$found = @(Get-Process -Name git | Where-Object Path -in $paths |
+		Where-Object Id -notin $prior)
 	if ($found.Count -ne 1) { throw "Expected one FSMonitor in $app" }
 	$Fixture.Monitor = $found[0]
+}
 
+function Initialize-ProbeFixture($Fixture) {
+	$git = $Fixture.Git
+	[void][Directory]::CreateDirectory($git.Directory)
+	$null = Invoke-Program @git -Arguments 'init', '-q', '--template='
+	Start-ProbeDaemons $Fixture
 	# Leave stdin open to model a user command that must not be stopped
 	# automatically. Use the builtin directly to retain the exact PID.
 	$start = [ProcessStartInfo]::new($git.Program, 'hash-object --stdin')
@@ -97,8 +107,8 @@ $isolated = @{
 	GIT_CONFIG_GLOBAL = "$sandbox/empty.config"
 	GIT_CONFIG_NOSYSTEM = '1'
 }
-$fixtures = foreach ($name in 'Git', 'Git copy') {
-	$app = Join-Path $sandbox $name
+$fixtures = foreach ($name in 'Git', 'Git second', 'Git copy') {
+	$app = Join-Path $sandbox ($name -eq 'Git copy' ? $name : 'Git')
 	$child = $isolated.Clone()
 	$child.PATH = "$app\ucrt64\bin;$($isolated.PATH)"
 	@{
@@ -115,35 +125,55 @@ $fixtures = foreach ($name in 'Git', 'Git copy') {
 }
 try {
 	Build-ProcessProbe
+	$target, $second, $other = $fixtures
+	Copy-ProbeGit $target.App
+	Copy-ProbeGit $other.App
 	foreach ($fixture in $fixtures) { Initialize-ProbeFixture $fixture }
-	$target, $other = $fixtures
 	$probe = Join-Path $sandbox 'SetupProcesses.exe'
-	$flags = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
-		"/Blocker=$($target.Blocker.Id)"
-	$stop = $flags + '/Action=stop' + "/FastGit=$($target.Daemon.Id)" +
-		"/Monitor=$($target.Monitor.Id)"
-	$null = Invoke-Program $probe $stop $sandbox $isolated
-	if (!$target.Daemon.WaitForExit(5000) -or
-		!$target.Monitor.WaitForExit(5000) -or
-		$target.Blocker.HasExited) {
-		throw 'Expected only the two target daemons to stop'
-	}
-	$git = $target.Git
 	$status = 'fsmonitor--daemon', 'status'
-	$null = Invoke-Program @git -Arguments $status -ExpectedExit 1
-	$end = $flags + '/Action=end'
-	$null = Invoke-Program $probe $end $sandbox $isolated
-	if (!$target.Blocker.WaitForExit(5000) -or
-		$target.Blocker.ExitCode -ne 3) {
-		throw 'The selected git.exe was not terminated'
-	}
-	if ($other.Blocker.HasExited -or $other.Monitor.HasExited -or
-		$other.Daemon.HasExited) {
-		throw 'Probe affected another Git installation'
+	foreach ($action in 'stale', 'stop', 'end') {
+		$flags = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+			"/Blocker=$($target.Blocker.Id)", "/Action=$action",
+			"/FastGit=$($target.Daemon.Id)",
+			"/Monitor=$($target.Monitor.Id)"
+		$null = Invoke-Program $probe $flags $sandbox $isolated
+		if ($other.Blocker.HasExited -or $other.Monitor.HasExited -or
+			$other.Daemon.HasExited) {
+			throw "Other installation affected ($action)"
+		}
+		foreach ($f in $target, $second) {
+			if ($action -ne 'end' -and $f.Blocker.HasExited) {
+				throw "Active git.exe exited ($action)"
+			}
+			if ($action -eq 'stale') {
+				if ($f.Daemon.HasExited -or
+					$f.Monitor.HasExited) {
+					throw 'Stale PID stopped'
+				}
+				continue
+			}
+			if (!$f.Daemon.WaitForExit(5000) -or
+				!$f.Monitor.WaitForExit(5000) -or
+				$f.Daemon.ExitCode -eq 3 -or
+				$f.Monitor.ExitCode -eq 3) {
+				throw "Daemon shutdown failed ($action)"
+			}
+			$git = $f.Git
+			$null = Invoke-Program @git -Arguments $status `
+				-ExpectedExit 1
+			if ($action -eq 'stop') {
+				$f.Daemon.Dispose()
+				$f.Monitor.Dispose()
+				Start-ProbeDaemons $f
+			} elseif (!$f.Blocker.WaitForExit(5000) -or
+				$f.Blocker.ExitCode -ne 3) {
+				throw 'A Git command survived the batch'
+			}
+		}
 	}
 	$git = $other.Git
 	$null = Invoke-Program @git -Arguments $status
-	Write-Output 'Setup process isolation and termination passed.'
+	Write-Output 'Setup batch shutdown, stale PID and isolation passed.'
 } finally {
 	foreach ($fixture in $fixtures) {
 		$git = $fixture.Git

@@ -6,7 +6,7 @@ type
     GitProcessInfo = record
         Image: String;
         Created: Int64;
-        Daemon: Boolean;
+        Daemon, StopRequested: Boolean;
     end;
 var
     GitProcesses: array of GitProcessInfo;
@@ -108,14 +108,17 @@ begin
 end;
 
 // Check the handle we will act on. A PID from an old list can be reused.
-function OpenListedGit(Index: Integer; Access: DWORD): THandle;
+function OpenListedProcess(Index: Integer; Access: DWORD): THandle;
 var
     Proc: THandle;
     Info: GitProcessInfo;
 begin
     Result := 0;
     if (Index < 0) or (Index >= GetArrayLength(GitProcesses)) then Exit;
-    if not GitImage(GitProcesses[Index].Image) then Exit;
+    if GitProcesses[Index].Daemon then begin
+        // The named event only authorizes a graceful shutdown.
+        if (Access and PROCESS_TERMINATE) <> 0 then Exit;
+    end else if not GitImage(GitProcesses[Index].Image) then Exit;
     Proc := OpenProcess(QueryLimited or Access, False, Processes[Index].ID);
     if Proc = 0 then Exit;
     if IdentifyProcess(Proc, Info) and
@@ -126,50 +129,82 @@ begin
         CloseHandle(Proc);
 end;
 
-function IsListedGit(Pid: DWORD): Boolean;
+function IsListedGit(Index: Integer): Boolean;
 var
     Proc: THandle;
 begin
-    Proc := OpenListedGit(ListedPid(Pid), 0);
+    Result := False;
+    if Index < 0 then Exit;
+    if GitProcesses[Index].Daemon then Exit;
+    Proc := OpenListedProcess(Index, 0);
     Result := Proc <> 0;
     if Result then CloseHandle(Proc);
 end;
 
 #include "StopFSMonitor.iss"
 
+// Wait for the entire batch on one budget. Never refresh the approved
+// list in the middle of a batch, even when another git.exe starts.
+procedure WaitForGitExit;
+var
+    I, Pass: Integer;
+    Proc: THandle;
+    Pending: Boolean;
+begin
+    for Pass := 1 to 15 do begin
+        Pending := False;
+        for I := 0 to GetArrayLength(GitProcesses) - 1 do begin
+            if not GitProcesses[I].StopRequested then Continue;
+            Proc := OpenListedProcess(I, SYNCHRONIZE);
+            if Proc = 0 then Continue;
+            Pending := WaitForSingleObject(Proc, 0) = WAIT_TIMEOUT;
+            CloseHandle(Proc);
+            if Pending then Break;
+        end;
+        if not Pending then Exit;
+        Sleep(100);
+    end;
+end;
+
 procedure StopGitDaemons;
 var
     I: Integer;
-    Event: THandle;
+    Proc, Event: THandle;
     NeedFSMonitor: Boolean;
 begin
     NeedFSMonitor := False;
     for I := 0 to GetArrayLength(GitProcesses) - 1 do begin
+        GitProcesses[I].StopRequested := False;
         if GitProcesses[I].Daemon then begin
+            Proc := OpenListedProcess(I, 0);
+            if Proc = 0 then Continue;
             Event := OpenStopEvent(EventModify, False,
                 StopPrefix + IntToStr(Processes[I].ID));
             if Event <> 0 then begin
-                RequestStop(Event);
+                GitProcesses[I].StopRequested := RequestStop(Event);
                 CloseHandle(Event);
             end;
+            CloseHandle(Proc);
         end else if GitImage(GitProcesses[I].Image) then
             NeedFSMonitor := True;
     end;
     if NeedFSMonitor then StopFSMonitorDaemons();
+    WaitForGitExit();
 end;
 
 // Only the interactive, confirmed action calls this function.
-function EndGitProcess(Index: Integer): Boolean;
+procedure EndAllGitProcesses;
 var
+    I: Integer;
     Proc: THandle;
 begin
-    Result := False;
-    Proc := OpenListedGit(Index, PROCESS_TERMINATE or SYNCHRONIZE);
-    if Proc = 0 then Exit;
-    try
-        Result := TerminateProcess(Proc, 3) and
-            (WaitForSingleObject(Proc, 5000) = 0);
-    finally
+    StopGitDaemons();
+    for I := 0 to GetArrayLength(GitProcesses) - 1 do begin
+        if not GitImage(GitProcesses[I].Image) then Continue;
+        Proc := OpenListedProcess(I, PROCESS_TERMINATE);
+        if Proc = 0 then Continue;
+        GitProcesses[I].StopRequested := TerminateProcess(Proc, 3);
         CloseHandle(Proc);
     end;
+    WaitForGitExit();
 end;

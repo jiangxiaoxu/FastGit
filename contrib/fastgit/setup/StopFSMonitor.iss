@@ -20,6 +20,7 @@ procedure StopFSMonitorDaemons;
 var
     Entry: TFindRec;
     Pipe: THandle;
+    Index: Integer;
     Pid, Written: DWORD;
     Packet: AnsiString;
 begin
@@ -35,11 +36,14 @@ begin
             try
                 // Check the server on the same connection we write to.
                 if not GetNamedPipeServerProcessId(Pipe, Pid) then Continue;
-                if not IsListedGit(Pid) then Continue;
+                Index := ListedPid(Pid);
+                if not IsListedGit(Index) then Continue;
                 if not WriteFSMonitorPipe(Pipe, Packet,
                     Length(QuitPacket), Written, 0) then Continue;
-                if Written = Length(QuitPacket) then
+                if Written = Length(QuitPacket) then begin
+                    GitProcesses[Index].StopRequested := True;
                     Log('Requested FSMonitor exit for PID ' + IntToStr(Pid));
+                end;
             finally
                 CloseHandle(Pipe);
             end;

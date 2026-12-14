@@ -112,6 +112,10 @@ function Assert-Metadata {
 	if (!$code.Contains('FastGit.stop.')) {
 		throw 'Missing FastGit daemon shutdown event in installer'
 	}
+	if (!$code.Contains('&End all Git and daemons...') -or
+		$code.Contains('&End selected Git process...')) {
+		throw 'Expected a single batch action for Git and its daemons'
+	}
 	$menus = 'ext\\(shellhere|guihere)|\\shell\\git_(shell|gui)'
 	if ($script -match '(?im)^\s*Name:\s*"?ext"?\s*;' -or
 		$script -match $menus -or $code -match $menus) {
