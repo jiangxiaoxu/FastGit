@@ -28,11 +28,14 @@ test-lfs: prepare
         exit $LASTEXITCODE
 
 # Build the Windows x64 service and the in-process NativeAOT client.
+[working-directory: 'contrib/fastgit']
 accelerator:
-    dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release \
+    dotnet publish src/FastGit/FastGit.csproj -c Release \
         -r win-x64 -p:PublishAot=true -p:FastGitDaemon=true \
-        -o {{managed}}/host --nologo; exit $LASTEXITCODE
-    dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -p:FastGitClient=true -o {{managed}}/client --nologo; exit $LASTEXITCODE
+        -o ../../{{managed}}/host --nologo; exit $LASTEXITCODE
+    dotnet publish src/FastGit/FastGit.csproj -c Release \
+        -r win-x64 -p:PublishAot=true -p:FastGitClient=true \
+        -o ../../{{managed}}/client --nologo; exit $LASTEXITCODE
 
 # Build both the Windows installer and the portable ZIP.
 package source="": (portable source) setup

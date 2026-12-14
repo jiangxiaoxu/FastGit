@@ -8,8 +8,8 @@ from the matching 3.8.1 source with the patches in `lfs/`. See
 
 ## Build
 
-Use Windows x64, PowerShell 7.2+, [just](https://just.systems/), a .NET 10
-SDK and the Visual Studio C++ desktop toolchain with a Windows SDK for
+Use Windows x64, PowerShell 7.2+, [just](https://just.systems/) 1.59,
+a .NET 10 SDK and the Visual Studio C++ desktop toolchain with a Windows SDK for
 NativeAOT. Run these commands at the Git fork root.
 
 ```powershell
@@ -21,9 +21,9 @@ just test-setup
 `just package` builds a complete installer and portable ZIP. It runs
 `just prepare`, `just native`, `just accelerator`, `just lfs`, the ZIP
 assembler and `just setup`. Use `just portable` for the ZIP alone.
-The installer build
-reads the verified ZIP, extracts the uninitialized upstream PortableGit
-tree and adds the matching binaries, notices and source archive.
+The installer build reads the verified ZIP, extracts the upstream
+PortableGit tree and adds the matching binaries, notices and source
+archive before the installation scripts run.
 
 Build a release from a clean commit. Each package carries its source at
 `usr/share/fastgit/source.zip`. The same archive is available under
@@ -41,6 +41,19 @@ produces these files under `artifacts/dist`:
 The matching archive in `artifacts/source` is named
 `FastGit-0.5.4-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
+
+## Windows CI
+
+`.github/workflows/main.yml` runs one `windows-2025` x64 job for pushes
+to the default branch, pull requests, tags and manual runs. It puts
+the pinned reference Git first on PATH. Native builds use
+`DEVELOPER=1`. Both publish commands run under this directory's
+`global.json` to select the .NET 10 SDK.
+
+CI logs the test volume type. If both ReFS and NTFS are available,
+the LFS checkout checks run on both. Only ReFS exercises physical
+block sharing. Manual and tag builds keep the verified installer,
+ZIP and SHA-256 list as a private workflow artifact for three days.
 
 ## Build inputs
 

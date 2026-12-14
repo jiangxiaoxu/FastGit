@@ -41,10 +41,10 @@ function Get-SetupFile([string] $Url, [string] $File, [string] $Hash) {
 }
 
 $commit = 'a648f79df5fca59d713df85a89a2620f62ee3ff3'
-$api = 'https://api.github.com/repos/git-for-windows'
+$archive = 'https://codeload.github.com/git-for-windows/build-extra'
 $source = "$CacheRoot/build-extra-$commit.tar.gz"
 $hash = '5DA18D01B5BB896349D7F7EBCA4D245989B82D4467162F06044D879A4B28B624'
-Get-SetupFile "$api/build-extra/tarball/$commit" $source $hash
+Get-SetupFile "$archive/legacy.tar.gz/$commit" $source $hash
 
 # Extract from the verified archive, leaving cached sources untouched.
 $files = 'installer', 'git.ico', 'gpl-2.0.rtf', 'LICENSE.txt',

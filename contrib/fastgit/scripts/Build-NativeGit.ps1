@@ -4,7 +4,8 @@
 param(
 	[string] $SdkRoot,
 	[string] $PortableRoot,
-	[ValidateRange('Positive')][int] $Jobs = 15,
+	[ValidateRange('Positive')][int] $Jobs =
+		[Math]::Min(15, [Environment]::ProcessorCount),
 	[switch] $NoStrip
 )
 
