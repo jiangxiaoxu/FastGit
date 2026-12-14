@@ -2352,6 +2352,56 @@ static int verify_clean_submodule(const char *old_sha1,
 					 oid_to_hex(&ce->oid), o);
 }
 
+/* Check the directory without scheduling any tracked children for removal. */
+static int verify_no_untracked_in_subdirectory(const struct cache_entry *ce,
+					       struct unpack_trees_options *o,
+					       int preserve_ignored)
+{
+	struct dir_struct d = DIR_INIT;
+	char *path = xstrfmt("%s/", ce->name);
+	int nr;
+
+	if (!preserve_ignored)
+		setup_standard_excludes(&d);
+	nr = read_directory(&d, o->src_index, path, ce_namelen(ce) + 1, NULL);
+	dir_clear(&d);
+	free(path);
+	if (nr)
+		return add_rejected_path(o, ERROR_NOT_UPTODATE_DIR, ce->name);
+
+	if (startup_info->original_cwd &&
+	    !strcmp(startup_info->original_cwd, ce->name))
+		return add_rejected_path(o, ERROR_CWD_IN_THE_WAY, ce->name);
+
+	return 0;
+}
+
+/*
+ * Check an incoming-only stage 3 entry before git-merge-one-file
+ * tries to write it. Removing the tracked children first can leave
+ * an unmerged index that even a merge abort cannot safely unwind.
+ * The helper refuses to force a checkout over any remaining paths,
+ * including ignored files.
+ */
+static int verify_incoming_file(const struct cache_entry *ce,
+				struct unpack_trees_options *o)
+{
+	struct stat st;
+
+	if (!o->update || o->reset || S_ISSPARSEDIR(ce->ce_mode) ||
+	    check_leading_path(ce->name, ce_namelen(ce), 0) >= 0)
+		return 0;
+	if (lstat(ce->name, &st))
+		return errno == ENOENT ? 0 :
+			error_errno(_("cannot stat '%s'"), ce->name);
+	if (!S_ISDIR(st.st_mode))
+		return add_rejected_path(o, ERROR_WOULD_LOSE_UNTRACKED_OVERWRITTEN,
+					 ce->name);
+	if (S_ISGITLINK(ce->ce_mode))
+		return 0;
+	return verify_no_untracked_in_subdirectory(ce, o, 1);
+}
+
 static int verify_clean_subdirectory(const struct cache_entry *ce,
 				     struct unpack_trees_options *o)
 {
@@ -2361,8 +2411,6 @@ static int verify_clean_subdirectory(const struct cache_entry *ce,
 	 */
 	int namelen;
 	int i;
-	struct dir_struct d;
-	char *pathbuf;
 	int cnt = 0;
 
 	if (S_ISGITLINK(ce->ce_mode)) {
@@ -2407,22 +2455,8 @@ static int verify_clean_subdirectory(const struct cache_entry *ce,
 		cnt++;
 	}
 
-	/* Do not lose a locally present file that is not ignored. */
-	pathbuf = xstrfmt("%.*s/", namelen, ce->name);
-
-	memset(&d, 0, sizeof(d));
-	if (o->internal.dir)
-		setup_standard_excludes(&d);
-	i = read_directory(&d, o->src_index, pathbuf, namelen+1, NULL);
-	dir_clear(&d);
-	free(pathbuf);
-	if (i)
-		return add_rejected_path(o, ERROR_NOT_UPTODATE_DIR, ce->name);
-
-	/* Do not lose startup_info->original_cwd */
-	if (startup_info->original_cwd &&
-	    !strcmp(startup_info->original_cwd, ce->name))
-		return add_rejected_path(o, ERROR_CWD_IN_THE_WAY, ce->name);
+	if (verify_no_untracked_in_subdirectory(ce, o, !o->internal.dir))
+		return -1;
 
 	return cnt;
 }
@@ -2851,6 +2885,10 @@ int threeway_merge(const struct cache_entry * const *stages,
 		int head_deleted = !head;
 		int remote_deleted = !remote;
 		const struct cache_entry *ce = NULL;
+
+		if (head_deleted && no_anc_exists && remote &&
+		    verify_incoming_file(remote, o))
+			return -1;
 
 		if (index)
 			ce = index;

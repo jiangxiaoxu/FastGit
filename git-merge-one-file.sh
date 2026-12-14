@@ -75,13 +75,20 @@ case "${1:-.}${2:-.}${3:-.}" in
 	;;
 "..$3")
 	echo "Adding $4"
-	if test -f "$4"
+	# read-tree removed the tracked files below a directory that is
+	# becoming a file. Anything left there must survive this merge.
+	# A gitlink can reuse an existing submodule directory.
+	if test "$7" = 160000 && test -d "$4" && ! test -L "$4"
+	then
+		exec git update-index --add --cacheinfo "$7" "$3" "$4"
+	elif test -e "$4" || test -L "$4"
 	then
 		echo "ERROR: untracked $4 is overwritten by the merge." >&2
 		exit 1
 	fi
+	# A new file can also appear while update-index runs.
 	git update-index --add --cacheinfo "$7" "$3" "$4" &&
-		exec git checkout-index -u -f -- "$4"
+		exec git checkout-index -u -- "$4"
 	;;
 
 #
