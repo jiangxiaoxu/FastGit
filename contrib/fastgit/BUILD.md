@@ -192,6 +192,11 @@ The root `git.exe` is an unstripped build product. Test the assembled
 - `Repository.cs` owns snapshots. Baselines disable Git's filesystem
   caches. The file watcher and optional USN journal invalidate stale data.
   `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
+  `Monitoring/JournalFence.cs` keeps 128 parent IDs inline. More parents,
+  more than four journal pages or a retry after ReFS error 87 share a
+  12 ms budget from the start of the drain. The retry must find a
+  directory deletion for the missing ID in a continuous suffix. The
+  service resolves the complete batch before publishing any paths.
   With a continuous journal it checks for renewal after five minutes.
   Ordinary edits can renew with the same index identity, rule digests
   and HEAD. FSMonitor cookies under Git metadata are ignored.

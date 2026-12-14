@@ -139,6 +139,7 @@ try {
 	$initial = Get-WorktreeStats $repo
 	if ($initial.journal) {
 		$noise = Get-TestWorktree 'outside'
+		$prior = $initial
 		foreach ($round in 1, 2) {
 			for ($i = 0; $i -lt 192; ++$i) {
 				$dir = "$noise/$i"
@@ -148,21 +149,40 @@ try {
 			$r = Invoke-Program $git $query $repo $isolated
 			Assert-ProgramEqual $r $result "busy volume $round"
 			$now = Get-WorktreeStats $repo
-			if ($round -eq 1) {
-				if (!$now.watching -or $now.journal -or
-					$now.fullScans -le $initial.fullScans) {
-					throw 'Expected new watch after USN gap'
+			if (!$now.watching -or $now.pid -ne $initial.pid -or
+				$now.forwarded -ne $initial.forwarded) {
+				throw 'Lost monitoring under volume load'
+			}
+			# The complete batch may fit the extended read budget.
+			# A real gap must rebuild once, then keep serving hits.
+			if (Test-JournalFallback $prior $now) {
+				$counts = 'fullScans', 'overflows',
+					'baselineStarts'
+				foreach ($name in $counts) {
+					$want = $initial.$name + 1
+					if ($now.$name -ne $want) {
+						throw "Unexpected $name"
+					}
 				}
-				$rebuilt = $now
-			} elseif ($now.hits -le $rebuilt.hits -or
-				$now.fullScans -ne $rebuilt.fullScans) {
+			} elseif ($now.hits -le $prior.hits -or
+				$now.fullScans -ne $prior.fullScans -or
+				$now.overflows -ne $prior.overflows -or
+				$now.journal -ne $prior.journal) {
 				throw 'Repeated rescan under volume load'
 			}
+			$prior = $now
+		}
+		$r = Invoke-Program $git $query $repo $isolated
+		Assert-ProgramEqual $r $result 'reuse after volume load'
+		$hot = Get-WorktreeStats $repo
+		if ($hot.hits -le $prior.hits -or $hot.pid -ne $initial.pid -or
+			$hot.fullScans -ne $prior.fullScans) {
+			throw 'Missing cache hit after volume load'
 		}
 		[File]::WriteAllText("$repo/live.txt", 'new')
 		$r = Invoke-Program $git $query $repo $isolated
 		$disk = Invoke-Program $git $query $repo $native
-		Assert-ProgramEqual $r $disk 'watch after USN gap'
+		Assert-ProgramEqual $r $disk 'watch after volume load'
 		if ($r.Stdout.Length -le $result.Stdout.Length) {
 			throw 'Watcher missed the in-tree change'
 		}

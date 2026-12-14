@@ -75,6 +75,10 @@ metadata can rule out a working file change. When a whole subtree
 disappears under an untracked directory, the daemon can ask Git to
 relist that directory if the journal and removal notifications agree.
 An incomplete or ambiguous deletion requires a fresh baseline.
+Busy volumes can report hundreds of unrelated directories between
+queries. FastGit checks a larger batch within a time budget. If a
+directory vanishes while being checked, the service can follow one
+additional journal range to confirm that exact deletion.
 If the journal exceeds its read budget or a parent denies access, the
 service discards the snapshot and uses directory notifications for up
 to 30 seconds. The next baseline retries the journal.

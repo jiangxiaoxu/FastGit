@@ -88,11 +88,12 @@ function Test-JournalFallback($Before, $After) {
 }
 
 # Call only after confirming the output and index invariants. A denied
-# parent on a busy volume requires a rebuild, not an incremental hit.
+# parent or an exhausted journal budget requires a fresh baseline.
 function Assert-ReadContinuity($Before, $After, [string]$Context,
 	[switch]$IndexOnly) {
 	if (!(Test-JournalFallback $Before $After) -or
-		$After.lastGap -ne 'USN parent open failed: 5') { return }
+		$After.lastGap -notin 'USN parent open failed: 5',
+			'USN parent limit', 'USN time limit') { return }
 	if ($After.overflows -ne $Before.overflows + 1 -or
 		$After.baselineStarts -ne $Before.baselineStarts + 1 -or
 		$After.forwarded -ne $Before.forwarded -or

@@ -13,6 +13,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private const int BackupSemantics = 0x02000000;
     private const FileShare ShareAll = FileShare.ReadWrite | FileShare.Delete;
     private const int PageSize = 64 * 1024;
+    private const int BasePages = 4;
+    private const int InlineParents = 128;
 
     private readonly SafeFileHandle _volume;
     private readonly string _root;
@@ -24,23 +26,25 @@ internal sealed unsafe partial class JournalFence : IDisposable
         "USN ambiguous or deleted worktree directory";
     internal readonly record struct DeletedTree(string Parent, int Count);
 
-    // Preserve the original four pages even on slow volumes. A burst
-    // under one parent can span many more cheap pages. Limit the whole
-    // extended batch to leave room for the rest of a 50 ms writer probe.
+    // Keep the original small batch even on slow volumes. Extra pages,
+    // parents and a deletion race share one deadline to leave room for
+    // the rest of a 50 ms writer probe.
     internal struct ReadBudget(TimeProvider clock)
     {
         private readonly long started = clock.GetTimestamp();
         private int pages;
 
-        public readonly bool Extended => pages > 4;
+        public bool Extended { get; private set; }
         public readonly bool Expired => Extended &&
             clock.GetElapsedTime(started) >= TimeSpan.FromMilliseconds(12);
 
         public bool TryBeginPage()
         {
-            pages++;
+            if (++pages > BasePages) Extend();
             return !Expired;
         }
+
+        public void Extend() => Extended = true;
     }
 
     internal readonly record struct Watermark(ulong Journal, long First, long Next)
@@ -69,6 +73,66 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public bool BlocksRenewal(string parent) =>
             (FirstChild == 0 || Ambiguous) && parent != ".git" &&
             !parent.StartsWith(".git/", StringComparison.Ordinal);
+    }
+
+    // Keep one complete batch, including deletion chains spanning pages.
+    // The shortest aligned V2 record is 64 bytes. Reserve for the whole
+    // page before parsing so that no partial page has to be replayed.
+    internal ref struct ParentBatch(Span<ParentId> initial)
+    {
+        private const int ShortestRecord = 64;
+        internal const int Limit = BasePages * PageSize / ShortestRecord;
+        private Span<ParentId> storage = initial;
+        private ParentId[]? rented;
+        private int count;
+        private ParentId? missing;
+
+        public readonly ReadOnlySpan<ParentId> Items => storage[..count];
+
+        // Only an explicit directory deletion can remove the failed ID
+        // from this batch. A later successful open is not sufficient.
+        public readonly bool CanResolve => missing is not { } id ||
+            FindId(Items, id) < 0;
+
+        public bool TryFollowDeletion(ParentId id, ref ReadBudget budget)
+        {
+            if (missing != null || FindId(Items, id) < 0) return false;
+            missing = id;
+            budget.Extend();
+            return true;
+        }
+
+        public bool Append(scoped ReadOnlySpan<byte> page, ref long position,
+            ref ReadBudget budget, out bool full)
+        {
+            int possible = count + (page.Length - 8) / ShortestRecord;
+            int capacity = Math.Min(possible, Limit);
+            if (capacity > storage.Length)
+            {
+                var next = ArrayPool<ParentId>.Shared.Rent(capacity);
+                Items.CopyTo(next);
+                ReleaseStorage();
+                rented = next;
+                storage = next.AsSpan(0, Math.Min(next.Length, Limit));
+            }
+            return ParsePage(page, ref position, storage, ref count,
+                ref budget, out full);
+        }
+
+        private void ReleaseStorage()
+        {
+            if (rented == null) storage.Clear();
+            else ArrayPool<ParentId>.Shared.Return(rented, clearArray: true);
+            storage = default;
+            rented = null;
+        }
+
+        public void Dispose()
+        {
+            ReleaseStorage();
+            count = 0;
+            missing = null;
+        }
     }
 
     private JournalFence(SafeFileHandle volume, string root, Watermark cursor)
@@ -118,74 +182,106 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (start.Next == end.Next)
             return null;
 
-        Span<ParentId> parents = stackalloc ParentId[128];
+        var parents = new ParentBatch(stackalloc ParentId[InlineParents]);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
         try
         {
-            int count = 0;
-            long position = start.Next;
             var budget = new ReadBudget(TimeProvider.System);
-            while (position < end.Next)
-            {
-                if (!budget.TryBeginPage()) return TimeLimit();
-                if (!ReadPage(_volume, start.Journal, position,
-                    buffer.AsSpan(0, PageSize), out int size))
-                    return "USN read failed";
-                if (!ParsePage(buffer.AsSpan(0, size), ref position,
-                    parents, ref count, out bool full))
-                {
-                    RetryLater = full;
-                    return full ? "USN parent limit" : "USN invalid page";
-                }
-            }
-
-            // Recheck extended reads even on an exact page boundary.
-            if (budget.Expired) return TimeLimit();
-            var consumed = end;
-            if (budget.Extended || position > end.Next)
-            {
-                if (start.ReadThrough(position, Query(_volume))
-                    is not { } confirmed)
-                    return "USN journal discontinuity";
-                consumed = confirmed;
-            }
-
-            // USN 无文件名. 仅在批内按父 ID 去重, 目录可能随时改名或被删除.
             var changed = new List<string>();
-            DeletedTree? candidate = null;
-            Span<char> path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
-            foreach (ParentId id in parents[..count])
+            long position = start.Next;
+            while (true)
             {
-                if (budget.Expired) return TimeLimit();
-                using var directory = OpenParent(id);
-                if (directory.IsInvalid)
+                while (position < end.Next)
                 {
-                    const int accessDenied = 5;
-                    int error = Marshal.GetLastPInvokeError();
-                    RetryLater = error == accessDenied;
-                    return $"USN parent open failed: {error}";
+                    if (!budget.TryBeginPage()) return TimeLimit();
+                    if (!ReadPage(_volume, start.Journal, position,
+                        buffer.AsSpan(0, PageSize), out int size))
+                        return "USN read failed";
+                    if (!parents.Append(buffer.AsSpan(0, size), ref position,
+                        ref budget, out bool full))
+                    {
+                        if (budget.Expired) return TimeLimit();
+                        RetryLater = full;
+                        return full ? "USN parent limit" : "USN invalid page";
+                    }
                 }
-                int length = ReadPath(directory, path);
-                if (length == 0) return "USN parent path unavailable";
-                int before = changed.Count;
-                if (!CollectDirectory(_root, path[..length], changed,
-                    id, ref candidate))
-                    return DeletedDirectory;
-                if (changed.Count != before && id.BlocksRenewal(changed[^1]))
-                    ambiguous = true;
+
+                // Recheck extended reads even on an exact page boundary.
+                if (budget.Expired) return TimeLimit();
+                var consumed = end;
+                if (budget.Extended || position > end.Next)
+                {
+                    if (start.ReadThrough(position, Query(_volume))
+                        is not { } confirmed)
+                        return "USN journal discontinuity";
+                    consumed = confirmed;
+                }
+
+                if (!parents.CanResolve)
+                    return "USN parent open failed: 87";
+
+                var error = Resolve(parents.Items, buffer, budget, changed,
+                    out var uncertain, out var candidate, out var vanished);
+                if (error == null)
+                {
+                    _cursor = consumed;
+                    ambiguous = uncertain;
+                    deleted = candidate;
+                    directories.UnionWith(changed);
+                    return null;
+                }
+                // ReFS can report ERROR_INVALID_PARAMETER for a parent
+                // deleted between the read and OpenFileById. Follow one
+                // continuous suffix, then resolve all parents again.
+                if (vanished is not { } id ||
+                    !parents.TryFollowDeletion(id, ref budget))
+                    return error;
+                if (budget.Expired) return TimeLimit();
+                if (Query(_volume) is not { } latest ||
+                    !latest.Covers(start) || latest.Next < position)
+                    return "USN journal discontinuity";
+                if (latest.Next == position) return error;
+                end = latest;
+                changed.Clear();
             }
-            if (budget.Expired) return TimeLimit();
-            _cursor = consumed;
-            deleted = candidate;
-            directories.UnionWith(changed);
-            return null;
         }
         finally
         {
-            // 不保留卷上其他目录的 ID 或路径.
-            parents.Clear();
+            parents.Dispose();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
+    }
+
+    private string? Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
+        ReadBudget budget, List<string> changed, out bool ambiguous,
+        out DeletedTree? candidate, out ParentId? vanished)
+    {
+        ambiguous = false;
+        candidate = null;
+        vanished = null;
+        var path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
+        foreach (ParentId id in parents)
+        {
+            if (budget.Expired) return TimeLimit();
+            using var directory = OpenParent(id);
+            if (directory.IsInvalid)
+            {
+                const int accessDenied = 5, invalidParameter = 87;
+                int error = Marshal.GetLastPInvokeError();
+                RetryLater = error == accessDenied;
+                if (error == invalidParameter) vanished = id;
+                return $"USN parent open failed: {error}";
+            }
+            int length = ReadPath(directory, path);
+            if (length == 0) return "USN parent path unavailable";
+            int before = changed.Count;
+            if (!CollectDirectory(_root, path[..length], changed,
+                id, ref candidate))
+                return DeletedDirectory;
+            if (changed.Count != before && id.BlocksRenewal(changed[^1]))
+                ambiguous = true;
+        }
+        return budget.Expired ? TimeLimit() : null;
     }
 
     private string TimeLimit()
@@ -224,7 +320,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     }
 
     internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,
-        Span<ParentId> parents, ref int count, out bool full)
+        Span<ParentId> parents, ref int count, ref ReadBudget budget,
+        out bool full)
     {
         full = false;
         if (data.Length <= 8)
@@ -234,7 +331,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         long previous = position;
         while (!data.IsEmpty)
         {
-            if (data.Length < 8)
+            if (budget.Expired || data.Length < 8)
                 return false;
             int size = ReadInt32LittleEndian(data);
             int version = ReadUInt16LittleEndian(data[4..]);
@@ -254,6 +351,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (first)
             {
                 if (id.Value == 0) return false;
+                if (count == InlineParents)
+                {
+                    budget.Extend();
+                    if (budget.Expired) return false;
+                }
                 if (count == parents.Length)
                 {
                     full = true;

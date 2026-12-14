@@ -12,6 +12,14 @@ public sealed class JournalFenceTests
         public override long GetTimestamp() => Milliseconds;
     }
 
+    private static bool ParsePage(ReadOnlySpan<byte> page, ref long position,
+        Span<ParentId> parents, ref int count, out bool full)
+    {
+        var budget = new ReadBudget(new TestClock());
+        return JournalFence.ParsePage(page, ref position, parents,
+            ref count, ref budget, out full);
+    }
+
     [Fact]
     public void SlowSmallBatchesStillHaveFourPages()
     {
@@ -46,8 +54,8 @@ public sealed class JournalFenceTests
             // when all later pages return to the original child.
             UInt128 child = i == 5 ? 3U : 2U;
             var page = ChildPage(position, 3, child, 1, 1, false);
-            Assert.True(ParsePage(page, ref position, ids, ref count,
-                out _));
+            Assert.True(JournalFence.ParsePage(page, ref position, ids,
+                ref count, ref budget, out _));
             Assert.Equal(1, count);
             Assert.Equal(i >= 5, ids[0].BlocksRenewal("Tools"));
         }
@@ -57,6 +65,142 @@ public sealed class JournalFenceTests
         clock.Milliseconds++;
         Assert.True(budget.Expired);
         Assert.False(budget.TryBeginPage());
+    }
+
+    private static byte[] DistinctPage(long start, int first, int count) =>
+        Page(start, start + count, Enumerable.Range(first, count)
+            .Select(x => ((ushort)2, (UInt128)(uint)x)).ToArray());
+
+    [Fact]
+    public void ParentGrowthPreservesPriorRecordsAndDeduplicates()
+    {
+        var batch = new ParentBatch(stackalloc ParentId[128]);
+        try
+        {
+            var clock = new TestClock();
+            var budget = new ReadBudget(clock);
+            long position = 100;
+            var first = ChildPage(position, 3, 4, 3, 0x80000200, false);
+            Assert.True(batch.Append(first, ref position, ref budget, out _));
+            clock.Milliseconds = 11;
+            var wide = DistinctPage(position, 1, 192);
+            Assert.True(batch.Append(wide, ref position, ref budget, out _));
+            Assert.True(budget.Extended);
+            Assert.Equal(193, batch.Items.Length);
+            Assert.Equal(1, batch.Items[0].PureDeletes);
+            Assert.True(batch.Items[0].Extended);
+            Assert.False(batch.Items[3].Extended);
+            Assert.Equal(batch.Items[0].Value, batch.Items[3].Value);
+            var more = DistinctPage(position, 1, 256);
+            Assert.True(batch.Append(more, ref position, ref budget, out _));
+            Assert.Equal(257, batch.Items.Length);
+            Assert.Equal(1, batch.Items[0].PureDeletes);
+            clock.Milliseconds++;
+            Assert.True(budget.Expired);
+        }
+        finally { batch.Dispose(); }
+    }
+
+    [Fact]
+    public void OnlyDistinctParentsTriggerTheExtendedDeadline()
+    {
+        var batch = new ParentBatch(stackalloc ParentId[128]);
+        try
+        {
+            var clock = new TestClock();
+            var budget = new ReadBudget(clock);
+            clock.Milliseconds = 20;
+            long position = 100;
+            var repeated = Page(100, 500, Enumerable.Repeat(
+                ((ushort)2, (UInt128)1), 256).ToArray());
+            Assert.True(batch.Append(repeated, ref position, ref budget,
+                out _));
+            Assert.Equal(1, batch.Items.Length);
+            var small = DistinctPage(position, 1, 128);
+            Assert.True(batch.Append(small, ref position, ref budget, out _));
+            Assert.False(budget.Extended);
+            var extra = DistinctPage(position, 129, 1);
+            long prior = position;
+            Assert.False(batch.Append(extra, ref position, ref budget,
+                out bool full));
+            Assert.False(full);
+            Assert.True(budget.Expired);
+            Assert.Equal(prior, position);
+        }
+        finally { batch.Dispose(); }
+    }
+
+    [Fact]
+    public void EvenFastBatchesHaveABoundedParentTable()
+    {
+        var batch = new ParentBatch(stackalloc ParentId[128]);
+        try
+        {
+            var budget = new ReadBudget(new TestClock());
+            long position = 1;
+            for (int first = 1; first <= ParentBatch.Limit; first += 1000)
+            {
+                int count = Math.Min(1000, ParentBatch.Limit - first + 1);
+                var page = DistinctPage(position, first, count);
+                Assert.True(batch.Append(page, ref position, ref budget,
+                    out _));
+            }
+            Assert.Equal(ParentBatch.Limit, batch.Items.Length);
+            long prior = position;
+            var extra = DistinctPage(position, (int)position, 1);
+            Assert.False(batch.Append(extra, ref position, ref budget,
+                out bool full));
+            Assert.True(full);
+            Assert.Equal(prior, position);
+        }
+        finally { batch.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void AFailedParentNeedsItsOwnDirectoryDelete(int format)
+    {
+        var batch = new ParentBatch(stackalloc ParentId[1]);
+        try
+        {
+            ushort version = (ushort)format;
+            var missing = new ParentId(7, version == 3);
+            var clock = new TestClock();
+            var budget = new ReadBudget(clock);
+            long position = 100;
+            var first = ChildPage(100, version, 9, 7, 0x80000200, false);
+            Assert.True(batch.Append(first, ref position, ref budget, out _));
+            clock.Milliseconds = 11;
+            Assert.True(batch.CanResolve);
+            Assert.False(batch.TryFollowDeletion(new ParentId(7, version != 3),
+                ref budget));
+            Assert.True(batch.TryFollowDeletion(missing, ref budget));
+            Assert.False(batch.CanResolve);
+            Assert.True(budget.Extended);
+            foreach (var other in new[]
+            {
+                DeletePage(200, version, 6, 8),
+                ChildPage(300, version, 7, 8, 0x80000200, false)
+            })
+            {
+                Assert.True(batch.Append(other, ref position, ref budget,
+                    out _));
+                Assert.False(batch.CanResolve);
+            }
+            Assert.True(batch.Append(DeletePage(400, version, 7, 8),
+                ref position, ref budget, out _));
+            Assert.True(batch.CanResolve);
+            Assert.Equal(1, batch.Items.Length);
+            Assert.Equal((UInt128)8, batch.Items[0].Value);
+            Assert.True(batch.Items[0].DeletedSubtree);
+            Assert.Equal(4, batch.Items[0].PureDeletes);
+            Assert.False(batch.TryFollowDeletion(batch.Items[0],
+                ref budget));
+            clock.Milliseconds++;
+            Assert.False(budget.TryBeginPage());
+        }
+        finally { batch.Dispose(); }
     }
 
     [Fact]
