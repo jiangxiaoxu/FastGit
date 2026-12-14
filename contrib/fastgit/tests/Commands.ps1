@@ -148,8 +148,9 @@ function Get-HotReadStats([scriptblock]$Sample) {
 	$hot
 }
 
-# A journal gap during ls-files can leave only the index cached. Verify
-# the status baseline again before measuring the next writer.
+# An index-only request can reopen monitoring after a journal gap or
+# expiry without running status. Require exactly one verified reset,
+# then check both a fresh status and a hit before the next writer.
 function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
 	$listed = Get-Stats
 	if (!$Prior.running -or !$Prior.observedAt -or !$listed.running -or
@@ -158,15 +159,33 @@ function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
 		throw 'Expected a monitored status and an accelerated listing'
 	}
 	if ($listed.observedAt) { return }
-	if (!(Test-JournalFallback $Prior $listed)) {
-		throw 'An index listing unexpectedly lost the status snapshot'
+	$reason = $listed.lastInvalidation
+	$expired = !$Prior.journal -and $reason -eq 'snapshot expired' -and
+		$listed.lastGap -eq $Prior.lastGap -and
+		$listed.overflows -eq $Prior.overflows
+	$gap = $Prior.journal -and $reason -eq $listed.lastGap -and
+		$listed.overflows -eq $Prior.overflows + 1 -and
+		((Test-JournalFallback $Prior $listed) -or
+		 $reason -eq 'USN parent open failed: 87')
+	if ((!$expired -and !$gap) -or
+		$listed.baselineStarts -ne $Prior.baselineStarts + 1 -or
+		$listed.generation -ne $Prior.generation + 1 -or
+		$listed.indexTransitions -ne $Prior.indexTransitions -or
+		$listed.fullScans -ne $Prior.fullScans -or
+		$listed.misses -ne $Prior.misses + 1 -or
+		$listed.indexWrites -ne $Prior.indexWrites) {
+		$data = @($Prior, $listed) | ConvertTo-Json -Compress
+		throw "Unexpected loss of status during ls-files. $data"
 	}
-	Write-Host "Restoring status after ls-files hit $($listed.lastGap)"
+	Write-Host "Restoring status after ls-files reported $reason"
 	$restored = Get-HotReadStats {
 		& $ReadStatus
 		Get-Stats
 	}
 	if ($restored.pid -ne $Prior.pid -or !$restored.observedAt -or
+		$restored.baselineStarts -ne $listed.baselineStarts -or
+		$restored.fullScans -ne $listed.fullScans + 1 -or
+		$restored.indexWrites -ne $listed.indexWrites -or
 		$restored.overflows -ne $listed.overflows -or
 		$restored.forwarded -ne $listed.forwarded) {
 		throw 'Failed to restore the status snapshot after ls-files'

@@ -55,6 +55,9 @@ function Assert-View([string]$Action, [string]$Tracked = '') {
 			throw "Status changed after listing the index for $Action"
 		}
 	}
+	# Attribute the writer's work to its first status. The subsequent
+	# listing has its own baseline and recovery assertions above.
+	$prior
 }
 
 function Invoke-Writer(
@@ -70,8 +73,7 @@ function Invoke-Writer(
 	}
 	$null = Invoke-Program $git $Command -Environment $Environment `
 		-ExpectedExit $ExitCode
-	Assert-View "$Command" $Tracked
-	$after = Get-Stats
+	$after = Assert-View "$Command" $Tracked
 	if (!$after.running -or $after.pid -ne $daemonPid -or
 		$after.writerChecks -lt $before.writerChecks + $Checks) {
 		$stats = @($before, $after) | ConvertTo-Json -Compress
@@ -168,8 +170,7 @@ try {
 	$null = Get-DiskText @('branch', 'patches')
 	$null = Get-DiskText @('branch', 'local-pull')
 	[File]::WriteAllText("$repo/loose/draft", 'mine')
-	Assert-View 'initial snapshot'
-	$daemonPid = (Get-Stats).pid
+	$daemonPid = (Assert-View 'initial snapshot').pid
 
 	# No intervening status before the rejected rebase.
 	[File]::WriteAllText("$repo/local", 'last minute edit')
