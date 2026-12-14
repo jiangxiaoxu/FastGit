@@ -125,6 +125,7 @@ function Assert-Payload {
 		'cmd/git-gui.exe', 'cmd/gitk.exe'
 		'bin/bash.exe', 'bin/sh.exe', 'git-bash.exe', 'git-cmd.exe'
 		'ucrt64/bin/git.exe', 'ucrt64/libexec/git-core/git.exe'
+		'ucrt64/libexec/git-core/git-merge-one-file'
 		'ucrt64/bin/git-lfs.exe'
 		'ucrt64/bin/git-credential-manager.exe'
 		'ucrt64/bin/fastgit-client.dll', "$daemon.exe", "$daemon.build"

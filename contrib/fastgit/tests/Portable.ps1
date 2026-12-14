@@ -57,6 +57,25 @@ function Assert-Hot([string[]]$Arguments, [hashtable]$Environment = @{}) {
 	}
 }
 
+function Assert-MergeHelper {
+	# A stock helper in the distribution would force checkout over new/.
+	$dir = "$sandbox/merge-helper"
+	[void][IO.Directory]::CreateDirectory("$dir/new")
+	[IO.File]::WriteAllBytes("$dir/new/local", $binary)
+	$null = Invoke-Program $portable @('init', '-q') -Directory $dir
+	$blob = Invoke-Program $portable @('hash-object', '-w', '--stdin') `
+		-Directory $dir -StdinBytes $utf8.GetBytes('incoming')
+	$oid = $utf8.GetString($blob.Stdout).Trim()
+	$null = Invoke-Program $portable @('merge-one-file', '', '', $oid,
+		'new', '', '', '100644') -Directory $dir -ExpectedExit 1
+	$files = Invoke-Program $portable @('ls-files') -Directory $dir
+	if ($files.Stdout.Length -or
+		[Convert]::ToBase64String([IO.File]::ReadAllBytes("$dir/new/local")) `
+			-cne [Convert]::ToBase64String($binary)) {
+		throw 'merge-one-file replaced an untracked directory'
+	}
+}
+
 function Assert-Abbreviations {
 	# "base" and "edit" have SHA-1 prefixes 8681f and 8491a.
 	# Add objects outside the history without changing refs or the index.
@@ -251,6 +270,7 @@ try {
 		throw 'Inconsistent build versions'
 	}
 	if ((Get-PortableStats status).running) { throw 'Unexpected daemon' }
+	Assert-MergeHelper
 	foreach ($value in '1', '0') {
 		$bypass = @{
 			FASTGIT_BYPASS = $value

@@ -180,6 +180,17 @@ after creating the stash. Check the worktree and `git stash list` before
 retrying. A conflicting pop keeps the stash. The native stash fixes
 also apply with `FASTGIT_BYPASS` set.
 
+When `git merge -s resolve` hands a directory replacement to the
+per-file helper, it first checks for untracked children. This check
+also protects ignored files, even with the default `--overwrite-ignore`.
+Move those files to a safe location before retrying. The helper also
+refuses to force an incoming file over a path created during the merge.
+
+If `git merge --abort` stops to protect a local edit, move the edit
+somewhere safe before retrying. An unsuccessful reset leaves
+`MERGE_AUTOSTASH` available for the next abort. A successful abort
+reapplies it. An explicit `git reset --merge` saves it in the stash list.
+
 ## Update
 
 Close active Git commands before replacing files. For an installed copy,

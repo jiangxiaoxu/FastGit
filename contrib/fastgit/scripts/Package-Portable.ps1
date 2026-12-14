@@ -72,6 +72,8 @@ $product = [ordered]@{
 	'ucrt64/libexec/fastgit/fastgit-daemon.exe' =
 		Get-Item -LiteralPath $FastGitExe
 	'ucrt64/bin/fastgit-client.dll' = Get-Item -LiteralPath $ClientDll
+	'ucrt64/libexec/git-core/git-merge-one-file' =
+		Get-Item -LiteralPath "$repo/git-merge-one-file"
 }
 $git = Get-Item -LiteralPath $GitExe
 # This release has three copies of the real Git and two small launchers.

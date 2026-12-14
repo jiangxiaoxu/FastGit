@@ -86,7 +86,7 @@ $start.ArgumentList.Add('-c')
 $start.ArgumentList.Add(
 	# A fixed GIT_VERSION does not by itself refresh the source commit.
 	"make -j$Jobs -W version-def.h.in NO_RUST=1 " +
-	"FASTGIT=1 GIT_VERSION=$version git.exe")
+	"FASTGIT=1 GIT_VERSION=$version git.exe git-merge-one-file")
 $process = [Diagnostics.Process]::Start($start)
 try {
 	$process.WaitForExit()
