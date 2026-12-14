@@ -42,17 +42,18 @@ The matching archive in `artifacts/source` is named
 `FastGit-0.5.4-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
-## Windows CI
+## Manual Windows builds
 
-`.github/workflows/main.yml` runs one `windows-2025` x64 job for pushes
-to the default branch, pull requests, tags and manual runs. It puts
-the pinned reference Git first on PATH. Native builds use
+`.github/workflows/main.yml` runs one `windows-2025` x64 job only on
+`workflow_dispatch`. Use **Run workflow** in the Actions tab to start it.
+Pushes, tags and pull requests do not start builds. There is no schedule.
+The job puts the pinned reference Git first on PATH. Native builds use
 `DEVELOPER=1`. Both publish commands run under this directory's
 `global.json` to select the .NET 10 SDK.
 
-CI logs the test volume type. If both ReFS and NTFS are available,
+The job logs the test volume type. If both ReFS and NTFS are available,
 the LFS checkout checks run on both. Only ReFS exercises physical
-block sharing. Manual and tag builds keep the verified installer,
+block sharing. The job keeps the verified installer,
 ZIP and SHA-256 list as a private workflow artifact for three days.
 
 ## Build inputs

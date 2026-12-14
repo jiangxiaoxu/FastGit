@@ -1,21 +1,16 @@
 name: FastGit Windows x64
 
-on: [push, pull_request, workflow_dispatch]
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 concurrency:
-  group: win-x64-${{ github.event.pull_request.number || github.ref }}
+  group: win-x64-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   windows:
-    # Test branch contributions through their pull requests.
-    if: >-
-      github.event_name != 'push' ||
-      github.ref_type == 'tag' ||
-      github.ref_name == github.event.repository.default_branch
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:
@@ -109,8 +104,7 @@ jobs:
           }
           "::notice::Only $tested was available for the LFS checks."
 
-      - name: Save verified packages for manual and tag builds
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+      - name: Save verified packages
         # v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
