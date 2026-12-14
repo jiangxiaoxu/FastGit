@@ -72,8 +72,8 @@ internal static partial class Service
             // Keep the original inputs for external commands. The
             // normalized digest only applies to compatible local reads.
             all.Append('\0').Append(key).Append('=').Append(environment[key]);
-            if (kind != InputKind.Strict && name is
-                ("GIT_EDITOR" or "GIT_SEQUENCE_EDITOR" or "GIT_ASKPASS"))
+            if (kind != InputKind.Strict &&
+                Route.LocalReadSetting(name, environment[key]))
                 continue;
             // These change presentation in a terminal, not the bytes
             // of porcelain records or index and untracked path lists.
@@ -358,7 +358,7 @@ internal static partial class Service
     public static int Run(string root)
     {
         string marker = Path.Combine(root, ".git");
-        if (Route.HasContextOverrides() ||
+        if (Route.ContextBlocker() != null ||
             FileIdentity.At(root) is not { } rootId ||
             FileIdentity.At(marker) is not { } gitId) return 1;
         string name = Id(root, rootId);

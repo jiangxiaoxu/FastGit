@@ -52,11 +52,17 @@ internal static partial class IndexLock
                 : Wait(path, true);
         }
 
-        if (!MayWrite(route) ||
-            Route.HasContextOverrides(route.Operation == Operation.Forward) ||
+        bool writer = route.Operation == Operation.Forward;
+        if (!MayWrite(route) || Route.ContextBlocker(writer) != null ||
             Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
             return null;
         if (nativeIndex != null) return nativeIndex.Check(route.Command);
+        // Do not walk above a caller's repository discovery boundary.
+        var env = Git.CallerEnvironment;
+        if ((env.ContainsKey("GIT_CEILING_DIRECTORIES") ||
+             env.ContainsKey("GIT_DISCOVERY_ACROSS_FILESYSTEM")) &&
+            !Route.IsRoot(route.Root))
+            return null;
         string? root = FindLockedRoot(route.Root);
         if (root == null) return null;
         string? index = Resolve(root);

@@ -89,6 +89,35 @@ function Assert-Shared(
 	$script:last = $after
 }
 
+function Test-PassiveCommands {
+	# Only the explicit working directory selects a daemon. The
+	# overrides must not redirect management or enable data queries.
+	$settings = $shell + @{
+		GIT_DIR = "$sandbox/other.git"
+		GIT_TEST_UNKNOWN = 'example'
+	}
+	$before = Get-Stats
+	foreach ($running in $true, $false) {
+		foreach ($op in 'stats', 'status') {
+			$query = '-C', $repo, $manage, $op, '--json'
+			$r = Invoke-Program $client $query $sandbox $settings
+			$data = $utf8.GetString($r.Stdout) | ConvertFrom-Json
+			if ($data.running -ne $running -or ($running -and
+				($data.pid -ne $before.pid -or
+				 $data.hits -ne $before.hits -or
+				 $data.misses -ne $before.misses -or
+				 $data.gitCalls -ne $before.gitCalls))) {
+				throw "Unexpected passive $op ($running)"
+			}
+		}
+		$stop = '-C', $repo, $manage, 'stop'
+		$null = Invoke-Program $client $stop $sandbox $settings
+	}
+	$null = Invoke-Program $client @($manage, 'verify') $repo $settings `
+		-ExpectedExit 1
+	if ((Get-Stats).running) { throw 'Unexpected daemon restart' }
+}
+
 $sandbox = New-TestSandbox
 $repo = "$sandbox/client reuse"
 $ideDir = "$sandbox/IDE tools"
@@ -119,6 +148,11 @@ $clients = @{
 		GIT_EDITOR = 'editor --wait'
 		GIT_SEQUENCE_EDITOR = 'sequence-editor'
 		GIT_ASKPASS = "$ideDir/askpass.exe"
+		GIT_SSH = "$ideDir/ssh.exe"
+		GIT_SSH_COMMAND = 'ide-ssh'
+		GIT_SSH_VARIANT = 'ssh'
+		GIT_CEILING_DIRECTORIES = $sandbox
+		GIT_LFS_SKIP_SMUDGE = '1'
 		GIT_PAGER = 'less'
 		NO_COLOR = '1'
 		GIT_OPTIONAL_LOCKS = '0'
@@ -130,6 +164,11 @@ $clients = @{
 		LANG = 'C.UTF-8'
 		LC_ALL = 'C.UTF-8'
 		LC_CTYPE = 'C.UTF-8'
+		GIT_CONFIG_COUNT = '0'
+		GIT_ALLOW_PROTOCOL = 'file'
+		GIT_PROTOCOL_FROM_USER = '0'
+		GIT_NO_LAZY_FETCH = '1'
+		GIT_DISCOVERY_ACROSS_FILESYSTEM = '0'
 		GIT_PAGER = 'cat'
 		NO_COLOR = '1'
 	}
@@ -256,6 +295,10 @@ try {
 			Write-Host "$first seeded PID $($last.pid)," `
 				"$($last.hits - $warm.hits) hits," `
 				"$updates updates."
+		}
+		if ($first -eq 'PowerShell') {
+			Test-PassiveCommands
+			continue
 		}
 		if ($first -eq 'Direct') {
 			# A new HOME\bin takes priority only on a direct launch.

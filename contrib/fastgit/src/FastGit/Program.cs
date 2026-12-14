@@ -58,8 +58,10 @@ internal static class Program
             if (!route.Passive && !Route.IsRoot(route.Root))
                 return Print(Result.Failure($"run '{Help.Command}' at " +
                     "the worktree root or use -C <root>."));
-            if (Route.HasContextOverrides())
-                return Print(Result.Failure("custom Git environment " +
+            // Passive commands address only the service at the explicit
+            // root. They never open an alternate index or start a daemon.
+            if (!route.Passive && Route.ContextBlocker() is { } key)
+                return Print(Result.Failure($"custom Git environment ({key}) " +
                     "detected. Use a standard worktree environment."));
             if (route.Args is ["restart"])
             {

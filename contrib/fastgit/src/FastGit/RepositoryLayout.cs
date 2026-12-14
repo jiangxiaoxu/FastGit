@@ -189,7 +189,8 @@ internal sealed class RepositoryLayout
             @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
             @"column\.(ui|status)$|" +
-            @"filter\..*\.(clean|process)|status\.|extensions\.|hook\.|" +
+            @"filter\..*\.(clean|process)|lfs\.extension\..*\.clean$|" +
+            @"status\.|extensions\.|hook\.|" +
             @"remote\..*\.(promisor|partialclonefilter)$|" +
             @"include(if)?\.|pager\.(status|ls-files))");
         if (result.Code is not (0 or 1) || result.Error.Length > 0)
@@ -218,6 +219,8 @@ internal sealed class RepositoryLayout
                 Observe(Path.GetFullPath(value, Path.GetDirectoryName(Path.GetFullPath(origin, Root))!));
             }
             string key = parts[0].ToLowerInvariant();
+            if (key.StartsWith("lfs.extension.", StringComparison.Ordinal))
+                NeedsExactEnvironment = true;
             // Even a possible lazy fetch can depend on the caller.
             if (key == "extensions.partialclone" ||
                 key.StartsWith("remote.", StringComparison.Ordinal))

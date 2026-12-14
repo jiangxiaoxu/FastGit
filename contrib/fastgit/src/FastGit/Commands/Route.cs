@@ -69,7 +69,7 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
             return new(cwd, Operation.Self, tail, false, terminal, name);
         if (delegateOnly || name is not ("ls-files" or "status" or "update-index" or "diff" or "diff-index" or "diff-files") ||
             locks is not (null or "" or "0" or "1" or "true" or "false" or "yes" or "no" or "on" or "off") ||
-            HasContextOverrides() || !IsRoot(cwd))
+            ContextBlocker() != null || !IsRoot(cwd))
             return new(cwd, Operation.Forward, tail, optional, terminal, name);
 
         var operation = name switch
@@ -89,22 +89,48 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
     public static bool IsRoot(string cwd) =>
         Directory.Exists(Path.Combine(cwd, ".git")) || File.Exists(Path.Combine(cwd, ".git"));
 
-    // 不猜测特殊环境中的仓库, 索引, 路径解释和诊断行为.
-    public static bool HasContextOverrides(bool writer = false)
-    {
-        foreach (string key in Git.CallerEnvironment.Keys)
+    // The root is explicit for cached reads. A local listing or status
+    // neither searches parents nor transfers objects. Custom filters,
+    // gitlinks and partial clones still check the full caller digest.
+    internal static bool LocalReadSetting(string name, string? value) =>
+        name switch
         {
-            if (writer && key.ToUpperInvariant() is
+            "GIT_EDITOR" or "GIT_SEQUENCE_EDITOR" or "GIT_ASKPASS" or
+            "GIT_SSH" or "GIT_SSH_COMMAND" or "GIT_SSH_VARIANT" or
+            "GIT_ALLOW_PROTOCOL" or "GIT_CEILING_DIRECTORIES" => true,
+            "GIT_CONFIG_COUNT" => value == "0",
+            "GIT_NO_LAZY_FETCH" or "GIT_PROTOCOL_FROM_USER" or
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM" or "GIT_LFS_SKIP_SMUDGE"
+                => BooleanSetting(value),
+            _ => false
+        };
+
+    private static bool BooleanSetting(string? value) =>
+        value?.ToLowerInvariant() is "" or "0" or "1" or "true" or
+            "false" or "yes" or "no" or "on" or "off";
+
+    public static string? ContextBlocker(bool writer = false)
+    {
+        foreach (var (key, value) in Git.CallerEnvironment)
+        {
+            if (!key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string name = key.ToUpperInvariant();
+            if (writer && name is
                 "GIT_AUTHOR_NAME" or "GIT_AUTHOR_EMAIL" or "GIT_AUTHOR_DATE"
                 or "GIT_COMMITTER_NAME" or "GIT_COMMITTER_EMAIL"
                 or "GIT_COMMITTER_DATE") continue;
-            if (key.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase) &&
-                key.ToUpperInvariant() is not ("GIT_PAGER" or "GIT_OPTIONAL_LOCKS" or "GIT_CONFIG_NOSYSTEM"
-                    or "GIT_CONFIG_GLOBAL" or "GIT_CONFIG_SYSTEM" or "GIT_TERMINAL_PROMPT" or "GIT_ASKPASS"
-                    or "GIT_SSH_COMMAND" or "GIT_EDITOR" or "GIT_SEQUENCE_EDITOR"))
-                return true;
+            if (LocalReadSetting(name, value) ||
+                name is "GIT_PAGER" or "GIT_OPTIONAL_LOCKS" or
+                    "GIT_CONFIG_NOSYSTEM" or "GIT_CONFIG_GLOBAL" or
+                    "GIT_CONFIG_SYSTEM" or "GIT_TERMINAL_PROMPT" ||
+                name == "GIT_ATTR_NOSYSTEM" && BooleanSetting(value))
+                continue;
+            // Do not echo arbitrary environment values or control bytes.
+            return name.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')
+                ? name : "GIT_*";
         }
-        return false;
+        return null;
     }
 
     private static bool CanCacheDiff(string command, string[] args, bool optionalLocks)

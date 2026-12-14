@@ -99,6 +99,11 @@ The root `git.exe` is an unstripped build product. Test the assembled
   Configuration paths, the selected Git executable and inputs to
   external commands still have to match. No arbitrary environment
   value is sent over the pipe.
+  `Commands/Route.cs` distinguishes settings that block acceleration
+  from settings immaterial to a local read at a known worktree root.
+  `Service.cs` still includes the latter in the full caller digest.
+  Custom clean filters, including LFS extensions, require an exact
+  match. Submodules and partial clones retain their status checks.
 - `WorktreeEvents.cs` consumes watch completions, prepares path lookups
   and checks ordinary file metadata in small batches. File content,
   Git commands and index writes stay on the request path. Before using

@@ -108,6 +108,17 @@ when the only difference before the bundled tools is a missing
 `HOME\bin` directory. A new directory there can change helper lookup,
 so the service checks again before using that shortcut.
 
+Ordinary local reads can reuse a snapshot across transport restrictions,
+SSH settings, `GIT_LFS_SKIP_SMUDGE` and parent discovery limits.
+`GIT_ATTR_NOSYSTEM` must match. Alternate repositories, indexes, object
+stores and injected configuration still go through native Git. Use
+`git fastgit explain -- status` to identify an unsupported variable.
+The explanation names the variable and omits its value.
+
+`git fastgit stats`, `status` and `stop` always address the service
+for the current directory or explicit `-C` root. They do not follow
+`GIT_DIR` to another worktree or start a new daemon.
+
 Compare two `git fastgit stats --json` reports with the same `pid`.
 Counters accumulate for the lifetime of the process.
 

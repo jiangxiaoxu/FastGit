@@ -17,15 +17,27 @@ $comparisons = 0
 function Assert-Parity {
     param(
         [string[]]$Arguments, [string]$Directory = $repo,
-        [hashtable]$Environment, [byte[]]$StdinBytes, [switch]$ExpectFailure
+        [hashtable]$Environment, [byte[]]$StdinBytes, [switch]$ExpectFailure,
+        [switch]$Bypass
     )
     # 写文件后先调用 FastGit, 避免 Git 刷新索引掩盖通知延迟.
     [void]$PSBoundParameters.Remove('ExpectFailure')
+    [void]$PSBoundParameters.Remove('Bypass')
+    if ($Bypass) { $before = Get-Stats }
     $actual = Invoke-Program $Exe @PSBoundParameters -ExpectedExit -1
     $expected = Invoke-Program $git @PSBoundParameters -ExpectedExit -1
     Assert-ProgramEqual $actual $expected "$Arguments in $Directory"
     if (($expected.ExitCode -ne 0) -ne $ExpectFailure.IsPresent) {
         throw "Unexpected Git exit $($expected.ExitCode) for $Arguments. $([Text.Encoding]::UTF8.GetString($expected.Stderr))"
+    }
+    if ($Bypass) {
+        $after = Get-Stats
+        if (!$after.running -or $after.pid -ne $before.pid -or
+            $after.hits -ne $before.hits -or
+            $after.misses -ne $before.misses -or
+            $after.forwarded -ne $before.forwarded) {
+            throw "Expected native bypass for $($Environment.Keys)"
+        }
     }
     $script:comparisons++
 }
@@ -75,9 +87,34 @@ function Test-ServiceContext {
             '--no-optional-locks', 'status', $option, '-z')
     }
     Assert-EnvironmentFallback @{ GIT_CONFIG_GLOBAL = "$sandbox/other" }
+    $policy = @{ GIT_ATTR_NOSYSTEM = '1' }
+    Assert-EnvironmentFallback $policy
+    $null = Invoke-Program $Exe @('self', 'stop')
+    $null = Get-HotReadStats {
+        Assert-Parity $readOnly -Environment $policy
+        Get-Stats
+    }
+    Assert-EnvironmentFallback @{}
+    $null = Invoke-Program $Exe @('self', 'stop')
+    Assert-Parity $readOnly
     $null = Get-HotReadStats {
         Assert-Parity @('ls-files', '-z') -Environment $editors
         Get-Stats
+    }
+    # Git only parses the attribute policy when it needs attributes.
+    # A stat mismatch forces a content check even on a clean checkout.
+    $tracked = "$repo/tracked.txt"
+    $stamp = [IO.File]::GetLastWriteTimeUtc($tracked)
+    [IO.File]::SetLastWriteTimeUtc($tracked, $stamp.AddMinutes(-5))
+    Assert-Parity $readOnly -Bypass -ExpectFailure -Environment @{
+        GIT_ATTR_NOSYSTEM = 'invalid'
+    }
+    [IO.File]::SetLastWriteTimeUtc($tracked, $stamp)
+    foreach ($name in 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0') {
+        Assert-Parity $readOnly -Bypass -Environment @{
+            GIT_CONFIG_COUNT = '0'
+            $name = 'test'
+        }
     }
 
     # A gitlink may run Git with its own clean filters, even if the
@@ -92,6 +129,9 @@ function Test-ServiceContext {
         Get-Stats
     }
     Assert-EnvironmentFallback $editors 'status requires'
+    $local = @{ GIT_NO_LAZY_FETCH = '1' }
+    $others = 'ls-files', '--others', '--exclude-standard'
+    Assert-EnvironmentFallback $local 'status requires' $others
     $null = Invoke-Program $git @('update-index', '--force-remove', 'nested')
 
     # Use a complete local object store. No network access is needed.
@@ -99,6 +139,7 @@ function Test-ServiceContext {
     $null = Invoke-Program $git @('config', $key, 'true')
     Assert-Parity $readOnly
     Assert-EnvironmentFallback $editors 'status requires'
+    Assert-EnvironmentFallback $local 'status requires'
     $null = Invoke-Program $git @('config', '--unset', $key)
 
     $attr = "$repo/.git/info/attributes"
@@ -111,6 +152,12 @@ function Test-ServiceContext {
     Assert-Parity $readOnly
     Assert-EnvironmentFallback $editors 'external filter environment changed'
     [IO.File]::Delete($attr)
+    $null = Invoke-Program $git @('config', '--unset', $key)
+    $key = 'lfs.extension.test.clean'
+    $null = Invoke-Program $git @('config', $key, 'test-clean')
+    Assert-Parity $readOnly
+    Assert-EnvironmentFallback @{ GIT_LFS_SKIP_SMUDGE = '1' } `
+        'external filter environment changed'
     $null = Invoke-Program $git @('config', '--unset', $key)
     $null = Get-HotReadStats {
         Assert-Parity $readOnly -Environment $editors
@@ -318,9 +365,18 @@ try {
     Assert-Parity @('ls-files', '--error-unmatch', '--', 'missing') -ExpectFailure
     Assert-Parity @('ls-files', '--', ':(icase)*.AS')
     Assert-Parity @('-c', 'core.quotePath=false', 'ls-files')
-    Assert-Parity $stage -Environment @{ GIT_INDEX_FILE = "$sandbox/alternate-index" }
-    Assert-Parity $readOnly -Environment @{ GIT_INDEX_FILE = "$sandbox/alternate-index" }
-    Assert-Parity @('ls-files') -Environment @{
+    $alternate = @{ GIT_INDEX_FILE = "$sandbox/alternate-index" }
+    Assert-Parity $stage -Bypass -Environment $alternate
+    Assert-Parity $readOnly -Bypass -Environment $alternate
+    Assert-Parity $stage -Bypass -Environment @{ GIT_DIR = "$repo/.git" }
+    $explain = 'self', 'explain', '--', 'status', '--porcelain=v2'
+    $result = Invoke-Program $Exe $explain -Environment $alternate
+    $route = [Text.Encoding]::UTF8.GetString($result.Stdout)
+    if (!$route.Contains('Environment override: GIT_INDEX_FILE') -or
+        $route.Contains($sandbox) -or $result.Stderr.Length) {
+        throw 'Expected only the name of the blocked environment override'
+    }
+    Assert-Parity @('ls-files') -Bypass -Environment @{
         GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'core.quotePath'; GIT_CONFIG_VALUE_0 = 'false'
     }
     $null = Invoke-Program $Exe @('self', 'verify')

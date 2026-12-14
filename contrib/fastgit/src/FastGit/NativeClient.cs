@@ -76,7 +76,7 @@ internal static unsafe class NativeClient
                         count - 1).ToArray(), false, terminal != 0, name);
                 if (IndexLock.MayWrite(native))
                 {
-                    if (!writerOptions || Route.HasContextOverrides(true))
+                    if (!writerOptions || Route.ContextBlocker(true) != null)
                         return 0;
                     prepared = native;
                     return 2;

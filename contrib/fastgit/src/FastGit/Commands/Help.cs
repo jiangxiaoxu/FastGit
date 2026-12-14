@@ -67,11 +67,12 @@ internal static class Help
         if (args is ["explain", "--", _, ..])
         {
             var target = Route.Parse(["-C", route.Root, .. args[2..]], route.Terminal);
+            var blocked = Route.ContextBlocker(IndexLock.MayWrite(target));
             string mode = target.Operation switch
             {
                 Operation.Forward when Git.InstallRoot != null &&
                     IndexLock.MayWrite(target) &&
-                    !Route.HasContextOverrides() && Route.IsRoot(target.Root)
+                    blocked == null && Route.IsRoot(target.Root)
                     => "Native Git (can consult a warm daemon)",
                 Operation.Forward => Git.InstallRoot == null
                     ? "Git passthrough" : "Native Git",
@@ -85,7 +86,9 @@ internal static class Help
                 Operation.Forward => "determined by Git",
                 _ => "none"
             };
-            return Result.Text($"Route: {mode}\nIndex writes: {write}");
+            string reason = target.Operation == Operation.Forward &&
+                blocked != null ? $"\nEnvironment override: {blocked}" : "";
+            return Result.Text($"Route: {mode}\nIndex writes: {write}{reason}");
         }
         if (args is ["start" or "restart" or "stop" or "snapshot" or "verify"] or ["verify", "--full"]
             or ["check", "--", _] or ["doctor" or "stats" or "status"] or ["doctor" or "stats" or "status", "--json"]
