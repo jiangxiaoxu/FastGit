@@ -17,6 +17,7 @@ internal static partial class Service
     public const int WaitForIndex = -2;
     private const int Retire = -3;
     private const int HealthIntervalMs = 2000;
+    private static readonly Version ImageVersion = typeof(Program).Assembly.GetName().Version!;
 
     // Two spellings of the same Windows path share the service. The file
     // ID keeps distinct worktrees in case-sensitive directories isolated.
@@ -62,7 +63,9 @@ internal static partial class Service
         // binary digests as well, even for same-size updates.
         var release = Git.InstallRoot == null ? "" :
             File.ReadAllText(Git.BuildFile);
-        string build = Digest($"{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
+        // An old private daemon image may start after the installation
+        // has switched. Include the loaded image's version on both ends.
+        string build = Digest($"{ImageVersion}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
         var git = new StringBuilder(Git.Executable);
         var all = new StringBuilder();
         foreach (var key in keys)

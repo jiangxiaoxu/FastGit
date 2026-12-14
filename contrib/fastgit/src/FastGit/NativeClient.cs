@@ -40,6 +40,10 @@ internal static unsafe class NativeClient
             if (count < 1) return 0;
             string dir = Path.GetDirectoryName(new string(dllPath))!;
             Git.InstallRoot = Path.GetFullPath(@"..\..", dir);
+            // The updater replaces individual images and publishes the
+            // build fingerprint last. Do not start IPC on a mixed build.
+            if (File.Exists(Path.Combine(Git.InstallRoot, ".fastgit-update", "pending")))
+                return 0;
             if (!File.Exists(Git.ServiceExecutable) || !File.Exists(Git.Executable) ||
                 !File.Exists(Git.BuildFile)) return 0;
 

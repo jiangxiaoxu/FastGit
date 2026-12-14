@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>fastgit-update</AssemblyName>
+    <RootNamespace>FastGit.Update</RootNamespace>
+    <AssemblyTitle>FastGit Update</AssemblyTitle>
+    <Product>FastGit Update</Product>
+    <Company>jiangxiaoxu</Company>
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../VERSION').Trim())</Version>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="FastGit.Tests" />
+    <InternalsVisibleTo Include="FastGit.Update.Probe" />
+    <LinkerArg Include="/PDBALTPATH:$(AssemblyName).pdb" Condition="'$(PublishAot)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(UpdatePayload)' != ''">
+    <EmbeddedResource Include="$(UpdatePayload)" LogicalName="FastGit.Payload.zip" />
+    <AssemblyMetadata Include="PayloadSHA256" Value="$(UpdateDigest)" />
+    <AssemblyMetadata Include="GitForWindowsVersion" Value="$(UpdateGitVersion)" />
+  </ItemGroup>
+</Project>
