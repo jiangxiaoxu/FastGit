@@ -582,8 +582,8 @@ static int check_stash_children(const struct pathspec *ps, const char *name,
 	pos = index_name_pos(istate, prefix.buf, prefix.len);
 	if (pos < 0)
 		pos = -pos - 1;
-	for (; pos < istate->cache_nr; pos++) {
-		struct cache_entry *ce = istate->cache[pos];
+	for (size_t i = pos; i < istate->cache_nr; i++) {
+		struct cache_entry *ce = istate->cache[i];
 
 		if (!starts_with(ce->name, prefix.buf))
 			break;
