@@ -160,5 +160,17 @@ function Remove-TestSandbox([string[]]$Directories) {
             [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
         }
     }
-    [IO.Directory]::Delete($path, $true)
+    # Windows can briefly retain the last directory handle even after
+    # the test processes exit. Retry only sharing violations on the
+    # verified sandbox, never access denial or a different target.
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [IO.Directory]::Delete($path, $true)
+            break
+        } catch [IO.IOException] {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            if ($attempt -ge 5 -or $code -ne 32) { throw }
+            [Threading.Thread]::Sleep(50 * ($attempt + 1))
+        }
+    }
 }

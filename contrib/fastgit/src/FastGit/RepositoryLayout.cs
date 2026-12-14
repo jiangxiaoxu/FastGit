@@ -18,6 +18,7 @@ internal sealed class RepositoryLayout
     private readonly string? head;
     private readonly byte[]? rules;
     public bool RefDependentConfig { get; private set; }
+    public bool HasPromisor { get; private set; }
     public string Root { get; }
     public string GitDir { get; }
     public string CommonDir { get; }
@@ -25,10 +26,10 @@ internal sealed class RepositoryLayout
     public int HashLength { get; }
     public bool QuotePath => Flag("core.quotepath", true);
     public bool TrustCTime => Flag("core.trustctime", true);
-    public bool RawText => !Flag("core.autocrlf", false);
-    public bool SimpleStat => !Flag("core.filemode", true) && !Flag("core.ignorestat", false) &&
-        !Flag("core.sparsecheckout", false) && Get("core.checkstat", "default") == "default" &&
-        Get("core.fsmonitor", "false") is "true" or "false";
+    // Both input and true require Git's index-aware CRLF check.
+    public bool RawText => Get("core.autocrlf", "false") != "input" &&
+        !Flag("core.autocrlf", false);
+    public bool SimpleStat { get; }
     public string Untracked => Get("status.showuntrackedfiles", "normal") switch
     {
         "normal" or "true" => "normal",
@@ -44,16 +45,20 @@ internal sealed class RepositoryLayout
     public bool AmbiguousFilters => config.Keys.Any(k => k.StartsWith("filter.unset.", StringComparison.OrdinalIgnoreCase)
         || k.StartsWith("filter.unspecified.", StringComparison.OrdinalIgnoreCase));
     public bool NeedsExactEnvironment { get; private set; }
-    public bool MonitorConfigured => Get("core.fsmonitor", "false") is not ("false" or "no" or "0" or "off");
+    public bool MonitorConfigured { get; }
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value);
 
     private string Get(string key, string fallback) => config.GetValueOrDefault(key, fallback).ToLowerInvariant();
-    private bool Flag(string key, bool fallback) => Get(key, fallback ? "true" : "false") switch
+    private bool? BooleanValue(string key, bool fallback) =>
+        Get(key, fallback ? "true" : "false") switch
     {
         "false" or "off" or "no" or "0" or "" => false,
         "true" or "on" or "yes" or "1" => true,
-        _ => throw new NotSupportedException($"unsupported configuration: {key}")
+        _ => null
     };
+    private bool Flag(string key, bool fallback) =>
+        BooleanValue(key, fallback) ?? throw new NotSupportedException(
+            $"unsupported configuration: {key}");
 
     public RepositoryLayout(string root, Git git)
     {
@@ -79,17 +84,22 @@ internal sealed class RepositoryLayout
         Observe(Path.Combine(GitDir, "config.worktree"));
         Observe(Path.Combine(CommonDir, "info", "attributes"));
         Observe(Path.Combine(CommonDir, "info", "exclude"));
-        ReadConfig(git);
+        string home = HomeDirectory();
+        ReadConfig(git, home);
         if (Flag("core.sparsecheckout", false) || config.ContainsKey("extensions.refstorage") &&
             Get("extensions.refstorage", "files") != "files")
             throw new NotSupportedException("nonstandard worktree or ref storage");
+        // A non-boolean FSMonitor setting can name an external hook.
+        bool? monitor = BooleanValue("core.fsmonitor", false);
+        MonitorConfigured = monitor != false;
+        NeedsExactEnvironment |= !monitor.HasValue;
+        SimpleStat = !Flag("core.filemode", true) &&
+            !Flag("core.ignorestat", false) && monitor.HasValue &&
+            Get("core.checkstat", "default") == "default";
         CanWrite = SimpleStat && !File.Exists(hook) && !Flag("core.lockfilepid", false) &&
             !config.Keys.Any(k => k.StartsWith("hook.", StringComparison.OrdinalIgnoreCase)) &&
             !Flag("core.splitindex", false) && !config.ContainsKey("core.sharedrepository");
 
-        string driveHome = Environment.GetEnvironmentVariable("HOMEDRIVE") + Environment.GetEnvironmentVariable("HOMEPATH");
-        string home = Environment.GetEnvironmentVariable("HOME") ??
-            (Directory.Exists(driveHome) ? driveHome : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         string xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") ?? Path.Combine(home, ".config");
         Observe(Path.Combine(home, ".gitconfig"));
         Observe(Path.Combine(xdg, "git", "config"));
@@ -151,7 +161,24 @@ internal sealed class RepositoryLayout
         inputs.TryAdd(full, Stamp.Read(full));
     }
 
-    private void ReadConfig(Git git)
+    // Follow setup_windows_environment() when Git has to supply HOME.
+    private static string HomeDirectory()
+    {
+        if (Environment.GetEnvironmentVariable("HOME") is { } home)
+            return home;
+        if (Environment.GetEnvironmentVariable("HOMEDRIVE") is { } drive &&
+            Environment.GetEnvironmentVariable("HOMEPATH") is { } path)
+        {
+            string dir = drive + path;
+            if (!dir.Equals(Environment.SystemDirectory,
+                StringComparison.OrdinalIgnoreCase) && Directory.Exists(dir))
+                return dir;
+        }
+        return Environment.GetEnvironmentVariable("USERPROFILE") ??
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    private void ReadConfig(Git git, string home)
     {
         // 只读取会影响本工具行为的配置, 不收集其他配置的值.
         var result = git.Read("config", "--null", "--show-origin", "--get-regexp",
@@ -160,6 +187,7 @@ internal sealed class RepositoryLayout
             @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
             @"filter\..*\.(clean|process)|status\.|extensions\.|hook\.|" +
+            @"remote\..*\.(promisor|partialclonefilter)$|" +
             @"include(if)?\.|pager\.(status|ls-files))");
         if (result.Code is not (0 or 1) || result.Error.Length > 0)
             throw new NotSupportedException("cannot resolve Git configuration");
@@ -177,15 +205,27 @@ internal sealed class RepositoryLayout
                 if (parts[0].StartsWith("includeif.onbranch:",
                     StringComparison.OrdinalIgnoreCase))
                     RefDependentConfig = true;
+                // Observe missing includes too, before they have an origin.
+                if (value.StartsWith("~/", StringComparison.Ordinal) &&
+                    Path.IsPathFullyQualified(home) &&
+                    !Path.IsPathRooted(value.AsSpan(2)))
+                    value = Path.Combine(home, value[2..]);
                 if (value.StartsWith('~') || value.StartsWith('%'))
                     throw new NotSupportedException("expanded config include");
                 Observe(Path.GetFullPath(value, Path.GetDirectoryName(Path.GetFullPath(origin, Root))!));
             }
             string key = parts[0].ToLowerInvariant();
-            if ((key.StartsWith("filter.", StringComparison.Ordinal) &&
-                    (key, value) is not (("filter.lfs.clean", "git-lfs clean -- %f") or
-                        ("filter.lfs.process", "git-lfs filter-process"))) ||
-                (key == "core.fsmonitor" && value is not ("true" or "false")))
+            // Even a possible lazy fetch can depend on the caller.
+            if (key == "extensions.partialclone" ||
+                key.StartsWith("remote.", StringComparison.Ordinal))
+            {
+                HasPromisor = true;
+                continue;
+            }
+            if (key.StartsWith("filter.", StringComparison.Ordinal) &&
+                (key, value) is not
+                    (("filter.lfs.clean", "git-lfs clean -- %f") or
+                     ("filter.lfs.process", "git-lfs filter-process")))
                 NeedsExactEnvironment = true;
             if (key == "attr.tree") RefDependentConfig = true;
             config[key] = value;

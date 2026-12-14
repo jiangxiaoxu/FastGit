@@ -17,7 +17,88 @@ function Compare-Command([string[]] $Command, [hashtable] $Variables = @{}) {
     Assert-ProgramEqual $actual $expected "$Command"
 }
 
+function Assert-LayoutStatus([bool]$Dirty) {
+    $disk = @('-c', 'core.fsmonitor=false') + $status
+    $expected = Invoke-Program $git $disk
+    if (($expected.Stdout.Length -ne 0) -ne $Dirty) {
+        throw "Unexpected reference status for dirty=$Dirty"
+    }
+    $hot = Get-HotReadStats {
+        $actual = Invoke-Program $Exe $status -Environment $client
+        Assert-ProgramEqual $actual $expected "layout dirty=$Dirty"
+        Get-Stats
+    }
+    if ($hot.forwarded) { throw 'Config caused a status passthrough' }
+    $hot
+}
+
+function Test-ConfigOptions {
+    $repo = "$sandbox/layout"
+    $client = @{ TEST_LAYOUT_CLIENT = 'another session' }
+    $file = "$repo/sample.txt"
+    $include = "$sandbox/layout options"
+    $options = "[core]`n autocrlf = InPuT`n fsmonitor"
+    [void][IO.Directory]::CreateDirectory($repo)
+    $null = Invoke-Program $git @('init', '-q', '-b', 'main')
+    $null = Invoke-Program $git @('config', 'core.filemode', 'false')
+    $null = Invoke-Program $git @('config', 'core.autocrlf', 'false')
+    $null = Invoke-Program $git @('config', 'include.path', '~/layout options')
+
+    # Stage LF, keep CRLF on disk. A raw content check would report dirty.
+    [IO.File]::WriteAllText($file, "first`r`n")
+    [IO.File]::SetLastWriteTimeUtc($file, $time)
+    $null = Invoke-Program $git @(
+        '-c', 'core.autocrlf=input', 'add', '--', 'sample.txt'
+    )
+    $null = Invoke-Program $git @(
+        '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        'commit', '-qm', 'base'
+    )
+    [IO.File]::SetLastWriteTimeUtc($file, $time.AddMinutes(1))
+    $null = Invoke-Program $Exe @('self', 'start')
+    $null = Assert-LayoutStatus $true
+    [IO.File]::WriteAllText($include, "$options = oFf`n")
+    $before = Assert-LayoutStatus $false
+    [IO.File]::WriteAllText($file, "other`r`n")
+    [IO.File]::SetLastWriteTimeUtc($file, $time.AddMinutes(2))
+    $edited = Assert-LayoutStatus $true
+    [IO.File]::WriteAllText($file, "first`r`n")
+    [IO.File]::SetLastWriteTimeUtc($file, $time.AddMinutes(3))
+    $clean = Assert-LayoutStatus $false
+    if ($edited.incrementalScans -le $before.incrementalScans -or
+        $clean.incrementalScans -le $edited.incrementalScans -or
+        $clean.fullScans -ne $before.fullScans -or
+        $clean.pid -ne $before.pid) {
+        throw 'Expected incremental checks with core.autocrlf=input'
+    }
+    [IO.File]::WriteAllText($include, "[core]`n autocrlf = false`n")
+    $null = Assert-LayoutStatus $true
+    [IO.File]::WriteAllText($include, "$options = yEs`n")
+    $null = Assert-LayoutStatus $false
+    [IO.File]::Delete($include)
+    $before = Assert-LayoutStatus $true
+
+    # A bare key is true, an explicit empty value is false.
+    $stamp = $time.AddMinutes(4)
+    foreach ($alias in '= On', '= oFf', '= yEs', '= No', '= 0', '= 1',
+        '', '=') {
+        [IO.File]::WriteAllText($include, "$options$alias`n")
+        [IO.File]::SetLastWriteTimeUtc($include, $stamp)
+        [IO.File]::SetLastWriteTimeUtc($file, $stamp)
+        $null = Invoke-Program $Exe @('update-index', '--refresh') `
+            -Environment $client
+        $after = Get-Stats
+        if ($after.pid -ne $before.pid -or $after.forwarded -or
+            $after.indexWrites -ne ($before.indexWrites + 1)) {
+            throw "Expected a FastGit stat update for fsmonitor$alias"
+        }
+        $before = $after
+        $stamp = $stamp.AddMinutes(1)
+    }
+}
+
 try {
+    Test-ConfigOptions
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Program $git @('init', '-q', '--object-format=sha256', '-b', 'main')
     foreach ($pair in @{
@@ -96,5 +177,5 @@ try {
     Compare-Command $status $one
     Write-Host 'Format tests passed (SHA-256, v4, long path, case, CRLF, excludes, clean filter, split index).'
 } finally {
-    Remove-TestSandbox @($repo)
+    Remove-TestSandbox @($repo, "$sandbox/layout")
 }
