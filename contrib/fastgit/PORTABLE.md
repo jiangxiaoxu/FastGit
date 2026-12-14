@@ -110,12 +110,42 @@ preliminary file check alone. Gaps, overflow and expired snapshots can
 require a new scan. The JSON report shows `overflows` and `lastGap` for
 watch failures. Check `lastInvalidation` for the last snapshot reset,
 including rule changes and expiry.
+
+Each fixed local worktree requests a 16 MiB notification buffer and
+has a 32 MiB queue budget, independent of the index size. The watch
+can retry with 1 MiB if allocation or startup fails. Network and other
+unconfirmed volumes keep 64 KiB. Check the active size in
+`watchBufferBytes`. The budget counts notification bytes. Decoded
+names, kernel memory and temporary copies need additional space.
+
+Windows signals completed batches. During a large baseline scan the
+service thread keeps collecting these events. For a large completion it
+rearms the watch before parsing names. If a batch is lost the next
+read must establish a fresh baseline. A request that has already spent
+a second on a full scan can go back to Git instead of starting over.
+
+Ordinary status can ignore a write to a confirmed single-link file
+below a top-level directory that Git excludes as a whole. The directory
+must contain no tracked paths or known Git inputs. Changes to the index,
+the root or its rules invalidate this decision. Explicit pathspecs and
+`--ignored` keep their own checks. Importing a directory can produce a
+single notification for a whole tree. With a complete journal and
+verified file identities, Git can relist the affected untracked scope.
+
+Edits through a hard link outside the worktree may not produce a
+local notification. A native tree scan can match tracked file IDs
+against a continuous USN journal. A Git-built baseline or a watch
+without journal access can miss those external writes. If another
+tool edits such a link, use `git fastgit cache invalidate` before
+the next status or run the disk check under [Diagnostics](#diagnostics).
+
 If a deleted directory cannot be resolved, the service checks its
 surviving parent. A parent outside the worktree or inside its Git
-metadata can rule out a working file change. When a whole subtree
-disappears under an untracked directory, the daemon can ask Git to
-relist that directory if the journal and removal notifications agree.
-An incomplete or ambiguous deletion requires a fresh baseline.
+metadata can rule out a working file change. If several subtrees
+disappear under untracked directories, the daemon checks each deletion
+chain against the journal and directory notifications. Git can then
+relist the affected untracked directories, including any surviving
+siblings. Incomplete or ambiguous evidence requires a fresh baseline.
 Busy volumes can report hundreds of unrelated directories between
 queries. FastGit checks a larger batch within a time budget. If a
 directory vanishes while being checked, the service can follow one
@@ -170,6 +200,10 @@ Counters accumulate for the lifetime of the process.
 | `hits` | A request reused a cached view, possibly after checking edits. |
 | `sharedReads` | A read used a compatible but different environment. |
 | `backgroundBatches` | The daemon collected queued notifications. |
+| `scanBatches` | Notifications were collected during a baseline scan. |
+| `ignoredWrites` | Confirmed writes did not affect ordinary status. |
+| `journalWrites` | The journal alone identified an ignored write. |
+| `importedTrees` | A directory import qualified for a scoped relist. |
 | `backgroundStats` | It checked ordinary files before the next query. |
 | `coalescedEvents` | Repeated notifications were combined. |
 | `baselineStarts` | Monitoring was initialized or reopened. |
@@ -183,6 +217,10 @@ Counters accumulate for the lifetime of the process.
 `ignoreSeconds` for batched ignore checks. `treeScanSeconds` tracks
 FastGit's enumeration of directories containing tracked files. Commands
 handled by Git before reaching the daemon do not change its counters.
+Compare `peakBatchBytes` and `peakQueueBytes` with `watchBufferBytes`
+and the queue budget. Peaks cover the lifetime of this daemon and
+include only measured sizes. A lost Windows batch can report zero
+bytes. A journal gap can also invalidate a small batch.
 
 Git can lengthen abbreviated object names as more objects arrive.
 Repositories with `objects/info/alternates` can also receive objects

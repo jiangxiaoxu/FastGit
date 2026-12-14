@@ -207,29 +207,46 @@ copy checked against the expected SHA-256 before publication.
   A stage-zero symlink can participate in scoped status. Git checks
   its target text. The daemon only refreshes stat data for regular
   files. Gitlinks still need a full submodule check.
-- A removed directory can leave only its surviving parent's ID in
-  the journal. `Monitoring/JournalFence.cs` counts pure delete records
-  across the chain. `Monitoring/Observation.cs` requires matching
-  notifications for the complete tree under a known untracked parent.
-  Only the next foreground reconciliation can accept that evidence and
-  relist the entire untracked boundary. Writer hints stay conservative.
+- `Monitoring/JournalFence.cs` follows deletion chains to surviving
+  parents. `Monitoring/Observation.cs` matches directory notifications
+  for each parent, including short-lived entries created and removed
+  in the same batch. Unprivileged records omit names, so a foreground
+  read must relist the entire affected untracked scope. A tracked or
+  unresolved parent can require a new baseline. Writer hints stay
+  conservative.
+- `Monitoring/IgnoredDirectories.cs` remembers directories excluded
+  by Git before any leaf pruning. Ordinary status can discount a
+  confirmed data write when the root, rules and index still match.
+  `Monitoring/ImportedDirectories.cs` requires verified child IDs and
+  a matching directory addition before allowing a scoped relist.
+  Real watch overflow or incomplete journal coverage still invalidates
+  the snapshot.
+- `Index/TreeScan.cs` reads batches of `FILE_ID_EXTD_DIR_INFO` and
+  checks individual tracked files through `Index/StatScan.cs`.
+  Directory metadata alone can be stale after hard-link edits.
+  `Monitoring/TrackedFileIds.cs` uses journal child IDs to add checks
+  even when a write was reported through another name or parent.
+  Unknown IDs cannot prove that a path is clean.
 - `Index/UntrackedDirectories.cs` enumerates candidate subtrees under
   a byte budget. Git checks the ignore rules in bounded batches. A
   partial enumeration never proves a subtree empty. Uncertain roots
   go to Git. `Commands/UntrackedPaths.cs` folds an all-files listing
   only at verified index boundaries. Directory replacements and
   submodules can require separate views.
-- `Repository.cs` discards a query result when notifications arrive
-  during the read. It can retain the watch and reconcile ordinary
-  paths or compare against HEAD again on a bounded retry. Object
-  changes alone can require longer abbreviations in raw diffs and
-  status output. Invalidate those replies separately from the tracked
-  worktree records. When `objects/info/alternates` exists, the service
-  cannot watch all object stores and does not cache exact replies.
+- `Repository.cs` waits for a quiet final check before caching new
+  formatted output. If notifications arrive during a read, it can
+  retain the watch and reconcile ordinary paths or compare against
+  HEAD again on a bounded retry. Object changes alone can require longer
+  abbreviations in raw diffs and status output. Invalidate those replies
+  separately from the tracked worktree records. When the repository
+  has `objects/info/alternates`, the service cannot watch all object
+  stores and does not cache exact replies.
   An index replacement can change the untracked set even if the old
   bytes are restored. Index changes during the query, monitoring gaps
   and ambiguous filter inputs can require a new baseline. A second
-  change during the retry sends the query to Git.
+  change during the retry normally sends the query to Git. For an
+  untracked removal, status can recheck a bounded listing against a
+  known view. Newly formatted Git output cannot use this shortcut.
 - `read-cache.c` can reserve a whole v2 or v3 entry in the hash buffer.
   `sha1dc_git.c` prefers the accelerated collision-detecting SHA-1
   backend for eligible builtins. Explicit backend selection still wins.

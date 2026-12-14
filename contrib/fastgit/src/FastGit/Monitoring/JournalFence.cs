@@ -19,12 +19,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly SafeFileHandle _volume;
     private readonly string _root;
     private Watermark? _cursor;
+    private ImportedDirectories? capture;
 
     public bool RetryLater { get; private set; }
+    public bool LinksChanged { get; private set; }
+    internal long Batch { get; private set; }
 
     public const string DeletedDirectory =
         "USN ambiguous or deleted worktree directory";
-    internal readonly record struct DeletedTree(string Parent, int Count);
+    internal enum PageError { Invalid, MissingParent, ParentLimit }
+    internal readonly record struct DeletedTree(string Parent, int Count,
+        int Roots = 1, int Created = 0);
+    internal readonly record struct FileWrite(string Parent, UInt128 Child,
+        UInt128 ParentId, bool Extended);
 
     // Keep the original small batch even on slow volumes. Extra pages,
     // parents and a deletion race share one deadline to leave room for
@@ -61,13 +68,71 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 ? latest with { Next = position } : null;
     }
 
+    // The unprivileged journal has IDs but no names. Preserve evidence
+    // for the watch to match even after a whole directory has vanished.
+    internal readonly record struct TreeEdits
+    {
+        public int Removed { get; init; }
+        public int Direct { get; init; }
+        public int Created { get; init; }
+        public UInt128 Pending { get; init; }
+        public bool Unsafe { get; init; }
+
+        public TreeEdits Record(UInt128 child, uint reason,
+            FileAttributes attributes)
+        {
+            const uint create = 0x100, delete = 0x200, close = 0x80000000;
+            const uint data = 0x7; // overwrite, extend, truncate
+            if (Unsafe) return this;
+            if (child != 0 &&
+                (attributes & FileAttributes.ReparsePoint) == 0)
+            {
+                if (reason == (delete | close) && Pending == 0)
+                    return this with
+                    {
+                        Removed = Removed + 1, Direct = Direct + 1
+                    };
+                // A short-lived file can report CREATE several times
+                // while open. Count its final CREATE|CLOSE only once.
+                if ((reason & create) != 0 &&
+                    (Pending == 0 || Pending == child) &&
+                    (reason & ~(create | data | close)) == 0)
+                    return (reason & close) == 0
+                        ? this with { Pending = child }
+                        : this with { Pending = 0, Created = Created + 1 };
+            }
+            return this with { Unsafe = true };
+        }
+
+        public TreeEdits Merge(TreeEdits nested) => this with
+        {
+            Removed = Removed + nested.Removed,
+            Created = Created + nested.Created,
+            Unsafe = Unsafe || nested.Unsafe || nested.Pending != 0
+        };
+    }
+
     internal readonly record struct ParentId(UInt128 Value, bool Extended)
     {
         public bool DeletedSubtree { get; init; }
-        // Zero once any record in the chain is not a plain deletion.
-        public int PureDeletes { get; init; }
+        public TreeEdits Edits { get; init; }
         public UInt128 FirstChild { get; init; }
         public bool Ambiguous { get; init; }
+        public bool DataWrite { get; init; }
+
+        // Require actual data, not an isolated CLOSE. Once any other
+        // record is seen for this parent the whole batch is ineligible.
+        public bool IsDataWrite(bool first, UInt128 child, uint reason,
+            FileAttributes attributes)
+        {
+            const uint data = 0x7, close = 0x80000000;
+            const FileAttributes special = FileAttributes.Directory |
+                FileAttributes.ReparsePoint | FileAttributes.Device;
+            return (first ? (reason & data) != 0 : DataWrite) &&
+                child != 0 && child != Value && child == FirstChild &&
+                reason != 0 && (reason & ~(data | close)) == 0 &&
+                (attributes & special) == 0;
+        }
 
         // Metadata has its own rules for maintenance and cookie traffic.
         public bool BlocksRenewal(string parent) =>
@@ -103,7 +168,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
 
         public bool Append(scoped ReadOnlySpan<byte> page, ref long position,
-            ref ReadBudget budget, out bool full)
+            ref ReadBudget budget, out PageError error,
+            JournalFence? source = null, Action<UInt128>? observeFile = null)
         {
             int possible = count + (page.Length - 8) / ShortestRecord;
             int capacity = Math.Min(possible, Limit);
@@ -116,7 +182,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 storage = next.AsSpan(0, Math.Min(next.Length, Limit));
             }
             return ParsePage(page, ref position, storage, ref count,
-                ref budget, out full);
+                ref budget, out error, source, observeFile);
         }
 
         private void ReleaseStorage()
@@ -167,13 +233,22 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     public void Dispose() => _volume.Dispose();
 
+    internal bool Watches(string root) =>
+        FileIdentity.At(_root) is { } id && FileIdentity.At(root) == id;
+
     // A non-null result requires a fresh baseline. Do not report the
     // names or file IDs of other directories on the volume.
     public string? Drain(HashSet<string> directories, out bool ambiguous,
-        out DeletedTree? deleted)
+        out List<DeletedTree>? deleted, out List<FileWrite>? writes,
+        ImportedDirectories? imports = null,
+        Action<UInt128>? observeFile = null)
     {
+        Batch++;
+        LinksChanged = false;
+        imports?.Begin();
         ambiguous = false;
         deleted = null;
+        writes = null;
         var previous = _cursor;
         _cursor = Query(_volume);
         if (previous is not { } start || _cursor is not { } end ||
@@ -186,6 +261,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
         try
         {
+            capture = imports;
             var budget = new ReadBudget(TimeProvider.System);
             var changed = new List<string>();
             long position = start.Next;
@@ -198,11 +274,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         buffer.AsSpan(0, PageSize), out int size))
                         return "USN read failed";
                     if (!parents.Append(buffer.AsSpan(0, size), ref position,
-                        ref budget, out bool full))
+                        ref budget, out var pageError, this, observeFile))
                     {
                         if (budget.Expired) return TimeLimit();
-                        RetryLater = full;
-                        return full ? "USN parent limit" : "USN invalid page";
+                        RetryLater = pageError == PageError.ParentLimit;
+                        return pageError switch
+                        {
+                            PageError.ParentLimit => "USN parent limit",
+                            PageError.MissingParent => "USN missing parent",
+                            _ => "USN invalid page"
+                        };
                     }
                 }
 
@@ -221,13 +302,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return "USN parent open failed: 87";
 
                 var error = Resolve(parents.Items, buffer, budget, changed,
-                    out var uncertain, out var candidate, out var vanished);
+                    out var uncertain, out var candidate, out var vanished,
+                    out var write);
                 if (error == null)
                 {
                     _cursor = consumed;
                     ambiguous = uncertain;
                     deleted = candidate;
+                    if (changed.Count == 1 && write is { } single)
+                        writes = [single];
                     directories.UnionWith(changed);
+                    capture?.Complete(this);
                     return null;
                 }
                 // ReFS can report ERROR_INVALID_PARAMETER for a parent
@@ -236,6 +321,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 if (vanished is not { } id ||
                     !parents.TryFollowDeletion(id, ref budget))
                     return error;
+                // Never retain a partial parent map across a retry.
+                capture = null;
                 if (budget.Expired) return TimeLimit();
                 if (Query(_volume) is not { } latest ||
                     !latest.Covers(start) || latest.Next < position)
@@ -247,6 +334,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
         finally
         {
+            capture = null;
             parents.Dispose();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
@@ -254,16 +342,18 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     private string? Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
         ReadBudget budget, List<string> changed, out bool ambiguous,
-        out DeletedTree? candidate, out ParentId? vanished)
+        out List<DeletedTree>? candidate, out ParentId? vanished,
+        out FileWrite? write)
     {
         ambiguous = false;
         candidate = null;
         vanished = null;
+        write = null;
         var path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
         foreach (ParentId id in parents)
         {
             if (budget.Expired) return TimeLimit();
-            using var directory = OpenParent(id);
+            using var directory = OpenById(id.Value, id.Extended);
             if (directory.IsInvalid)
             {
                 const int accessDenied = 5, invalidParameter = 87;
@@ -278,8 +368,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (!CollectDirectory(_root, path[..length], changed,
                 id, ref candidate))
                 return DeletedDirectory;
-            if (changed.Count != before && id.BlocksRenewal(changed[^1]))
-                ambiguous = true;
+            capture?.Locate(id, changed.Count == before ? null : changed[^1]);
+            // A deletion needs stronger proof from the watch below.
+            // Keep unrelated ambiguity separate from that decision.
+            if (changed.Count == before || id.DeletedSubtree) continue;
+            string parent = changed[^1];
+            if (id.BlocksRenewal(parent)) ambiguous = true;
+            const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+            if (before == 0 && id.DataWrite && !id.Ambiguous &&
+                parent.Length != 0 && !parent.Equals(".git", cmp) &&
+                !parent.StartsWith(".git/", cmp))
+                write = new(parent, id.FirstChild, id.Value, id.Extended);
         }
         return budget.Expired ? TimeLimit() : null;
     }
@@ -321,9 +420,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,
         Span<ParentId> parents, ref int count, ref ReadBudget budget,
-        out bool full)
+        out PageError error, JournalFence? source = null,
+        Action<UInt128>? observeFile = null)
     {
-        full = false;
+        error = PageError.Invalid;
         if (data.Length <= 8)
             return false;
         long next = ReadInt64LittleEndian(data);
@@ -346,11 +446,27 @@ internal sealed unsafe partial class JournalFence : IDisposable
             previous = usn;
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
             var child = ReadId(data[8..], extended);
+            int offset = extended ? 56 : 40;
+            uint reason = ReadUInt32LittleEndian(data[offset..]);
+            var attrs = (FileAttributes)ReadUInt32LittleEndian(
+                data[(offset + 12)..]);
+            bool directory = (attrs & FileAttributes.Directory) != 0;
+            const uint dataWrite = 0x7, basic = 0x8000, hardLink = 0x10000;
+            // A link outside the worktree may share a tracked file.
+            // Test before collapsing deleted parents or scoping paths.
+            if (source != null && (reason & hardLink) != 0)
+                source.LinksChanged = true;
+            if (!directory && (reason & (dataWrite | basic | hardLink)) != 0)
+                observeFile?.Invoke(child.Value);
             int parent = FindId(parents[..count], id);
             bool first = parent < 0;
             if (first)
             {
-                if (id.Value == 0) return false;
+                if (id.Value == 0)
+                {
+                    error = PageError.MissingParent;
+                    return false;
+                }
                 if (count == InlineParents)
                 {
                     budget.Extend();
@@ -358,7 +474,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 }
                 if (count == parents.Length)
                 {
-                    full = true;
+                    error = PageError.ParentLimit;
                     return false;
                 }
                 parent = count++;
@@ -369,28 +485,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
             // It cannot account for a sibling, an ACL change or a
             // directory swap. Keep that uncertainty across page breaks.
             const uint create = 0x100, delete = 0x200, security = 0x800;
-            const uint rename = 0x3000, hardLink = 0x10000;
+            const uint rename = 0x3000;
             const uint reparse = 0x100000;
-            int offset = extended ? 56 : 40;
-            uint reason = ReadUInt32LittleEndian(data[offset..]);
-            var attrs = (FileAttributes)ReadUInt32LittleEndian(
-                data[(offset + 12)..]);
-            bool directory = (attrs & FileAttributes.Directory) != 0;
-            int deletes = parents[parent].PureDeletes;
-            if (first || deletes > 0)
+            source?.capture?.Record(id, child.Value, reason, attrs);
+            ref var current = ref parents[parent];
+            current = current with
             {
-                const uint close = 0x80000000;
-                bool plain = child.Value != 0 && reason == (delete | close)
-                    && (attrs & FileAttributes.ReparsePoint) == 0;
-                parents[parent] = parents[parent] with
-                {
-                    PureDeletes = plain ? deletes + 1 : 0
-                };
-            }
-            if (parents[parent].FirstChild != child.Value ||
+                Edits = current.Edits.Record(child.Value, reason, attrs),
+                DataWrite = current.IsDataWrite(first, child.Value,
+                    reason, attrs)
+            };
+            if (current.FirstChild != child.Value ||
                 (reason & (security | hardLink | reparse)) != 0 ||
                 directory && (reason & (create | delete | rename)) != 0)
-                parents[parent] = parents[parent] with { Ambiguous = true };
+                current = current with { Ambiguous = true };
 
             // A directory removed in this batch cannot be opened by ID.
             // Roll up the entire chain. A prior rename, link or other
@@ -401,13 +509,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 if (old == parent) return false;
                 if (old >= 0)
                 {
-                    int descendants = parents[old].PureDeletes;
-                    deletes = parents[parent].PureDeletes;
-                    parents[parent] = parents[parent] with
+                    current = current with
                     {
                         DeletedSubtree = true,
-                        PureDeletes = deletes > 0 && descendants > 0
-                            ? deletes + descendants : 0
+                        Edits = current.Edits.Merge(parents[old].Edits)
                     };
                     parents[old] = parents[--count];
                 }
@@ -431,15 +536,68 @@ internal sealed unsafe partial class JournalFence : IDisposable
         return -1;
     }
 
-    private SafeFileHandle OpenParent(ParentId id)
+    private SafeFileHandle OpenById(UInt128 value, bool extended,
+        int flags = BackupSemantics)
     {
         // FILE_ID_DESCRIPTOR. ReFS 目录 ID 低 64 位可能全为零.
         Span<byte> descriptor = stackalloc byte[24];
         WriteInt32LittleEndian(descriptor, descriptor.Length);
-        WriteInt32LittleEndian(descriptor[4..], id.Extended ? 2 : 0);
-        WriteUInt128LittleEndian(descriptor[8..], id.Value);
+        WriteInt32LittleEndian(descriptor[4..], extended ? 2 : 0);
+        WriteUInt128LittleEndian(descriptor[8..], value);
         fixed (byte* data = descriptor)
-            return OpenFileById(_volume, data, 0, ShareAll, 0, BackupSemantics);
+            return OpenFileById(_volume, data, 0, ShareAll, 0, flags);
+    }
+
+    // Only an unmatched worktree parent needs this extra lookup. Require
+    // the same physical directory and a single, still reachable child.
+    public string? ResolveWrite(FileWrite write) =>
+        ResolveChild(write, directory: false);
+
+    internal string? ResolveChild(FileWrite write, bool directory)
+    {
+        if (string.IsNullOrEmpty(write.Parent) || write.ParentId == 0 ||
+            write.Child == 0 || write.Child == write.ParentId) return null;
+        const int openReparsePoint = 0x00200000;
+        const int flags = BackupSemantics | openReparsePoint;
+        Span<char> path = stackalloc char[4096];
+        try
+        {
+            using var parent = OpenById(write.ParentId, write.Extended, flags);
+            if (parent.IsInvalid) return null;
+            string expected = _root + "\\" + write.Parent.Replace('/', '\\');
+            int length = ReadPath(parent, path);
+            if (!path[..length].SequenceEqual(expected)) return null;
+
+            using var file = OpenById(write.Child, write.Extended, flags);
+            if (file.IsInvalid || !directory &&
+                FileIdentity.Inspect(file) != FileIdentity.Links.Single)
+                return null;
+            var full = path[..ReadPath(file, path)];
+            if (full.Length <= length + 1 || full[length] != '\\' ||
+                !full[..length].SequenceEqual(expected)) return null;
+            var leaf = full[(length + 1)..];
+            if (leaf.ContainsAny('\\', '/', ':') || leaf is "." or "..")
+                return null;
+
+            string name = full.ToString();
+            const FileAttributes special = FileAttributes.Directory |
+                FileAttributes.ReparsePoint | FileAttributes.Device;
+            if (directory && (File.GetAttributes(name) & special) !=
+                FileAttributes.Directory) return null;
+            var dirId = FileIdentity.Read(parent);
+            var fileId = FileIdentity.Read(file);
+            if (dirId.Id != write.ParentId || fileId.Id != write.Child ||
+                dirId.Volume != fileId.Volume ||
+                FileIdentity.At(expected) != dirId ||
+                FileIdentity.At(name) != fileId) return null;
+            return write.Parent + "/" + leaf.ToString();
+        }
+        catch (Exception e) when (e is IOException or
+            UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return null;
+        }
+        finally { path.Clear(); }
     }
 
     private static int ReadPath(SafeFileHandle handle, Span<char> path)
@@ -454,7 +612,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     }
 
     internal static bool CollectDirectory(string root, ReadOnlySpan<char> path,
-        List<string> changed, ParentId id, ref DeletedTree? candidate)
+        List<string> changed, ParentId id, ref List<DeletedTree>? candidate)
     {
         path = path.TrimEnd('\\');
         if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
@@ -470,11 +628,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (id.DeletedSubtree && parent != ".git" &&
             !parent.StartsWith(".git/", StringComparison.Ordinal))
         {
-            // Observation must still prove the boundary and match the
-            // whole deletion to notifications before allowing a relist.
-            if (parent.Length == 0 || id.PureDeletes < 2 ||
-                candidate != null) return false;
-            candidate = new(parent, id.PureDeletes);
+            var edits = id.Edits;
+            if (parent.Length == 0 || edits.Unsafe || edits.Pending != 0 ||
+                edits.Removed < 2 ||
+                edits.Direct == 0 || edits.Direct >= edits.Removed ||
+                edits.Created > edits.Removed) return false;
+            // The journal cannot bind a deleted child ID to a name.
+            // Observation must prove the surviving parent is inside
+            // a wholly untracked scope and relist the entire scope.
+            (candidate ??= []).Add(new(parent, edits.Removed,
+                edits.Direct, edits.Created));
         }
         changed.Add(parent);
         return true;

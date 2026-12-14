@@ -9,6 +9,26 @@ public sealed class DirectoryWatchTests : IDisposable
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     [Theory]
+    [InlineData(false, false, 64, 8192)]
+    [InlineData(false, true, 64, 8192)]
+    [InlineData(true, false, 64, 8192)]
+    [InlineData(true, true, 16384, 131072)]
+    public void OnlyFixedRecursiveWorktreesGetLargerBuffers(
+        bool recursive, bool worktree, int kb, int target)
+    {
+        using var watch = new DirectoryWatch(_root, recursive,
+            worktree: worktree);
+        bool local = new DriveInfo(_root).DriveType == DriveType.Fixed;
+        Assert.Equal((local ? kb : 64) * 1024, watch.BufferBytes);
+        Assert.Equal(local ? target : 8192, watch.QueueTarget);
+        int budgetMiB = local && kb == 16384 ? 32 : 2;
+        Assert.Equal(budgetMiB * 1024 * 1024, watch.ByteLimit);
+        Assert.Equal(0, watch.PeakBatchBytes);
+        Assert.Equal(0, watch.PeakQueueBytes);
+        Assert.Null(watch.LastLoss);
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
@@ -230,6 +250,56 @@ public sealed class DirectoryWatchTests : IDisposable
         Expect(quiet, new PathChange("keep", ChangeKind.Added));
         File.WriteAllText(Path.Combine(left, "after"), "ok");
         Expect(busy, new PathChange("after", ChangeKind.Added));
+    }
+
+    [Fact]
+    public void SixteenMiBWatchKeepsElevenMiBThenReportsRealOverflow()
+    {
+        string dir = _root;
+        for (int i = 0; i < 9; i++)
+            dir = Path.Combine(dir, new string('d', 180));
+        Directory.CreateDirectory(dir);
+        string first = Path.Combine(dir, "first");
+        string second = Path.Combine(dir, "second");
+        File.Create(first).Dispose();
+        using var regular = new DirectoryWatch(_root, recursive: true,
+            filter: NotifyFilters.FileName);
+        using var large = new DirectoryWatch(_root, recursive: true,
+            filter: NotifyFilters.FileName, worktree: true);
+        if (large.BufferBytes == 64 * 1024) return;
+
+        // Four names of over 1,620 UTF-16 characters per round trip.
+        void Burst(int rounds)
+        {
+            for (int i = 0; i < rounds; i++)
+            {
+                File.Move(first, second);
+                File.Move(second, first);
+            }
+        }
+        Burst(900);
+        Assert.False(regular.Drain([]));
+        Assert.Equal("watcher overflow", regular.LastLoss);
+        large.CollectWorktree();
+        Assert.InRange(large.PeakBatchBytes, 11 * 1024 * 1024,
+            large.BufferBytes);
+        Assert.InRange(large.PeakQueueBytes, large.PeakBatchBytes,
+            large.ByteLimit);
+        List<PathChange> changes = [];
+        Assert.True(large.Drain(changes));
+        Assert.Null(large.LastLoss);
+        Assert.Equal(900 * 4, changes.Count);
+        Assert.Equal(ChangeKind.RenamedFrom, changes[0].Kind);
+        Assert.Equal(ChangeKind.RenamedTo, changes[^1].Kind);
+
+        Burst(1350);
+        large.CollectWorktree();
+        Assert.False(large.Drain(changes));
+        Assert.Equal("watcher overflow", large.LastLoss);
+        Assert.Equal(900 * 4, changes.Count);
+        File.Create(Path.Combine(_root, "after")).Dispose();
+        Expect(large, new PathChange("after", ChangeKind.Added));
+        Assert.Null(large.LastLoss);
     }
 
     [Fact]

@@ -37,6 +37,7 @@ public sealed class UntrackedDirectoryTests : IDisposable
         var tree = Scan();
         var scopes = tree.Others.ToHashSet(StringComparer.Ordinal);
         Assert.True(scopes.Remove("excluded"));
+        Assert.Equal("excluded", Assert.Single(tree.IgnoredRoots(scopes)));
         int calls = 0;
         tree.PruneIgnoredDirectories(scopes, paths =>
         {
@@ -50,6 +51,25 @@ public sealed class UntrackedDirectoryTests : IDisposable
         Assert.Equal(1, calls);
         Assert.Equal(new[] { "linked", "mixed", "nested", "plain" },
             scopes.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void OnlyConfirmsWhollyUntrackedOrdinaryRootDirectories()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Write("Cache/tracked");
+        Write("Cache/nested/drop.tmp");
+        Write("Temp/cache.db");
+        Write("other.tmp");
+        var tree = Scan(Entry("Cache/tracked"));
+        Assert.Equal("Temp", Assert.Single(tree.IgnoredRoots([])));
+        Assert.Empty(tree.IgnoredRoots(["Temp"]));
+        Assert.Equal(FileIdentity.Links.Single, FileIdentity.Inspect(
+            Path.Combine(root.FullName, "Temp/cache.db")));
+        Assert.Equal(FileIdentity.Links.Unknown, FileIdentity.Inspect(
+            Path.Combine(root.FullName, "Temp")));
+        Assert.Equal(FileIdentity.Links.Unknown, FileIdentity.Inspect(
+            Path.Combine(root.FullName, "missing")));
     }
 
     [Fact]

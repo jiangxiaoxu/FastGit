@@ -1,9 +1,10 @@
+using System.Runtime.InteropServices;
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.JournalFence;
 
 namespace FastGit;
 
-public sealed class JournalFenceTests
+public sealed partial class JournalFenceTests
 {
     private sealed class TestClock : TimeProvider
     {
@@ -13,11 +14,11 @@ public sealed class JournalFenceTests
     }
 
     private static bool ParsePage(ReadOnlySpan<byte> page, ref long position,
-        Span<ParentId> parents, ref int count, out bool full)
+        Span<ParentId> parents, ref int count, out PageError error)
     {
         var budget = new ReadBudget(new TestClock());
         return JournalFence.ParsePage(page, ref position, parents,
-            ref count, ref budget, out full);
+            ref count, ref budget, out error);
     }
 
     [Fact]
@@ -87,14 +88,14 @@ public sealed class JournalFenceTests
             Assert.True(batch.Append(wide, ref position, ref budget, out _));
             Assert.True(budget.Extended);
             Assert.Equal(193, batch.Items.Length);
-            Assert.Equal(1, batch.Items[0].PureDeletes);
+            Assert.Equal(1, batch.Items[0].Edits.Removed);
             Assert.True(batch.Items[0].Extended);
             Assert.False(batch.Items[3].Extended);
             Assert.Equal(batch.Items[0].Value, batch.Items[3].Value);
             var more = DistinctPage(position, 1, 256);
             Assert.True(batch.Append(more, ref position, ref budget, out _));
             Assert.Equal(257, batch.Items.Length);
-            Assert.Equal(1, batch.Items[0].PureDeletes);
+            Assert.Equal(1, batch.Items[0].Edits.Removed);
             clock.Milliseconds++;
             Assert.True(budget.Expired);
         }
@@ -122,8 +123,8 @@ public sealed class JournalFenceTests
             var extra = DistinctPage(position, 129, 1);
             long prior = position;
             Assert.False(batch.Append(extra, ref position, ref budget,
-                out bool full));
-            Assert.False(full);
+                out var error));
+            Assert.NotEqual(PageError.ParentLimit, error);
             Assert.True(budget.Expired);
             Assert.Equal(prior, position);
         }
@@ -149,8 +150,8 @@ public sealed class JournalFenceTests
             long prior = position;
             var extra = DistinctPage(position, (int)position, 1);
             Assert.False(batch.Append(extra, ref position, ref budget,
-                out bool full));
-            Assert.True(full);
+                out var error));
+            Assert.Equal(PageError.ParentLimit, error);
             Assert.Equal(prior, position);
         }
         finally { batch.Dispose(); }
@@ -194,7 +195,7 @@ public sealed class JournalFenceTests
             Assert.Equal(1, batch.Items.Length);
             Assert.Equal((UInt128)8, batch.Items[0].Value);
             Assert.True(batch.Items[0].DeletedSubtree);
-            Assert.Equal(4, batch.Items[0].PureDeletes);
+            Assert.Equal(4, batch.Items[0].Edits.Removed);
             Assert.False(batch.TryFollowDeletion(batch.Items[0],
                 ref budget));
             clock.Milliseconds++;
@@ -241,7 +242,9 @@ public sealed class JournalFenceTests
         Assert.True(ParsePage(Page(300, 450, (3, 3)), ref position,
             parents, ref count, out _));
         Assert.Equal(1, count);
-        Assert.Equal(new ParentId(3, true), parents[0]);
+        Assert.Equal((UInt128)3, parents[0].Value);
+        Assert.True(parents[0].Extended);
+        Assert.True(parents[0].Edits.Unsafe);
     }
 
     [Fact]
@@ -271,9 +274,11 @@ public sealed class JournalFenceTests
             out _));
         Assert.Equal(500, position);
         Assert.Equal(3, count);
-        Assert.Equal(new ParentId(high, true), parents[0]);
-        Assert.Equal(new ParentId(24, false), parents[1]);
-        Assert.Equal(new ParentId(high + 1, true), parents[2]);
+        Assert.Equal((high, true), (parents[0].Value, parents[0].Extended));
+        Assert.Equal(((UInt128)24, false),
+            (parents[1].Value, parents[1].Extended));
+        Assert.Equal((high + 1, true),
+            (parents[2].Value, parents[2].Extended));
     }
 
     [Theory]
@@ -293,12 +298,84 @@ public sealed class JournalFenceTests
                 out _));
             Assert.Equal(1, count);
             Assert.Equal(position >= 400, ids[0].BlocksRenewal("Tools"));
+            Assert.Equal(position < 400, ids[0].DataWrite);
         }
         Assert.True(ids[0].BlocksRenewal(""));
         Assert.False(ids[0].BlocksRenewal(".git"));
         Assert.False(ids[0].BlocksRenewal(".git/refs"));
         Assert.True(ids[0].BlocksRenewal(".github"));
         Assert.True(new ParentId(1, true).BlocksRenewal("Tools"));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void DataWritesRequireOneRegularChildAndActualData(int format)
+    {
+        ushort version = (ushort)format;
+        UInt128 file = version == 3 ? (UInt128)1 << 100 : 42;
+        ParentId[] ids = new ParentId[1];
+        int count = 0;
+        long position = 100;
+        foreach (uint reason in new uint[] { 1, 2, 4, 0x80000007, 0x80000000 })
+        {
+            var page = ChildPage(position, version, file, 1, reason, false);
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+            Assert.True(ids[0].DataWrite);
+            Assert.Equal(file, ids[0].FirstChild);
+        }
+        foreach (UInt128 child in new UInt128[] { 0, 1, file })
+        {
+            count = 0;
+            uint reason = child == file ? 0x80000000 : 1;
+            var page = ChildPage(position, version, child, 1, reason, false);
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+            Assert.False(ids[0].DataWrite);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]       // An empty reason is not a data write.
+    [InlineData(0x11)]    // Named stream
+    [InlineData(0x101)]   // Creation
+    [InlineData(0x201)]   // Deletion
+    [InlineData(0x401)]   // Extended attributes
+    [InlineData(0x801)]   // Security
+    [InlineData(0x1001)]  // Rename from
+    [InlineData(0x2001)]  // Rename to
+    [InlineData(0x8001)]  // Basic metadata
+    [InlineData(0x10001)] // Hard link
+    [InlineData(0x100001)]
+    [InlineData(0x40000001)]
+    [InlineData(1, FileAttributes.Directory)]
+    [InlineData(1, FileAttributes.Device)]
+    [InlineData(1, FileAttributes.ReparsePoint)]
+    public void UnsafeEventsInvalidateTheWholeWriteBatch(int reason,
+        FileAttributes attributes = 0)
+    {
+        foreach (ushort version in new ushort[] { 2, 3 })
+        {
+            ParentId[] ids = new ParentId[1];
+            int count = 0;
+            long position = 100;
+            var unsafePage = ChildPage(200, version, 2, 1,
+                (uint)reason, false);
+            int offset = 8 + (version == 2 ? 40 : 56) + 12;
+            WriteUInt32LittleEndian(unsafePage.AsSpan(offset),
+                (uint)attributes);
+            foreach (var page in new[]
+            {
+                ChildPage(100, version, 2, 1, 1, false), unsafePage,
+                ChildPage(300, version, 2, 1, 0x80000002, false)
+            })
+            {
+                Assert.True(ParsePage(page, ref position, ids, ref count,
+                    out _));
+                Assert.Equal(position == 200, ids[0].DataWrite);
+            }
+        }
     }
 
     [Theory]
@@ -356,7 +433,7 @@ public sealed class JournalFenceTests
 
         const string root = @"\\?\E:\Repo";
         List<string> changed = [];
-        DeletedTree? candidate = null;
+        List<DeletedTree>? candidate = null;
         Assert.True(CollectDirectory(root, root + @"-other\Temp", changed,
             ids[0], ref candidate));
         Assert.False(CollectDirectory(root, root, changed,
@@ -386,20 +463,25 @@ public sealed class JournalFenceTests
             Assert.True(ParsePage(page, ref position, ids, ref count,
                 out _));
         Assert.Equal(1, count);
-        Assert.Equal(4, ids[0].PureDeletes);
+        Assert.Equal(4, ids[0].Edits.Removed);
+        Assert.Equal(1, ids[0].Edits.Direct);
         Assert.True(ids[0].BlocksRenewal("Tools"));
 
         const string root = @"\\?\E:\Repo";
         List<string> changed = [];
-        DeletedTree? candidate = null;
+        List<DeletedTree>? candidate = null;
         Assert.False(CollectDirectory(root, root, changed,
             ids[0], ref candidate));
         Assert.True(CollectDirectory(root, root + @"\Tools", changed,
             ids[0], ref candidate));
-        Assert.False(CollectDirectory(root, root + @"\Other", changed,
+        Assert.True(CollectDirectory(root, root + @"\Other", changed,
             ids[0], ref candidate));
-        Assert.Equal(new DeletedTree("Tools", 4), candidate);
-        Assert.Equal(new[] { "Tools" }, changed);
+        Assert.Equal(new[]
+        {
+            new DeletedTree("Tools", 4),
+            new DeletedTree("Other", 4)
+        }, candidate);
+        Assert.Equal(new[] { "Tools", "Other" }, changed);
     }
 
     [Theory]
@@ -436,8 +518,54 @@ public sealed class JournalFenceTests
                     out _));
             Assert.Equal(1, count);
             Assert.True(ids[0].DeletedSubtree);
-            Assert.Equal(0, ids[0].PureDeletes);
+            Assert.True(ids[0].Edits.Unsafe);
         }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void CreateAndDeleteCanBeMatchedAcrossPages(int format)
+    {
+        ushort version = (ushort)format;
+        ParentId[] ids = new ParentId[2];
+        long position = 100;
+        int count = 0;
+        foreach (var page in new[]
+        {
+            ChildPage(100, version, 2, 1, 0x100, true),
+            ChildPage(200, version, 2, 1, 0x80000100, true),
+            ChildPage(300, version, 3, 2, 0x100, false),
+            ChildPage(400, version, 3, 2, 0x102, false),
+            ChildPage(500, version, 3, 2, 0x80000102, false),
+            ChildPage(600, version, 3, 2, 0x80000200, false),
+            DeletePage(700, version, 2, 1)
+        })
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+        Assert.Equal(1, count);
+        Assert.True(ids[0].DeletedSubtree);
+        List<DeletedTree>? trees = null;
+        const string root = @"\\?\E:\Work";
+        Assert.False(CollectDirectory(root, root, [], ids[0], ref trees));
+        Assert.True(CollectDirectory(root, root + @"\Scratch", [],
+            ids[0], ref trees));
+        Assert.Equal(new DeletedTree("Scratch", 2, Created: 2),
+            Assert.Single(trees!));
+    }
+
+    [Theory]
+    [InlineData(0x100)]
+    [InlineData(0x102)]
+    [InlineData(0x10100)]
+    [InlineData(0x1100)]
+    [InlineData(0x100100)]
+    public void IncompleteOrUnsafeCreatesCannotDisappear(int reason)
+    {
+        var nested = new TreeEdits().Record(4, (uint)reason, 0);
+        var parent = new TreeEdits().Record(2, 0x80000200, 0);
+        Assert.True(parent.Merge(nested).Unsafe);
+        Assert.True(nested.Record(5, 0x80000100, 0).Unsafe);
     }
 
     private static byte[] DeletePage(long start, ushort version,
@@ -475,16 +603,17 @@ public sealed class JournalFenceTests
         Reject(Page(100, 100, (3, 1)));
         Reject(Page(99, 200, (3, 1)));
         Reject(Page(100, 200, (4, 1)));
-        Reject(Page(100, 200, (2, 0)));
-        Reject(Page(100, 200, (3, 1), (3, 2)), true);
+        Reject(Page(100, 200, (2, 0)), PageError.MissingParent);
+        Reject(Page(100, 200, (3, 0)), PageError.MissingParent);
+        Reject(Page(100, 200, (3, 1), (3, 2)), PageError.ParentLimit);
 
-        static void Reject(byte[] page, bool budget = false)
+        static void Reject(byte[] page, PageError expected = PageError.Invalid)
         {
             long position = 100;
             int count = 0;
             Assert.False(ParsePage(page, ref position, new ParentId[1],
-                ref count, out bool full));
-            Assert.Equal(budget, full);
+                ref count, out var error));
+            Assert.Equal(expected, error);
             Assert.Equal(100, position);
         }
     }
@@ -509,7 +638,7 @@ public sealed class JournalFenceTests
         const string root = @"\\?\E:\Work\Repo";
         List<string> changed = [];
         var id = new ParentId(1, true) { DeletedSubtree = true };
-        DeletedTree? candidate = null;
+        List<DeletedTree>? candidate = null;
         bool Collect(string path) =>
             CollectDirectory(root, path, changed, id, ref candidate);
         Assert.True(Collect(root + @"\.git"));
@@ -526,7 +655,7 @@ public sealed class JournalFenceTests
     {
         const string root = @"\\?\E:\Work\Repo";
         List<string> changed = [];
-        DeletedTree? candidate = null;
+        List<DeletedTree>? candidate = null;
         bool Collect(string path) =>
             CollectDirectory(root, path, changed, default, ref candidate);
         Assert.True(Collect(root + @"\"));
@@ -538,6 +667,70 @@ public sealed class JournalFenceTests
         Assert.Null(candidate);
         Assert.Equal(new[] { "", "Code/脚本" }, changed);
     }
+
+    [Fact]
+    public void ResolveWriteRequiresTheOriginalParentAndOneLink()
+    {
+        var temp = Directory.CreateTempSubdirectory("fastgit-write-");
+        try
+        {
+            string root = temp.CreateSubdirectory("repo").FullName;
+            var parent = temp.CreateSubdirectory(@"repo\Saved\Db");
+            string file = Path.Combine(parent.FullName, "test-wal");
+            File.WriteAllText(file, "before");
+            using var fence = TryOpen(root);
+            if (fence == null) return;
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                File.AppendAllText(file, "x");
+                HashSet<string> paths = [];
+                var gap = fence.Drain(paths, out _, out var deleted,
+                    out var writes);
+                if (gap != null)
+                {
+                    Assert.Null(writes);
+                    Assert.Empty(paths);
+                    continue;
+                }
+                Assert.Null(deleted);
+                var write = Assert.Single(writes!);
+                Assert.Equal("Saved/Db", Assert.Single(paths));
+                Assert.Equal("Saved/Db", write.Parent);
+                Assert.Equal("Saved/Db/test-wal", fence.ResolveWrite(write));
+                Assert.Null(fence.ResolveWrite(write with
+                {
+                    Parent = "saved/Db"
+                }));
+                Assert.Null(fence.ResolveWrite(write with
+                {
+                    Child = write.ParentId
+                }));
+
+                string alias = Path.Combine(temp.FullName, "alias");
+                Assert.NotEqual(0, CreateHardLinkW(alias, file, 0));
+                Assert.Equal(FileIdentity.Links.Multiple,
+                    FileIdentity.Inspect(file));
+                Assert.Null(fence.ResolveWrite(write));
+                File.Delete(alias);
+                string moved = Path.Combine(temp.FullName, "outside");
+                File.Move(file, moved);
+                File.WriteAllText(file, "replacement");
+                Assert.Null(fence.ResolveWrite(write));
+                File.Move(moved, file, overwrite: true);
+                using var held = File.Open(file, FileMode.Open,
+                    FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                File.Delete(file);
+                Assert.Null(fence.ResolveWrite(write));
+                return;
+            }
+            Assert.Fail("Unable to read a continuous file write batch.");
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int CreateHardLinkW(string link, string existing,
+        nint security);
 
     [Fact]
     public void LocalJournalWhenAvailableSeparatesSiblingWorktrees()
@@ -563,7 +756,10 @@ public sealed class JournalFenceTests
                 File.AppendAllText(Path.Combine(sibling, "ignored"), "a");
                 File.AppendAllText(Path.Combine(root, "a"), "a");
                 File.AppendAllText(Path.Combine(nested, "b"), "b");
-                if (fence.Drain(changed, out _, out var candidate) != null)
+                var gap = fence.Drain(changed, out _, out var candidate,
+                    out var writes);
+                Assert.Null(writes);
+                if (gap != null)
                 {
                     Assert.Empty(changed);
                     continue;

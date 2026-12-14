@@ -20,6 +20,13 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long BackgroundBatches { get; init; }
     public long BackgroundStats { get; init; }
     public long CoalescedEvents { get; init; }
+    public long IgnoredWrites { get; init; }
+    public long JournalWrites { get; init; }
+    public long ImportedTrees { get; init; }
+    public long ScanBatches { get; init; }
+    public int WatchBufferBytes { get; init; }
+    public int PeakBatchBytes { get; init; }
+    public int PeakQueueBytes { get; init; }
     public long StatScans { get; init; }
     public long UntrackedScans { get; init; }
     public long SharedReads { get; init; }
@@ -171,6 +178,15 @@ internal sealed partial class Repository
             BackgroundBatches = backgroundBatches,
             BackgroundStats = backgroundStats,
             CoalescedEvents = coalescedEvents,
+            IgnoredWrites = ignoredWrites,
+            JournalWrites = journalWrites,
+            ImportedTrees = importedTrees,
+            ScanBatches = scanBatches,
+            WatchBufferBytes = watch?.BufferBytes ?? 0,
+            PeakBatchBytes = Math.Max(peakBatchBytes,
+                watch?.PeakBatchBytes ?? 0),
+            PeakQueueBytes = Math.Max(peakQueueBytes,
+                watch?.PeakQueueBytes ?? 0),
             StatScans = statScans,
             UntrackedScans = git.UntrackedScans,
             SharedReads = sharedReads,

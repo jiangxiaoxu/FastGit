@@ -67,17 +67,24 @@ internal static unsafe partial class StatScan
         return result;
     }
 
-    private static bool Unchanged(GitIndex index, in IndexEntry entry, bool trustCTime, char* fullPath, Span<char> relative)
+    private static bool Unchanged(GitIndex index, in IndexEntry entry,
+        bool trustCTime, char* fullPath, Span<char> relative)
     {
         if (entry.Mode is not (0x81a4 or 0x81ed) || entry.Stage != 0 || entry.IntentToAdd ||
             entry.AssumeValid || entry.SkipWorktree ||
-            WorktreeFiles.IsSmudged(index, entry) ||
             entry.Path.Length >= relative.Length)
             return false;
 
         // 长路径前缀下 Win32 不会自动把斜杠转换为反斜杠.
         entry.Path.AsSpan().Replace(relative, '/', '\\');
         relative[entry.Path.Length] = '\0';
+        return MatchesFile(index, entry, trustCTime, fullPath, long.MaxValue);
+    }
+
+    internal static bool MatchesFile(GitIndex index, in IndexEntry entry,
+        bool trustCTime, char* fullPath, long indexSeconds)
+    {
+        if (WorktreeFiles.IsSmudged(index, entry)) return false;
         FileData data;
         if (GetFileAttributesExW(fullPath, 0, &data) == 0 ||
             (data.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
@@ -88,7 +95,8 @@ internal static unsafe partial class StatScan
         long length = ((long)data.SizeHigh << 32) | data.SizeLow;
         if (created < 0 || modified < 0 || length < 0) return false;
         var actual = Current(entry, length, created, modified);
-        return Matches(index, actual, trustCTime);
+        return actual.MTimeSeconds < indexSeconds &&
+            Matches(index, actual, trustCTime);
     }
 
     // FILETIME 从 1601-01-01 UTC 起按 100ns 计数. 先按秒取整再减去纪元偏移, 保留 1970 年前的正确余数.

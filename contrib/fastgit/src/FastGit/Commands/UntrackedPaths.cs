@@ -41,6 +41,9 @@ internal sealed class UntrackedPaths
     public bool IsTrackedDirectory(string path) =>
         parents.TryGetValue(path, out var actual) && path == actual;
 
+    public bool IsTrackedFile(string path) =>
+        tracked.TryGetValue(path, out var actual) && path == actual;
+
     public string? Boundary(string path)
     {
         if (!Ready)
@@ -92,8 +95,9 @@ internal sealed class UntrackedPaths
     }
 
     public static bool Discover(Git git, StatusRecords snapshot, string mode,
-        TreeScan tree)
+        TreeScan tree, out string[] ignored)
     {
+        ignored = [];
         if (mode == "no" || tree.OtherCount == 0) return true;
         string[] candidates = tree.Others;
         if (tree.OtherCount != candidates.Length)
@@ -101,6 +105,7 @@ internal sealed class UntrackedPaths
 
         var scopes = git.Visible(candidates);
         if (scopes == null) return false;
+        ignored = tree.IgnoredRoots(scopes);
         if (!StatusRecords.Fits(scopes))
             tree.PruneIgnoredDirectories(scopes, git.Visible);
         return scopes.Count == 0 || Refresh(git, snapshot, mode, scopes);

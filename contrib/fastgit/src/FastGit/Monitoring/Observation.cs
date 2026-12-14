@@ -8,6 +8,9 @@ internal sealed record Changes(bool Metadata, bool Lost,
         Metadata || Lost || Index || Refs || Objects || Paths.Count != 0;
     public bool RefsOrObjectsOnly => (Refs || Objects) &&
         !Index && !Metadata && !Lost && Paths.Count == 0;
+    public bool UntrackedRemoval { get; init; }
+    public bool JournalWrite { get; init; }
+    public bool RelistImport { get; init; }
 }
 
 internal sealed class Observation : IDisposable
@@ -25,9 +28,14 @@ internal sealed class Observation : IDisposable
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
+    public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public Stamp IndexStamp => index;
     public FileIdentity RootIdentity => worktree.Identity;
+    public int BufferBytes => worktree.BufferBytes;
+    public int PeakBatchBytes => worktree.PeakBatchBytes;
+    public int PeakQueueBytes => worktree.PeakQueueBytes;
+    public TrackedFileIds? Tracked { get; set; }
 
     // Borrowed wait handles. Refresh the wait set after replacing this
     // observation or reaching the budget of any one of the watches.
@@ -44,7 +52,7 @@ internal sealed class Observation : IDisposable
         this.layout = layout;
         headPath = Path.Combine(layout.GitDir, "HEAD");
         packedPath = Path.Combine(layout.CommonDir, "packed-refs");
-        worktree = new DirectoryWatch(layout.Root, true);
+        worktree = new DirectoryWatch(layout.Root, true, worktree: true);
         try
         {
             if (!layout.GitDir.Equals(Path.Combine(layout.Root, ".git"), StringComparison.OrdinalIgnoreCase))
@@ -113,6 +121,14 @@ internal sealed class Observation : IDisposable
 
     internal enum Lifetime { Current, Verify, Expired }
 
+    private static bool IsRule(ReadOnlySpan<char> name)
+    {
+        const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+        return name.Equals(".git", cmp) || name.Equals(".gitignore", cmp) ||
+            name.Equals(".gitattributes", cmp) ||
+            name.Equals(".gitmodules", cmp);
+    }
+
     internal sealed class Renewal(bool hasJournal)
     {
         private readonly int lifetime = hasJournal
@@ -125,14 +141,9 @@ internal sealed class Observation : IDisposable
         public void ObservePath(ReadOnlySpan<char> path)
         {
             if (!Eligible) return;
-            const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
             foreach (var part in path.Split('/'))
             {
-                var name = path[part];
-                if (name.Equals(".git", cmp) ||
-                    name.Equals(".gitignore", cmp) ||
-                    name.Equals(".gitattributes", cmp) ||
-                    name.Equals(".gitmodules", cmp))
+                if (IsRule(path[part]))
                 {
                     Block();
                     return;
@@ -147,55 +158,95 @@ internal sealed class Observation : IDisposable
         }
     }
 
-    // USN gives us counts and the surviving parent, not deleted names.
-    // Require a single connected tree of exact removals. Directory
-    // timestamps may also change as their children are removed.
-    internal static bool CanRelist(JournalFence.DeletedTree tree,
+    // Match every removed name to its first surviving ancestor. Keep
+    // original events for Git to recheck the entire affected scope.
+    internal static bool CanRelist(
+        IReadOnlyList<JournalFence.DeletedTree> trees,
         UntrackedPaths? knownPaths, Changes changes)
     {
         if (changes.Metadata || changes.Lost || changes.Index ||
-            changes.Refs || changes.Objects || tree.Count < 2 ||
-            knownPaths is not { Ready: true } ||
-            knownPaths.Boundary(tree.Parent) == null)
+            changes.Refs || changes.Objects || trees.Count == 0 ||
+            knownPaths is not { Ready: true })
             return false;
 
-        static bool Invalid(ReadOnlySpan<char> name) =>
-            name is "" or "." or ".." ||
-            name.Equals(".git", StringComparison.OrdinalIgnoreCase);
+        static bool Invalid(ReadOnlySpan<char> path)
+        {
+            foreach (var part in path.Split('/'))
+                if (path[part] is "" or "." or ".." || IsRule(path[part]))
+                    return true;
+            return false;
+        }
 
-        var parent = tree.Parent.AsSpan();
-        foreach (var part in parent.Split('/'))
-            if (Invalid(parent[part])) return false;
+        static ReadOnlySpan<char> Parent(ReadOnlySpan<char> path) =>
+            path[..Math.Max(0, path.LastIndexOf('/'))];
+
+        var surviving = new Dictionary<string, int>(StringComparer.Ordinal);
+        var seen = new (int Count, int Roots, int Created)[trees.Count];
+        for (int i = 0; i < trees.Count; i++)
+        {
+            var tree = trees[i];
+            if (tree.Roots < 1 || tree.Count <= tree.Roots ||
+                tree.Parent.Length == 0 || Invalid(tree.Parent) ||
+                knownPaths.Boundary(tree.Parent) == null ||
+                !surviving.TryAdd(tree.Parent, i)) return false;
+        }
 
         var removed = new HashSet<string>(StringComparer.Ordinal);
+        var added = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in changes.Paths)
         {
-            if (item.Kind == ChangeKind.Modified) continue;
-            if (item.Kind != ChangeKind.Removed || !removed.Add(item.Path))
-                return false;
+            if (Invalid(item.Path)) return false;
+            switch (item.Kind)
+            {
+                case ChangeKind.Modified: break;
+                case ChangeKind.Added:
+                    if (removed.Contains(item.Path) || !added.Add(item.Path))
+                        return false;
+                    break;
+                case ChangeKind.Removed:
+                    if (!removed.Add(item.Path)) return false;
+                    break;
+                default: return false;
+            }
         }
-        if (removed.Count != tree.Count) return false;
+        if (!added.IsSubsetOf(removed)) return false;
 
-        int direct = 0;
         var names = removed.GetAlternateLookup<ReadOnlySpan<char>>();
+        var roots = surviving.GetAlternateLookup<ReadOnlySpan<char>>();
         foreach (var item in changes.Paths)
         {
+            if (item.Kind == ChangeKind.Added) continue;
+            var parent = Parent(item.Path);
             if (item.Kind == ChangeKind.Modified)
             {
-                if (!removed.Contains(item.Path)) return false;
+                if (removed.Contains(item.Path) ||
+                    surviving.ContainsKey(item.Path)) continue;
+                // Keep ordinary edits outside the removed forests. A
+                // sibling change cannot stand in for a missing child.
+                if (roots.ContainsKey(parent) || names.Contains(parent) ||
+                    knownPaths.Boundary(item.Path) == null &&
+                    !knownPaths.IsTrackedFile(item.Path)) return false;
                 continue;
             }
-            var path = item.Path.AsSpan();
-            int slash = path.LastIndexOf('/');
-            if (slash <= 0 || Invalid(path[(slash + 1)..])) return false;
-            if (path[..slash].SequenceEqual(parent)) direct++;
-            else if (!names.Contains(path[..slash])) return false;
+            bool direct = !names.Contains(parent);
+            while (names.Contains(parent)) parent = Parent(parent);
+            if (!roots.TryGetValue(parent, out int i)) return false;
+            seen[i].Count++;
+            if (direct) seen[i].Roots++;
+            if (added.Contains(item.Path)) seen[i].Created++;
         }
-        return direct == 1;
+        for (int i = 0; i < trees.Count; i++)
+        {
+            var tree = trees[i];
+            if (seen[i] != (tree.Count, tree.Roots, tree.Created))
+                return false;
+        }
+        return true;
     }
 
     public Changes Drain(bool publishing = false, bool cachedOutput = false,
-        UntrackedPaths? knownPaths = null)
+        Func<UntrackedPaths?>? relist = null,
+        IgnoredDirectories? ignored = null)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -267,15 +318,29 @@ internal sealed class Observation : IDisposable
         }
 
         bool ambiguous = false;
-        JournalFence.DeletedTree? deleted = null;
-        string? reason = journal?.Drain(parents, out ambiguous, out deleted);
+        List<JournalFence.DeletedTree>? deleted = null;
+        List<JournalFence.FileWrite>? writes = null;
+        var imports = ignored != null && !publishing && !changedIndex &&
+            !metadata && !refs && journal != null
+            ? new ImportedDirectories() : null;
+        string? reason = journal?.Drain(parents, out ambiguous, out deleted,
+            out writes, imports, Tracked == null ? null : Tracked.Observe);
         if (ambiguous) renewal.Block();
         bool lost = reason != null;
         List<PathChange> events = [];
-        lost |= !worktree.Drain(events);
+        if (!worktree.Drain(events))
+        {
+            lost = true;
+            reason ??= worktree.LastLoss ?? "watcher overflow";
+        }
         List<PathChange> paths = [];
         foreach (var item in events)
         {
+            if (layout.IsGitInput(item.Path))
+            {
+                metadata = true;
+                invalidation ??= "configuration or rule changed";
+            }
             if (item.Path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
                 ObserveGitPath(item.Path[5..], item.Kind, layout.GitDir,
                     item.Path);
@@ -293,19 +358,6 @@ internal sealed class Observation : IDisposable
                 parents.Remove(slash < 0 ? "" : item.Path[..slash]);
             }
         }
-        // USN records have no names. Only discount a metadata parent
-        // matched by a specific maintenance notification, or a cookie.
-        if (renewal.Eligible && parents.Any(p =>
-            !p.StartsWith(".git/", StringComparison.Ordinal) ||
-            !IsCookieDirectory(p.AsSpan(5))))
-            renewal.Block();
-        // 卷日志有变化而工作树通知没有覆盖对应目录时, 禁止复用原结果.
-        if (parents.Any(p => !p.Equals(".git", StringComparison.OrdinalIgnoreCase) &&
-            !p.StartsWith(".git/", StringComparison.OrdinalIgnoreCase)))
-        {
-            lost = true;
-            reason = "USN directory without matching notifications";
-        }
         if (repository != null)
         {
             events.Clear();
@@ -320,7 +372,50 @@ internal sealed class Observation : IDisposable
             foreach (var item in events)
                 ObserveGitPath(item.Path, item.Kind, layout.CommonDir);
         }
+        // ID matches supplement the worktree events but cannot explain
+        // a missing directory notification or a gap in monitoring.
+        Tracked?.AppendTo(paths);
         metadata |= (refs || objects) && layout.RefDependentConfig;
+        bool journalWrite = false;
+        bool relistImport = false;
+        if (parents.Any(p =>
+            !p.Equals(".git", StringComparison.OrdinalIgnoreCase) &&
+            !p.StartsWith(".git/", StringComparison.OrdinalIgnoreCase)))
+        {
+            // A late close can follow a write already seen by the watch.
+            // Never infer a filename from an unrelated notification.
+            // Recover one verified, single-link file by ID or rebuild.
+            if (!publishing && !lost && !metadata && !refs && !objects &&
+                !changedIndex && !ambiguous && deleted == null &&
+                paths.Count == 0 && ignored != null &&
+                parents.Count == 1 && writes is [var write] &&
+                parents.Contains(write.Parent) &&
+                journal!.ResolveWrite(write) is { } file &&
+                ignored.Covers(file))
+            {
+                paths.Add(new(file, ChangeKind.Modified));
+                journalWrite = true;
+            }
+            else if (imports != null && !lost && !metadata && !refs &&
+                !objects && !changedIndex && deleted == null &&
+                imports.CanRelist(journal!, ignored!, paths, parents))
+            {
+                // Moving a populated directory can report only its
+                // new name. Keep the entire batch for a Git relist.
+                relistImport = true;
+            }
+            else
+            {
+                lost = true;
+                reason ??= "USN directory without matching notifications";
+            }
+        }
+        // A verified late data write can renew like an ordinary edit.
+        // All other unmatched parents except Git cookies block renewal.
+        if (!journalWrite && renewal.Eligible && parents.Any(p =>
+            !p.StartsWith(".git/", StringComparison.Ordinal) ||
+            !IsCookieDirectory(p.AsSpan(5))))
+            renewal.Block();
         // Keep every ordinary path in Changes. Writer probes queue it and
         // EnsureFresh reconciles it or drops the affected views before a
         // reply. Any path arriving during the query still forces a retry.
@@ -341,18 +436,31 @@ internal sealed class Observation : IDisposable
             refs ? "reference or operation update" :
             objects ? "object database update" : null;
         var changes = new Changes(metadata, lost, paths, reason,
-            changedIndex, refs, objects, previous);
-        // Incremental will use the original removals to relist the
-        // entire untracked boundary with Git. All other callers fail
-        // closed, including writer probes and publication checks.
-        if (deleted is { } tree && !lost &&
-            (publishing || !CanRelist(tree, knownPaths, changes)))
+            changedIndex, refs, objects, previous)
         {
-            renewal.Block();
-            return changes with
+            JournalWrite = journalWrite,
+            RelistImport = relistImport
+        };
+        if (deleted != null && !lost)
+        {
+            var known = publishing || metadata || changedIndex ||
+                refs || objects ? null : relist?.Invoke();
+            if (!CanRelist(deleted, known, changes))
             {
-                Lost = true, Reason = JournalFence.DeletedDirectory
-            };
+                renewal.Block();
+                return changes with
+                {
+                    Lost = true, Reason = JournalFence.DeletedDirectory
+                };
+            }
+            // A late removal with the same count may name another
+            // subtree. Always relist from the actual USN ancestor.
+            foreach (var tree in deleted)
+                paths.Add(new(known!.Boundary(tree.Parent)!,
+                    ChangeKind.Modified));
+            if (paths.All(item => item.Kind != ChangeKind.Modified ||
+                known!.Boundary(item.Path) != null))
+                changes = changes with { UntrackedRemoval = true };
         }
         return changes;
     }

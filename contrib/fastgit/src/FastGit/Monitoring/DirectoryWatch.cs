@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -12,7 +13,9 @@ internal readonly record struct PathChange(string Path, ChangeKind Kind);
 // 由调用方串行使用. 同一目录句柄的两次读取之间, 内核继续缓冲变化.
 internal sealed unsafe partial class DirectoryWatch : IDisposable
 {
-    private const int BufferSize = 64 * 1024;
+    private const int DefaultBufferSize = 64 * 1024;
+    private const int LowMemoryBufferSize = 1024 * 1024;
+    private const int WorktreeBufferSize = 16 * LowMemoryBufferSize;
     private const int BatchLimit = 32;
     private const int ErrorNotifyEnumDir = 1022;
     private const int ErrorOperationAborted = 995;
@@ -23,13 +26,14 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     private readonly SafeFileHandle _directory;
     public FileIdentity Identity { get; }
     private readonly bool _recursive;
+    private readonly NotifyFilters _filter;
     private readonly ManualResetEvent _ready = new(false);
     private readonly List<PathChange> _queued = [];
     private readonly HashSet<string> _modified = new(StringComparer.Ordinal);
     private int _queuedBytes;
     private bool _lost;
     // 异步请求在 P/Invoke 返回后仍可写入这两块内存.
-    private readonly byte[] _buffer = GC.AllocateUninitializedArray<byte>(BufferSize, pinned: true);
+    private readonly byte[] _buffer;
     private readonly NativeOverlapped[] _operation = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
     private bool _pending;
     private bool _disposed;
@@ -38,15 +42,24 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     public WaitHandle Signal => _ready;
     public ReadOnlySpan<PathChange> CollectedPaths =>
         CollectionsMarshal.AsSpan(_queued);
-    internal int QueueTarget { get; init; } = 8192;
-    // Reserve room for the entire next completion. A full queue only
-    // pauses background collection. The kernel watch remains armed.
+    internal int BufferBytes => _buffer.Length;
+    internal int ByteLimit => 2 * Math.Max(LowMemoryBufferSize, BufferBytes);
+    internal int QueueTarget { get; init; }
+    internal int PeakBatchBytes { get; private set; }
+    internal int PeakQueueBytes { get; private set; }
+    internal string? LastLoss { get; private set; }
+
+    // Reserve bytes for the entire next completion. Finish its short
+    // names even if they cross the entry target, then pause collection
+    // with the kernel watch still armed.
     public bool CanCollect => !_disposed && !_lost &&
-        _queuedBytes <= (BatchLimit - 1) * BufferSize &&
+        _queuedBytes <= ByteLimit - _buffer.Length &&
         _queued.Count < QueueTarget;
 
-    public DirectoryWatch(string path, bool recursive)
+    public DirectoryWatch(string path, bool recursive,
+        NotifyFilters filter = Filter, bool worktree = false)
     {
+        _filter = filter;
         const int listDirectory = 1;
         const int backupSemantics = 0x02000000;
         const int overlapped = 0x40000000;
@@ -58,12 +71,48 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
             if (_directory.IsInvalid)
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
             Identity = FileIdentity.Read(_directory);
-            Arm();
+            int size = DefaultBufferSize;
+            if (worktree && recursive && IsFixedVolume(_directory))
+                size = WorktreeBufferSize;
+            try
+            {
+                _buffer = GC.AllocateUninitializedArray<byte>(
+                    size, pinned: true);
+                Arm();
+            }
+            catch (Exception e) when (size == WorktreeBufferSize &&
+                !_pending && e is OutOfMemoryException or Win32Exception)
+            {
+                // Only retry before any request owns the pinned memory.
+                _buffer = [];
+                _buffer = GC.AllocateUninitializedArray<byte>(
+                    LowMemoryBufferSize, pinned: true);
+                Arm();
+            }
+            QueueTarget = ByteLimit / 256;
         }
         catch
         {
             Dispose();
             throw;
+        }
+    }
+
+    // Network watches cannot exceed 64 KiB. Ask the opened directory
+    // for its volume GUID so a drive letter alone is never sufficient.
+    private static bool IsFixedVolume(SafeFileHandle directory)
+    {
+        const int volumeNameGuid = 1, fileNameOpened = 8;
+        Span<char> path = stackalloc char[4096];
+        fixed (char* p = path)
+        {
+            int size = GetFinalPathNameByHandleW(directory, p, path.Length,
+                volumeNameGuid | fileNameOpened);
+            if (size <= 0 || size >= path.Length) return false;
+            var root = Path.GetPathRoot(path[..size]);
+            return root.StartsWith(@"\\?\Volume{",
+                    StringComparison.OrdinalIgnoreCase) &&
+                GetDriveTypeW(root.ToString()) == DriveType.Fixed;
         }
     }
 
@@ -76,7 +125,9 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
             {
                 _ready.Reset();
                 *op = new NativeOverlapped { EventHandle = _ready.SafeWaitHandle.DangerousGetHandle() };
-                if (ReadDirectoryChangesW(_directory, buffer, BufferSize, _recursive ? 1 : 0, Filter, 0, op, 0) != 0)
+                int recurse = _recursive ? 1 : 0;
+                if (ReadDirectoryChangesW(_directory, buffer, _buffer.Length,
+                    recurse, _filter, 0, op, 0) != 0)
                 {
                     _pending = true;
                     return attempt == 0;
@@ -94,6 +145,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     public void Collect()
     {
         if (!CanCollect) return;
+        LastLoss = null;
         if (ReadAvailable(_queued, collecting: true)) return;
         _queued.Clear();
         _lost = true;
@@ -133,6 +185,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         int start = changes.Count;
         bool lost = _lost;
+        if (!lost) LastLoss = null;
         _lost = false;
         _queuedBytes = 0;
         _modified.Clear();
@@ -151,6 +204,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         if (!_pending)
             throw new IOException("Directory watch is no longer active.");
 
+        int remaining = ByteLimit;
         try
         {
             fixed (NativeOverlapped* op = _operation)
@@ -167,13 +221,30 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
                     }
 
                     // 成功但字节数为零同样表示溢出. 持续写入时限制本次消费量.
-                    bool complete = batch < BatchLimit &&
-                        size is > 0 and <= BufferSize &&
-                        AppendChanges(_buffer.AsSpan(0, size), changes);
-                    if (!Arm() || !complete) return false;
+                    PeakBatchBytes = Math.Max(PeakBatchBytes, size);
+                    string? loss = null;
+                    if (size == 0)
+                        loss = "watcher overflow";
+                    else if (size < 0 || size > BufferBytes)
+                        loss = "invalid notification";
+                    else if (batch >= BatchLimit)
+                        loss = "watcher batch limit";
+                    else if (size > remaining)
+                        loss = "watcher byte limit";
+                    if (loss == null)
+                        loss = AppendBatch(size, changes);
+                    else
+                        Arm();
+                    if (loss != null)
+                    {
+                        LastLoss ??= loss;
+                        return false;
+                    }
+                    remaining -= size;
                     if (collecting)
                     {
                         _queuedBytes += size;
+                        PeakQueueBytes = Math.Max(PeakQueueBytes, _queuedBytes);
                         if (!CanCollect || batch + 1 == BatchLimit) break;
                     }
                 }
@@ -183,6 +254,38 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         finally
         {
             GC.KeepAlive(this);
+        }
+    }
+
+    // A large completion can take thousands of string allocations to
+    // decode. Give the kernel the pinned buffer back before that work.
+    // A small completion needs neither a copy nor a second buffer.
+    private string? AppendBatch(int size, List<PathChange> changes)
+    {
+        var data = _buffer.AsSpan(0, size);
+        byte[]? copy = null;
+        if (size > DefaultBufferSize)
+        {
+            try { copy = ArrayPool<byte>.Shared.Rent(size); }
+            catch (OutOfMemoryException) { /* Decode in place. */ }
+        }
+        if (copy == null)
+        {
+            bool valid = AppendChanges(data, changes);
+            if (!Arm()) return "watcher overflow";
+            return valid ? null : "invalid notification";
+        }
+
+        try
+        {
+            data.CopyTo(copy);
+            if (!Arm()) return "watcher overflow";
+            return AppendChanges(copy.AsSpan(0, size), changes)
+                ? null : "invalid notification";
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(copy);
         }
     }
 
@@ -247,6 +350,13 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         _directory.Dispose();
         _ready.Dispose();
     }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int GetFinalPathNameByHandleW(
+        SafeFileHandle directory, char* path, int capacity, int flags);
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial DriveType GetDriveTypeW(string root);
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial SafeFileHandle CreateFileW(string path, int access, FileShare share, nint security,

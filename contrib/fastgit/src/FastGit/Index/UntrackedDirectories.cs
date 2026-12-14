@@ -47,6 +47,13 @@ internal sealed partial record TreeScan
         FileAttributes flags) =>
         (flags & FileAttributes.Directory) != 0 && !Special(name, flags);
 
+    // Folders contains only ordinary directories that have no index
+    // entry or tracked descendant, including case-insensitive matches.
+    // Test the directory itself before pruning any ignored leaves.
+    public string[] IgnoredRoots(HashSet<string> visible) =>
+        Folders.Where(path => !path.Contains('/') && !visible.Contains(path))
+            .Take(IgnoredDirectories.Limit).ToArray();
+
     // Only Git can decide whether a file is ignored. A root can be
     // dropped if we saw its entire tree and Git ignored every leaf.
     public void PruneIgnoredDirectories(HashSet<string> scopes,

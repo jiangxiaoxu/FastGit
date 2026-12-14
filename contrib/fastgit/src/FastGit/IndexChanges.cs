@@ -179,6 +179,14 @@ internal sealed partial class Repository
             spare = index;
             index = next;
         }
+        if (watch!.Tracked is { } known)
+        {
+            foreach (string path in delta)
+                if (current.TryFind(path, out _)) known.Update(root, path);
+            foreach (var change in changes.Paths)
+                if (current.TryFind(change.Path, out _))
+                    known.Update(root, change.Path);
+        }
         files = current;
         refresh = null;
         scopedStatus = true;

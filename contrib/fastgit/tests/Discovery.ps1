@@ -83,6 +83,111 @@ function Assert-ToolsStatus([string]$Step, [string]$Marker, $Before) {
     $after
 }
 
+function Assert-GeneratedStatus([string[]]$Options = @()) {
+    $status = @('status', '-uall', '--porcelain=v2', '-z') + $Options
+    $actual = Invoke-Program $Exe (@('--no-optional-locks') + $status)
+    $expected = Invoke-Program $git ($scan + $status)
+    Assert-ProgramEqual $actual $expected "generated files $Options"
+    [Text.Encoding]::UTF8.GetString($expected.Stdout)
+}
+
+function Test-IgnoredWrites {
+    $path = 'Generated/Cache/active.db-wal'
+    $full = "$repo/$path"
+    Invoke-MonitoredTrial {
+        param($retry)
+        $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+        $before = Get-HotReadStats {
+            $null = Assert-GeneratedStatus
+            Get-Stats
+        }
+        # NTFS may also notify the directory on the first append.
+        # Confirm the relist before exercising a file-only update.
+        [IO.File]::AppendAllText($full, 'first')
+        $null = Assert-GeneratedStatus
+        $ready = Get-Stats
+        Assert-ReadContinuity $before $ready 'first ignored data write'
+        if ($ready.forwarded -ne $before.forwarded -or
+            $ready.fullScans -ne $before.fullScans) {
+            throw 'Unexpected rebuild on first ignored write'
+        }
+        $before = $ready
+        [IO.File]::AppendAllText($full, 'write')
+        $null = Assert-GeneratedStatus
+        $after = Get-Stats
+        Assert-ReadContinuity $before $after 'ignored data write'
+        if ($after.ignoredWrites -le $before.ignoredWrites -or
+            $after.hits -le $before.hits -or
+            $after.gitCalls -ne $before.gitCalls -or
+            $after.forwarded -ne $before.forwarded -or
+            $after.fullScans -ne $before.fullScans) {
+            $stats = @($before, $after) | ConvertTo-Json -Compress
+            throw "Expected a verified ignored write. $stats"
+        }
+    }
+    $shown = Assert-GeneratedStatus @('--ignored')
+    if (!$shown.Contains("! $path`0")) { throw 'Missing ignored file' }
+    [IO.File]::AppendAllText($full, 'next')
+    $null = Assert-GeneratedStatus
+    $before = Get-Stats
+    $null = Assert-GeneratedStatus @('--ignored')
+    if ((Get-Stats).gitCalls -le $before.gitCalls) {
+        throw 'Reused --ignored output across an ignored write'
+    }
+    $rules = [IO.File]::ReadAllText("$repo/.gitignore")
+    Set-FixtureFiles @{ '.gitignore' = $rules.Replace('Generated', 'Other') }
+    [IO.File]::AppendAllText($full, 'unhidden')
+    if (!(Assert-GeneratedStatus).Contains("? $path`0")) {
+        throw 'Rule change did not expose the generated file'
+    }
+    Set-FixtureFiles @{ '.gitignore' = $rules }
+    $null = Assert-GeneratedStatus
+    $null = Invoke-Program $git @('add', '-f', '--', $path)
+    $null = Assert-GeneratedStatus
+    [IO.File]::AppendAllText($full, 'tracked')
+    if (!(Assert-GeneratedStatus).Contains('1 AM ')) {
+        throw 'Missed a tracked edit inside an ignored directory'
+    }
+    $null = Invoke-Program $git @('rm', '--cached', '-qf', '--', $path)
+    $null = Assert-GeneratedStatus
+}
+
+function Test-LinkedWrites {
+    $format = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo)).DriveFormat
+    if ($format -notin 'NTFS', 'ReFS') { return }
+    $path = 'Script/Group-2/file-5.dat'
+    $alias = "$repo/Generated/Cache/second.dat"
+    $null = New-Item -ItemType HardLink -Path $alias -Target "$repo/$path"
+    $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+    # Query before the reference. Opening the original name can
+    # refresh stale metadata in its directory entry on NTFS.
+    [IO.File]::AppendAllText($alias, 'cold update')
+    if (!(Assert-GeneratedStatus).Contains(" $path`0")) {
+        throw 'Cold scan missed a write through another link'
+    }
+    Set-FixtureFiles @{ 'Generated/Cache/second.dat' = 'shared' }
+    if ((Assert-GeneratedStatus).Contains(" $path`0")) {
+        throw 'Restoring content through a second link left the path dirty'
+    }
+    [IO.File]::AppendAllText($alias, 'warm update')
+    if (!(Assert-GeneratedStatus).Contains(" $path`0")) {
+        throw 'Warm status missed a write through another link'
+    }
+    [IO.File]::WriteAllText($alias, 'shared')
+    [IO.File]::Delete($alias)
+    if ((Assert-GeneratedStatus).Contains(" $path`0")) {
+        throw 'Removing the alias hid a restore'
+    }
+    $null = New-Item -ItemType HardLink -Path $alias -Target "$repo/$path"
+    [IO.File]::AppendAllText($alias, 'short-lived link')
+    [IO.File]::Delete($alias)
+    if (!(Assert-GeneratedStatus).Contains(" $path`0")) {
+        throw 'Missed a write through a short-lived link'
+    }
+    Set-FixtureFiles @{ $path = 'shared' }
+    $null = Assert-GeneratedStatus
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Program $git @('init', '-q', '-b', 'main')
@@ -99,7 +204,8 @@ try {
         }
     }
     Set-FixtureFiles @{
-        '.gitignore' = "*.tmp`n!keep.tmp`n"
+        '.gitignore' = "*.tmp`n!keep.tmp`n/Generated/`n"
+        'Generated/Cache/active.db-wal' = 'initial'
         'Content/.gitignore' = "Cache/`n"
         "$deep/.gitignore" = "*.uasset`n!selected.uasset`ndiscard/`n"
         "$deep/empty.bin" = ''
@@ -115,6 +221,8 @@ try {
         Assert-ProgramEqual $clean (Invoke-Program $git ($scan + $options)) "render clean $options"
     }
 
+    Test-IgnoredWrites
+    Test-LinkedWrites
     $changed = "$repo/Script/Group-1/file-1.dat"
     [IO.File]::WriteAllText($changed, 'edited')
     [IO.File]::SetLastWriteTimeUtc($changed, $stamp.AddMinutes(1))

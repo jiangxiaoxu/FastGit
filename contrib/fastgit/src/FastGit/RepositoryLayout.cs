@@ -15,6 +15,8 @@ internal sealed class RepositoryLayout
 {
     private readonly Dictionary<string, string> config = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> worktreeInputs =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly string? head;
     private readonly byte[]? rules;
     public bool RefDependentConfig { get; private set; }
@@ -49,6 +51,22 @@ internal sealed class RepositoryLayout
     public bool NeedsExactEnvironment { get; private set; }
     public bool MonitorConfigured { get; }
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value);
+
+    // A worktree notification is evidence even if an editor restored
+    // the file's size and timestamps. DirectoryWatch uses forward slashes.
+    public bool IsGitInput(string path) =>
+        worktreeInputs.Contains(path.Replace('\\', '/'));
+
+    // Even an ignored directory can contain a configured rules file,
+    // an included config or a linked worktree's Git directory.
+    public bool ContainsGitInput(string directory)
+    {
+        string prefix = directory + Path.DirectorySeparatorChar;
+        bool Inside(string path) =>
+            path.Equals(directory, StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        return Inside(GitDir) || Inside(CommonDir) || inputs.Keys.Any(Inside);
+    }
 
     private string Get(string key, string fallback) => config.GetValueOrDefault(key, fallback).ToLowerInvariant();
     private bool? BooleanValue(string key, bool fallback) =>
@@ -108,14 +126,52 @@ internal sealed class RepositoryLayout
         Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL"));
         Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_SYSTEM"));
         Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitconfig"));
-        Observe(Resolve(config.GetValueOrDefault("core.excludesfile", Path.Combine(xdg, "git", "ignore"))));
-        Observe(Resolve(config.GetValueOrDefault("core.attributesfile", Path.Combine(xdg, "git", "attributes"))));
+        ObserveRules("core.excludesfile", "ignore");
+        ObserveRules("core.attributesfile", "attributes");
         Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitattributes"));
 
         if (head != null && !NeedsExactEnvironment) rules = RuleSignature();
 
-        string Resolve(string path) => path.StartsWith("~/", StringComparison.Ordinal)
-            ? Path.Combine(home, path[2..]) : path;
+        void ObserveRules(string key, string fallback)
+        {
+            string standard = Path.Combine(xdg, "git", fallback);
+            foreach (var file in RuleFiles(config.GetValueOrDefault(key),
+                home, standard, Expand))
+                Observe(file);
+
+            // Ask this installation to expand its prefix or a named
+            // user's home. Omit the optional marker so even a path
+            // that does not exist yet is returned by Git.
+            string Expand(string value)
+            {
+                var result = git.Read("-c", $"{key}={value}", "config",
+                    "--path", "--null", "--get", key);
+                if (result.Code != 0 || result.Error.Length != 0 ||
+                    result.Output is not [.., 0])
+                    throw new NotSupportedException(
+                        "cannot resolve Git rules path");
+                return result.Utf8[..^1];
+            }
+        }
+    }
+
+    // git_config_pathname falls back to XDG when an optional file
+    // is absent. Keep watching the candidate as it can appear later.
+    internal static string[] RuleFiles(string? value, string home,
+        string standard, Func<string, string> expand)
+    {
+        if (value == null) return [standard];
+        const string marker = ":(optional)";
+        bool optional = value.StartsWith(marker, StringComparison.Ordinal);
+        if (optional) value = value[marker.Length..];
+        if (value.StartsWith("~/", StringComparison.Ordinal) &&
+            Path.IsPathFullyQualified(home) &&
+            !Path.IsPathRooted(value.AsSpan(2)))
+            value = Path.Combine(home, value[2..]);
+        else if (value.StartsWith('~') ||
+            value.StartsWith("%(prefix)/", StringComparison.Ordinal))
+            value = expand(value);
+        return optional ? [value, standard] : [value];
     }
 
     // Global rules and a linked worktree's current branch can live
@@ -160,7 +216,18 @@ internal sealed class RepositoryLayout
     {
         if (string.IsNullOrEmpty(path)) return;
         string full = Path.GetFullPath(path, Root);
-        inputs.TryAdd(full, Stamp.Read(full));
+        if (inputs.TryAdd(full, Stamp.Read(full)) &&
+            WorktreeInput(Root, full) is { } relative)
+            worktreeInputs.Add(relative);
+    }
+
+    internal static string? WorktreeInput(string root, string full)
+    {
+        string path = Path.GetRelativePath(root, full).Replace('\\', '/');
+        return path is "." or ".." || path.StartsWith("../",
+            StringComparison.Ordinal) || Path.IsPathRooted(path) ||
+            path.Equals(".git", StringComparison.OrdinalIgnoreCase)
+            ? null : path;
     }
 
     // Follow setup_windows_environment() when Git has to supply HOME.

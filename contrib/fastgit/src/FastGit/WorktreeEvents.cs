@@ -5,6 +5,7 @@ namespace FastGit;
 internal sealed partial class Repository
 {
     private long backgroundBatches, backgroundStats, coalescedEvents;
+    private long scanBatches;
     private long statScans, baselineStarts, sharedReads;
     private readonly DateTime startedAt = DateTime.UtcNow;
 
@@ -29,6 +30,34 @@ internal sealed partial class Repository
             overflows++;
             Reset(lastGap);
         }
+    }
+
+    // A large scan can run for seconds. Keep rearming completed watches
+    // on their owning thread. The worker has sole use of the snapshot
+    // and Git until joined. Only the foreground drain advances the USN
+    // cursor or interprets queued notifications.
+    private T ScanWithNotifications<T>(Func<T> read)
+    {
+        if (watch is not { CanCollect: true } current ||
+            index is not { Entries.Length: > 4096 }) return read();
+        using var scan = Task.Run(read);
+        T result;
+        try
+        {
+            WaitHandle[] handles =
+                [((IAsyncResult)scan).AsyncWaitHandle, .. current.Signals];
+            while (current.CanCollect && WaitHandle.WaitAny(handles) != 0)
+            {
+                coalescedEvents += current.Collect();
+                scanBatches++;
+            }
+        }
+        finally
+        {
+            // Never let a task outlive the watch or a reused index.
+            result = scan.GetAwaiter().GetResult();
+        }
+        return result;
     }
 
     private Dictionary<string, WorktreeFiles.Probe>? statPreviews;

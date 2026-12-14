@@ -49,7 +49,74 @@ public sealed class TreeScanTests : IDisposable
         var scan = Scan(index);
         Assert.Equal(5, scan.Directories);
         Assert.Empty(scan.Candidates);
+        for (int i = 0; i < index.Entries.Length; i++)
+        {
+            string file = Full(index.Entries[i].Path);
+            Assert.Equal(FileIdentity.At(file)!.Value.Id, scan.FileIds[i]);
+        }
         Assert.Equal(new[] { ".gitignore", "a/ignored.txt", "a/nested/.git", "a/new", "fresh", "two/zzz" }, scan.Others);
+    }
+
+    [Fact]
+    public void ReadsAnExtendedFileIdAndAnExactByteCount()
+    {
+        byte[] page = new byte[192];
+        WriteInt32LittleEndian(page, 96);
+        WriteInt32LittleEndian(page.AsSpan(56), (int)FileAttributes.Hidden);
+        WriteInt32LittleEndian(page.AsSpan(60), 4);
+        UInt128 id = (UInt128)1234 << 64 | 56;
+        WriteUInt128LittleEndian(page.AsSpan(72), id);
+        "ab"u8.CopyTo(page.AsSpan(96));
+        System.Text.Encoding.Unicode.GetBytes("xy").CopyTo(page, 88);
+        var name = TreeScan.ReadName(page, out int next, out var attributes,
+            out var actual);
+        Assert.Equal("xy", name.ToString());
+        Assert.Equal(96, next);
+        Assert.Equal(FileAttributes.Hidden, attributes);
+        Assert.Equal(id, actual);
+    }
+
+    [Theory]
+    [InlineData(87, 0, 2)]
+    [InlineData(128, 0, 0)]
+    [InlineData(128, 0, 3)]
+    [InlineData(128, 0, 42)]
+    [InlineData(192, 88, 2)]
+    [InlineData(192, 92, 2)]
+    [InlineData(192, 112, 2)]
+    [InlineData(192, -1, 2)]
+    public void RejectsTruncatedOrOverlappingNames(int length, int next,
+        int bytes)
+    {
+        byte[] page = new byte[length];
+        WriteInt32LittleEndian(page, next);
+        WriteInt32LittleEndian(page.AsSpan(60), bytes);
+        if (length > 88) page[88] = (byte)'x';
+        Assert.Throws<IOException>(() =>
+        {
+            TreeScan.ReadName(page, out _, out _, out _);
+        });
+    }
+
+    [Fact]
+    public void FileIdsOnlyAddMissingInvalidations()
+    {
+        var index = GitIndex.Parse(Create(2,
+            [Entry("first"), Entry("other"), Entry("third")]));
+        UInt128 linked = (UInt128)1 << 82;
+        var files = new TrackedFileIds(index, [linked, 0, linked]);
+        List<PathChange> paths = [new("first", ChangeKind.Removed)];
+        files.Observe(0);
+        files.Observe(linked + 1);
+        files.Observe(linked);
+        files.Observe(linked);
+        files.AppendTo(paths);
+        Assert.Equal(2, paths.Count);
+        Assert.Equal(new("first", ChangeKind.Removed), paths[0]);
+        Assert.Equal(new("third", ChangeKind.Modified), paths[1]);
+        paths.Clear();
+        files.AppendTo(paths);
+        Assert.Empty(paths);
     }
 
     [Fact]

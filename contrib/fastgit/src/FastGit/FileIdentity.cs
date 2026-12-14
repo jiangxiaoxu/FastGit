@@ -30,6 +30,39 @@ internal readonly partial record struct FileIdentity(ulong Volume, UInt128 Id)
         catch (Win32Exception) { return null; }
     }
 
+    internal enum Links { Unknown, Single, Multiple }
+
+    public static Links Inspect(string path)
+    {
+        const int openReparsePoint = 0x00200000;
+        const FileShare share = FileShare.ReadWrite | FileShare.Delete;
+        using var file = CreateFileW(path, 0, share, 0, FileMode.Open,
+            openReparsePoint, 0);
+        return file.IsInvalid ? Links.Unknown : Inspect(file);
+    }
+
+    // A write through a second name can also modify a tracked path.
+    // Check the opened file, including a pending unlink, in both the
+    // directory notification and the journal-only cases.
+    internal static unsafe Links Inspect(SafeFileHandle file)
+    {
+        const int standardInfo = 1, attributeTagInfo = 9;
+        Span<byte> data = stackalloc byte[24];
+        fixed (byte* p = data)
+        {
+            if (GetFileInformationByHandleEx(file, standardInfo, p,
+                data.Length) == 0 || data[21] != 0) return Links.Unknown;
+            uint links = BinaryPrimitives.ReadUInt32LittleEndian(data[16..]);
+            if (links > 1) return Links.Multiple;
+            if (links == 0 || data[20] != 0 ||
+                GetFileInformationByHandleEx(file, attributeTagInfo, p,
+                8) == 0 || (BinaryPrimitives.ReadUInt32LittleEndian(data) &
+                (uint)(FileAttributes.ReparsePoint | FileAttributes.Device |
+                    FileAttributes.Directory)) != 0) return Links.Unknown;
+            return Links.Single;
+        }
+    }
+
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial SafeFileHandle CreateFileW(string path, int access,
         FileShare share, nint security, FileMode mode, int flags,

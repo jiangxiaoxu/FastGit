@@ -1,12 +1,14 @@
 using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
 
 internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
     string[] Others, int Directories, int OtherCount)
 {
+    internal UInt128[] FileIds { get; private init; } = [];
     public static TreeScan Read(string root, GitIndex index, bool trustCTime, long indexSeconds)
     {
         if (!OperatingSystem.IsWindows()) throw new NotSupportedException("Windows directory enumeration is required.");
@@ -24,6 +26,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         private int queued = 1;
         private bool[] visited = null!;
         private readonly byte[] state = new byte[index.Entries.Length];
+        private readonly UInt128[] ids = new UInt128[index.Entries.Length];
         private readonly List<string> others = [];
         private readonly List<string> folders = [];
         private readonly PathBudget budget = new();
@@ -85,12 +88,13 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     int end = queued;
                     Parallel.For(start, end, options, () =>
                     {
-                        var buffer = ArrayPool<char>.Shared.Rent(32768);
+                        var buffer = ArrayPool<char>.Shared.Rent(65536);
                         prefix.AsSpan().CopyTo(buffer);
                         return buffer;
                     }, (i, _, buffer) =>
                     {
-                        Visit(queue[i], buffer.AsSpan(0, 32768), prefix.Length);
+                        Visit(queue[i], buffer.AsSpan(0, 32768),
+                            buffer.AsSpan(32768, 32768), prefix.Length);
                         return buffer;
                     }, buffer => ArrayPool<char>.Shared.Return(buffer));
                     start = end;
@@ -130,7 +134,10 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             // A wide untracked set can be enumerated by Git separately.
             // Keep the tracked scan and never expose a partial path list.
             if (otherCount != others.Count)
-                return new(candidates, [], queued, otherCount);
+                return new(candidates, [], queued, otherCount)
+                {
+                    FileIds = ids
+                };
             var paths = others.ToArray();
             if (new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase).Count != paths.Length)
                 throw new NotSupportedException("Ambiguous untracked paths in tree scan.");
@@ -138,39 +145,48 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             return new(candidates, paths, queued, otherCount)
             {
                 Root = root,
+                FileIds = ids,
                 Folders = folders
             };
         }
 
-        private void Visit(int directory, Span<char> buffer, int rootLength)
+        private void Visit(int directory, Span<char> buffer,
+            Span<char> namesBuffer, int rootLength)
         {
             var parent = Name(~directory);
-            var path = buffer[rootLength..];
+            var disk = buffer[rootLength..];
+            var path = namesBuffer[..disk.Length];
             int offset = parent.IsEmpty ? 0 : parent.Length + 1;
             if (offset + 2 > path.Length) throw new NotSupportedException("Directory path exceeds the Windows path limit.");
-            parent.Replace(path, '/', '\\');
-            if (offset > 0) path[offset - 1] = '\\';
-            path[offset] = '*';
-            path[offset + 1] = '\0';
-            FindData data;
+            parent.Replace(disk, '/', '\\');
+            disk[parent.Length] = '\0';
+            const int listDirectory = 1, backupSemantics = 0x02000000;
+            const FileShare share = FileShare.ReadWrite | FileShare.Delete;
             nint handle;
             fixed (char* pattern = buffer)
-                handle = FindFirstFileExW(pattern, 1, &data, 0, 0, 0);
+                handle = CreateFileW(pattern, listDirectory, share, 0,
+                    FileMode.Open, backupSemantics, 0);
             if (handle == -1)
             {
                 int error = Marshal.GetLastPInvokeError();
-                if (error == 2 && (File.GetAttributes(Path.Combine(root, parent.ToString())) & FileAttributes.Directory) != 0)
-                    return;
                 throw new IOException("Cannot enumerate worktree directory.", new Win32Exception(error));
             }
             try
             {
                 parent.CopyTo(path);
-                if (offset > 0) path[offset - 1] = '/';
-                var lookup = names.GetAlternateLookup<ReadOnlySpan<char>>();
-                do
+                if (offset > 0)
                 {
-                    var name = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(data.Name);
+                    path[offset - 1] = '/';
+                    disk[offset - 1] = '\\';
+                }
+                var lookup = names.GetAlternateLookup<ReadOnlySpan<char>>();
+                Span<byte> page = stackalloc byte[4096];
+                int cursor = 0;
+                while (cursor != 0 || ReadDirectory(handle, page))
+                {
+                    var name = ReadName(page[cursor..], out int step,
+                        out var flags, out var fileId);
+                    cursor = step == 0 ? 0 : cursor + step;
                     if (name is "." or ".." || (directory == 0 && name is ".git")) continue;
                     if (name.IsEmpty || name.Length >= path.Length - offset || name[^1] is ' ' or '.' ||
                         (directory == 0 && name.Equals(".git", StringComparison.OrdinalIgnoreCase)))
@@ -185,15 +201,15 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                         lock (others)
                         {
                             others.Add(other);
-                            if (CanDescend(name, data.Attributes))
+                            if (CanDescend(name, flags))
                                 folders.Add(other);
                         }
                         continue;
                     }
                     if (!relative.SequenceEqual(Name(id)))
                         throw new NotSupportedException("Index and worktree path casing differ.");
-                    bool folder = (data.Attributes & FileAttributes.Directory) != 0;
-                    bool link = (data.Attributes & FileAttributes.ReparsePoint) != 0;
+                    bool folder = (flags & FileAttributes.Directory) != 0;
+                    bool link = (flags & FileAttributes.ReparsePoint) != 0;
                     if (id < 0)
                     {
                         if (visited[~id] || !folder || link)
@@ -204,41 +220,66 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     }
                     if (state[id] != 0 || (folder && !link))
                         throw new NotSupportedException("Ambiguous tracked file.");
+                    // Directory entries can retain the old size and
+                    // timestamps after a write through another hard link.
+                    // Confirm tracked names at the file, even on ReFS.
+                    ids[id] = fileId;
+                    name.CopyTo(disk[offset..]);
+                    disk[relative.Length] = '\0';
                     ref readonly var entry = ref index.Entries[id];
-                    var actual = StatScan.Current(entry, ((long)data.SizeHigh << 32) | data.SizeLow,
-                        ((long)data.CreatedHigh << 32) | data.CreatedLow, ((long)data.ModifiedHigh << 32) | data.ModifiedLow);
-                    state[id] = link || entry.Mode == 0xa000 ||
-                        WorktreeFiles.IsSmudged(index, entry) ||
-                        actual.MTimeSeconds >= indexSeconds ||
-                        !StatScan.Matches(index, actual, trustCTime)
-                        ? (byte)2 : (byte)1;
-                } while (FindNextFileW(handle, &data) != 0);
-                int error = Marshal.GetLastPInvokeError();
-                if (error != 18) throw new IOException("Incomplete worktree enumeration.", new Win32Exception(error));
+                    fixed (char* file = buffer)
+                        state[id] = !link && entry.Mode != 0xa000 &&
+                            StatScan.MatchesFile(index, entry, trustCTime,
+                                file, indexSeconds) ? (byte)1 : (byte)2;
+                }
             }
-            finally { FindClose(handle); }
+            finally { CloseHandle(handle); }
         }
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FindData
+    private static bool ReadDirectory(nint handle, Span<byte> page)
     {
-        public FileAttributes Attributes;
-        public uint CreatedLow, CreatedHigh;
-        public uint AccessedLow, AccessedHigh;
-        public uint ModifiedLow, ModifiedHigh;
-        public uint SizeHigh, SizeLow;
-        public uint Reserved0, Reserved1;
-        public fixed char Name[260];
-        public fixed char AlternateName[14];
+        const int extendedDirectoryInfo = 19, noMoreFiles = 18;
+        fixed (byte* data = page)
+            if (GetFileInformationByHandleEx(handle, extendedDirectoryInfo,
+                data, page.Length) != 0) return true;
+        int error = Marshal.GetLastPInvokeError();
+        if (error == noMoreFiles) return false;
+        throw new IOException("Incomplete worktree enumeration.",
+            new Win32Exception(error));
+    }
+
+    // FILE_ID_EXTD_DIR_INFO has a byte-counted UTF-16 name, a full
+    // file ID and a byte offset to the next entry in this page.
+    internal static ReadOnlySpan<char> ReadName(ReadOnlySpan<byte> item,
+        out int next, out FileAttributes flags, out UInt128 id)
+    {
+        const int header = 88;
+        if (item.Length < header)
+            throw new IOException("Short directory entry");
+        next = ReadInt32LittleEndian(item);
+        flags = (FileAttributes)ReadUInt32LittleEndian(item[56..]);
+        int bytes = ReadInt32LittleEndian(item[60..]);
+        id = ReadUInt128LittleEndian(item[72..]);
+        if (bytes <= 0 || (bytes & 1) != 0 || bytes > item.Length - header ||
+            next != 0 && ((next & 7) != 0 || next < header + bytes ||
+                next > item.Length - header))
+            throw new IOException("Invalid directory entry");
+        var name = MemoryMarshal.Cast<byte, char>(item.Slice(header, bytes));
+        if (name.ContainsAny('\0', '/', '\\'))
+            throw new IOException("Invalid directory name");
+        return name;
     }
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial nint FindFirstFileExW(char* path, int level, FindData* data, int search, nint filter, uint flags);
+    private static partial nint CreateFileW(char* path, int access,
+        FileShare share, nint security, FileMode mode, int flags,
+        nint template);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial int FindNextFileW(nint handle, FindData* data);
+    private static partial int GetFileInformationByHandleEx(nint handle,
+        int kind, byte* buffer, int length);
 
     [LibraryImport("kernel32.dll")]
-    private static partial int FindClose(nint handle);
+    private static partial int CloseHandle(nint handle);
 }

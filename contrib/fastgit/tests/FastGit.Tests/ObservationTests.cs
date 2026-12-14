@@ -37,10 +37,10 @@ public sealed class ObservationTests
     {
         var changes = Removal(parent);
         var tree = new JournalFence.DeletedTree(parent, 3);
-        Assert.Equal(expected, CanRelist(tree, Known, changes));
+        Assert.Equal(expected, CanRelist([tree], Known, changes));
         Assert.Equal(5, changes.Paths.Count);
-        Assert.False(CanRelist(tree, null, changes));
-        Assert.False(CanRelist(tree, new UntrackedPaths(Index, defer: true),
+        Assert.False(CanRelist([tree], null, changes));
+        Assert.False(CanRelist([tree], new UntrackedPaths(Index, defer: true),
             changes));
     }
 
@@ -49,12 +49,13 @@ public sealed class ObservationTests
     {
         var changes = Removal("Tools");
         var tree = new JournalFence.DeletedTree("Tools", 3);
-        Assert.False(CanRelist(tree, Known, changes with { Lost = true }));
-        Assert.False(CanRelist(tree, Known, changes with { Index = true }));
-        Assert.False(CanRelist(tree, Known, changes with { Refs = true }));
-        Assert.False(CanRelist(tree, Known, changes with { Objects = true }));
-        Assert.False(CanRelist(tree, Known, changes with { Metadata = true }));
-        Assert.False(CanRelist(tree with { Count = 4 }, Known, changes));
+        Assert.False(CanRelist([tree], Known, changes with { Lost = true }));
+        Assert.False(CanRelist([tree], Known, changes with { Index = true }));
+        Assert.False(CanRelist([tree], Known, changes with { Refs = true }));
+        Assert.False(CanRelist([tree], Known, changes with { Objects = true }));
+        Assert.False(CanRelist([tree], Known,
+            changes with { Metadata = true }));
+        Assert.False(CanRelist([tree with { Count = 4 }], Known, changes));
     }
 
     [Theory]
@@ -74,7 +75,137 @@ public sealed class ObservationTests
     {
         var changes = Removal("Tools");
         changes.Paths[position] = new(path, (ChangeKind)kind);
-        Assert.False(CanRelist(new("Tools", 3), Known, changes));
+        Assert.False(CanRelist([new("Tools", 3)], Known, changes));
+    }
+
+    [Fact]
+    public void LocalJournalMatchesTemporaryTreeAndConcurrentTrackedEdit()
+    {
+        var root = Directory.CreateTempSubdirectory("fastgit-relist-");
+        try
+        {
+            string tracked = Path.Combine(root.FullName, "tracked");
+            var paths = new UntrackedPaths(GitIndex.Parse(
+                Create(2, [Entry("tracked", 2)])));
+            File.WriteAllText(tracked, "initial");
+            var scratch = root.CreateSubdirectory("Scratch");
+
+            // The volume journal can also contain unrelated parents
+            // that disappeared before the drain. Retry those gaps only.
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                using var watch = new DirectoryWatch(root.FullName, true);
+                using var fence = JournalFence.TryOpen(root.FullName);
+                if (fence == null) return;
+                var tmp = scratch.CreateSubdirectory("Generated");
+                File.WriteAllText(Path.Combine(tmp.FullName, "cache"), "x");
+                watch.CollectWorktree();
+                tmp.Delete(recursive: true);
+                File.AppendAllText(tracked, "edit");
+
+                HashSet<string> parents = new(StringComparer.Ordinal);
+                var gap = fence.Drain(parents, out _, out var trees, out _);
+                if (gap != null && gap != JournalFence.DeletedDirectory)
+                    continue;
+                Assert.Null(gap);
+                Assert.Contains("Scratch", parents);
+                Assert.Contains("", parents);
+                Assert.Equal(new JournalFence.DeletedTree("Scratch", 2,
+                    Created: 2), Assert.Single(trees!));
+
+                var changes = new Changes(false, false, [], null, false,
+                    false, false, default);
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    Assert.True(watch.Drain(changes.Paths));
+                    return changes.Paths.Contains(new("tracked",
+                        ChangeKind.Modified));
+                }, TimeSpan.FromSeconds(3)));
+                Assert.True(CanRelist(trees!, paths, changes),
+                    string.Join(", ", changes.Paths));
+                Assert.True(changes.Paths.Remove(new(
+                    "Scratch/Generated/cache", ChangeKind.Removed)));
+                Assert.False(CanRelist(trees!, paths, changes));
+                return;
+            }
+            Assert.Fail("Unable to resolve any continuous USN batch.");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void TemporaryTreesNeedEveryCreationAndRemoval()
+    {
+        var changes = Removal("Tools");
+        changes.Paths.InsertRange(0,
+        [
+            new("Tools/Generated", ChangeKind.Added),
+            new("Tools/Generated/group", ChangeKind.Added),
+            new("Tools/Generated/group/file", ChangeKind.Added),
+            new("Tools", ChangeKind.Modified),
+            new("Code/file", ChangeKind.Modified),
+            new("Logs/active.log", ChangeKind.Modified)
+        ]);
+        var tree = new JournalFence.DeletedTree("Tools", 3, Created: 3);
+        Assert.True(CanRelist([tree], Known, changes));
+        Assert.Equal(11, changes.Paths.Count);
+        Assert.False(CanRelist([tree with { Created = 2 }], Known, changes));
+        changes.Paths.Add(new("Tools/Generated", ChangeKind.Added));
+        Assert.False(CanRelist([tree], Known, changes));
+    }
+
+    [Fact]
+    public void RequiresSeparateCountsAndClosedForestsPerParent()
+    {
+        var changes = Removal("Tools");
+        changes.Paths.AddRange(Removal("Scratch").Paths);
+        var first = new JournalFence.DeletedTree("Tools", 3);
+        var second = new JournalFence.DeletedTree("Scratch", 3);
+        Assert.True(CanRelist([first, second], Known, changes));
+        Assert.False(CanRelist([first, first], Known, changes));
+        Assert.False(CanRelist([first with { Count = 2 },
+            second with { Count = 4 }], Known, changes));
+        changes.Paths.Add(new("Tools/other", ChangeKind.Removed));
+        first = first with { Count = 4 };
+        Assert.False(CanRelist([first, second], Known, changes));
+        first = first with { Roots = 2 };
+        Assert.True(CanRelist([first, second], Known, changes));
+    }
+
+    [Theory]
+    [InlineData("", "Scratch")]
+    [InlineData("", "Code")]
+    [InlineData("", "code")]
+    [InlineData("Code", "Scratch")]
+    [InlineData("code", "Scratch")]
+    public void MatchingCountsCannotIdentifyAChildOfATrackedParent(
+        string parent, string child)
+    {
+        // A delayed Scratch/file + Scratch can have the same shape as
+        // Code/file + Code. The journal gives no deleted child names.
+        string top = parent.Length == 0 ? child : parent + "/" + child;
+        var changes = Removal("Tools") with
+        {
+            Paths = [new(top + "/file", ChangeKind.Removed),
+                new(top, ChangeKind.Removed)]
+        };
+        var tree = new JournalFence.DeletedTree(parent, 2);
+        Assert.False(CanRelist([tree], Known, changes));
+    }
+
+    [Theory]
+    [InlineData("Tools/.gitignore")]
+    [InlineData("Tools/.GITATTRIBUTES")]
+    [InlineData("Tools/Generated/.gitmodules")]
+    [InlineData("nested/.git/index")]
+    [InlineData("Code")]
+    [InlineData("Code/FILE")]
+    [InlineData("Tools/../outside")]
+    public void AmbiguousEditsCannotAccompanyARelist(string path)
+    {
+        var changes = Removal("Tools");
+        changes.Paths.Add(new(path, ChangeKind.Modified));
+        Assert.False(CanRelist([new("Tools", 3)], Known, changes));
     }
 
     [Theory]
