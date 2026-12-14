@@ -35,11 +35,25 @@ static HANDLE index_event(const char *name)
 	return event;
 }
 
-void fastgit_start_index_protocol(void)
+/* Match DaemonProcess.Start. This setting is local to the process. */
+static DWORD fastgit_priority(void)
+{
+	const char *value = getenv("FASTGIT_PRIORITY");
+
+	if (value && !strcasecmp(value, "normal"))
+		return NORMAL_PRIORITY_CLASS;
+	if (value && !strcasecmp(value, "high"))
+		return HIGH_PRIORITY_CLASS;
+	return ABOVE_NORMAL_PRIORITY_CLASS;
+}
+
+void fastgit_initialize(void)
 {
 	const char *bypass = getenv("FASTGIT_BYPASS");
 	char name[64];
 
+	/* A restricted job may decline the request. Git can still run. */
+	SetPriorityClass(GetCurrentProcess(), fastgit_priority());
 	bypassed = bypass && *bypass;
 
 	/*

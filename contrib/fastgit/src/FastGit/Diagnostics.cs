@@ -15,6 +15,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     DateTime? ObservedAt, DateTime? VerifiedAt)
 {
     public DateTime StartedAt { get; init; }
+    public string PriorityClass { get; init; } = "";
     public long BaselineStarts { get; init; }
     public long BackgroundBatches { get; init; }
     public long BackgroundStats { get; init; }
@@ -165,6 +166,7 @@ internal sealed partial class Repository
             observedAt, verifiedAt)
         {
             StartedAt = startedAt,
+            PriorityClass = process.PriorityClass.ToString(),
             BaselineStarts = baselineStarts,
             BackgroundBatches = backgroundBatches,
             BackgroundStats = backgroundStats,
@@ -179,6 +181,7 @@ internal sealed partial class Repository
         if (json) return Result.Text(JsonSerializer.Serialize(stats, Reports.Default.ServiceStats));
         return Result.Text($"""
             FastGit running (PID {stats.Pid})
+            Priority: {stats.PriorityClass}
             Worktree: {root}
             Git: {stats.Git}
             Index: {stats.IndexPath}

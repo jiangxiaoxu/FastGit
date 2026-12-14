@@ -9,6 +9,16 @@ internal static unsafe partial class DaemonProcess
     private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint CreateNoWindow = 0x08000000;
 
+    // Windows does not inherit AboveNormal or High from a parent.
+    // Match fastgit_priority() in compat/win32/fastgit.c.
+    internal static ProcessPriorityClass Priority(string? value) =>
+        value?.ToUpperInvariant() switch
+        {
+            "NORMAL" => ProcessPriorityClass.Normal,
+            "HIGH" => ProcessPriorityClass.High,
+            _ => ProcessPriorityClass.AboveNormal
+        };
+
     public static bool Start(ProcessStartInfo start)
     {
         var command = new StringBuilder($"\"{start.FileName}\"");
@@ -35,10 +45,13 @@ internal static unsafe partial class DaemonProcess
 
         // Git may hold inheritable files and pipes beyond its standard streams.
         var startup = new StartupInfo { Size = sizeof(StartupInfo) };
+        start.Environment.TryGetValue("FASTGIT_PRIORITY", out var value);
+        uint flags = CreateUnicodeEnvironment | CreateNoWindow;
+        uint priority = (uint)Priority(value);
         fixed (char* line = buffer, block = environment)
         {
             if (CreateProcessW(start.FileName, line, 0, 0, inheritHandles: 0,
-                CreateUnicodeEnvironment | CreateNoWindow, block,
+                flags | priority, block,
                 start.WorkingDirectory, &startup, out var info) == 0)
                 return false;
             CloseHandle(info.Thread);

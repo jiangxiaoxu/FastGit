@@ -35,6 +35,25 @@ Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
+## CPU scheduling
+
+The Git executable behind `cmd\git.exe` and newly started daemons default
+to `AboveNormal`. Set `FASTGIT_PRIORITY` to `normal`, `above-normal` or
+`high` in a shell to change that shell's Git processes. Unknown values
+use the default. This also applies to native Git in bypass mode. The
+launcher, hooks and unrelated applications keep their own priorities.
+
+To change an existing daemon, restart it from that shell at the
+worktree root. Check the actual Windows priority in `priorityClass`.
+
+```powershell
+$env:FASTGIT_PRIORITY = 'normal'
+git fastgit restart
+git fastgit stats --json
+```
+
+Remove the variable and restart the daemon to return to the default.
+
 ## Worktree cache
 
 Run queries at a worktree root or supply `-C <root>`. A supported query

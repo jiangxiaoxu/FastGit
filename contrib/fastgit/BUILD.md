@@ -70,6 +70,11 @@ The root `git.exe` is an unstripped build product. Test the assembled
 
 ## Integration points
 
+- `compat/win32/fastgit.c` sets the real Git process priority at
+  `cmd_main`. `DaemonProcess.cs` passes the same class to `CreateProcessW`
+  when starting a service. `PortablePriority.ps1` checks both real Git
+  binaries during a batch request and compares the service report to
+  Windows. The small upstream launchers stay unchanged.
 - `git.c` calls `compat/win32/fastgit.c` after global options and before
   Git changes the process environment. The DLL comes from the same
   distribution as the running program. A missing client, an unsupported

@@ -10,7 +10,7 @@ void fastgit_recheck(void);
 void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run);
 
-void fastgit_start_index_protocol(void);
+void fastgit_initialize(void);
 HANDLE fastgit_index_owner(const char *path);
 
 /*
