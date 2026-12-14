@@ -10,10 +10,58 @@ $ErrorActionPreference = 'Stop'
 $Root = (Get-Item -LiteralPath $Root).FullName
 $git = "$Root/cmd/git.exe"
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
-$sandbox = New-TestSandbox
-$repo = "$sandbox/repo"
 
-function Test-GitPriority([string]$Binary, [string]$Expected) {
+# Derive the expected mask from CPU sets independently of Git's core query.
+Add-Type -Namespace FastGit -Name TestCpuSets -MemberDefinition @'
+[DllImport("kernel32.dll")]
+public static extern ushort GetActiveProcessorGroupCount();
+
+[DllImport("kernel32.dll", SetLastError = true)]
+static extern bool GetSystemCpuSetInformation(
+	[Out] byte[] data, int length, out int size, IntPtr process, int flags);
+
+[StructLayout(LayoutKind.Explicit)]
+struct CpuSet {
+	[FieldOffset(0)] public int Size;
+	[FieldOffset(4)] public int Type;
+	[FieldOffset(14)] public byte LogicalProcessorIndex;
+	[FieldOffset(18)] public byte EfficiencyClass;
+}
+
+public static long EfficiencyMask()
+{
+	GetSystemCpuSetInformation(null, 0, out int size, IntPtr.Zero, 0);
+	var data = new byte[size];
+	if (!GetSystemCpuSetInformation(data, size, out size, IntPtr.Zero, 0))
+		throw new System.ComponentModel.Win32Exception();
+
+	var classes = new long[256];
+	for (int i = 0; i < size; ) {
+		var cpu = MemoryMarshal.Read<CpuSet>(data.AsSpan(i));
+		if (cpu.Type == 0) // CpuSetInformation
+			classes[cpu.EfficiencyClass] |=
+				1L << cpu.LogicalProcessorIndex;
+		i += cpu.Size;
+	}
+	var present = Array.FindAll(classes, bits => bits != 0);
+	return present.Length < 2 ? 0 : present[0];
+}
+'@
+
+function Assert-Scheduling([Process]$Process, $Name, $Expected, $Mask) {
+	$actual = $Process.PriorityClass.ToString()
+	if ($actual -cne $Expected) {
+		throw "$Name priority $actual, expected $Expected"
+	}
+	if ($null -ne $Mask) {
+		$actual = '0x{0:X}' -f $Process.ProcessorAffinity.ToInt64()
+		if ($actual -cne $Mask) {
+			throw "$Name affinity $actual, expected $Mask"
+		}
+	}
+}
+
+function Test-GitPriority([string]$Binary, [string]$Expected, $Mask) {
 	# Keep a real Git builtin alive until it has processed a request.
 	# This avoids sampling the launcher's priority or racing startup.
 	$start = [ProcessStartInfo]::new("$Root/$Binary", 'cat-file --batch')
@@ -40,9 +88,7 @@ function Test-GitPriority([string]$Binary, [string]$Expected) {
 			throw "No batch response from $Binary"
 		}
 		$p.Refresh()
-		if ($p.PriorityClass.ToString() -cne $Expected) {
-			throw "Expected $Expected for $Binary"
-		}
+		Assert-Scheduling $p $Binary $Expected $Mask
 		$p.StandardInput.Close()
 		if (!$p.WaitForExit(5000) -or $p.ExitCode -or
 			$p.StandardError.ReadToEnd()) {
@@ -54,9 +100,8 @@ function Test-GitPriority([string]$Binary, [string]$Expected) {
 	}
 }
 
-try {
-	[void][Directory]::CreateDirectory($repo)
-	$null = Invoke-Program $git @('init', '-q', '-b', 'main')
+function Test-Settings($Priority, $Affinity, $Expected, $Mask,
+	[switch]$Bypass) {
 	$system = [Environment]::SystemDirectory
 	$settings = @{
 		PATH = "$Root\cmd;$system;$env:SystemRoot"
@@ -66,30 +111,59 @@ try {
 		TEMP = $sandbox
 		TMP = $sandbox
 	}
-	$cases = [ordered]@{
-		'' = 'AboveNormal'
-		'normal' = 'Normal'
-		'HIGH' = 'High'
-		'above-normal' = 'AboveNormal'
-		'invalid' = 'AboveNormal'
+	if ($Priority) { $settings.FASTGIT_PRIORITY = $Priority }
+	if ($Affinity) { $settings.FASTGIT_AFFINITY = $Affinity }
+	if ($Bypass) { $settings.FASTGIT_BYPASS = '1' }
+	Write-Host "Priority=$Priority affinity=$Affinity mask=$Mask bypass=$Bypass"
+	Test-GitPriority 'ucrt64/bin/git.exe' $Expected $Mask
+	Test-GitPriority 'ucrt64/libexec/git-core/git.exe' $Expected $Mask
+	if ($Bypass) { return }
+
+	$null = Invoke-Program $git @('fastgit', 'restart') $repo $settings
+	$stats = Get-Stats
+	$only = $null
+	if ($systemEfficiency) {
+		$bits = [Convert]::ToInt64($Mask, 16)
+		$only = ($bits -band $systemEfficiency) -eq $bits
 	}
-	foreach ($key in $cases.Keys) {
-		if ($key) { $settings.FASTGIT_PRIORITY = $key }
-		$want = $cases[$key]
-		Test-GitPriority 'ucrt64/bin/git.exe' $want
-		Test-GitPriority 'ucrt64/libexec/git-core/git.exe' $want
-		$restart = 'fastgit', 'restart'
-		$null = Invoke-Program $git $restart $repo $settings
-		$stats = Get-Stats
-		$process = [Process]::GetProcessById($stats.pid)
-		try {
-			if ($stats.priorityClass -cne $want -or
-				$process.PriorityClass.ToString() -cne $want) {
-				throw "Expected $want for daemon '$key'"
-			}
-		} finally { $process.Dispose() }
-		Write-Host "FASTGIT_PRIORITY='$key' Git and daemon $want."
+	if ($stats.priorityClass -cne $Expected -or
+		![object]::Equals($stats.processorAffinity, $Mask) -or
+		![object]::Equals($stats.efficiencyCoresOnly, $only)) {
+		$got = "$($stats.priorityClass) $($stats.processorAffinity)"
+		$got += " $($stats.efficiencyCoresOnly)"
+		throw "Daemon reports $got, expected $Expected $Mask $only"
 	}
+	$process = [Process]::GetProcessById($stats.pid)
+	try { Assert-Scheduling $process daemon $Expected $Mask }
+	finally { $process.Dispose() }
+}
+
+$inherited = $efficient = $null
+$systemEfficiency = 0
+if ([FastGit.TestCpuSets]::GetActiveProcessorGroupCount() -eq 1) {
+	$parent = [Process]::GetCurrentProcess()
+	try { $allowed = $parent.ProcessorAffinity.ToInt64() }
+	finally { $parent.Dispose() }
+	$inherited = '0x{0:X}' -f $allowed
+	$systemEfficiency = [FastGit.TestCpuSets]::EfficiencyMask()
+	$limit = $systemEfficiency -band $allowed
+	$efficient = if ($limit) { '0x{0:X}' -f $limit } else { $inherited }
+}
+
+$sandbox = New-TestSandbox
+$repo = "$sandbox/repo"
+try {
+	[void][Directory]::CreateDirectory($repo)
+	$null = Invoke-Program $git @('init', '-q', '-b', 'main')
+	Test-Settings '' '' AboveNormal $inherited
+	Test-Settings normal '' Normal $inherited
+	Test-Settings HIGH '' High $inherited
+	Test-Settings above-normal '' AboveNormal $inherited
+	Test-Settings invalid '' AboveNormal $inherited
+	Test-Settings HIGH efficiency-extra High $inherited
+	Test-Settings '' efficiency AboveNormal $efficient
+	Test-Settings HIGH EfFiCiEnCy High $efficient
+	Test-Settings HIGH efficiency High $efficient -Bypass
 } finally {
 	Remove-TestSandbox @($repo)
 }

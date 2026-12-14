@@ -144,9 +144,14 @@ copy checked against the expected SHA-256 before publication.
 
 - `compat/win32/fastgit.c` sets the real Git process priority at
   `cmd_main`. `DaemonProcess.cs` passes the same class to `CreateProcessW`
-  when starting a service. `PortablePriority.ps1` checks both real Git
-  binaries during a batch request and compares the service report to
-  Windows. The small upstream launchers stay unchanged.
+  when starting a service. With `FASTGIT_AFFINITY=efficiency`, Git
+  intersects its current process mask with the lowest efficiency class
+  on a single-group heterogeneous system. The daemon inherits that
+  mask at process creation. For the standalone CLI, `CpuAffinity.cs`
+  applies the same policy before launching child processes.
+  `PortablePriority.ps1` checks both real Git binaries during a batch
+  request and compares the service report to Windows CPU sets and
+  process properties. The small upstream launchers stay unchanged.
 - `git.c` calls `compat/win32/fastgit.c` after global options and before
   Git changes the process environment. The DLL comes from the same
   distribution as the running program. A missing client, an unsupported

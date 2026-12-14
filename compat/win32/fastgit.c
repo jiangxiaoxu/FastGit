@@ -49,12 +49,57 @@ static DWORD fastgit_priority(void)
 	return ABOVE_NORMAL_PRIORITY_CLASS;
 }
 
+static void restrict_to_efficiency_cores(void)
+{
+	SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX cores[MAXIMUM_PROC_PER_GROUP];
+	DWORD size = sizeof(cores);
+	BYTE lowest = UCHAR_MAX, highest = 0;
+	DWORD_PTR mask = 0, allowed, system_mask;
+	HANDLE process = GetCurrentProcess();
+
+	/* A process affinity mask can only describe a single group. */
+	if (GetActiveProcessorGroupCount() != 1 ||
+	    !GetLogicalProcessorInformationEx(RelationProcessorCore,
+					      cores, &size))
+		return;
+
+	/* Find the lowest class across all cores, even excluded ones. */
+	for (DWORD offset = 0; offset < size; ) {
+		const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *entry =
+			(void *)((char *)cores + offset);
+		const PROCESSOR_RELATIONSHIP *core = &entry->Processor;
+
+		if (core->GroupCount != 1 || core->GroupMask[0].Group)
+			return;
+		if (core->EfficiencyClass < lowest) {
+			lowest = core->EfficiencyClass;
+			mask = 0;
+		}
+		if (core->EfficiencyClass == lowest)
+			mask |= core->GroupMask[0].Mask;
+		if (core->EfficiencyClass > highest)
+			highest = core->EfficiencyClass;
+		offset += entry->Size;
+	}
+
+	if (lowest >= highest ||
+	    !GetProcessAffinityMask(process, &allowed, &system_mask))
+		return;
+	mask &= allowed;
+	if (mask && mask != allowed)
+		SetProcessAffinityMask(process, mask);
+}
+
 void fastgit_initialize(void)
 {
 	const char *bypass = getenv("FASTGIT_BYPASS");
+	const char *affinity = getenv("FASTGIT_AFFINITY");
 	char name[64];
 
 	/* A restricted job may decline the request. Git can still run. */
+	if (affinity && skip_iprefix(affinity, "efficiency", &affinity) &&
+	    !*affinity)
+		restrict_to_efficiency_cores();
 	SetPriorityClass(GetCurrentProcess(), fastgit_priority());
 	bypassed = bypass && *bypass;
 

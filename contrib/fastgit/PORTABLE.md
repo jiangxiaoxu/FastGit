@@ -73,16 +73,32 @@ to `AboveNormal`. Set `FASTGIT_PRIORITY` to `normal`, `above-normal` or
 use the default. This also applies to native Git in bypass mode. The
 launcher, hooks and unrelated applications keep their own priorities.
 
-To change an existing daemon, restart it from that shell at the
-worktree root. Check the actual Windows priority in `priorityClass`.
+To leave performance cores available for other work, set
+`FASTGIT_AFFINITY=efficiency`. Git and new daemons use only CPUs in
+the system's lowest Windows `EfficiencyClass` that are also in the
+inherited process mask. Children, including filters and hooks, can
+inherit that restriction. A single class, multiple processor groups,
+an empty intersection or an unsuccessful Windows call leaves the mask
+unchanged. The default and unknown values keep the inherited mask.
+
+For example, to use high priority on efficiency cores, restart the
+current worktree's daemon from the configured shell. Check the actual
+Windows priority and hexadecimal affinity mask in `priorityClass` and
+`processorAffinity`. The latter is null if there is no single mask.
+`efficiencyCoresOnly` is true if the mask contains only efficiency
+cores, false if it includes faster cores and null if Windows does not
+provide a usable distinction.
 
 ```powershell
-$env:FASTGIT_PRIORITY = 'normal'
+$env:FASTGIT_PRIORITY = 'high'
+$env:FASTGIT_AFFINITY = 'efficiency'
 git fastgit restart
 git fastgit stats --json
 ```
 
-Remove the variable and restart the daemon to return to the default.
+Leave `FASTGIT_PRIORITY` unset for `AboveNormal`. Clear both variables
+and run `git fastgit restart` to restore the defaults. Repeat the
+restart in other worktrees that already have a running daemon.
 
 ## Worktree cache
 

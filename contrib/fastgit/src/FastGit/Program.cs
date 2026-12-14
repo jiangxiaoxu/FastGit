@@ -24,6 +24,8 @@ internal static class Program
             if (File.Exists(Path.Combine(parent, "ucrt64", "bin", "fastgit-client.dll")) &&
                 File.Exists(Path.Combine(parent, "cmd", "git.exe")))
                 Git.InstallRoot = parent;
+            else
+                CpuAffinity.ConfigureStandalone();
             if (Environment.GetEnvironmentVariable("FASTGIT_BYPASS") is { Length: > 0 })
                 return Git.Forward(args);
             if (args is ["help", "self"]) args = ["self", "--help"];

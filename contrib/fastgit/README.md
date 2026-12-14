@@ -106,6 +106,12 @@ its snapshots until invalidated or stopped. Every two seconds while idle,
 it checks for a moved, deleted or replaced worktree and exits if the
 original directory is gone. Use `self stop` to free the memory earlier.
 
+Set `FASTGIT_AFFINITY=efficiency` to restrict the standalone frontend
+and its children to available efficiency cores on supported CPUs.
+Run `fastgit self restart` to apply the setting to an existing service.
+See [CPU scheduling](PORTABLE.md#cpu-scheduling) for priority options,
+inheritance and fallback behavior.
+
 `fastgit self logs` reads the local [activity log](PORTABLE.md#activity-logs)
 even with the service stopped. `fastgit self report` summarizes directory
 scans in the most recent 1000 events. The Windows package accepts

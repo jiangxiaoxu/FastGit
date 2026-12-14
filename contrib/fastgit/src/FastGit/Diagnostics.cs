@@ -16,6 +16,8 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
 {
     public DateTime StartedAt { get; init; }
     public string PriorityClass { get; init; } = "";
+    public string? ProcessorAffinity { get; init; }
+    public bool? EfficiencyCoresOnly { get; init; }
     public long BaselineStarts { get; init; }
     public long BackgroundBatches { get; init; }
     public long BackgroundStats { get; init; }
@@ -166,6 +168,7 @@ internal sealed partial class Repository
     private Result Stats(bool json)
     {
         using var process = Process.GetCurrentProcess();
+        var affinity = CpuAffinity.Current();
         var stats = new ServiceStats(true, Environment.ProcessId, root, Git.Executable, layout?.IndexPath,
             watch != null, watch?.HasJournal ?? false, hits, misses,
             fullScans, nativeScans, incrementalScans, indexTransitions,
@@ -179,6 +182,8 @@ internal sealed partial class Repository
         {
             StartedAt = startedAt,
             PriorityClass = process.PriorityClass.ToString(),
+            ProcessorAffinity = affinity.Mask,
+            EfficiencyCoresOnly = affinity.EfficiencyOnly,
             BaselineStarts = baselineStarts,
             BackgroundBatches = backgroundBatches,
             BackgroundStats = backgroundStats,
@@ -207,6 +212,8 @@ internal sealed partial class Repository
         return Result.Text($"""
             FastGit running (PID {stats.Pid})
             Priority: {stats.PriorityClass}
+            Processor affinity: {stats.ProcessorAffinity ?? "unavailable"}
+            Efficiency cores only: {stats.EfficiencyCoresOnly?.ToString() ?? "unknown"}
             Worktree: {root}
             Git: {stats.Git}
             Index: {stats.IndexPath}
