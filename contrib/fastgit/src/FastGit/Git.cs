@@ -14,11 +14,24 @@ internal sealed record Result(int Code, byte[] Output, byte[] Error)
 internal sealed class Git(string root)
 {
     public long Calls { get; private set; }
+    public long UntrackedScans { get; private set; }
     public double CpuSeconds { get; private set; }
+    public double ElapsedSeconds { get; private set; }
+    public double IgnoreSeconds { get; private set; }
     public static string? InstallRoot { get; set; }
     private static string? executable;
     public static string Executable => executable ??= InstallRoot == null
         ? FindGit() : Path.Combine(InstallRoot, "cmd", "git.exe");
+    // The packaged daemon inherits the invoking Git's prepared Windows
+    // environment. Its internal readers can go straight to the binary
+    // in that installation, without launching cmd/git.exe a second time.
+    private static string Reader => InstallRoot == null ? Executable :
+        Path.Combine(InstallRoot, "ucrt64", "bin", "git.exe");
+    public static bool HasBundledTools =>
+        Path.GetFileName(Path.GetDirectoryName(Executable))
+            ?.Equals("cmd", StringComparison.OrdinalIgnoreCase) == true &&
+        File.Exists(Path.Combine(Path.GetDirectoryName(Executable)!,
+            "..", "ucrt64", "bin", "git-lfs.exe"));
     public static string ServiceExecutable => InstallRoot == null
         ? Environment.ProcessPath!
         : Path.Combine(InstallRoot, "ucrt64", "libexec", "fastgit",
@@ -67,9 +80,79 @@ internal sealed class Git(string root)
         "-c", "core.untrackedCache=false", "-c", "core.fscache=false"];
     public Result Worktree(params string[] args) => Read([.. DiskOptions, .. args]);
 
-    public Result Query(byte[]? input, params string[] args)
+    public Result ListOthers(bool normal, HashSet<string>? scopes)
     {
-        var start = new ProcessStartInfo(Executable)
+        if (scopes == null) UntrackedScans++;
+        string[] collapse = normal
+            ? ["--directory", "--no-empty-directory"] : [];
+        return Worktree(["--literal-pathspecs", "ls-files", "-z",
+            "--others", "--exclude-standard", .. collapse, "--",
+            .. scopes ?? []]);
+    }
+
+    // Each path is independent under --no-index. Keep adjacent paths
+    // together so each Git process can reuse its per-directory rules.
+    // Never run a second process for the common small edit.
+    public HashSet<string>? Visible(string[] names)
+    {
+        var visible = new HashSet<string>(names, StringComparer.Ordinal);
+        if (visible.Count == 0) return visible;
+        int count = Math.Clamp(names.Length / 4096, 1,
+            Math.Min(4, Environment.ProcessorCount));
+        Git[] readers = new Git[count];
+        Result[] replies = new Result[count];
+        long start = Stopwatch.GetTimestamp();
+        try
+        {
+            if (count == 1) Filter(0);
+            else Parallel.For(0, count, Filter);
+        }
+        catch (AggregateException e) when (e.InnerExceptions.All(x =>
+            x is IOException or UnauthorizedAccessException or
+                System.ComponentModel.Win32Exception))
+        {
+            return null;
+        }
+        finally
+        {
+            // Report wall time once for the entire parallel operation.
+            double elapsed = Stopwatch.GetElapsedTime(start).TotalSeconds;
+            ElapsedSeconds += elapsed;
+            IgnoreSeconds += elapsed;
+            foreach (var reader in readers)
+            {
+                if (reader == null) continue;
+                Calls += reader.Calls;
+                CpuSeconds += reader.CpuSeconds;
+            }
+        }
+        foreach (var reply in replies)
+        {
+            if (reply.Code is not (0 or 1) || reply.Error.Length != 0)
+                return null;
+            visible.ExceptWith(reply.Utf8.Split('\0',
+                StringSplitOptions.RemoveEmptyEntries));
+        }
+        return visible;
+
+        void Filter(int part)
+        {
+            int offset = names.Length * part / count;
+            int end = names.Length * (part + 1) / count;
+            var lines = string.Join('\0', names, offset, end - offset);
+            var input = Encoding.UTF8.GetBytes(lines + "\0");
+            var reader = readers[part] = new Git(root);
+            replies[part] = reader.Query(input, "check-ignore",
+                "--no-index", "--stdin", "-z");
+        }
+    }
+
+    public Result Query(byte[]? input, params string[] args) =>
+        Query(input, null, args);
+
+    public Result Query(byte[]? input, StatusDisplay? display, string[] args)
+    {
+        var start = new ProcessStartInfo(Reader)
         {
             UseShellExecute = false,
             WorkingDirectory = root,
@@ -79,12 +162,18 @@ internal sealed class Git(string root)
             CreateNoWindow = true
         };
         ApplyEnvironment(start);
+        display?.Apply(start);
         // Internal queries must use Git's own implementation, including in
         // hooks and filters that start Git below this process.
         start.Environment["FASTGIT_BYPASS"] = "1";
+        // These bulk queries close stdin and read stdout to EOF. Do
+        // not force a separate pipe flush for every input path.
+        if (input != null && args is ["check-ignore" or "check-attr", ..])
+            start.Environment["GIT_FLUSH"] = "0";
         start.ArgumentList.Add("--no-optional-locks");
         foreach (var arg in args) start.ArgumentList.Add(arg);
         Calls++;
+        long started = Stopwatch.GetTimestamp();
         using var process = Process.Start(start)!;
         using var output = new MemoryStream();
         using var errors = new MemoryStream();
@@ -100,6 +189,8 @@ internal sealed class Git(string root)
         }
         process.WaitForExit();
         Task.WhenAll(readOut, readErr).GetAwaiter().GetResult();
+        double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
+        ElapsedSeconds += elapsed;
         CpuSeconds += process.TotalProcessorTime.TotalSeconds;
         return new(process.ExitCode, output.ToArray(), errors.ToArray());
     }

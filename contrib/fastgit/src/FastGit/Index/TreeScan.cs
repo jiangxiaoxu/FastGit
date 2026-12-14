@@ -24,7 +24,9 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         private int queued = 1;
         private bool[] visited = null!;
         private readonly byte[] state = new byte[index.Entries.Length];
-        private readonly string[] others = new string[8192];
+        private readonly List<string> others = [];
+        private readonly List<string> folders = [];
+        private readonly PathBudget budget = new();
         private int otherCount;
 
         private ReadOnlySpan<char> Name(int id)
@@ -74,7 +76,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             queue = new int[directories.Count];
             visited = new bool[directories.Count];
             visited[0] = true;
-            var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(16, Environment.ProcessorCount) };
+            var options = ScanOptions;
             try
             {
                 int start = 0;
@@ -127,13 +129,17 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             }
             // A wide untracked set can be enumerated by Git separately.
             // Keep the tracked scan and never expose a partial path list.
-            if (otherCount > others.Length)
+            if (otherCount != others.Count)
                 return new(candidates, [], queued, otherCount);
-            var paths = others[..otherCount];
+            var paths = others.ToArray();
             if (new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase).Count != paths.Length)
                 throw new NotSupportedException("Ambiguous untracked paths in tree scan.");
             Array.Sort(paths, GitPath.Compare);
-            return new(candidates, paths, queued, otherCount);
+            return new(candidates, paths, queued, otherCount)
+            {
+                Root = root,
+                Folders = folders
+            };
         }
 
         private void Visit(int directory, Span<char> buffer, int rootLength)
@@ -173,9 +179,15 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     var relative = path[..(offset + name.Length)];
                     if (!lookup.TryGetValue(relative, out int id))
                     {
-                        int slot = Interlocked.Increment(ref otherCount) - 1;
-                        if (slot < others.Length)
-                            others[slot] = relative.ToString();
+                        Interlocked.Increment(ref otherCount);
+                        if (!budget.Include(relative)) continue;
+                        string other = relative.ToString();
+                        lock (others)
+                        {
+                            others.Add(other);
+                            if (CanDescend(name, data.Attributes))
+                                folders.Add(other);
+                        }
                         continue;
                     }
                     if (!relative.SequenceEqual(Name(id)))
