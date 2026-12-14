@@ -47,6 +47,19 @@ test_expect_success 'merge c1 to c2, again' "$merge_c1_to_c2_cmds"
 
 test_expect_success 'merge c2 to c3 (fails)' '
 	git reset --hard c2 &&
-	test_must_fail git merge -s resolve c3
+	test_must_fail git merge -s resolve c3 &&
+	git show :2:c2.c >ours &&
+	git show :3:c2.c >theirs &&
+	{
+		echo "<<<<<<<" &&
+		cat ours &&
+		echo "=======" &&
+		cat theirs &&
+		echo ">>>>>>>"
+	} >expect &&
+	sed -e "s/^<<<<<<< .*/<<<<<<</" -e "s/^>>>>>>> .*/>>>>>>>/" c2.c >actual &&
+	test_cmp expect actual &&
+	git merge --abort &&
+	test_cmp ours c2.c
 '
 test_done

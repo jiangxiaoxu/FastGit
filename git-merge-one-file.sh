@@ -122,18 +122,23 @@ case "${1:-.}${2:-.}${3:-.}" in
 		;;
 	esac
 
-	src1=$(git unpack-file $2)
-	src2=$(git unpack-file $3)
 	case "$1" in
 	'')
 		echo "Added $4 in both, but differently."
-		orig=$(git unpack-file $(git hash-object /dev/null))
+		# This repository may never have stored an empty blob.
+		base=$(git hash-object -w --stdin </dev/null) || exit 1
 		;;
 	*)
 		echo "Auto-merging $4"
-		orig=$(git unpack-file $1)
+		base=$1
 		;;
 	esac
+
+	orig=$(git unpack-file "$base") || exit 1
+	src1= src2=
+	trap 'rm -f -- "$orig" ${src1:+"$src1"} ${src2:+"$src2"}' 0
+	src1=$(git unpack-file "$2") || exit 1
+	src2=$(git unpack-file "$3") || exit 1
 
 	git merge-file "$src1" "$orig" "$src2"
 	ret=$?
@@ -148,6 +153,7 @@ case "${1:-.}${2:-.}${3:-.}" in
 	# index, and then store the result of the merge.
 	git checkout-index -f --stage=2 -- "$4" && cat "$src1" >"$4" || exit 1
 	rm -f -- "$orig" "$src1" "$src2"
+	trap - 0
 
 	if test "$6" != "$7"
 	then
