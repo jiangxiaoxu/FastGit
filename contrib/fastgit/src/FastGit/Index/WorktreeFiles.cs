@@ -36,6 +36,11 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
     private static readonly byte[] EmptySha1 = SHA1.HashData("blob 0\0"u8);
     private static readonly byte[] EmptySha256 = SHA256.HashData("blob 0\0"u8);
 
+    // Git may zero the cached size of a racily clean non-empty blob.
+    internal static bool IsSmudged(GitIndex index, in IndexEntry entry) =>
+        entry.Size == 0 && !index.ObjectId(entry).SequenceEqual(
+            index.HashLength == 20 ? EmptySha1 : EmptySha256);
+
     public readonly record struct FileCheck(Stamp Stamp, bool Dirty, StatUpdate? Update);
 
     public FileCheck Inspect(IndexEntry entry, bool refreshing = false)
@@ -67,9 +72,8 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         bool same = StatScan.Matches(index, next, layout.TrustCTime);
         uint size = next.Size;
 
-        // 非空 blob 的缓存长度为零可能是 Git 的 racy 标记. 此时即使 stat 其余字段一致也要核对内容.
         if (same && !IsRacy(entry.MTimeSeconds) &&
-            (size != 0 || index.ObjectId(entry).SequenceEqual(index.HashLength == 20 ? EmptySha1 : EmptySha256)))
+            !IsSmudged(index, entry))
             return new(stamp, false, null);
         bool dirty = (entry.Size != 0 && entry.Size != size) || !MatchesContent(entry, path, stamp);
         var result = new FileCheck(stamp, dirty, dirty || same ? null : next);

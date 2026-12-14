@@ -11,14 +11,15 @@ public sealed class StatScanTests : IDisposable
 
     // 用 FileInfo 独立构造基线, 避免扫描器和测试共用 FILETIME 的换算代码.
     private byte[] Add(string name, int size = 4, uint mode = 0x81a4, int stage = 0,
-        bool assumeValid = false, int extra = 0)
+        bool assumeValid = false, int extra = 0, int hashLength = 20)
     {
         string path = FilePath(name);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllBytes(path, new byte[size]);
         File.SetLastWriteTimeUtc(path, DateTime.UnixEpoch.AddSeconds(1_700_000_000).AddTicks(2_345_678));
         var info = new FileInfo(path);
-        var entry = Entry(name, version: 3, stage: stage, mode: mode, assumeValid: assumeValid, extra: extra);
+        var entry = Entry(name, version: 3, hashLength: hashLength,
+            stage: stage, mode: mode, assumeValid: assumeValid, extra: extra);
         var stat = entry.AsSpan(0, 40);
         stat.Clear();
         WriteUInt32BigEndian(stat, (uint)new DateTimeOffset(info.CreationTimeUtc).ToUnixTimeSeconds());
@@ -28,6 +29,50 @@ public sealed class StatScanTests : IDisposable
         WriteUInt32BigEndian(stat[24..], mode);
         WriteUInt32BigEndian(stat[36..], (uint)info.Length);
         return entry;
+    }
+
+    [Theory]
+    [InlineData("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")]
+    [InlineData("473a0f4c3be8a93681a267e3b1e9a7dc" +
+                "da1185436fe141f7749120a303721813")]
+    public void EmptyBlobsDoNotUseCandidateSlots(string emptyBlob)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var oid = Convert.FromHexString(emptyBlob);
+        byte[] Empty(string name, uint mode = 0x81a4)
+        {
+            var entry = Add(name, 0, mode, hashLength: oid.Length);
+            oid.CopyTo(entry, 40);
+            return entry;
+        }
+
+        var clean = Enumerable.Range(0, 283)
+            .Select(i => Empty($"empty-{i:D3}")).ToArray();
+        var ctime = Empty("ctime");
+        ctime[7] ^= 1;
+        var smudged = Empty("smudged");
+        smudged[40 + oid.Length - 1] ^= 1;
+        var index = GitIndex.Parse(Create(3, [
+            ctime, Empty("deleted"), .. clean, Empty("link", 0xa000),
+            Empty("mtime"), Empty("size"), smudged
+        ], oid.Length), oid.Length);
+        File.Delete(FilePath("deleted"));
+        DateTime time = File.GetLastWriteTimeUtc(FilePath("size"));
+        File.SetLastWriteTimeUtc(FilePath("mtime"), time.AddSeconds(1));
+        File.WriteAllText(FilePath("size"), "x");
+        File.SetLastWriteTimeUtc(FilePath("size"), time);
+
+        string[] expected =
+            ["ctime", "deleted", "link", "mtime", "size", "smudged"];
+        foreach (bool trust in new[] { true, false })
+        {
+            var paths = trust ? expected : expected[1..];
+            var stat = StatScan.Candidates(scratch.FullName, index, trust);
+            var tree = TreeScan.Read(scratch.FullName, index, trust,
+                indexSeconds: 1_800_000_000);
+            Assert.Equal(paths, stat.Select(e => e.Path));
+            Assert.Equal(paths, tree.Candidates.Select(e => e.Path));
+        }
     }
 
     [Fact]

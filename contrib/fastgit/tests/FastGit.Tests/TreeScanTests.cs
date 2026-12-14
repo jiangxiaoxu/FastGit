@@ -85,6 +85,19 @@ public sealed class TreeScanTests : IDisposable
     }
 
     [Fact]
+    public void RechecksEmptyBlobAtRacyBoundary()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var file = Tracked("file", mode: 0x81ed, text: "");
+        Convert.FromHexString("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+            .CopyTo(file, 40);
+        var index = GitIndex.Parse(Create(2, [file]));
+        long modified = index.Entries[0].MTimeSeconds;
+        Assert.Empty(Scan(index, indexSeconds: modified + 1).Candidates);
+        Assert.Single(Scan(index, indexSeconds: modified).Candidates);
+    }
+
+    [Fact]
     public void DistinguishesCreationTimeAndRacyModificationTime()
     {
         if (!OperatingSystem.IsWindows()) return;

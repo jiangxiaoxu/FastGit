@@ -70,7 +70,9 @@ internal static unsafe partial class StatScan
     private static bool Unchanged(GitIndex index, in IndexEntry entry, bool trustCTime, char* fullPath, Span<char> relative)
     {
         if (entry.Mode is not (0x81a4 or 0x81ed) || entry.Stage != 0 || entry.IntentToAdd ||
-            entry.AssumeValid || entry.SkipWorktree || entry.Size == 0 || entry.Path.Length >= relative.Length)
+            entry.AssumeValid || entry.SkipWorktree ||
+            WorktreeFiles.IsSmudged(index, entry) ||
+            entry.Path.Length >= relative.Length)
             return false;
 
         // 长路径前缀下 Win32 不会自动把斜杠转换为反斜杠.

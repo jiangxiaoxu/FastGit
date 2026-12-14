@@ -58,6 +58,26 @@ function Assert-Discovery([string]$Mode, [switch]$Cold) {
         ($Mode -eq 'no' -and $text.Contains('? '))) { throw "Unexpected untracked fixture for $Mode" }
 }
 
+function Assert-ToolsStatus([string]$Step, [string]$Marker, $Before) {
+    # Query first so the reference cannot mask a late notification.
+    $actual = Invoke-Program $Exe @('status')
+    $expected = Invoke-Program $git ($scan + 'status') -Environment $native
+    $context = "Tools $Step, core.fsmonitor=$monitor"
+    Assert-ProgramEqual $actual $expected $context
+    if (![Text.Encoding]::UTF8.GetString($expected.Stdout).Contains($Marker)) {
+        throw "Missing $Marker for $context"
+    }
+    $after = Get-Stats
+    if ($Before -and (!$after.watching -or $after.pid -ne $Before.pid -or
+        $after.fullScans -ne $Before.fullScans -or
+        $after.forwarded -ne $Before.forwarded -or
+        $after.incrementalScans -le $Before.incrementalScans)) {
+        $stats = @($Before, $after) | ConvertTo-Json -Compress
+        throw "Expected incremental status for $context. $stats"
+    }
+    $after
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Program $git @('init', '-q', '-b', 'main')
@@ -116,7 +136,66 @@ try {
     # 外部暂存重命名后不手工失效. 可以交给 Git 重算, 结果必须与直接扫描一致.
     $null = Invoke-Program $git @('mv', 'Script/old.as', 'Script/改名 [01].as')
     foreach ($mode in 'all', 'normal', 'no') { Assert-Discovery $mode }
-    Write-Host 'Discovery passed. Native scans, warm hits and staged rename matched uncached Git.'
+
+    # Cross all three discovery limits in the same clean checkout.
+    $native = @{ FASTGIT_BYPASS = '1' }
+    $null = Invoke-Program $Exe @('self', 'stop')
+    for ($i = 0; $i -lt 283; $i++) {
+        Set-FixtureFiles @{ "Script/empty-$i.as" = '' }
+    }
+    $null = Invoke-Program $git @(
+        'add', '--', 'Script', 'Content', 'Source', 'new.txt'
+    ) -Environment $native
+    $null = Invoke-Program $git @(
+        '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        'commit', '-qm', 'large'
+    ) -Environment $native
+    for ($i = 0; $i -lt 8200; $i++) {
+        [IO.File]::WriteAllText("$repo/Script/cache-$i.tmp", '')
+    }
+    for ($i = 0; $i -lt 130; $i++) {
+        Set-FixtureFiles @{ "Script/build-$i/drop.tmp" = '' }
+    }
+    [void][IO.Directory]::CreateDirectory("$repo/Tools")
+    # Exclude timing-dependent advice from the byte comparison.
+    $null = Invoke-Program $git @(
+        'config', 'advice.statusUoption', 'false'
+    ) -Environment $native
+    $null = Invoke-Program $git @(
+        'config', 'core.untrackedCache', 'true'
+    ) -Environment $native
+    foreach ($monitor in 'true', 'false') {
+        $null = Invoke-Program $git @(
+            'config', 'core.fsmonitor', $monitor
+        ) -Environment $native
+        $null = Invoke-Program $git @('status') -Environment $native
+        $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+        $warm = Get-HotReadStats {
+            Assert-ToolsStatus 'warm' 'working tree clean'
+        }
+        Set-FixtureFiles @{ 'Tools/new.txt' = 'new' }
+        $added = Assert-ToolsStatus 'add' 'Tools/' $warm
+        Set-FixtureFiles @{
+            'Tools/new.txt' = 'changed'
+            'Script/empty-282.as' = 'changed'
+            'Script/build-129/keep.tmp' = 'visible'
+        }
+        $edited = Assert-ToolsStatus 'edit' 'Script/empty-282.as' $added
+        [IO.File]::Delete("$repo/Script/build-129/keep.tmp")
+        Set-FixtureFiles @{ 'Script/empty-282.as' = '' }
+        $restored = Assert-ToolsStatus 'restore' 'Tools/' $edited
+        [IO.File]::Delete("$repo/Tools/new.txt")
+        $null = Assert-ToolsStatus 'delete' 'working tree clean' $restored
+    }
+    Write-Host 'Discovery and incremental Tools edits matched uncached Git.'
 } finally {
-    Remove-TestSandbox @($repo)
+    try {
+        if (Test-Path -LiteralPath "$repo/.git") {
+            $null = Invoke-Program $git @(
+                'fsmonitor--daemon', 'stop'
+            ) -ExpectedExit -1
+        }
+    } finally {
+        Remove-TestSandbox @($repo)
+    }
 }

@@ -4,7 +4,8 @@ using System.Runtime.InteropServices;
 
 namespace FastGit;
 
-internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates, string[] Others, int Directories)
+internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
+    string[] Others, int Directories, int OtherCount)
 {
     public static TreeScan Read(string root, GitIndex index, bool trustCTime, long indexSeconds)
     {
@@ -124,11 +125,15 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates, string[]
                     throw new IOException("Directory enumeration omitted an existing tracked directory.");
                 }
             }
+            // A wide untracked set can be enumerated by Git separately.
+            // Keep the tracked scan and never expose a partial path list.
+            if (otherCount > others.Length)
+                return new(candidates, [], queued, otherCount);
             var paths = others[..otherCount];
             if (new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase).Count != paths.Length)
                 throw new NotSupportedException("Ambiguous untracked paths in tree scan.");
             Array.Sort(paths, GitPath.Compare);
-            return new(candidates, paths, queued);
+            return new(candidates, paths, queued, otherCount);
         }
 
         private void Visit(int directory, Span<char> buffer, int rootLength)
@@ -169,8 +174,8 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates, string[]
                     if (!lookup.TryGetValue(relative, out int id))
                     {
                         int slot = Interlocked.Increment(ref otherCount) - 1;
-                        if (slot >= others.Length) throw new NotSupportedException("Too many untracked roots.");
-                        others[slot] = relative.ToString();
+                        if (slot < others.Length)
+                            others[slot] = relative.ToString();
                         continue;
                     }
                     if (!relative.SequenceEqual(Name(id)))
@@ -190,8 +195,11 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates, string[]
                     ref readonly var entry = ref index.Entries[id];
                     var actual = StatScan.Current(entry, ((long)data.SizeHigh << 32) | data.SizeLow,
                         ((long)data.CreatedHigh << 32) | data.CreatedLow, ((long)data.ModifiedHigh << 32) | data.ModifiedLow);
-                    state[id] = link || entry.Mode == 0xa000 || entry.Size == 0 ||
-                        actual.MTimeSeconds >= indexSeconds || !StatScan.Matches(index, actual, trustCTime) ? (byte)2 : (byte)1;
+                    state[id] = link || entry.Mode == 0xa000 ||
+                        WorktreeFiles.IsSmudged(index, entry) ||
+                        actual.MTimeSeconds >= indexSeconds ||
+                        !StatScan.Matches(index, actual, trustCTime)
+                        ? (byte)2 : (byte)1;
                 } while (FindNextFileW(handle, &data) != 0);
                 int error = Marshal.GetLastPInvokeError();
                 if (error != 18) throw new IOException("Incomplete worktree enumeration.", new Win32Exception(error));

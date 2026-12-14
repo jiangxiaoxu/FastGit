@@ -309,10 +309,10 @@ internal sealed partial class Repository(string root) : IDisposable
         TreeScan? tree = mode == "no" ? null :
             TreeScan.Read(root, Index, layout.TrustCTime, new DateTimeOffset(watch!.IndexStamp.Modified).ToUnixTimeSeconds());
         scannedDirectories = tree?.Directories ?? 0;
-        untrackedCandidates = tree?.Others.Length ?? 0;
+        untrackedCandidates = tree?.OtherCount ?? 0;
         var plan = Files.Prepare(tree?.Candidates);
         var snapshot = StatusRecords.FromWorktree(Index, Files, plan);
-        if (tree != null && !UntrackedPaths.Discover(git, snapshot, mode, tree.Others))
+        if (tree != null && !UntrackedPaths.Discover(git, snapshot, mode, tree))
             throw new NotSupportedException("untracked scope requires full Git traversal");
         refresh = plan;
         scanFallback = null;

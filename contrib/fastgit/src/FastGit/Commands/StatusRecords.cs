@@ -326,8 +326,17 @@ internal sealed class StatusRecords
         return result;
     }
 
-    public bool ReplaceUntracked(HashSet<string> scopes, string[] found)
+    public bool ReplaceUntracked(HashSet<string>? scopes, string[] found)
     {
+        if (scopes == null)
+        {
+            _others.Clear();
+            _others.AddRange(found);
+            _others.Sort(PathOrder);
+            _v2Z = null;
+            return true;
+        }
+
         bool Selected(string path)
         {
             foreach (var prefix in scopes)
