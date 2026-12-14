@@ -20,7 +20,7 @@ internal sealed partial class Repository
         long writes = indexWrites, declined = forwarded;
         long failures = failedDiscoveries;
         long ignored = ignoredWrites, recovered = journalWrites;
-        long batches = scanBatches;
+        long batches = scanBatches, aborted = abortedScans;
         long imports = importedTrees;
         int? buffer = watch?.BufferBytes;
         double tree = treeScanSeconds, child = git.ElapsedSeconds;
@@ -83,6 +83,7 @@ internal sealed partial class Repository
                 JournalWrites = journalWrites - recovered,
                 ImportedTrees = importedTrees - imports,
                 ScanBatches = scanBatches - batches,
+                AbortedScans = abortedScans != aborted ? abortedScans - aborted : null,
                 WatchBufferBytes = watch?.BufferBytes ?? buffer,
                 PeakBatchBytes = peakBatchBytes,
                 PeakQueueBytes = peakQueueBytes,
@@ -91,6 +92,10 @@ internal sealed partial class Repository
                 Gaps = overflows - gaps,
                 Journal = watch?.HasJournal,
                 Gap = gap,
+                GapDetail = gap == null ? null : ActivityEntry.SafeGapDetail(lastGapDetail),
+                RenewalBlocker = invalidation != null &&
+                    Observation.IsRenewalBlocker(lastRenewalBlocker)
+                    ? lastRenewalBlocker : null,
                 Invalidation = invalidation,
                 ScanFallback = scan
             }.Save(root);

@@ -3,10 +3,15 @@ using System.Diagnostics;
 
 namespace FastGit;
 
+internal sealed class ScanInterruption(string reason, bool gap = false) : Exception(reason)
+{
+    public bool Gap { get; } = gap;
+}
+
 internal sealed partial class Repository
 {
     private long backgroundBatches, backgroundStats, coalescedEvents;
-    private long scanBatches;
+    private long scanBatches, abortedScans;
     private long statScans, baselineStarts, sharedReads;
     private readonly DateTime startedAt = DateTime.UtcNow;
 
@@ -30,6 +35,7 @@ internal sealed partial class Repository
             // Abandon the baseline before accepting another query.
             const string reason = "background notification read failed";
             lastGap = reason;
+            lastGapDetail = null;
             overflows++;
             Reset(reason);
             new ActivityEntry("gap", "watch", ActivityEntry.Since(start),
@@ -41,27 +47,56 @@ internal sealed partial class Repository
     // on their owning thread. The worker has sole use of the snapshot
     // and Git until joined. Only the foreground drain advances the USN
     // cursor or interprets queued notifications.
-    private T ScanWithNotifications<T>(Func<T> read)
+    private T ScanWithNotifications<T>(Func<CancellationToken, T> read,
+        bool interruptible = false)
     {
         if (watch is not { CanCollect: true } current ||
-            index is not { Entries.Length: > 4096 }) return read();
-        using var scan = Task.Run(read);
+            index is not { Entries.Length: > 4096 }) return read(default);
+        using var stop = interruptible ? new CancellationTokenSource() : null;
+        using var scan = Task.Run(() => read(stop?.Token ?? default));
+        ScanInterruption? interruption = null;
         T result;
         try
         {
-            WaitHandle[] handles =
-                [((IAsyncResult)scan).AsyncWaitHandle, .. current.Signals];
-            while (current.CanCollect && WaitHandle.WaitAny(handles) != 0)
+            var done = ((IAsyncResult)scan).AsyncWaitHandle;
+            WaitHandle[] handles = [done, .. current.Signals];
+            long nextCheck = Environment.TickCount64 + 1000, checkedThrough = 0;
+            while (current.CanCollect || stop != null)
             {
-                coalescedEvents += current.Collect();
-                scanBatches++;
+                int timeout = stop == null ? Timeout.Infinite :
+                    (int)Math.Max(0, nextCheck - Environment.TickCount64);
+                int ready = current.CanCollect ? WaitHandle.WaitAny(handles, timeout)
+                    : done.WaitOne(timeout) ? 0 : WaitHandle.WaitTimeout;
+                if (ready == 0) break;
+                if (ready != WaitHandle.WaitTimeout)
+                {
+                    coalescedEvents += current.Collect();
+                    scanBatches++;
+                }
+                if (stop == null || Environment.TickCount64 < nextCheck) continue;
+                interruption = current.CheckScan(ref checkedThrough);
+                if (interruption != null)
+                {
+                    stop.Cancel();
+                    break;
+                }
+                nextCheck = Environment.TickCount64 + 1000;
             }
         }
         finally
         {
             // Never let a task outlive the watch or a reused index.
-            result = scan.GetAwaiter().GetResult();
+            try { result = scan.GetAwaiter().GetResult(); }
+            catch (Exception e) when (interruption != null &&
+                (CanReadBaseline(e) || e is OperationCanceledException cancelled &&
+                    cancelled.CancellationToken == stop!.Token))
+            {
+                throw interruption;
+            }
         }
+        // The worker can finish a synchronous Git call just after the
+        // baseline failed validation. Discard that result as well.
+        if (interruption != null) throw interruption;
         return result;
     }
 

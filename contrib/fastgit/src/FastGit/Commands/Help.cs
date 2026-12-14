@@ -16,6 +16,8 @@ internal static class Help
             "(1-1000, default 20).\n" +
             "logs --path               Print the current log file path.\n" +
             "logs --clear              Clear this worktree's logs.",
+        ["report"] = "report [--json] [--limit <n>]  Summarize logged status directory scans offline " +
+            "(1-1000 events, default 1000).",
         ["doctor"] = "doctor [--json]           Check worktree, index location and monitoring support.",
         ["index"] = "index inspect [--json]    Read version, object format, checksum and extensions.\nindex plan                Preview stat refresh eligibility without writing.\nindex verify              Compare index entries against git ls-files --stage -z.",
         ["verify"] = "verify [--full]            Compare cached status and index to Git, optionally bypass Git caches.",
@@ -59,7 +61,7 @@ internal static class Help
             var topic = args[0] == "help" ? args[1] : args[0];
             if (Topics.TryGetValue(topic, out var help)) return Result.Text($"Usage: {tool} " + help);
         }
-        if (args[0] == "logs") return LogCommand.Run(route);
+        if (args[0] is "logs" or "report") return LogCommand.Run(route);
         if (args is ["version"]) return Result.Text($"FastGit {typeof(Program).Assembly.GetName().Version!.ToString(3)}");
         if (args is ["capabilities"] or ["capabilities", "--json"])
         {

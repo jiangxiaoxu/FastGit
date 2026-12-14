@@ -24,6 +24,10 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long JournalWrites { get; init; }
     public long ImportedTrees { get; init; }
     public long ScanBatches { get; init; }
+    public long AbortedScans { get; init; }
+    public string? LastGapDetail { get; init; }
+    public string? RenewalBlocker { get; init; }
+    public string? LastRenewalBlocker { get; init; }
     public int WatchBufferBytes { get; init; }
     public int PeakBatchBytes { get; init; }
     public int PeakQueueBytes { get; init; }
@@ -42,6 +46,7 @@ internal sealed record Capabilities(string Platform, string Fallback, string[] C
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(ServiceStats))]
 [JsonSerializable(typeof(IndexReport))]
+[JsonSerializable(typeof(ActivityReport))]
 internal sealed partial class Reports : JsonSerializerContext;
 
 internal sealed partial class Repository
@@ -182,6 +187,10 @@ internal sealed partial class Repository
             JournalWrites = journalWrites,
             ImportedTrees = importedTrees,
             ScanBatches = scanBatches,
+            AbortedScans = abortedScans,
+            LastGapDetail = lastGapDetail,
+            RenewalBlocker = watch?.RenewalBlocker,
+            LastRenewalBlocker = lastRenewalBlocker,
             WatchBufferBytes = watch?.BufferBytes ?? 0,
             PeakBatchBytes = Math.Max(peakBatchBytes,
                 watch?.PeakBatchBytes ?? 0),
@@ -204,9 +213,12 @@ internal sealed partial class Repository
             Watching: {stats.Watching}
             USN cross-check: {stats.Journal}
             Last monitoring gap: {stats.LastGap ?? "-"}
+            Last gap detail: {stats.LastGapDetail ?? "-"}
             Last invalidation: {stats.LastInvalidation ?? "-"}
+            Renewal blocker: {stats.RenewalBlocker ?? "-"}, last expiry: {stats.LastRenewalBlocker ?? "-"}
             Generation: {generation}, hits: {hits}, misses: {misses}
             Full scans: {fullScans} (native: {nativeScans}), incremental scans: {incrementalScans}, notification gaps: {overflows}
+            Scans stopped early: {abortedScans}
             Directories: {scannedDirectories}, untracked candidates: {untrackedCandidates}
             Last scan fallback: {scanFallback ?? "-"}
             Index transitions: {indexTransitions}

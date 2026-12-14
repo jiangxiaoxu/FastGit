@@ -9,15 +9,26 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
     string[] Others, int Directories, int OtherCount)
 {
     internal UInt128[] FileIds { get; private init; } = [];
-    public static TreeScan Read(string root, GitIndex index, bool trustCTime, long indexSeconds)
+    public static TreeScan Read(string root, GitIndex index, bool trustCTime,
+        long indexSeconds, CancellationToken stop = default)
     {
         if (!OperatingSystem.IsWindows()) throw new NotSupportedException("Windows directory enumeration is required.");
-        return new Walker(root, index, trustCTime, indexSeconds).Read();
+        stop.ThrowIfCancellationRequested();
+        return new Walker(root, index, trustCTime, indexSeconds, stop).Read();
     }
+
+    // Parallel.For can combine an interrupted reader with a sibling
+    // that failed to open a directory removed during the same scan.
+    internal static bool CanDiscard(AggregateException error, CancellationToken stop) =>
+        error.InnerExceptions.Count != 0 && error.InnerExceptions.All(e =>
+            e is IOException or NotSupportedException or UnauthorizedAccessException ||
+            e is OperationCanceledException cancelled && stop.IsCancellationRequested &&
+                cancelled.CancellationToken == stop);
 
     // 文件 ID 直接使用索引下标. 目录 ID 取反, 路径借用第一条子项的前缀.
     // 查询直接使用 Win32 文件名组成的 span, 不给每个目录和文件分配字符串.
-    private sealed class Walker(string root, GitIndex index, bool trustCTime, long indexSeconds) :
+    private sealed class Walker(string root, GitIndex index, bool trustCTime,
+        long indexSeconds, CancellationToken stop) :
         IEqualityComparer<int>, IAlternateEqualityComparer<ReadOnlySpan<char>, int>
     {
         private readonly List<(int First, int Length)> directories = [default];
@@ -80,6 +91,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             visited = new bool[directories.Count];
             visited[0] = true;
             var options = ScanOptions;
+            options.CancellationToken = stop;
             try
             {
                 int start = 0;
@@ -100,8 +112,9 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     start = end;
                 }
             }
-            catch (AggregateException error) when (error.InnerExceptions.All(e => e is IOException or NotSupportedException or UnauthorizedAccessException))
+            catch (AggregateException error) when (CanDiscard(error, stop))
             {
+                stop.ThrowIfCancellationRequested();
                 throw new NotSupportedException(error.InnerExceptions[0].Message, error);
             }
 
@@ -184,6 +197,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                 int cursor = 0;
                 while (cursor != 0 || ReadDirectory(handle, page))
                 {
+                    if (cursor == 0) stop.ThrowIfCancellationRequested();
                     var name = ReadName(page[cursor..], out int step,
                         out var flags, out var fileId);
                     cursor = step == 0 ? 0 : cursor + step;

@@ -143,10 +143,50 @@ public sealed class IndexWriterTests : IDisposable
         });
         Assert.Equal(2, validations);
         Assert.Equal(WriteResult.Written, result);
-        Assert.Equal(published, File.ReadAllBytes(path));
+        Assert.NotNull(published);
+        Assert.NotNull(published.Previous);
+        Assert.NotNull(published.Identity);
+        Assert.NotEqual(published.Previous, published.Identity);
+        Assert.Equal(FileIdentity.At(path), published.Identity);
+        Assert.Equal(published.Data, File.ReadAllBytes(path));
         Assert.Equal(IndexWriter.Serialize(index, updates).AsSpan(),
             GitIndex.Read(path).Data);
         Assert.False(File.Exists(path + ".lock"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PublicationRequiresTheSameFileAndAllBytes(bool replace)
+    {
+        var index = Baseline();
+        var path = Save(index);
+        var previous = FileIdentity.At(path);
+        Assert.Equal(WriteResult.Written, IndexWriter.Commit(path, index,
+            out var published, [Refresh(index.Entries[0])], () => true));
+        Assert.NotNull(published);
+        Assert.Equal(previous, published.Previous);
+        Assert.True(IndexWriter.Matches(path, published.Data,
+            out var identity));
+        Assert.Equal(published.Identity, identity);
+
+        var stamp = File.GetLastWriteTimeUtc(path);
+        if (replace)
+        {
+            File.WriteAllBytes(path + ".lock", published.Data);
+            File.Move(path + ".lock", path, overwrite: true);
+        }
+        else
+        {
+            var changed = published.Data.ToArray();
+            changed[^21] ^= 0xff;
+            File.WriteAllBytes(path, changed);
+        }
+        File.SetLastWriteTimeUtc(path, stamp);
+        Assert.Equal(replace, IndexWriter.Matches(path, published.Data,
+            out identity));
+        if (replace) Assert.NotEqual(published.Identity, identity);
+        else Assert.Equal(published.Identity, FileIdentity.At(path));
     }
 
     [Fact]
@@ -192,8 +232,10 @@ public sealed class IndexWriterTests : IDisposable
         var index = Baseline();
         var path = Save(index);
         int validations = 0;
-        var result = IndexWriter.Commit(path, index, out _, [Refresh(index.Entries[0])], () => ++validations < rejectAt);
+        var result = IndexWriter.Commit(path, index, out var published,
+            [Refresh(index.Entries[0])], () => ++validations < rejectAt);
         Assert.Equal(WriteResult.Changed, result);
+        Assert.Null(published);
         Assert.Equal(rejectAt, validations);
         Assert.Equal(index.Data, File.ReadAllBytes(path));
         Assert.False(File.Exists(path + ".lock"));

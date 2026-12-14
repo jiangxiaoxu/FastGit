@@ -34,18 +34,27 @@ internal readonly partial record struct FileIdentity(ulong Volume, UInt128 Id)
 
     public static Links Inspect(string path)
     {
+        using var file = OpenLink(path);
+        return file.IsInvalid ? Links.Unknown : Inspect(file);
+    }
+
+    internal static SafeFileHandle OpenLink(string path)
+    {
         const int openReparsePoint = 0x00200000;
         const FileShare share = FileShare.ReadWrite | FileShare.Delete;
-        using var file = CreateFileW(path, 0, share, 0, FileMode.Open,
-            openReparsePoint, 0);
-        return file.IsInvalid ? Links.Unknown : Inspect(file);
+        return CreateFileW(path, 0, share, 0, FileMode.Open, openReparsePoint, 0);
     }
 
     // A write through a second name can also modify a tracked path.
     // Check the opened file, including a pending unlink, in both the
     // directory notification and the journal-only cases.
-    internal static unsafe Links Inspect(SafeFileHandle file)
+    internal static Links Inspect(SafeFileHandle file) => Inspect(file, out _);
+
+    // Keep the multiple-link veto even if the file is pending deletion
+    // or its attributes cannot be verified. Only regular files get a count.
+    internal static unsafe Links Inspect(SafeFileHandle file, out uint count)
     {
+        count = 0;
         const int standardInfo = 1, attributeTagInfo = 9;
         Span<byte> data = stackalloc byte[24];
         fixed (byte* p = data)
@@ -53,13 +62,13 @@ internal readonly partial record struct FileIdentity(ulong Volume, UInt128 Id)
             if (GetFileInformationByHandleEx(file, standardInfo, p,
                 data.Length) == 0 || data[21] != 0) return Links.Unknown;
             uint links = BinaryPrimitives.ReadUInt32LittleEndian(data[16..]);
-            if (links > 1) return Links.Multiple;
-            if (links == 0 || data[20] != 0 ||
+            if (links != 0 && data[20] == 0 &&
                 GetFileInformationByHandleEx(file, attributeTagInfo, p,
-                8) == 0 || (BinaryPrimitives.ReadUInt32LittleEndian(data) &
+                8) != 0 && (BinaryPrimitives.ReadUInt32LittleEndian(data) &
                 (uint)(FileAttributes.ReparsePoint | FileAttributes.Device |
-                    FileAttributes.Directory)) != 0) return Links.Unknown;
-            return Links.Single;
+                    FileAttributes.Directory)) == 0) count = links;
+            if (links > 1) return Links.Multiple;
+            return count == 1 ? Links.Single : Links.Unknown;
         }
     }
 

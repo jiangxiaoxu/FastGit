@@ -30,6 +30,41 @@ function Read-Events([string[]]$Options = @()) {
 	$json | ConvertFrom-Json -NoEnumerate
 }
 
+function Assert-Report {
+	$query = 'fastgit', 'report', '--json'
+	$absent = Invoke-Program $client $query $repo $common
+	$empty = $utf8.GetString($absent.Stdout) | ConvertFrom-Json
+	if ($absent.Stderr.Length -or $empty.loggedEvents -ne 0 -or
+		$empty.limit -ne 1000 -or [File]::Exists($file)) {
+		throw 'Reporting absent logs must return an empty summary'
+	}
+
+	# The small repository does not trigger a directory scan. Supply
+	# two recorded events after clearing the isolated log instead.
+	[File]::WriteAllLines($file, [string[]]@(
+		'{"command":"status","context":"shared","treeMs":25.5,"forwarded":1,"gaps":1,"gap":"USN time limit"}'
+		'{"command":"status","kind":"native","elapsedMs":80,"nativeMs":50}'
+	))
+	$full = Invoke-Program $client $query $repo $common
+	$self = Invoke-Program $Exe @('self', 'report', '--json') $repo $common
+	Assert-ProgramEqual $full $self 'offline report'
+	$report = $utf8.GetString($full.Stdout) | ConvertFrom-Json
+	if ($full.Stderr.Length -or $report.loggedEvents -ne 2 -or
+		$report.statusScans -ne 1 -or $report.forwardedScansWithGap -ne 1 -or
+		$report.forwardedTreeMs -ne 25.5 -or
+		$report.reasons.reason -notcontains 'USN time limit') {
+		throw 'Incorrect status scan report'
+	}
+	$tail = Invoke-Program $client ($query + '--limit', '1') $repo $common
+	$last = $utf8.GetString($tail.Stdout) | ConvertFrom-Json
+	if ($tail.Stderr.Length -or $last.loggedEvents -ne 1 -or
+		!$last.atLimit -or $last.statusScans -ne 0 -or
+		(Read-Events).Count -ne 2 -or (Read-Service).running) {
+		throw 'Report must limit events before filtering and stay offline'
+	}
+	$null = Read-Logs @('--clear')
+}
+
 function Read-Service([string]$Tree = $repo) {
 	$query = 'self', 'stats', '--json'
 	$result = Invoke-Program $Exe $query $Tree $common
@@ -234,6 +269,7 @@ try {
 		throw 'Log management must stay local to the worktree'
 	}
 	if ($errors) { throw "Normal differences logged as errors: $errors" }
+	Assert-Report
 	Write-Host 'Portable activity log tests passed.'
 } finally {
 	try { Stop-Services } finally { Remove-TestSandbox @() }

@@ -66,8 +66,9 @@ fastgit self --help
   change during the scan. Continuing activity falls back to Git.
   Watch-only snapshots expire after 30 seconds. With continuous USN
   coverage the first query after five minutes can renew a snapshot
-  across ordinary edits after checking index identity, rule contents
-  and HEAD. Pack and ref updates still invalidate cached output.
+  across ordinary edits and verified stat writes by this daemon after
+  checking index identity, rule contents and HEAD. Pack and ref updates
+  still invalidate cached output.
   Use `fastgit self verify --full` for an independent disk comparison.
   The [counter guide](PORTABLE.md#worktree-cache) covers shared reads,
   background work and separate scan counters.
@@ -106,14 +107,16 @@ it checks for a moved, deleted or replaced worktree and exits if the
 original directory is gone. Use `self stop` to free the memory earlier.
 
 `fastgit self logs` reads the local [activity log](PORTABLE.md#activity-logs)
-even with the service stopped. The Windows package also accepts
-`git fastgit logs`.
+even with the service stopped. `fastgit self report` summarizes directory
+scans in the most recent 1000 events. The Windows package accepts
+`git fastgit logs` and `git fastgit report`.
 
 ```powershell
 fastgit self status
 fastgit self start
 fastgit self stats --json
 fastgit self logs --json --limit 50
+fastgit self report --json
 fastgit self doctor
 fastgit self capabilities --json
 fastgit self explain -- --no-optional-locks status -uall

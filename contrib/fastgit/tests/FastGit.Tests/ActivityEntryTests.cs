@@ -46,6 +46,9 @@ public sealed class ActivityEntryTests
     [InlineData("untracked status changed")]
     [InlineData("USN missing parent")]
     [InlineData("background notification read failed")]
+    [InlineData("unresolved worktree link")]
+    [InlineData("worktree links changed")]
+    [InlineData("worktree changed during query")]
     public void OnlyAcceptsExactReasons(string reason)
     {
         Assert.Equal(reason, ActivityEntry.SafeReason(reason));
@@ -56,8 +59,24 @@ public sealed class ActivityEntryTests
     [InlineData("Git metadata: private", "Git metadata changed")]
     [InlineData("working tree changed during query: private",
         "worktree changed during query")]
+    [InlineData("working tree changed during query: multiple worktree links",
+        "multiple worktree links")]
+    [InlineData("working tree changed during query: index update",
+        "index changed during query")]
+    [InlineData("working tree changed during query: 2 worktree events (Modified private)",
+        "worktree changed during query")]
     [InlineData("USN parent open failed: 87", "USN parent open failed: 87")]
     [InlineData("USN parent open failed: 87 private", "other")]
     public void RemovesUntrustedDetails(string raw, string expected) =>
         Assert.Equal(expected, ActivityEntry.SafeReason(raw));
+
+    [Theory]
+    [InlineData("unmatched deletion")]
+    [InlineData("root deletion")]
+    [InlineData("mixed deletion")]
+    public void OnlyFixedDeletionDetailsCanBeReported(string reason)
+    {
+        Assert.Equal(reason, ActivityEntry.SafeGapDetail(reason));
+        Assert.Null(ActivityEntry.SafeGapDetail(reason + ": private"));
+    }
 }

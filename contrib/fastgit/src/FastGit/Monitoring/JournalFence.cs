@@ -20,16 +20,24 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly string _root;
     private Watermark? _cursor;
     private ImportedDirectories? capture;
+    private Action<UInt128, UInt128, uint>? indexObserver;
 
     public bool RetryLater { get; private set; }
     public bool LinksChanged { get; private set; }
+    public string? GapDetail { get; private set; }
     internal long Batch { get; private set; }
 
     public const string DeletedDirectory =
         "USN ambiguous or deleted worktree directory";
     internal enum PageError { Invalid, MissingParent, ParentLimit }
+    internal enum RewriteStage : byte { None, Closed, FileRemoved, TreeRemoved }
     internal readonly record struct DeletedTree(string Parent, int Count,
-        int Roots = 1, int Created = 0);
+        int Roots = 1, int Created = 0)
+    {
+        public string? RemovedRoot { get; init; }
+        public bool Rewritten { get; init; }
+        public string Scope => RemovedRoot ?? Parent;
+    }
     internal readonly record struct FileWrite(string Parent, UInt128 Child,
         UInt128 ParentId, bool Extended);
 
@@ -119,6 +127,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public UInt128 FirstChild { get; init; }
         public bool Ambiguous { get; init; }
         public bool DataWrite { get; init; }
+        public RewriteStage Rewrite { get; init; }
 
         // Require actual data, not an isolated CLOSE. Once any other
         // record is seen for this parent the whole batch is ineligible.
@@ -236,15 +245,42 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal bool Watches(string root) =>
         FileIdentity.At(_root) is { } id && FileIdentity.At(root) == id;
 
+    // A long scan may be invalid before it finishes. Read from the same
+    // starting point in an independent fence. Never advance the real
+    // cursor or consume notifications, including on a successful probe.
+    internal string? ScanGap(string root, ref long checkedThrough)
+    {
+        if (_cursor is not { } start || Query(_volume) is not { } end)
+            return null;
+        if (!end.Covers(start)) return "USN journal discontinuity";
+        if (end.Next == start.Next || end.Next == checkedThrough) return null;
+        checkedThrough = end.Next;
+        using var probe = TryOpen(root);
+        if (probe == null || probe._root != _root) return null;
+        probe._cursor = start;
+        var issue = probe.Drain([], out _, out _, out _);
+        // Timeouts, unfinished deletes and lagging watch notifications
+        // can resolve before the final drain. Do not cancel on those.
+        return issue switch
+        {
+            "USN missing parent" or "USN journal discontinuity" => issue,
+            DeletedDirectory when probe.GapDetail == "mixed deletion" => issue,
+            _ => null
+        };
+    }
+
     // A non-null result requires a fresh baseline. Do not report the
     // names or file IDs of other directories on the volume.
     public string? Drain(HashSet<string> directories, out bool ambiguous,
         out List<DeletedTree>? deleted, out List<FileWrite>? writes,
         ImportedDirectories? imports = null,
-        Action<UInt128>? observeFile = null)
+        Action<UInt128>? observeFile = null,
+        Action<UInt128, UInt128, uint>? observeIndex = null,
+        IgnoredDirectories? ignored = null)
     {
         Batch++;
         LinksChanged = false;
+        GapDetail = null;
         imports?.Begin();
         ambiguous = false;
         deleted = null;
@@ -262,6 +298,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         try
         {
             capture = imports;
+            indexObserver = observeIndex;
             var budget = new ReadBudget(TimeProvider.System);
             var changed = new List<string>();
             long position = start.Next;
@@ -302,6 +339,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return "USN parent open failed: 87";
 
                 var error = Resolve(parents.Items, buffer, budget, changed,
+                    LinksChanged ? null : ignored,
                     out var uncertain, out var candidate, out var vanished,
                     out var write);
                 if (error == null)
@@ -335,13 +373,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
         finally
         {
             capture = null;
+            indexObserver = null;
             parents.Dispose();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
     }
 
     private string? Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
-        ReadBudget budget, List<string> changed, out bool ambiguous,
+        ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
+        out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
         out FileWrite? write)
     {
@@ -366,8 +406,18 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (length == 0) return "USN parent path unavailable";
             int before = changed.Count;
             if (!CollectDirectory(_root, path[..length], changed,
-                id, ref candidate))
+                id, ref candidate, ignored))
+            {
+                if (!path[..length].StartsWith(_root, StringComparison.Ordinal))
+                    GapDetail = "directory casing";
+                else if (path[..length].TrimEnd('\\').Length == _root.Length)
+                    GapDetail = "root deletion";
+                else if (id.Rewrite == RewriteStage.TreeRemoved)
+                    GapDetail = "unverified ignored root";
+                else
+                    GapDetail = id.Edits.Unsafe ? "mixed deletion" : "incomplete deletion";
                 return DeletedDirectory;
+            }
             capture?.Locate(id, changed.Count == before ? null : changed[^1]);
             // A deletion needs stronger proof from the watch below.
             // Keep unrelated ambiguity separate from that decision.
@@ -488,12 +538,25 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const uint rename = 0x3000;
             const uint reparse = 0x100000;
             source?.capture?.Record(id, child.Value, reason, attrs);
+            source?.indexObserver?.Invoke(id.Value, child.Value, reason);
             ref var current = ref parents[parent];
+            // Keep the general mixed-delete veto. A separate, narrower
+            // sequence can be checked against an ignored directory and
+            // exact watch events. Removing one of several names reports
+            // HARD_LINK_CHANGE, not the final FILE_DELETE | CLOSE.
+            const uint closedDelete = 0x80000200;
+            const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
+            bool pureWrite = current.IsDataWrite(first, child.Value, reason, attrs);
+            bool removed = reason == closedDelete && (attrs & special) == 0;
             current = current with
             {
                 Edits = current.Edits.Record(child.Value, reason, attrs),
-                DataWrite = current.IsDataWrite(first, child.Value,
-                    reason, attrs)
+                DataWrite = pureWrite,
+                Rewrite = pureWrite && (reason & 0x80000000) != 0
+                    ? RewriteStage.Closed
+                    : current.Rewrite == RewriteStage.Closed && removed &&
+                        !directory && child.Value == current.FirstChild
+                    ? RewriteStage.FileRemoved : RewriteStage.None
             };
             if (current.FirstChild != child.Value ||
                 (reason & (security | hardLink | reparse)) != 0 ||
@@ -512,6 +575,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     current = current with
                     {
                         DeletedSubtree = true,
+                        Rewrite = first && removed &&
+                            parents[old].Rewrite == RewriteStage.FileRemoved
+                            ? RewriteStage.TreeRemoved : RewriteStage.None,
                         Edits = current.Edits.Merge(parents[old].Edits)
                     };
                     parents[old] = parents[--count];
@@ -612,7 +678,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     }
 
     internal static bool CollectDirectory(string root, ReadOnlySpan<char> path,
-        List<string> changed, ParentId id, ref List<DeletedTree>? candidate)
+        List<string> changed, ParentId id, ref List<DeletedTree>? candidate,
+        IgnoredDirectories? ignored = null)
     {
         path = path.TrimEnd('\\');
         if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
@@ -629,15 +696,27 @@ internal sealed unsafe partial class JournalFence : IDisposable
             !parent.StartsWith(".git/", StringComparison.Ordinal))
         {
             var edits = id.Edits;
-            if (parent.Length == 0 || edits.Unsafe || edits.Pending != 0 ||
-                edits.Removed < 2 ||
-                edits.Direct == 0 || edits.Direct >= edits.Removed ||
-                edits.Created > edits.Removed) return false;
-            // The journal cannot bind a deleted child ID to a name.
-            // Observation must prove the surviving parent is inside
-            // a wholly untracked scope and relist the entire scope.
-            (candidate ??= []).Add(new(parent, edits.Removed,
-                edits.Direct, edits.Created));
+            if (id.Rewrite == RewriteStage.TreeRemoved)
+            {
+                if (ignored?.VerifyRoot(parent) != true) return false;
+                (candidate ??= []).Add(new(parent, 2) { Rewritten = true });
+            }
+            else
+            {
+                if (edits.Unsafe || edits.Pending != 0 || edits.Removed < 2 ||
+                    edits.Direct == 0 || edits.Direct >= edits.Removed ||
+                    edits.Created > edits.Removed) return false;
+                // At the worktree root, counts alone cannot distinguish
+                // two sibling deletions. Bind the one removed directory
+                // to the identity retained from the previous baseline.
+                string? removedRoot = null;
+                if (parent.Length == 0 && (edits.Direct != 1 ||
+                    edits.Created != 0 ||
+                    (removedRoot = ignored?.RemovedRoot(id.FirstChild)) == null))
+                    return false;
+                (candidate ??= []).Add(new(parent, edits.Removed,
+                    edits.Direct, edits.Created) { RemovedRoot = removedRoot });
+            }
         }
         changed.Add(parent);
         return true;

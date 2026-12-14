@@ -63,11 +63,27 @@ internal sealed class IgnoredDirectories(RepositoryLayout layout)
             (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0;
     }
 
-    public bool InvalidatedBy(PathChange change) =>
-        change.Path.Equals(".gitignore", StringComparison.OrdinalIgnoreCase)
-        || !change.Path.Contains('/') &&
-            (roots.ContainsKey(change.Path) ||
-                checkedNames.Contains(change.Path));
+    public bool InvalidatedBy(List<PathChange> changes)
+    {
+        HashSet<string>? modified = null;
+        foreach (var change in changes)
+        {
+            string name = change.Path;
+            if (name.Equals(".gitignore", StringComparison.OrdinalIgnoreCase)) return true;
+            if (name.Contains('/')) continue;
+            if (!roots.ContainsKey(name))
+            {
+                if (checkedNames.Contains(name)) return true;
+                continue;
+            }
+            if (change.Kind != ChangeKind.Modified) return true;
+            (modified ??= new(StringComparer.Ordinal)).Add(name);
+        }
+        // Late directory timestamps still go through the Git relist.
+        // Recheck the original ignored directory once per batch.
+        return modified?.Any(name => !VerifyRoot(name) ||
+            !OrdinaryRoot(name) || !ExactName(name)) == true;
+    }
 
     public bool Covers(string path)
     {
@@ -78,6 +94,30 @@ internal sealed class IgnoredDirectories(RepositoryLayout layout)
     public bool VerifyRoot(string name) =>
         roots.TryGetValue(name, out var id) && Stamp.Read(rules) == stamp &&
         FileIdentity.At(Path.Combine(layout.Root, name)) == id;
+
+    public string? RemovedRoot(UInt128 child)
+    {
+        if (child == 0 || Stamp.Read(rules) != stamp ||
+            FileIdentity.At(Root) is not { } root) return null;
+        string? name = null;
+        foreach (var pair in roots)
+        {
+            if (pair.Value.Volume != root.Volume || pair.Value.Id != child)
+                continue;
+            if (name != null) return null;
+            name = pair.Key;
+        }
+        if (name == null) return null;
+        try
+        {
+            return PathProbe.Read(Path.Combine(Root, name)) is
+                { Opened: false, Listed: false } ? name : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     public static bool ValidPath(string path)
     {

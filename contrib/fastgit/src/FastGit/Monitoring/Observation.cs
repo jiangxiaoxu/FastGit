@@ -10,7 +10,9 @@ internal sealed record Changes(bool Metadata, bool Lost,
         !Index && !Metadata && !Lost && Paths.Count == 0;
     public bool UntrackedRemoval { get; init; }
     public bool JournalWrite { get; init; }
+    public string[]? LinkedWrite { get; init; }
     public bool RelistImport { get; init; }
+    public string? GapDetail { get; init; }
 }
 
 internal sealed class Observation : IDisposable
@@ -24,12 +26,15 @@ internal sealed class Observation : IDisposable
     private readonly string headPath, packedPath;
     private long checkedSince = Environment.TickCount64;
     private readonly Renewal renewal;
-    private readonly FileIdentity? initialIndex;
+    private FileIdentity? expectedIndex;
+    private readonly FileIdentity? gitDirectory;
+    private IndexPublication? publication;
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
+    public string? RenewalBlocker => renewal.Blocker;
     public Stamp IndexStamp => index;
     public FileIdentity RootIdentity => worktree.Identity;
     public int BufferBytes => worktree.BufferBytes;
@@ -69,7 +74,12 @@ internal sealed class Observation : IDisposable
             index = Stamp.Read(layout.IndexPath);
             infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
                 "info"));
-            if (HasJournal) initialIndex = FileIdentity.At(layout.IndexPath);
+            if (HasJournal)
+            {
+                expectedIndex = FileIdentity.At(layout.IndexPath);
+                gitDirectory = repository?.Identity ??
+                    FileIdentity.At(layout.GitDir);
+            }
             head = Stamp.Read(headPath);
             packed = Stamp.Read(packedPath);
         }
@@ -94,13 +104,67 @@ internal sealed class Observation : IDisposable
         (common == null ||
             FileIdentity.At(layout.CommonDir) == common.Identity);
 
-    public bool AcceptPublishedIndex(byte[] published)
+    // A full queue can still be intact. Only a recorded loss or a
+    // verified change of baseline can veto the in-progress tree walk.
+    internal ScanInterruption? CheckScan(ref long checkedThrough)
     {
-        // 只忽略这次自写产生的 index 通知. 其余事件保持有效, 并以最终落盘字节核实所有权.
+        if ((worktree.LastLoss ?? repository?.LastLoss ?? common?.LastLoss) is { } loss)
+            return new(loss, true);
+        if (!StillWatchingOriginalPaths()) return new("directory identity changed");
+        if (layout.HasChanged) return new("configuration or rule changed");
+        if (index != Stamp.Read(layout.IndexPath)) return new("index changed during scan");
+        return journal?.ScanGap(layout.Root, ref checkedThrough) is { } gap
+            ? new(gap, true) : null;
+    }
+
+    public bool AcceptPublishedIndex(PublishedIndex published, out Changes changes)
+    {
         var before = index;
         index = Stamp.Read(layout.IndexPath);
-        return index.Modified >= before.Modified && !Drain(true).Any &&
-            IndexWriter.Matches(layout.IndexPath, published);
+        var proof = publication;
+        try
+        {
+            changes = Drain(publishing: true);
+            if (index.Modified < before.Modified || changes.Any ||
+                !IndexWriter.Matches(layout.IndexPath, published.Data,
+                    out var actual))
+            {
+                renewal.Block("index");
+                return false;
+            }
+            // A byte-identical replacement is still another writer.
+            // Keep the original deadline and every previous blocker.
+            if (actual != null && published.Identity != null &&
+                actual != published.Identity)
+            {
+                renewal.Block("index-identity");
+                return false;
+            }
+            if (!renewal.Eligible) return true;
+            if (actual == null || published.Identity == null ||
+                expectedIndex == null || expectedIndex != published.Previous ||
+                gitDirectory != FileIdentity.At(layout.GitDir))
+                renewal.Block("index-identity");
+            else if (proof?.Confirmed(published) != true)
+                renewal.Block("index");
+            else
+                expectedIndex = actual;
+            return true;
+        }
+        finally { publication = null; }
+    }
+
+    private IndexPublication? BeginPublication()
+    {
+        if (gitDirectory is not { } directory ||
+            directory.Volume != RootIdentity.Volume ||
+            expectedIndex is not { } previous ||
+            layout.IndexPath != Path.Combine(layout.GitDir, "index"))
+            return null;
+        string? linked = common == null ? null :
+            Path.GetRelativePath(layout.CommonDir, layout.GitDir)
+                .Replace('\\', '/');
+        return new(directory, previous, linked);
     }
 
     // Git's own FSMonitor touches a cookie for each synchronization.
@@ -121,6 +185,11 @@ internal sealed class Observation : IDisposable
 
     internal enum Lifetime { Current, Verify, Expired }
 
+    internal static bool IsRenewalBlocker(string? value) => value is
+        "watch-only" or "rule" or "refs" or "index" or "index-lock" or
+        "metadata" or "prefetch" or "ambiguous-usn" or "unmatched-usn" or
+        "gap" or "index-identity" or "baseline";
+
     private static bool IsRule(ReadOnlySpan<char> name)
     {
         const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
@@ -133,9 +202,11 @@ internal sealed class Observation : IDisposable
     {
         private readonly int lifetime = hasJournal
             ? 300_000 : WatchOnlyLifetimeMs;
-        public bool Eligible { get; private set; } = hasJournal;
+        public string? Blocker { get; private set; } =
+            hasJournal ? null : "watch-only";
+        public bool Eligible => Blocker == null;
 
-        public void Block() => Eligible = false;
+        public void Block(string reason = "metadata") => Blocker ??= reason;
 
         // A rule or nested repository can affect more than this name.
         public void ObservePath(ReadOnlySpan<char> path)
@@ -145,7 +216,7 @@ internal sealed class Observation : IDisposable
             {
                 if (IsRule(path[part]))
                 {
-                    Block();
+                    Block("rule");
                     return;
                 }
             }
@@ -186,9 +257,15 @@ internal sealed class Observation : IDisposable
         {
             var tree = trees[i];
             if (tree.Roots < 1 || tree.Count <= tree.Roots ||
-                tree.Parent.Length == 0 || Invalid(tree.Parent) ||
-                knownPaths.Boundary(tree.Parent) == null ||
+                tree.Scope.Length == 0 || Invalid(tree.Scope) ||
+                knownPaths.Boundary(tree.Scope) == null ||
                 !surviving.TryAdd(tree.Parent, i)) return false;
+            if (tree.RemovedRoot != null && (trees.Count != 1 ||
+                tree.Parent.Length != 0 || tree.Roots != 1 || tree.Created != 0 ||
+                tree.Scope.Contains('/') || tree.Rewritten)) return false;
+            if (tree.Rewritten && (trees.Count != 1 || tree.Count != 2 ||
+                tree.Created != 0 || tree.Parent.Contains('/') ||
+                !MatchesRewrite(tree.Parent, changes.Paths))) return false;
         }
 
         var removed = new HashSet<string>(StringComparer.Ordinal);
@@ -231,6 +308,8 @@ internal sealed class Observation : IDisposable
             bool direct = !names.Contains(parent);
             while (names.Contains(parent)) parent = Parent(parent);
             if (!roots.TryGetValue(parent, out int i)) return false;
+            if (direct && trees[i].RemovedRoot is { } root && item.Path != root)
+                return false;
             seen[i].Count++;
             if (direct) seen[i].Roots++;
             if (added.Contains(item.Path)) seen[i].Created++;
@@ -244,9 +323,29 @@ internal sealed class Observation : IDisposable
         return true;
     }
 
+    // A closed data write followed by two final deletes must match one
+    // file and its immediate directory, in order. Keep unrelated tracked
+    // edits for the normal stat and content checks.
+    private static bool MatchesRewrite(string parent, List<PathChange> paths)
+    {
+        int first = paths.FindIndex(p => p.Kind == ChangeKind.Removed);
+        if (first < 1) return false;
+        int second = paths.FindIndex(first + 1, p => p.Kind == ChangeKind.Removed);
+        if (second < 0) return false;
+        string file = paths[first].Path, folder = paths[second].Path;
+        if (folder.LastIndexOf('/') != parent.Length ||
+            !folder.StartsWith(parent, StringComparison.Ordinal) ||
+            file.LastIndexOf('/') != folder.Length ||
+            !file.StartsWith(folder, StringComparison.Ordinal) ||
+            !IgnoredDirectories.ValidPath(file)) return false;
+        return paths.FindIndex(0, first,
+            p => p.Kind == ChangeKind.Modified && p.Path == file) >= 0;
+    }
+
     public Changes Drain(bool publishing = false, bool cachedOutput = false,
         Func<UntrackedPaths?>? relist = null,
-        IgnoredDirectories? ignored = null)
+        IgnoredDirectories? ignored = null, bool ownIndexLock = false,
+        bool checkLinks = false)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -257,7 +356,20 @@ internal sealed class Observation : IDisposable
         bool objects = false;
         bool refs = Changed(ref head, headPath);
         refs |= Changed(ref packed, packedPath);
-        if (refs) renewal.Block();
+        if (metadata) renewal.Block();
+        if (changedIndex) renewal.Block("index");
+        if (refs) renewal.Block("refs");
+        if (ownIndexLock && renewal.Eligible)
+        {
+            publication ??= BeginPublication();
+            if (publication == null) renewal.Block("index-identity");
+        }
+        else if (!publishing && publication != null)
+        {
+            // Never reuse a rolled-back or disqualified sequence.
+            publication = null;
+            renewal.Block("index-lock");
+        }
         PrefetchBatch? prefetch = null;
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -277,8 +389,20 @@ internal sealed class Observation : IDisposable
                 int end = path.LastIndexOf('/');
                 if (end < 0 || !IsCookieDirectory(path.AsSpan(0, end)))
                 {
-                    if (!(prefetch ??= new()).Accept(path, kind))
-                        renewal.Block();
+                    bool own = publication != null &&
+                        (worktreePath == null || repository == null &&
+                            worktreePath.StartsWith(".git/", StringComparison.Ordinal)) &&
+                        publication.Accept(path, kind, publishing,
+                            common != null && gitDir == layout.CommonDir);
+                    if (!own && !(prefetch ??= new()).Accept(path, kind))
+                        renewal.Block(path switch
+                        {
+                            "index.lock" => "index-lock",
+                            "index" => "index",
+                            "HEAD" or "refs" or "packed-refs" => "refs",
+                            _ when path.StartsWith("refs/", StringComparison.Ordinal) => "refs",
+                            _ => "metadata"
+                        });
                     else if (worktreePath != null && parents.Count != 0)
                         parents.Remove(worktreePath[
                             ..worktreePath.LastIndexOf('/')]);
@@ -324,13 +448,17 @@ internal sealed class Observation : IDisposable
             !metadata && !refs && journal != null
             ? new ImportedDirectories() : null;
         string? reason = journal?.Drain(parents, out ambiguous, out deleted,
-            out writes, imports, Tracked == null ? null : Tracked.Observe);
-        if (ambiguous) renewal.Block();
+            out writes, imports, Tracked == null ? null : Tracked.Observe,
+            publication == null ? null : publication.Observe,
+            imports == null ? null : ignored);
+        if (reason != null) renewal.Block("gap");
+        if (ambiguous) renewal.Block("ambiguous-usn");
         bool lost = reason != null;
         List<PathChange> events = [];
         if (!worktree.Drain(events))
         {
             lost = true;
+            renewal.Block("gap");
             reason ??= worktree.LastLoss ?? "watcher overflow";
         }
         List<PathChange> paths = [];
@@ -347,7 +475,9 @@ internal sealed class Observation : IDisposable
             else if (item.Path.Equals(".git",
                 StringComparison.OrdinalIgnoreCase))
             {
-                renewal.Block();
+                if (repository != null || item.Path != ".git" ||
+                    publication?.Accept("", item.Kind, publishing, false) != true)
+                    renewal.Block();
                 metadata |= repository != null;
             }
             else
@@ -374,9 +504,11 @@ internal sealed class Observation : IDisposable
         }
         // ID matches supplement the worktree events but cannot explain
         // a missing directory notification or a gap in monitoring.
+        int notified = paths.Count;
         Tracked?.AppendTo(paths);
         metadata |= (refs || objects) && layout.RefDependentConfig;
         bool journalWrite = false;
+        string[]? linkedWrite = null;
         bool relistImport = false;
         if (parents.Any(p =>
             !p.Equals(".git", StringComparison.OrdinalIgnoreCase) &&
@@ -395,6 +527,21 @@ internal sealed class Observation : IDisposable
             {
                 paths.Add(new(file, ChangeKind.Modified));
                 journalWrite = true;
+            }
+            else if (checkLinks && !lost && !metadata && !refs && !objects &&
+                !changedIndex && !ambiguous && deleted == null &&
+                !journal!.LinksChanged && parents.Count == 1 &&
+                writes is [var data] && parents.Contains(data.Parent) &&
+                notified > 0 && paths.Count <= 64 &&
+                paths.TrueForAll(p => p.Kind == ChangeKind.Modified) &&
+                WorktreeLinks.Resolve(layout.Root, paths[0].Path, data) is { } names &&
+                paths.TrueForAll(p => names.Contains(p.Path)))
+            {
+                // The USN record can name the original parent while
+                // the watch names another link. Require the original
+                // notification and recheck every alias in CheckWrites.
+                linkedWrite = names;
+                parents.Remove(data.Parent);
             }
             else if (imports != null && !lost && !metadata && !refs &&
                 !objects && !changedIndex && deleted == null &&
@@ -415,13 +562,14 @@ internal sealed class Observation : IDisposable
         if (!journalWrite && renewal.Eligible && parents.Any(p =>
             !p.StartsWith(".git/", StringComparison.Ordinal) ||
             !IsCookieDirectory(p.AsSpan(5))))
-            renewal.Block();
+            renewal.Block("unmatched-usn");
         // Keep every ordinary path in Changes. Writer probes queue it and
         // EnsureFresh reconciles it or drops the affected views before a
         // reply. Any path arriving during the query still forces a retry.
-        if (changedIndex || metadata || lost ||
-            prefetch is { Confirmed: false })
-            renewal.Block();
+        if (lost) renewal.Block("gap");
+        if (changedIndex) renewal.Block("index");
+        if (metadata) renewal.Block();
+        if (prefetch is { Confirmed: false }) renewal.Block("prefetch");
         if (renewal.Decide(Environment.TickCount64 - checkedSince) ==
             Lifetime.Expired)
         {
@@ -439,7 +587,9 @@ internal sealed class Observation : IDisposable
             changedIndex, refs, objects, previous)
         {
             JournalWrite = journalWrite,
-            RelistImport = relistImport
+            LinkedWrite = linkedWrite,
+            RelistImport = relistImport,
+            GapDetail = journal?.GapDetail
         };
         if (deleted != null && !lost)
         {
@@ -447,16 +597,17 @@ internal sealed class Observation : IDisposable
                 refs || objects ? null : relist?.Invoke();
             if (!CanRelist(deleted, known, changes))
             {
-                renewal.Block();
+                renewal.Block("gap");
                 return changes with
                 {
-                    Lost = true, Reason = JournalFence.DeletedDirectory
+                    Lost = true, Reason = JournalFence.DeletedDirectory,
+                    GapDetail = known == null ? "relist unavailable" : "unmatched deletion"
                 };
             }
             // A late removal with the same count may name another
             // subtree. Always relist from the actual USN ancestor.
             foreach (var tree in deleted)
-                paths.Add(new(known!.Boundary(tree.Parent)!,
+                paths.Add(new(known!.Boundary(tree.Scope)!,
                     ChangeKind.Modified));
             if (paths.All(item => item.Kind != ChangeKind.Modified ||
                 known!.Boundary(item.Path) != null))
@@ -472,9 +623,13 @@ internal sealed class Observation : IDisposable
         long now = Environment.TickCount64;
         Lifetime state = renewal.Decide(now - checkedSince);
         if (state == Lifetime.Current) return true;
-        if (state == Lifetime.Expired || initialIndex == null ||
-            FileIdentity.At(layout.IndexPath) != initialIndex ||
-            !layout.ConfirmQuietBaseline(git)) return false;
+        if (state == Lifetime.Expired) return false;
+        if (expectedIndex == null ||
+            FileIdentity.At(layout.IndexPath) != expectedIndex)
+            renewal.Block("index-identity");
+        else if (!layout.ConfirmQuietBaseline(git))
+            renewal.Block("baseline");
+        if (!renewal.Eligible) return false;
         checkedSince = now;
         return true;
     }

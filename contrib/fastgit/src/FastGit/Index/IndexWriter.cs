@@ -1,10 +1,15 @@
 using System.Buffers;
+using System.ComponentModel;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
 
 internal enum WriteResult { Written, Busy, Unavailable, Changed }
+
+internal sealed record PublishedIndex(byte[] Data, FileIdentity? Previous,
+    FileIdentity? Identity);
 
 internal readonly record struct StatUpdate(
     IndexEntry Entry,
@@ -20,7 +25,7 @@ internal static class IndexWriter
         Comparer<IndexEntry>.Create(static (x, y) => x.Offset.CompareTo(y.Offset));
 
     // 调用方负责核实内容和 racy 条目. validate 还须检查旧 index mtime 和工作区基线.
-    public static WriteResult Commit(string indexPath, GitIndex index, out byte[]? published,
+    public static WriteResult Commit(string indexPath, GitIndex index, out PublishedIndex? published,
         IReadOnlyList<StatUpdate> updates, Func<bool> validate)
     {
         published = null;
@@ -42,13 +47,14 @@ internal static class IndexWriter
             byte[] data = Serialize(index, updates);
             RandomAccess.Write(output, data, fileOffset: 0);
             RandomAccess.FlushToDisk(output);
-            if (!validate() || !Matches(indexPath, index.Data))
+            if (!validate() || !Matches(indexPath, index.Data, out var previous))
                 return WriteResult.Changed;
 
+            var result = new PublishedIndex(data, previous, Identify(output));
             // 发布和回滚都在同一独占句柄上完成, 防止恢复逻辑把仍在写入的锁当成遗留锁.
             IndexLock.RenameOpenFile(output, indexPath, replace: true);
             committed = true;
-            published = data;
+            published = result;
             return WriteResult.Written;
         }
         finally
@@ -58,9 +64,22 @@ internal static class IndexWriter
         }
     }
 
-    // index.skipHash 可让校验尾部全零. 比较全部原始字节, 无需再分配一份大型索引.
-    internal static bool Matches(string path, ReadOnlySpan<byte> baseline)
+    // File IDs are evidence for renewal. Failure to read one must not
+    // prevent a refresh that has passed both byte and worktree checks.
+    private static FileIdentity? Identify(SafeFileHandle handle)
     {
+        try { return FileIdentity.Read(handle); }
+        catch (Win32Exception) { return null; }
+    }
+
+    internal static bool Matches(string path, ReadOnlySpan<byte> baseline) =>
+        Matches(path, baseline, out _);
+
+    // index.skipHash 可让校验尾部全零. 比较全部原始字节, 无需再分配一份大型索引.
+    internal static bool Matches(string path, ReadOnlySpan<byte> baseline,
+        out FileIdentity? identity)
+    {
+        identity = null;
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -78,6 +97,7 @@ internal static class IndexWriter
                         return false;
                     baseline = baseline[read..];
                 }
+                identity = Identify(file.SafeFileHandle);
                 return true;
             }
             finally

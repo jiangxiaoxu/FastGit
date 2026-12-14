@@ -8,13 +8,16 @@ public sealed class LogCommandTests
 	[Fact]
 	public void ReadsUseBoundedLimitsInEitherOptionOrder()
 	{
-		Assert.Equal((false, 20), LogCommand.Query([]));
-		Assert.Equal((true, 20), LogCommand.Query(["--json"]));
-		Assert.Equal((false, 37), LogCommand.Query(["--limit", "37"]));
+		Assert.Equal((false, 20), LogCommand.Query([], report: false));
+		Assert.Equal((true, 20), LogCommand.Query(["--json"], report: false));
+		Assert.Equal((false, 1000), LogCommand.Query([], report: true));
+		Assert.Equal((true, 1000), LogCommand.Query(["--json"], report: true));
+		Assert.Equal((false, 37),
+			LogCommand.Query(["--limit", "37"], report: false));
 		Assert.Equal((true, 1),
-			LogCommand.Query(["--json", "--limit", "1"]));
+			LogCommand.Query(["--json", "--limit", "1"], report: true));
 		Assert.Equal((true, 1000),
-			LogCommand.Query(["--limit", "1000", "--json"]));
+			LogCommand.Query(["--limit", "1000", "--json"], report: false));
 	}
 
 	[Theory]
@@ -35,11 +38,31 @@ public sealed class LogCommandTests
 	[InlineData("--all")]
 	public void InvalidArgumentsFailLocallyBeforeOpeningLogs(string args)
 	{
-		var result = Local("logs", args.Split(' '));
-		Assert.Equal(2, result.Code);
-		Assert.Empty(result.Output);
-		Assert.Contains("logs --help",
-			Encoding.UTF8.GetString(result.Error));
+		foreach (string command in new[] { "logs", "report" })
+		{
+			var result = Local(command, args.Split(' '));
+			Assert.Equal(2, result.Code);
+			Assert.Empty(result.Output);
+			Assert.Contains($"{command} --help",
+				Encoding.UTF8.GetString(result.Error));
+		}
+	}
+
+	[Fact]
+	public void ReportIsReadOnlyAndHasLocalHelp()
+	{
+		var help = Local("report", "--help");
+		Assert.Equal(0, help.Code);
+		Assert.Contains("--limit", help.Utf8);
+		Assert.Contains("default 1000", help.Utf8);
+		Assert.Equal(help.Utf8, Local("help", "report").Utf8);
+		Assert.Contains("report", Local("capabilities").Utf8);
+		Assert.Equal(2, Local("report", "--clear").Code);
+		Assert.Equal(2, Local("report", "--path").Code);
+		var query = Local("report", "--limit", "5", "--json");
+		Assert.Equal(1, query.Code);
+		Assert.Empty(query.Output);
+		Assert.Contains("worktree root", Encoding.UTF8.GetString(query.Error));
 	}
 
 	[Fact]

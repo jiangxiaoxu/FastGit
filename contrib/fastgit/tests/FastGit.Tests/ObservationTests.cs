@@ -3,6 +3,7 @@ using static FastGit.IndexFixture;
 
 namespace FastGit;
 
+[Collection("Volume journal")]
 public sealed class ObservationTests
 {
     private static readonly GitIndex Index = GitIndex.Parse(Create(2,
@@ -92,6 +93,7 @@ public sealed class ObservationTests
 
             // The volume journal can also contain unrelated parents
             // that disappeared before the drain. Retry those gaps only.
+            List<string> gaps = [];
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 using var watch = new DirectoryWatch(root.FullName, true);
@@ -106,7 +108,10 @@ public sealed class ObservationTests
                 HashSet<string> parents = new(StringComparer.Ordinal);
                 var gap = fence.Drain(parents, out _, out var trees, out _);
                 if (gap != null && gap != JournalFence.DeletedDirectory)
+                {
+                    gaps.Add(gap);
                     continue;
+                }
                 Assert.Null(gap);
                 Assert.Contains("Scratch", parents);
                 Assert.Contains("", parents);
@@ -128,7 +133,8 @@ public sealed class ObservationTests
                 Assert.False(CanRelist(trees!, paths, changes));
                 return;
             }
-            Assert.Fail("Unable to resolve any continuous USN batch.");
+            Assert.Fail("Unable to resolve a continuous USN batch. " +
+                string.Join(", ", gaps));
         }
         finally { root.Delete(recursive: true); }
     }
@@ -238,6 +244,7 @@ public sealed class ObservationTests
         renewal.ObservePath("Tools/readme");
         renewal.ObservePath(path);
         renewal.ObservePath("Tools/other");
+        Assert.Equal("rule", renewal.Blocker);
         Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
     }
 
@@ -256,7 +263,42 @@ public sealed class ObservationTests
     {
         var renewal = new Renewal(false);
         renewal.ObservePath("Tools/test.txt");
+        renewal.Block("index");
+        Assert.Equal("watch-only", renewal.Blocker);
         Assert.Equal(Lifetime.Current, renewal.Decide(30_000));
         Assert.Equal(Lifetime.Expired, renewal.Decide(30_001));
+    }
+
+    [Theory]
+    [InlineData("index")]
+    [InlineData("index-lock")]
+    [InlineData("index-identity")]
+    [InlineData("rule")]
+    [InlineData("refs")]
+    [InlineData("metadata")]
+    [InlineData("prefetch")]
+    [InlineData("ambiguous-usn")]
+    [InlineData("unmatched-usn")]
+    [InlineData("gap")]
+    [InlineData("baseline")]
+    public void PreservesTheFirstBlockerUntilRebuild(string reason)
+    {
+        var renewal = new Renewal(true);
+        Assert.Null(renewal.Blocker);
+        renewal.Block(reason);
+        renewal.ObservePath(".gitignore");
+        renewal.Block("index-lock");
+        Assert.Equal(reason, renewal.Blocker);
+        Assert.True(IsRenewalBlocker(renewal.Blocker));
+        Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
+    }
+
+    [Fact]
+    public void RenewalReportsOnlyKnownCategories()
+    {
+        Assert.True(IsRenewalBlocker("watch-only"));
+        Assert.False(IsRenewalBlocker(null));
+        Assert.False(IsRenewalBlocker("index.lock"));
+        Assert.False(IsRenewalBlocker(".git/worktrees/test/index"));
     }
 }

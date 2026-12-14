@@ -31,7 +31,9 @@ internal sealed partial class Repository(string root) : IDisposable
     private DateTime? observedAt, verifiedAt;
     private string? lastFallback;
     private string? lastGap;
+    private string? lastGapDetail;
     private string? lastInvalidation;
+    private string? lastRenewalBlocker;
     private long retryJournalAt;
     private bool writing;
 
@@ -138,6 +140,21 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (attempt != 0 || expensive) return Fallback(reason);
             }
         }
+        catch (ScanInterruption e)
+        {
+            // The scan worker has joined. No result was published and
+            // no writer has been called. Do not enter ReadBaseline again.
+            abortedScans++;
+            if (e.Gap)
+            {
+                overflows++;
+                lastGap = e.Message;
+                lastGapDetail = e.Message == JournalFence.DeletedDirectory
+                    ? "mixed deletion" : null;
+            }
+            Reset(e.Message);
+            return Fallback(e.Message);
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or
             NotSupportedException or ArgumentException or Win32Exception or OverflowException)
         {
@@ -188,7 +205,8 @@ internal sealed partial class Repository(string root) : IDisposable
     }
 
     private Changes DrainChanges(bool canRelist = false,
-        bool checkObjects = false, bool ignoreWrites = false)
+        bool checkObjects = false, bool ignoreWrites = false,
+        bool ownIndexLock = false)
     {
         // Only the immediate foreground read may use this batch's
         // speculative stat information. Writers and retries drop it.
@@ -197,26 +215,22 @@ internal sealed partial class Repository(string root) : IDisposable
         // Build a cold lookup only if the journal found a deletion.
         var known = ignoreWrites && ignored != null && pending == null &&
             records.Count != 0 && CanLimitUntracked ? ignored : null;
+        bool checkLinks = ignoreWrites && canRelist && pending == null &&
+            records.Count != 0 && watch!.Tracked != null;
         var changes = watch!.Drain(
             cachedOutput: checkObjects || exact.Count != 0,
             relist: canRelist && pending == null ? RelistPaths : null,
-            ignored: known);
-        peakBatchBytes = Math.Max(peakBatchBytes, watch.PeakBatchBytes);
-        peakQueueBytes = Math.Max(peakQueueBytes, watch.PeakQueueBytes);
+            ignored: known, ownIndexLock: ownIndexLock, checkLinks: checkLinks);
+        RecordDrain(changes);
         if (changes.RelistImport) importedTrees++;
         if (ignored != null && (changes.Metadata || changes.Lost ||
             changes.Index || changes.Refs ||
-            changes.Paths.Exists(ignored.InvalidatedBy)))
+            ignored.InvalidatedBy(changes.Paths)))
             ignored = null;
         if (changes.Paths.Count > 0 && !changes.Lost && !changes.Metadata &&
             (records.Count != 0 || refresh != null))
             changes = CheckWrites(changes, ignored != null && known != null,
-                canRelist ? 8192 : 512);
-        if (changes.Lost)
-        {
-            overflows++;
-            lastGap = changes.Reason;
-        }
+                checkLinks, canRelist ? 8192 : 512);
         if (prefetched != null &&
             (changes.Index || changes.Metadata || changes.Lost))
         {
@@ -248,7 +262,17 @@ internal sealed partial class Repository(string root) : IDisposable
             records.Count != 0 && CanLimitUntracked ? Boundaries : null;
     }
 
-    private Changes CheckWrites(Changes changes, bool canIgnore, int limit)
+    private void RecordDrain(Changes changes)
+    {
+        peakBatchBytes = Math.Max(peakBatchBytes, watch!.PeakBatchBytes);
+        peakQueueBytes = Math.Max(peakQueueBytes, watch.PeakQueueBytes);
+        if (!changes.Lost) return;
+        overflows++;
+        lastGap = changes.Reason;
+        lastGapDetail = changes.GapDetail;
+    }
+
+    private Changes CheckWrites(Changes changes, bool canIgnore, bool checkLinks, int limit)
     {
         // The other name of a hard link may be tracked and need not
         // receive a matching notification. A relist of the reported
@@ -257,6 +281,9 @@ internal sealed partial class Repository(string root) : IDisposable
         // them during coalescing, including writes through a new name.
         canIgnore &= !changes.Objects && !changes.RelistImport;
         var probes = new HashSet<string>(StringComparer.Ordinal);
+        List<PathChange>? aliases = null;
+        if (changes.LinkedWrite is { } names && !Include(names))
+            return changes with { Metadata = true, Reason = "multiple worktree links" };
         foreach (var item in changes.Paths)
         {
             if (item.Kind != ChangeKind.Modified)
@@ -273,23 +300,56 @@ internal sealed partial class Repository(string root) : IDisposable
                 };
             string path = Path.Combine(root, item.Path);
             var links = FileIdentity.Inspect(path);
-            if (links == FileIdentity.Links.Multiple ||
-                links == FileIdentity.Links.Unknown &&
+            if (links == FileIdentity.Links.Multiple)
+            {
+                if (watch is { HasJournal: true, MayHaveLinkChanges: true })
+                    return changes with { Metadata = true, Reason = "worktree links changed" };
+                if (!checkLinks || WorktreeLinks.Resolve(root, item.Path) is not { } group ||
+                    !Include(group))
+                    return changes with { Metadata = true, Reason = "multiple worktree links" };
+                continue;
+            }
+            if (links == FileIdentity.Links.Unknown &&
                 !changes.UntrackedRemoval && watch!.MayHaveLinkChanges &&
                 !Directory.Exists(path) && !File.Exists(path))
-                return changes with
-                {
-                    Metadata = true, Reason = "multiple worktree links"
-                };
+                return changes with { Metadata = true, Reason = "unresolved worktree link" };
             if (canIgnore && (links != FileIdentity.Links.Single ||
                 !ignored!.Covers(item.Path))) canIgnore = false;
         }
+        if (aliases != null) changes.Paths.AddRange(aliases);
         if (!canIgnore) return changes;
         ignoredWrites += changes.JournalWrite ? 1 : probes.Count;
         if (changes.JournalWrite) journalWrites++;
         DropUnkeyed();
         changes.Paths.Clear();
         return changes with { Reason = null };
+
+        bool Include(string[] links)
+        {
+            // Never suppress a write through an ignored alias. Check
+            // tracked names individually and relist untracked scopes.
+            if (aliases == null && (changes.Index || changes.Refs ||
+                changes.Objects || changes.RelistImport || changes.UntrackedRemoval ||
+                changes.Paths.Exists(p => p.Kind != ChangeKind.Modified) ||
+                !CanLimitUntracked || Boundaries.HasDuplicateNames)) return false;
+            aliases ??= [];
+            canIgnore = false;
+            foreach (string name in links)
+            {
+                int slash = name.IndexOf('/');
+                string top = slash < 0 ? name : name[..slash];
+                if (layout.ContainsGitInput(Path.Combine(root, top))) return false;
+                if (Files.TryFind(name, out var entry))
+                {
+                    if (!Files.IsRegular(entry) || !Boundaries.IsTrackedFile(name))
+                        return false;
+                }
+                else if (Boundaries.Boundary(name) == null) return false;
+                if (probes.Add(name)) aliases.Add(new(name, ChangeKind.Modified));
+                if (probes.Count > 512) return false;
+            }
+            return true;
+        }
     }
 
     private void EnsureFresh(bool ignoreWrites = false)
@@ -486,7 +546,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 // The permitted overrides do not change the native file set.
                 // Keep rendering and the output cache specific to the options.
                 if (route.Config.Length == 0 && request.Format is { } format && layout.CanRender)
-                    return Result.Ok(Records(request.Mode).Render(format, request.Nul, layout.QuotePath));
+                    return Result.Ok(Records(request.Mode, interruptible: true)
+                        .Render(format, request.Nul, layout.QuotePath));
                 return Exact(route, ["status", .. args], out cacheKey,
                     request);
             }
@@ -494,7 +555,7 @@ internal sealed partial class Repository(string root) : IDisposable
         }
     }
 
-    private StatusRecords Records(string mode)
+    private StatusRecords Records(string mode, bool interruptible = false)
     {
         if (records.TryGetValue(mode, out var snapshot))
         {
@@ -502,12 +563,12 @@ internal sealed partial class Repository(string root) : IDisposable
             return snapshot;
         }
         misses++;
-        return TryNative(mode) ?? ReadBaseline(mode);
+        return TryNative(mode, interruptible) ?? ReadBaseline(mode);
     }
 
     private StatusRecords ReadBaseline(string mode)
     {
-        var result = ScanWithNotifications(() =>
+        var result = ScanWithNotifications(_ =>
             git.Worktree("status", "--porcelain=v2", "-z",
                 "--no-show-stash", $"--untracked-files={mode}"));
         if (result.Code != 0 || result.Error.Length > 0 || result.Output.Length > 16 * 1024 * 1024)
@@ -522,7 +583,10 @@ internal sealed partial class Repository(string root) : IDisposable
         return snapshot;
     }
 
-    private StatusRecords? TryNative(string mode)
+    private static bool CanReadBaseline(Exception error) =>
+        error is NotSupportedException or IOException and not UnconfirmedDeletionException;
+
+    private StatusRecords? TryNative(string mode, bool interruptible)
     {
         StatusRecords snapshot;
         // Only the untracked listing differs across -uno, -unormal
@@ -556,14 +620,15 @@ internal sealed partial class Repository(string root) : IDisposable
         {
             try
             {
-                snapshot = ScanWithNotifications(() => Discover(mode));
+                snapshot = ScanWithNotifications(token => Discover(mode, token),
+                    interruptible && mode != "no");
                 records.Add(mode, snapshot);
                 nativeScans++;
                 fullScans++;
                 observedAt = DateTime.UtcNow;
                 return snapshot;
             }
-            catch (Exception e) when (e is NotSupportedException || e is IOException and not UnconfirmedDeletionException)
+            catch (Exception e) when (CanReadBaseline(e))
             {
                 failedDiscoveries++;
                 scanFallback = e.Message;
@@ -572,7 +637,7 @@ internal sealed partial class Repository(string root) : IDisposable
         return null;
     }
 
-    private StatusRecords Discover(string mode)
+    private StatusRecords Discover(string mode, CancellationToken stop)
     {
         scannedDirectories = untrackedCandidates = 0;
         // 路径级工作树判定要求已暂存侧为空. HEAD 不可用或有暂存时保留 Git 的全局重命名语义.
@@ -591,7 +656,7 @@ internal sealed partial class Repository(string root) : IDisposable
             {
                 tree = TreeScan.Read(root, Index, layout.TrustCTime,
                     new DateTimeOffset(watch!.IndexStamp.Modified)
-                        .ToUnixTimeSeconds());
+                        .ToUnixTimeSeconds(), stop);
             }
             finally
             {
@@ -602,7 +667,9 @@ internal sealed partial class Repository(string root) : IDisposable
         scannedDirectories = tree?.Directories ?? 0;
         untrackedCandidates = tree?.OtherCount ?? 0;
         if (tree == null) statScans++;
+        stop.ThrowIfCancellationRequested();
         var plan = Files.Prepare(tree?.Candidates);
+        stop.ThrowIfCancellationRequested();
         var snapshot = StatusRecords.FromWorktree(Index, Files, plan);
         if (tree != null)
         {
@@ -648,7 +715,7 @@ internal sealed partial class Repository(string root) : IDisposable
             && File.Exists(layout.IndexPath))
         {
             var view = records.TryGetValue(status.Mode, out var known)
-                ? known : TryNative(status.Mode);
+                ? known : TryNative(status.Mode, interruptible: true);
             // On a large checkout, keep Git's verified records if the
             // native discovery declined a staged or racy index. Without
             // them every change invalidates the only cached text.
@@ -719,17 +786,20 @@ internal sealed partial class Repository(string root) : IDisposable
         if (updates.Length == 0) return reply;
 
         writing = true;
-        var outcome = IndexWriter.Commit(layout.IndexPath, Index, out var data, updates,
-            () => !DrainChanges().Any && refresh.StillValid(root));
+        var outcome = IndexWriter.Commit(layout.IndexPath, Index,
+            out var published, updates,
+            () => !DrainChanges(ownIndexLock: true).Any && refresh.StillValid(root));
         if (outcome == WriteResult.Written)
         {
             indexWrites++;
             // 核对自写后继续使用同一工作树基线. 已成功发布, 即便缓存不能沿用也不能重放写入.
             try
             {
-                if (watch!.AcceptPublishedIndex(data!))
+                bool accepted = watch!.AcceptPublishedIndex(published!, out var after);
+                RecordDrain(after);
+                if (accepted)
                 {
-                    var updated = GitIndex.Parse(data!, Index.HashLength);
+                    var updated = GitIndex.Parse(published!.Data, Index.HashLength);
                     files = Files.AfterRefresh(updated, watch.IndexStamp);
                     index = updated;
                     refresh.Published(updates);
@@ -738,7 +808,7 @@ internal sealed partial class Repository(string root) : IDisposable
                     exact.Clear(); // diff-files 等直接依赖磁盘 stat.
                     generation++;
                 }
-                else Reset();
+                else Reset(after.Reason);
             }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException
                 or Win32Exception or NotSupportedException)
@@ -758,7 +828,14 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private void Reset(string? reason = null)
     {
-        if (watch != null) lastInvalidation = reason ?? "cache cleared";
+        if (watch != null)
+        {
+            lastInvalidation = reason ?? "cache cleared";
+            lastRenewalBlocker = reason is "snapshot expired" or
+                "snapshot renewal unavailable" or
+                "working tree changed during query: snapshot expired"
+                ? watch.RenewalBlocker : null;
+        }
         // A busy volume or a protected parent can break every attempt
         // to cross-check USN. Discard this baseline first. Rebuild from
         // disk with a new directory watch and its shorter expiry.

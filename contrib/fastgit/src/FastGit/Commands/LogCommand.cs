@@ -9,21 +9,26 @@ internal static class LogCommand
 {
 	public static Result Run(Route route)
 	{
+		string command = route.Args[0];
+		bool report = command == "report";
 		var args = route.Args.AsSpan(1);
-		var query = Query(args);
-		bool clear = args is ["--clear"];
-		if (query == null && !clear && args is not ["--path"])
-			return Result.Failure("invalid log options. " +
-				$"See '{Help.Command} logs --help'.", 2);
+		var query = Query(args, report);
+		if (query == null && (report || args is not ["--clear" or "--path"]))
+			return Result.Failure($"invalid {(report ? "report" : "log")} options. " +
+				$"See '{Help.Command} {command} --help'.", 2);
 
 		string root = route.Root;
 		if (!Route.IsRoot(root))
-			return Result.Failure($"run '{Help.Command} logs' at " +
+			return Result.Failure($"run '{Help.Command} {command}' at " +
 				"the worktree root or use -C <root>.");
 		if (query is { } read)
-			return Format(ActivityLog.Tail(root, read.Limit),
-				read.Json);
-		if (clear)
+		{
+			var lines = ActivityLog.Tail(root, read.Limit);
+			return report
+				? ActivityReport.Format(lines, read.Limit, read.Json)
+				: Format(lines, read.Json);
+		}
+		if (args is ["--clear"])
 		{
 			ActivityLog.Clear(root);
 			return Result.Text("Cleared logs for this worktree.");
@@ -31,11 +36,12 @@ internal static class LogCommand
 		return Result.Text(ActivityLog.PathFor(root));
 	}
 
-	internal static (bool Json, int Limit)? Query(ReadOnlySpan<string> args)
+	internal static (bool Json, int Limit)? Query(ReadOnlySpan<string> args,
+		bool report)
 	{
 		bool json = args is ["--json", ..] or [.., "--json"];
 		if (json) args = args[0] == "--json" ? args[1..] : args[..^1];
-		if (args.IsEmpty) return (json, 20);
+		if (args.IsEmpty) return (json, report ? 1000 : 20);
 		if (args is ["--limit", var n] &&
 			int.TryParse(n, NumberStyles.None,
 				CultureInfo.InvariantCulture, out int limit) &&
@@ -47,6 +53,16 @@ internal static class LogCommand
 	internal static Result Format(IReadOnlyList<string> lines, bool json)
 	{
 		var items = new List<string>(lines.Count);
+		Read(lines, entry => items.Add(json ? Encode(entry) : Summary(entry)));
+		if (json)
+			return Result.Text("[" + string.Join(',', items) + "]");
+		return Result.Text(items.Count == 0
+			? "No events recorded for this worktree."
+			: string.Join('\n', items));
+	}
+
+	internal static void Read(IReadOnlyList<string> lines, Action<JsonElement> read)
+	{
 		foreach (var line in lines)
 		{
 			try
@@ -55,8 +71,7 @@ internal static class LogCommand
 				var entry = doc.RootElement;
 				if (entry.ValueKind != JsonValueKind.Object)
 					continue;
-				items.Add(json ? Encode(entry)
-					: Summary(entry));
+				read(entry);
 			}
 			catch (Exception e) when (e is JsonException or
 				InvalidOperationException)
@@ -64,11 +79,6 @@ internal static class LogCommand
 				// Skip bad rows and unpaired surrogates.
 			}
 		}
-		if (json)
-			return Result.Text("[" + string.Join(',', items) + "]");
-		return Result.Text(items.Count == 0
-			? "No events recorded for this worktree."
-			: string.Join('\n', items));
 	}
 
 	// Encode each object separately so malformed strings cannot leave

@@ -31,6 +31,33 @@ public sealed class TreeScanTests : IDisposable
         TreeScan.Read(root.FullName, index, trust, indexSeconds);
 
     [Fact]
+    public void CancelledScansPublishNoPartialResults()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var index = GitIndex.Parse(Create(2, [Tracked("a/file")]));
+        var token = new CancellationToken(canceled: true);
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            TreeScan.Read(root.FullName, index, true, 1_800_000_000, token));
+        Assert.Equal(token, error.CancellationToken);
+        Assert.Empty(Scan(index).Candidates);
+    }
+
+    [Fact]
+    public void SeparatesExpectedParallelFailuresFromUnrelatedExceptions()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var stop = cancellation.Token;
+        var cancelled = new OperationCanceledException(stop);
+        var mixed = new AggregateException(cancelled, new DirectoryNotFoundException());
+        Assert.False(TreeScan.CanDiscard(mixed, stop));
+        cancellation.Cancel();
+        Assert.True(TreeScan.CanDiscard(mixed, stop));
+        Assert.False(TreeScan.CanDiscard(mixed, new CancellationToken(true)));
+        Assert.False(TreeScan.CanDiscard(
+            new AggregateException(cancelled, new InvalidOperationException()), stop));
+    }
+
+    [Fact]
     public void VisitsOnlyTrackedAncestorsAndReturnsTheTopOfEachUntrackedTree()
     {
         if (!OperatingSystem.IsWindows()) return;

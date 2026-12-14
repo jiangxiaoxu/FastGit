@@ -20,6 +20,8 @@ internal sealed record ActivityEntry(string Kind, string Command,
     public int? ClientPid { get; init; }
     public string? Context { get; init; }
     public string? Gap { get; init; }
+    public string? GapDetail { get; init; }
+    public string? RenewalBlocker { get; init; }
     public string? Invalidation { get; init; }
     public string? ScanFallback { get; init; }
     public double? CpuMs { get; init; }
@@ -37,6 +39,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
     public long? JournalWrites { get; init; }
     public long? ImportedTrees { get; init; }
     public long? ScanBatches { get; init; }
+    public long? AbortedScans { get; init; }
     public int? WatchBufferBytes { get; init; }
     public int? PeakBatchBytes { get; init; }
     public int? PeakQueueBytes { get; init; }
@@ -102,11 +105,29 @@ internal sealed record ActivityEntry(string Kind, string Command,
         _ => "other"
     };
 
+    internal static string? SafeGapDetail(string? detail) => detail switch
+    {
+        "directory casing" or "root deletion" or "mixed deletion" or
+        "incomplete deletion" or "unmatched deletion" or "unverified ignored root" or
+        "relist unavailable" => detail,
+        _ => null
+    };
+
     internal static string? SafeReason(string? reason)
     {
         if (reason == null) return null;
-        if (reason.StartsWith("working tree changed during query",
-            StringComparison.Ordinal)) return "worktree changed during query";
+        const string during = "working tree changed during query: ";
+        if (reason.StartsWith(during, StringComparison.Ordinal))
+            return reason.AsSpan(during.Length) switch
+            {
+                "index update" => "index changed during query",
+                "reference or operation update" => "refs changed during query",
+                "object database update" => "objects changed during query",
+                "multiple worktree links" or "unresolved worktree link" or
+                "worktree links changed" or "snapshot expired" or
+                "configuration or rule changed" => reason[during.Length..],
+                _ => "worktree changed during query"
+            };
         if (reason.StartsWith("Git metadata:", StringComparison.Ordinal))
             return "Git metadata changed";
         if (reason.StartsWith("Git environment changed.",
@@ -119,6 +140,10 @@ internal sealed record ActivityEntry(string Kind, string Command,
             return $"USN parent open failed: {code}";
         return reason switch
         {
+            "worktree changed during query" or "Git metadata changed" or
+            "index changed during query" or "refs changed during query" or
+            "objects changed during query" or
+            "Git environment changed" or "status environment changed" or
             "USN read failed" or "USN journal discontinuity" or
             "USN parent limit" or "USN invalid page" or
             "USN missing parent" or "USN time limit" or
@@ -130,8 +155,11 @@ internal sealed record ActivityEntry(string Kind, string Command,
             "snapshot expired" or
             "snapshot renewal unavailable" or "cache cleared" or
             "background notification read failed" or "pending path budget" or
-            "multiple worktree links" or "modified path budget" or
+            "multiple worktree links" or "unresolved worktree link" or
+            "worktree links changed" or
+            "modified path budget" or
             "baseline changed during scan" or
+            "index changed during scan" or
             "directory identity changed" or "configuration or rule changed" or
             "Git metadata event" or "tracked path was a directory" or
             "index or reference needs full validation" or

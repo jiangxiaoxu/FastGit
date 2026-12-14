@@ -4,6 +4,12 @@ using static FastGit.JournalFence;
 
 namespace FastGit;
 
+// These tests inspect a whole volume. Concurrent creation and removal
+// of the installer fixtures can invalidate every journal read.
+[CollectionDefinition("Volume journal", DisableParallelization = true)]
+public sealed class VolumeJournalCollection;
+
+[Collection("Volume journal")]
 public sealed partial class JournalFenceTests
 {
     private sealed class TestClock : TimeProvider
@@ -572,6 +578,53 @@ public sealed partial class JournalFenceTests
         UInt128 child, UInt128 parent) =>
         ChildPage(start, version, child, parent, 0x80000200, true);
 
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void OnlyTheSameClosedFileCanBeRemovedAfterAWrite(int format)
+    {
+        ushort version = (ushort)format;
+        UInt128 high = version == 3 ? (UInt128)1 << 96 : 0;
+        UInt128 file = high + 2, other = high == 0 ? 3U : 2U;
+        const uint closed = 0x80000006, deleted = 0x80000200;
+        bool Candidate(params (UInt128 Child, UInt128 Parent, uint Reason, bool Dir)[] events)
+        {
+            var ids = new ParentId[4];
+            int count = 0;
+            long pos = 100;
+            foreach (var e in events)
+            {
+                var page = ChildPage(pos, version, e.Child, e.Parent, e.Reason, e.Dir);
+                Assert.True(ParsePage(page, ref pos, ids, ref count, out _));
+            }
+            Assert.Equal(1, count);
+            Assert.True(ids[0].Edits.Unsafe);
+            // Even a complete sequence requires independent proof of the
+            // ignored root and the corresponding directory notifications.
+            List<DeletedTree>? trees = null;
+            Assert.False(CollectDirectory(@"\\?\D:\repo", @"\\?\D:\repo\Scratch",
+                [], ids[0], ref trees));
+            return ids[0].Rewrite == RewriteStage.TreeRemoved;
+        }
+
+        var write = (file, (UInt128)4, 4U, false);
+        var close = (file, (UInt128)4, closed, false);
+        var remove = (file, (UInt128)4, deleted, false);
+        var folder = ((UInt128)4, (UInt128)5, deleted, true);
+        Assert.True(Candidate(write, close, remove, folder));
+        Assert.False(Candidate(write, remove, folder));
+        Assert.False(Candidate(write, close, (other, 4, deleted, false), folder));
+        Assert.False(Candidate(write, (other, 4, 1, false), close, remove, folder));
+        Assert.False(Candidate(write, close, (file, 4, deleted | 1, false), folder));
+        Assert.False(Candidate(write, close, (file, 4, deleted, true), folder));
+        Assert.False(Candidate(write, close, remove, (other, 4, deleted, false), folder));
+        Assert.False(Candidate(write, close, remove, folder, (6, 5, deleted, false)));
+        Assert.False(Candidate((6, 5, deleted, false), write, close, remove, folder));
+        Assert.False(Candidate(write, close, remove, folder, (5, 6, deleted, true)));
+        foreach (uint reason in new uint[] { 0x100, 0x800, 0x1000, 0x8000, 0x10000 })
+            Assert.False(Candidate((file, 4, reason, false), write, close, remove, folder));
+    }
+
     private static byte[] ChildPage(long start, ushort version,
         UInt128 child, UInt128 parent, uint reason, bool directory)
     {
@@ -683,6 +736,9 @@ public sealed partial class JournalFenceTests
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 File.AppendAllText(file, "x");
+                long through = 0, batch = fence.Batch;
+                var preview = fence.ScanGap(root, ref through);
+                Assert.Equal(batch, fence.Batch);
                 HashSet<string> paths = [];
                 var gap = fence.Drain(paths, out _, out var deleted,
                     out var writes);
@@ -692,6 +748,9 @@ public sealed partial class JournalFenceTests
                     Assert.Empty(paths);
                     continue;
                 }
+                // Previewing a long scan must leave the actual journal
+                // cursor at the start of the write for the final drain.
+                Assert.Null(preview);
                 Assert.Null(deleted);
                 var write = Assert.Single(writes!);
                 Assert.Equal("Saved/Db", Assert.Single(paths));

@@ -8,6 +8,7 @@ internal sealed class UntrackedPaths
 
     private int loaded;
     public bool Ready { get; private set; }
+    public bool HasDuplicateNames => tracked.Count != loaded;
 
     public UntrackedPaths(GitIndex index, bool defer = false)
     {
