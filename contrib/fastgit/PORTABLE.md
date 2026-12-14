@@ -69,10 +69,13 @@ watch failures. Check `lastInvalidation` for the last snapshot reset,
 including rule changes and expiry.
 If a deleted directory cannot be resolved, the service checks its
 surviving parent. A parent outside the worktree or inside its Git
-metadata can rule out a working file change. If the journal exceeds
-its read budget or a parent denies access, the service discards the
-snapshot and uses directory notifications for up to 30 seconds. The
-next baseline retries the journal.
+metadata can rule out a working file change. When a whole subtree
+disappears under an untracked directory, the daemon can ask Git to
+relist that directory if the journal and removal notifications agree.
+An incomplete or ambiguous deletion requires a fresh baseline.
+If the journal exceeds its read budget or a parent denies access, the
+service discards the snapshot and uses directory notifications for up
+to 30 seconds. The next baseline retries the journal.
 
 With a continuous journal, the first query after five minutes can
 reuse a snapshot across ordinary file edits. The service verifies the
@@ -90,9 +93,10 @@ Human-readable output has separate entries for common Windows, C and
 UTF-8 display settings and column widths. Other locales require a
 matching environment. Git handles long status directly on a terminal
 when column layout is configured.
-Custom filters, partial clones, submodules and different configuration
-paths can require a direct Git query. Keep clients on the same FastGit
-installation and point them at the same worktree root.
+Compatible clients can also run `git fastgit verify --full` against
+that shared snapshot. Custom filters, partial clones, submodules and
+different configuration paths can require the original environment.
+Keep clients on the same installation and worktree root.
 
 Compare two `git fastgit stats --json` reports with the same `pid`.
 Counters accumulate for the lifetime of the process.

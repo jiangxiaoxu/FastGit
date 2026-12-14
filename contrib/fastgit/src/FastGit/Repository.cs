@@ -118,12 +118,22 @@ internal sealed partial class Repository(string root) : IDisposable
         !changes.Metadata && !changes.Lost && !changes.Index &&
         !layout.NeedsExactEnvironment;
 
-    private Changes DrainChanges()
+    private Changes DrainChanges(bool canRelist = false)
     {
         // Only the immediate foreground read may use this batch's
         // speculative stat information. Writers and retries drop it.
         ClearPreviews();
-        var changes = watch!.Drain(cachedOutput: exact.Count != 0);
+        // Only a foreground reconciliation can promise an immediate
+        // relist. A writer hint or the final drain cannot make that
+        // promise on behalf of the next request.
+        var knownPaths = canRelist && pending == null &&
+            untracked is { Ready: true } && records.Count != 0 &&
+            index is { CanScopeStatus: true } &&
+            !layout.NeedsExactEnvironment && !layout.HasPromisor &&
+            !records.Values.Any(x => x.HasDirectoryReplacements)
+            ? untracked : null;
+        var changes = watch!.Drain(cachedOutput: exact.Count != 0,
+            knownPaths: knownPaths);
         if (changes.Lost)
         {
             overflows++;
@@ -162,7 +172,7 @@ internal sealed partial class Repository(string root) : IDisposable
         if (watch != null)
         {
             var previews = statPreviews;
-            var changes = DrainChanges();
+            var changes = DrainChanges(canRelist: true);
             if (changes.Metadata || changes.Lost)
                 Reset(changes.Reason);
             else if (!watch.WithinLifetime(git))

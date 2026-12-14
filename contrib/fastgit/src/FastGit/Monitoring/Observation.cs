@@ -147,7 +147,55 @@ internal sealed class Observation : IDisposable
         }
     }
 
-    public Changes Drain(bool publishing = false, bool cachedOutput = false)
+    // USN gives us counts and the surviving parent, not deleted names.
+    // Require a single connected tree of exact removals. Directory
+    // timestamps may also change as their children are removed.
+    internal static bool CanRelist(JournalFence.DeletedTree tree,
+        UntrackedPaths? knownPaths, Changes changes)
+    {
+        if (changes.Metadata || changes.Lost || changes.Index ||
+            changes.Refs || changes.Objects || tree.Count < 2 ||
+            knownPaths is not { Ready: true } ||
+            knownPaths.Boundary(tree.Parent) == null)
+            return false;
+
+        static bool Invalid(ReadOnlySpan<char> name) =>
+            name is "" or "." or ".." ||
+            name.Equals(".git", StringComparison.OrdinalIgnoreCase);
+
+        var parent = tree.Parent.AsSpan();
+        foreach (var part in parent.Split('/'))
+            if (Invalid(parent[part])) return false;
+
+        var removed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in changes.Paths)
+        {
+            if (item.Kind == ChangeKind.Modified) continue;
+            if (item.Kind != ChangeKind.Removed || !removed.Add(item.Path))
+                return false;
+        }
+        if (removed.Count != tree.Count) return false;
+
+        int direct = 0;
+        var names = removed.GetAlternateLookup<ReadOnlySpan<char>>();
+        foreach (var item in changes.Paths)
+        {
+            if (item.Kind == ChangeKind.Modified)
+            {
+                if (!removed.Contains(item.Path)) return false;
+                continue;
+            }
+            var path = item.Path.AsSpan();
+            int slash = path.LastIndexOf('/');
+            if (slash <= 0 || Invalid(path[(slash + 1)..])) return false;
+            if (path[..slash].SequenceEqual(parent)) direct++;
+            else if (!names.Contains(path[..slash])) return false;
+        }
+        return direct == 1;
+    }
+
+    public Changes Drain(bool publishing = false, bool cachedOutput = false,
+        UntrackedPaths? knownPaths = null)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -219,7 +267,8 @@ internal sealed class Observation : IDisposable
         }
 
         bool ambiguous = false;
-        string? reason = journal?.Drain(parents, out ambiguous);
+        JournalFence.DeletedTree? deleted = null;
+        string? reason = journal?.Drain(parents, out ambiguous, out deleted);
         if (ambiguous) renewal.Block();
         bool lost = reason != null;
         List<PathChange> events = [];
@@ -291,8 +340,21 @@ internal sealed class Observation : IDisposable
             changedIndex ? "index update" :
             refs ? "reference or operation update" :
             objects ? "object database update" : null;
-        return new(metadata, lost, paths, reason, changedIndex, refs,
-            objects, previous);
+        var changes = new Changes(metadata, lost, paths, reason,
+            changedIndex, refs, objects, previous);
+        // Incremental will use the original removals to relist the
+        // entire untracked boundary with Git. All other callers fail
+        // closed, including writer probes and publication checks.
+        if (deleted is { } tree && !lost &&
+            (publishing || !CanRelist(tree, knownPaths, changes)))
+        {
+            renewal.Block();
+            return changes with
+            {
+                Lost = true, Reason = JournalFence.DeletedDirectory
+            };
+        }
+        return changes;
     }
 
     // Only a foreground query can perform the periodic Git check.

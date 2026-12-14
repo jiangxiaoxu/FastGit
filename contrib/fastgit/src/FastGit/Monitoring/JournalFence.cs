@@ -20,6 +20,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     public bool RetryLater { get; private set; }
 
+    public const string DeletedDirectory =
+        "USN ambiguous or deleted worktree directory";
+    internal readonly record struct DeletedTree(string Parent, int Count);
+
     // Preserve the original four pages even on slow volumes. A burst
     // under one parent can span many more cheap pages. Limit the whole
     // extended batch to leave room for the rest of a 50 ms writer probe.
@@ -56,6 +60,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal readonly record struct ParentId(UInt128 Value, bool Extended)
     {
         public bool DeletedSubtree { get; init; }
+        // Zero once any record in the chain is not a plain deletion.
+        public int PureDeletes { get; init; }
         public UInt128 FirstChild { get; init; }
         public bool Ambiguous { get; init; }
 
@@ -99,9 +105,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     // A non-null result requires a fresh baseline. Do not report the
     // names or file IDs of other directories on the volume.
-    public string? Drain(HashSet<string> directories, out bool ambiguous)
+    public string? Drain(HashSet<string> directories, out bool ambiguous,
+        out DeletedTree? deleted)
     {
         ambiguous = false;
+        deleted = null;
         var previous = _cursor;
         _cursor = Query(_volume);
         if (previous is not { } start || _cursor is not { } end ||
@@ -144,6 +152,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
             // USN 无文件名. 仅在批内按父 ID 去重, 目录可能随时改名或被删除.
             var changed = new List<string>();
+            DeletedTree? candidate = null;
             Span<char> path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
             foreach (ParentId id in parents[..count])
             {
@@ -160,13 +169,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 if (length == 0) return "USN parent path unavailable";
                 int before = changed.Count;
                 if (!CollectDirectory(_root, path[..length], changed,
-                    id.DeletedSubtree))
-                    return "USN ambiguous or deleted worktree directory";
+                    id, ref candidate))
+                    return DeletedDirectory;
                 if (changed.Count != before && id.BlocksRenewal(changed[^1]))
                     ambiguous = true;
             }
             if (budget.Expired) return TimeLimit();
             _cursor = consumed;
+            deleted = candidate;
             directories.UnionWith(changed);
             return null;
         }
@@ -240,7 +250,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
             var child = ReadId(data[8..], extended);
             int parent = FindId(parents[..count], id);
-            if (parent < 0)
+            bool first = parent < 0;
+            if (first)
             {
                 if (id.Value == 0) return false;
                 if (count == parents.Length)
@@ -260,25 +271,41 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const uint reparse = 0x100000;
             int offset = extended ? 56 : 40;
             uint reason = ReadUInt32LittleEndian(data[offset..]);
-            bool directory = (ReadUInt32LittleEndian(data[(offset + 12)..]) &
-                (uint)FileAttributes.Directory) != 0;
+            var attrs = (FileAttributes)ReadUInt32LittleEndian(
+                data[(offset + 12)..]);
+            bool directory = (attrs & FileAttributes.Directory) != 0;
+            int deletes = parents[parent].PureDeletes;
+            if (first || deletes > 0)
+            {
+                const uint close = 0x80000000;
+                bool plain = child.Value != 0 && reason == (delete | close)
+                    && (attrs & FileAttributes.ReparsePoint) == 0;
+                parents[parent] = parents[parent] with
+                {
+                    PureDeletes = plain ? deletes + 1 : 0
+                };
+            }
             if (parents[parent].FirstChild != child.Value ||
                 (reason & (security | hardLink | reparse)) != 0 ||
                 directory && (reason & (create | delete | rename)) != 0)
                 parents[parent] = parents[parent] with { Ambiguous = true };
 
             // A directory removed in this batch cannot be opened by ID.
-            // Its deletion reports the surviving parent. Carry the need
-            // to prove it is outside the worktree up the deletion chain.
+            // Roll up the entire chain. A prior rename, link or other
+            // edit must still disqualify the surviving parent.
             if (directory && (reason & delete) != 0)
             {
                 int old = FindId(parents[..count], child);
                 if (old == parent) return false;
                 if (old >= 0)
                 {
+                    int descendants = parents[old].PureDeletes;
+                    deletes = parents[parent].PureDeletes;
                     parents[parent] = parents[parent] with
                     {
-                        DeletedSubtree = true
+                        DeletedSubtree = true,
+                        PureDeletes = deletes > 0 && descendants > 0
+                            ? deletes + descendants : 0
                     };
                     parents[old] = parents[--count];
                 }
@@ -325,7 +352,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     }
 
     internal static bool CollectDirectory(string root, ReadOnlySpan<char> path,
-        List<string> changed, bool deletedSubtree)
+        List<string> changed, ParentId id, ref DeletedTree? candidate)
     {
         path = path.TrimEnd('\\');
         if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
@@ -338,9 +365,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
         // Rebase removes its own progress directories. A surviving
         // parent strictly inside .git can only cover Git metadata.
         // Observation still checks those events and repository stamps.
-        if (deletedSubtree && parent != ".git" &&
+        if (id.DeletedSubtree && parent != ".git" &&
             !parent.StartsWith(".git/", StringComparison.Ordinal))
-            return false;
+        {
+            // Observation must still prove the boundary and match the
+            // whole deletion to notifications before allowing a relist.
+            if (parent.Length == 0 || id.PureDeletes < 2 ||
+                candidate != null) return false;
+            candidate = new(parent, id.PureDeletes);
+        }
         changed.Add(parent);
         return true;
     }

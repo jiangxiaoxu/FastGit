@@ -152,6 +152,12 @@ The root `git.exe` is an unstripped build product. Test the assembled
   A stage-zero symlink can participate in scoped status. Git checks
   its target text. The daemon only refreshes stat data for regular
   files. Gitlinks still need a full submodule check.
+- A removed directory can leave only its surviving parent's ID in
+  the journal. `Monitoring/JournalFence.cs` counts pure delete records
+  across the chain. `Monitoring/Observation.cs` requires matching
+  notifications for the complete tree under a known untracked parent.
+  Only the next foreground reconciliation can accept that evidence and
+  relist the entire untracked boundary. Writer hints stay conservative.
 - `Index/UntrackedDirectories.cs` enumerates candidate subtrees under
   a byte budget. Git checks the ignore rules in bounded batches. A
   partial enumeration never proves a subtree empty. Uncertain roots

@@ -43,6 +43,13 @@ function Get-IndexState {
 	"$ticks " + (Get-FileHash -LiteralPath $index -Algorithm SHA256).Hash
 }
 
+function Remove-GeneratedTree {
+	$path = [Path]::GetFullPath($generated)
+	$expected = [Path]::Combine($sandbox, 'warm status', 'Tools', 'Generated')
+	if ($path -cne [Path]::GetFullPath($expected)) { throw "Bad path $path" }
+	if ([Directory]::Exists($path)) { [Directory]::Delete($path, $true) }
+}
+
 function Compare-Status(
 	[string[]]$Command, $Before, [switch]$Edit, [switch]$Hit
 ) {
@@ -76,13 +83,7 @@ function Compare-Status(
 	if ($after.pid -ne $Before.pid -or $hits + $misses -lt 1) {
 		throw "$context bypassed or restarted PID $($Before.pid)"
 	}
-	if (Test-JournalFallback $Before $after) {
-		if ($after.fullScans -le $Before.fullScans) {
-			throw "$context no rebuild after $($after.lastGap)"
-		}
-		Write-Host "$context checking recovery after $($after.lastGap)"
-		return Compare-Status $Command $after -Hit
-	}
+	Assert-ReadContinuity $Before $after $context
 	if ($after.overflows -ne $Before.overflows -or
 		$after.fullScans -ne $Before.fullScans -or
 		$after.statScans -ne $Before.statScans -or
@@ -98,6 +99,27 @@ function Compare-Status(
 function Test-WarmStatus([string]$Scenario, [switch]$ReadOnly) {
 	$initialIndex = Get-IndexState
 	$entries = Invoke-Native $stage
+	Invoke-MonitoredTrial {
+		param($retry)
+		if ($retry) {
+			[File]::Delete($loose)
+			[File]::Delete("$repo/Tools/second.txt")
+			Remove-GeneratedTree
+			if ($scenario -eq 'bulk') {
+				foreach ($file in $base[99..630]) {
+					[File]::WriteAllText($file, 'base')
+					[File]::SetLastWriteTimeUtc($file, $stamp)
+				}
+			}
+			$reset = 'self', 'cache', 'invalidate'
+			$null = Invoke-Program $Exe $reset -Environment $settings
+		}
+		Test-WarmSequence
+	}
+	$null = Invoke-Program $Exe @('self', 'stop')
+}
+
+function Test-WarmSequence {
 	if ($scenario -eq 'modes') {
 		$last = Compare-Status $none
 		$last = Compare-Status $all $last
@@ -133,6 +155,21 @@ function Test-WarmStatus([string]$Scenario, [switch]$ReadOnly) {
 		$last = Compare-Status $all $last
 		[File]::Delete($other)
 		$last = Compare-Status $long $last -Edit -Hit
+
+		# Deleting a whole tree can leave USN with only its surviving
+		# parent. Keep a visible sibling in the same untracked scope.
+		foreach ($group in 1..8) {
+			$dir = "$generated/group$group"
+			[void][Directory]::CreateDirectory($dir)
+			foreach ($i in 1..17) {
+				[File]::WriteAllText("$dir/test-$i.cs", 'generated')
+			}
+		}
+		$last = Compare-Status $all $last -Edit
+		$last = Compare-Status $long $last -Hit
+		Remove-GeneratedTree
+		$last = Compare-Status $all $last -Edit
+		$last = Compare-Status $long $last -Hit
 	}
 	if ($scenario -eq 'rename') {
 		$last = Compare-Status ($all + '--no-renames') $last
@@ -146,13 +183,13 @@ function Test-WarmStatus([string]$Scenario, [switch]$ReadOnly) {
 	Assert-ProgramEqual (Invoke-Native $stage) $entries "$scenario OIDs"
 	Write-Host "$scenario passed with $($last.fullScans) full scans," `
 		"$($last.statScans) stat scans and $($last.hits) hits."
-	$null = Invoke-Program $Exe @('self', 'stop')
 }
 
 $sandbox = New-TestSandbox
 $repo = "$sandbox/warm status"
 $index = "$repo/.git/index"
 $loose = "$repo/Tools/new.txt"
+$generated = "$repo/Tools/Generated"
 $stamp = [DateTime]::UnixEpoch.AddYears(50)
 $raceTime = $stamp.AddYears(1)
 $race = "$repo/base/1.txt"

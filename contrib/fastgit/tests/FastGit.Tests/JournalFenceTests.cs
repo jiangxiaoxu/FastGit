@@ -184,7 +184,7 @@ public sealed class JournalFenceTests
     [Theory]
     [InlineData(2)]
     [InlineData(3)]
-    public void ResolvesDeletedParentsOnlyOutsideTheWorktree(int format)
+    public void MixedDeletesStillRequireAWorktreeRebuild(int format)
     {
         ushort version = (ushort)format;
         UInt128 high = version == 3 ? (UInt128)1 << 96 : 0;
@@ -212,13 +212,88 @@ public sealed class JournalFenceTests
 
         const string root = @"\\?\E:\Repo";
         List<string> changed = [];
+        DeletedTree? candidate = null;
         Assert.True(CollectDirectory(root, root + @"-other\Temp", changed,
-            ids[0].DeletedSubtree));
+            ids[0], ref candidate));
         Assert.False(CollectDirectory(root, root, changed,
-            ids[0].DeletedSubtree));
+            ids[0], ref candidate));
         Assert.False(CollectDirectory(root, root + @"\Src", changed,
-            ids[0].DeletedSubtree));
+            ids[0], ref candidate));
+        Assert.Null(candidate);
         Assert.Empty(changed);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void PureDeletesRollUpAcrossPagesToOneSurvivingParent(int format)
+    {
+        ushort version = (ushort)format;
+        ParentId[] ids = new ParentId[3];
+        int count = 0;
+        long position = 100;
+        foreach (var page in new[]
+        {
+            ChildPage(100, version, 6, 3, 0x80000200, false),
+            ChildPage(200, version, 5, 2, 0x80000200, false),
+            DeletePage(300, version, 3, 2),
+            DeletePage(400, version, 2, 1)
+        })
+            Assert.True(ParsePage(page, ref position, ids, ref count,
+                out _));
+        Assert.Equal(1, count);
+        Assert.Equal(4, ids[0].PureDeletes);
+        Assert.True(ids[0].BlocksRenewal("Tools"));
+
+        const string root = @"\\?\E:\Repo";
+        List<string> changed = [];
+        DeletedTree? candidate = null;
+        Assert.False(CollectDirectory(root, root, changed,
+            ids[0], ref candidate));
+        Assert.True(CollectDirectory(root, root + @"\Tools", changed,
+            ids[0], ref candidate));
+        Assert.False(CollectDirectory(root, root + @"\Other", changed,
+            ids[0], ref candidate));
+        Assert.Equal(new DeletedTree("Tools", 4), candidate);
+        Assert.Equal(new[] { "Tools" }, changed);
+    }
+
+    [Theory]
+    [InlineData(0x1000)] // Rename from
+    [InlineData(0x2000)] // Rename to
+    [InlineData(0x10000)] // Hard link
+    [InlineData(0x100000)] // Reparse
+    [InlineData(0x800)] // Security
+    [InlineData(0x4)] // Truncate
+    [InlineData(0x100)] // Create
+    [InlineData(0, true)] // Reparse attribute on a plain delete
+    public void UnsafeDescendantsStayUnsafeAcrossDeletes(
+        int reason, bool reparse = false)
+    {
+        foreach (ushort version in new ushort[] { 2, 3 })
+        {
+            ParentId[] ids = new ParentId[3];
+            int count = 0;
+            long position = 100;
+            var first = ChildPage(100, version, 4, 3,
+                0x80000200 | (uint)reason, false);
+            if (reparse)
+            {
+                int offset = 8 + (version == 2 ? 40 : 56) + 12;
+                WriteUInt32LittleEndian(first.AsSpan(offset), 0x400);
+            }
+            foreach (var page in new[]
+            {
+                first, ChildPage(200, version, 5, 3, 0x80000200, false),
+                DeletePage(300, version, 3, 2),
+                DeletePage(400, version, 2, 1)
+            })
+                Assert.True(ParsePage(page, ref position, ids, ref count,
+                    out _));
+            Assert.Equal(1, count);
+            Assert.True(ids[0].DeletedSubtree);
+            Assert.Equal(0, ids[0].PureDeletes);
+        }
     }
 
     private static byte[] DeletePage(long start, ushort version,
@@ -289,14 +364,16 @@ public sealed class JournalFenceTests
     {
         const string root = @"\\?\E:\Work\Repo";
         List<string> changed = [];
-        Assert.True(CollectDirectory(root, root + @"\.git", changed, true));
-        Assert.True(CollectDirectory(root, root + @"\.git\refs",
-            changed, true));
-        Assert.False(CollectDirectory(root, root + @"\.github",
-            changed, true));
-        Assert.False(CollectDirectory(root, root + @"\src\.git",
-            changed, true));
-        Assert.False(CollectDirectory(root, root, changed, true));
+        var id = new ParentId(1, true) { DeletedSubtree = true };
+        DeletedTree? candidate = null;
+        bool Collect(string path) =>
+            CollectDirectory(root, path, changed, id, ref candidate);
+        Assert.True(Collect(root + @"\.git"));
+        Assert.True(Collect(root + @"\.git\refs"));
+        Assert.False(Collect(root + @"\.github"));
+        Assert.False(Collect(root + @"\src\.git"));
+        Assert.False(Collect(root));
+        Assert.Null(candidate);
         Assert.Equal(new[] { ".git", ".git/refs" }, changed);
     }
 
@@ -305,15 +382,16 @@ public sealed class JournalFenceTests
     {
         const string root = @"\\?\E:\Work\Repo";
         List<string> changed = [];
-        Assert.True(CollectDirectory(root, root + @"\", changed, false));
-        Assert.True(CollectDirectory(root, root + "\\Code\\\u811a\u672c",
-            changed, false));
-        Assert.True(CollectDirectory(root, root + @"-2\Other", changed, false));
-        Assert.True(CollectDirectory(root, @"\\?\E:\Work", changed, false));
-        Assert.True(CollectDirectory(root, @"\\?\D:\Work\Repo\Other",
-            changed, false));
-        Assert.False(CollectDirectory(root, @"\\?\E:\Work\repo\Other",
-            changed, false));
+        DeletedTree? candidate = null;
+        bool Collect(string path) =>
+            CollectDirectory(root, path, changed, default, ref candidate);
+        Assert.True(Collect(root + @"\"));
+        Assert.True(Collect(root + "\\Code\\\u811a\u672c"));
+        Assert.True(Collect(root + @"-2\Other"));
+        Assert.True(Collect(@"\\?\E:\Work"));
+        Assert.True(Collect(@"\\?\D:\Work\Repo\Other"));
+        Assert.False(Collect(@"\\?\E:\Work\repo\Other"));
+        Assert.Null(candidate);
         Assert.Equal(new[] { "", "Code/脚本" }, changed);
     }
 
@@ -341,11 +419,12 @@ public sealed class JournalFenceTests
                 File.AppendAllText(Path.Combine(sibling, "ignored"), "a");
                 File.AppendAllText(Path.Combine(root, "a"), "a");
                 File.AppendAllText(Path.Combine(nested, "b"), "b");
-                if (fence.Drain(changed, out _) != null)
+                if (fence.Drain(changed, out _, out var candidate) != null)
                 {
                     Assert.Empty(changed);
                     continue;
                 }
+                Assert.Null(candidate);
                 Assert.Equal(new[] { "", "Src/Child" }, changed.Order(StringComparer.Ordinal));
                 return;
             }
