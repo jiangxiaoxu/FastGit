@@ -412,21 +412,15 @@ committed. Always specify pathspecs explicitly:
 
 ```bash
 # Good: stage and commit specific files
-git commit -sm "your message here" path/to/file.c other/file.h
+git commit -m "your message here" path/to/file.c other/file.h
 
 # Bad: stages everything, including untracked garbage
 git add -A && git commit -m "message"
 ```
 
-The `-s` flag adds a Signed-off-by trailer, which is required for this
-project.
-
-When AI assistance is used to author or co-author a commit, add a
-Co-authored-by trailer identifying the model:
-
-```bash
-git commit -s --trailer "Co-authored-by: <model-name>" -m "message" file.c
-```
+For FastGit commits, keep Git's author and committer metadata. Do not
+append sign-off, co-author or AI attribution trailers. Follow upstream
+submission rules separately when preparing patches for upstream.
 
 ### Pushing Changes
 
@@ -498,7 +492,7 @@ git log --oneline path/to/changed/file | head -10
 Then use the exact title:
 
 ```bash
-git commit -sm "fixup! release: add Mac OSX installer build" path/to/file
+git commit -m "fixup! release: add Mac OSX installer build" path/to/file
 ```
 
 ## Rebasing Workflow
@@ -1116,7 +1110,7 @@ Git fork:
   `setup`, `scalar`) or a subsystem name (e.g. `tests`, `refs`).
 - **Body**: Flowing English prose, no bullet points. Wrap at 76 columns.
 - **ASCII only**: No Unicode characters anywhere in the message.
-- **Trailers**: `Signed-off-by` is mandatory. `Assisted-by` for AI.
+- **Trailers**: Apply upstream requirements only to upstream submissions.
 - The subject line must accurately describe the diff content. If a commit
   adds `--git-dir=.` to one invocation, do not title it "wrap bare repo
   commands in subshell with `GIT_DIR`".
