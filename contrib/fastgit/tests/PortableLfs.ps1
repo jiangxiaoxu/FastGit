@@ -48,7 +48,8 @@ function Get-CloneStats {
 try {
 	[void][IO.Directory]::CreateDirectory($repo)
 	$version = (Invoke-PortableGit @('lfs', 'version')).Trim()
-	if ($version -cnotmatch '^git-lfs/3\.8\.1(\s|$)') {
+	$tag = (& "$PSScriptRoot/../scripts/Get-PackageNames.ps1").Tag
+	if (!$version.StartsWith("git-lfs/3.8.1 (FastGit/$tag; ")) {
 		throw "Unexpected Git LFS version: $version"
 	}
 	$null = Invoke-PortableGit @('init', '-q', '-b', 'main')
@@ -82,6 +83,23 @@ try {
 	$file = "$clone/sample.bin"
 	if ((Get-FileHash -LiteralPath $file).Hash -cne $hash.Hash) {
 		throw 'LFS smudge did not restore the original bytes'
+	}
+	$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo))
+	if ($drive.DriveFormat -eq 'ReFS') {
+		Add-Type -Path "$PSScriptRoot/LfsCowBlocks.cs"
+		$cluster = [FastGit.Tests.LfsCowBlocks]::ClusterSize($repo)
+		$prefix = "$($oid.Substring(0, 2))/$($oid.Substring(2, 2))"
+		$path = "lfs/objects/$prefix/$oid"
+		$from = "$repo/.git/$path"
+		# Local push, fetch, then a delayed checkout after download.
+		foreach ($to in "$bare/$path", "$clone/.git/$path", $file) {
+			$shared = [FastGit.Tests.LfsCowBlocks]::SharedBytes(
+				$from, $to, $cluster)
+			if ($shared -ne 64KB) {
+				throw "Shared $shared of 65536 bytes at $to"
+			}
+			$from = $to
+		}
 	}
 
 	$null = Get-HotReadStats {

@@ -59,7 +59,7 @@ function Copy-ReleasePayload {
 	# The fingerprint order is shared with Package-Portable.ps1.
 	$daemon = 'ucrt64/libexec/fastgit/fastgit-daemon'
 	$components = 'ucrt64/bin/git.exe', 'ucrt64/bin/fastgit-client.dll',
-		"$daemon.exe"
+		"$daemon.exe", 'ucrt64/bin/git-lfs.exe'
 	$fingerprint = "$daemon.build"
 	$hashes = [File]::ReadAllLines("$portable/$fingerprint")
 	$gitCore = 'ucrt64/libexec/git-core/git.exe'
@@ -67,6 +67,8 @@ function Copy-ReleasePayload {
 		'ucrt64/libexec/git-core/git-merge-one-file'
 		'usr/share/fastgit/source.zip'
 		'usr/share/fastgit/COPYING'
+		'usr/share/fastgit/lfs/LICENSE.md'
+		'usr/share/fastgit/lfs/git-lfs-vendor-v3.8.1.tar.gz'
 		'usr/share/fastgit/dotnet/LICENSE.TXT'
 		'usr/share/fastgit/dotnet/THIRD-PARTY-NOTICES.TXT'
 	)

@@ -1,0 +1,686 @@
+diff --git a/commands/command_filter_process.go b/commands/command_filter_process.go
+index 0eeae0997861..6d4faed60d31 100644
+--- a/commands/command_filter_process.go
++++ b/commands/command_filter_process.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"os"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 
+@@ -52,13 +53,8 @@ func filterCommand(cmd *cobra.Command, args []string) {
+ 		ExitWithError(err)
+ 	}
+ 
+-	var supportsDelay bool
+-	for _, cap := range caps {
+-		if cap == "capability=delay" {
+-			supportsDelay = true
+-			break
+-		}
+-	}
++	supportsDelay := slices.Contains(caps, "capability=delay")
++	fastGitFiles := slices.Contains(caps, git.FastGitFileCapability)
+ 
+ 	skip := filterSmudgeSkip || cfg.Os.Bool("GIT_LFS_SKIP_SMUDGE", false)
+ 	filter := filepathfilter.New(cfg.FetchIncludePaths(), cfg.FetchExcludePaths(), filepathfilter.GitIgnore, cfg.Git)
+@@ -81,11 +77,10 @@ func filterCommand(cmd *cobra.Command, args []string) {
+ 
+ 		switch req.Header["command"] {
+ 		case "clean":
+-			s.WriteStatus(statusFromErr(nil))
+ 			w = pktline.NewPktlineWriter(os.Stdout, cleanFilterBufferCapacity)
+ 
+ 			var ptr *lfs.Pointer
+-			ptr, err = clean(gitfilter, w, req.Payload, req.Header["pathname"], -1)
++			ptr, err = cleanFilterRequest(gitfilter, s, w, fastGitFiles)
+ 
+ 			if ptr != nil {
+ 				n = ptr.Size
+@@ -114,10 +109,14 @@ func filterCommand(cmd *cobra.Command, args []string) {
+ 			}
+ 
+ 			w = pktline.NewPktlineWriter(os.Stdout, smudgeFilterBufferCapacity)
++			var to io.Writer = w
++			if fastGitFiles && req.Header["fastgit-destination"] == "1" {
++				to = &fastGitSmudgeWriter{Writer: w, scanner: s}
++			}
+ 			if req.Header["can-delay"] == "1" {
+ 				var ptr *lfs.Pointer
+ 
+-				n, delayed, ptr, err = delayedSmudge(gitfilter, s, w, req.Payload, q, req.Header["pathname"], skip, filter)
++				n, delayed, ptr, err = delayedSmudge(gitfilter, s, to, req.Payload, q, req.Header["pathname"], skip, filter)
+ 
+ 				if delayed {
+ 					ptrs[req.Header["pathname"]] = ptr
+@@ -129,7 +128,7 @@ func filterCommand(cmd *cobra.Command, args []string) {
+ 					break
+ 				}
+ 
+-				n, err = smudge(gitfilter, w, from, req.Header["pathname"], skip, filter)
++				n, err = smudge(gitfilter, to, from, req.Header["pathname"], skip, filter)
+ 				if err == nil {
+ 					delete(ptrs, req.Header["pathname"])
+ 				}
+diff --git a/commands/fastgit.go b/commands/fastgit.go
+new file mode 100644
+index 000000000000..ab4933381c1e
+--- /dev/null
++++ b/commands/fastgit.go
+@@ -0,0 +1,57 @@
++package commands
++
++import (
++	"io"
++	"os"
++
++	"github.com/git-lfs/git-lfs/v3/git"
++	"github.com/git-lfs/git-lfs/v3/lfs"
++)
++
++func cleanFilterRequest(gf *lfs.GitFilter, s *git.FilterProcessScanner, to io.Writer, fastGitFiles bool) (*lfs.Pointer, error) {
++	req := s.Request()
++	name := req.Header["pathname"]
++	from, size := req.Payload, int64(-1)
++	if token, offered := req.Header["fastgit-source"]; fastGitFiles && offered {
++		var src *os.File
++		if len(cfg.Extensions()) == 0 {
++			src, size = openFastGitSource(cfg.LocalWorkingDir(), name, token)
++		}
++		if src != nil {
++			source := &lfs.FastGitSource{File: src}
++			defer source.Release()
++			from = source
++		}
++		if err := s.ReplyFastGitClean(src != nil); err != nil {
++			ExitWithError(err)
++		}
++	}
++	if err := s.WriteStatus(git.StatusSuccess); err != nil {
++		ExitWithError(err)
++	}
++	return clean(gf, to, from, name, size)
++}
++
++type fastGitSmudgeWriter struct {
++	io.Writer
++	scanner *git.FilterProcessScanner
++}
++
++func (w *fastGitSmudgeWriter) OfferFastGitFile(f *os.File, p *lfs.Pointer) bool {
++	// Remote fallback may revisit readLocalFile. Offer at most once.
++	s := w.scanner
++	w.scanner = nil
++	if s == nil {
++		return false
++	}
++	token, size := fastGitFileToken(f)
++	if token == "" || size != p.Size {
++		return false
++	}
++	accept, err := s.OfferFastGitSmudge(p.Oid, token)
++	if err != nil {
++		// A broken protocol cannot be retried as a download error.
++		ExitWithError(err)
++	}
++	return accept
++}
+diff --git a/commands/fastgit_other.go b/commands/fastgit_other.go
+new file mode 100644
+index 000000000000..fb9eee9aebef
+--- /dev/null
++++ b/commands/fastgit_other.go
+@@ -0,0 +1,9 @@
++//go:build !windows
++
++package commands
++
++import "os"
++
++func openFastGitSource(root, name, token string) (*os.File, int64) { return nil, -1 }
++
++func fastGitFileToken(*os.File) (string, int64) { return "", -1 }
+diff --git a/commands/fastgit_windows.go b/commands/fastgit_windows.go
+new file mode 100644
+index 000000000000..df263846af72
+--- /dev/null
++++ b/commands/fastgit_windows.go
+@@ -0,0 +1,55 @@
++package commands
++
++import (
++	"encoding/hex"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strconv"
++	"unsafe"
++
++	"github.com/git-lfs/git-lfs/v3/tools"
++	"golang.org/x/sys/windows"
++)
++
++// A filter's logical pathname need not name its input (e.g. hash-object
++// --path). Reopen the same file without sharing writes before checking Git's
++// identity and size. Existing writers cause a normal stream response.
++func openFastGitSource(root, name, token string) (*os.File, int64) {
++	local, err := filepath.Localize(name)
++	if err != nil || root == "" || token == "" {
++		return nil, -1
++	}
++	src, err := os.OpenInRoot(root, local)
++	if err != nil {
++		return nil, -1
++	}
++	defer src.Close()
++	f, err := tools.ReopenWithoutWriters(src)
++	if err != nil {
++		return nil, -1
++	}
++	id, size := fastGitFileToken(f)
++	if id != token {
++		f.Close()
++		return nil, -1
++	}
++	return f, size
++}
++
++func fastGitFileToken(f *os.File) (string, int64) {
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Size() < 64*1024 || !tools.IsReFS(f) {
++		return "", -1
++	}
++	defer runtime.KeepAlive(f)
++	h := windows.Handle(f.Fd())
++	// FILE_ID_INFO requires 8-byte alignment. The wire format preserves its
++	// memory order: 8-byte volume serial and the 16-byte ReFS file ID.
++	var id [3]uint64
++	raw := unsafe.Slice((*byte)(unsafe.Pointer(&id)), unsafe.Sizeof(id))
++	if err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, &raw[0], uint32(len(raw))); err != nil {
++		return "", -1
++	}
++	return hex.EncodeToString(raw) + ":" + strconv.FormatInt(info.Size(), 10), info.Size()
++}
+diff --git a/commands/fastgit_windows_test.go b/commands/fastgit_windows_test.go
+new file mode 100644
+index 000000000000..fde90ac11031
+--- /dev/null
++++ b/commands/fastgit_windows_test.go
+@@ -0,0 +1,57 @@
++package commands
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/windows"
++)
++
++func TestFastGitFileIdentity(t *testing.T) {
++	root := t.TempDir()
++	dir := filepath.Join(root, "sub")
++	require.NoError(t, os.Mkdir(dir, 0755))
++	name := "sub/asset file.bin"
++	data := make([]byte, 65537)
++	for _, path := range []string{name, "other.bin"} {
++		require.NoError(t, os.WriteFile(filepath.Join(root, path), data, 0644))
++	}
++	f, err := os.Open(filepath.Join(root, name))
++	require.NoError(t, err)
++	defer f.Close()
++	var fs [32]uint16
++	var serial, max, flags uint32
++	require.NoError(t, windows.GetVolumeInformationByHandle(windows.Handle(f.Fd()), nil, 0,
++		&serial, &max, &flags, &fs[0], uint32(len(fs))))
++	token, size := fastGitFileToken(f)
++	if !strings.EqualFold(windows.UTF16ToString(fs[:]), "ReFS") {
++		require.Empty(t, token)
++		t.Skip("positive file identity tests require a ReFS temp directory")
++	}
++	require.Regexp(t, "^[0-9a-f]{48}:65537$", token)
++	require.Equal(t, int64(len(data)), size)
++	src, got := openFastGitSource(root, name, token)
++	require.NotNil(t, src)
++	writer, err := os.OpenFile(f.Name(), os.O_WRONLY, 0)
++	require.ErrorIs(t, err, windows.ERROR_SHARING_VIOLATION)
++	require.Nil(t, writer)
++	require.NoError(t, src.Close())
++	require.Equal(t, size, got)
++	writer, err = os.OpenFile(f.Name(), os.O_WRONLY, 0)
++	require.NoError(t, err)
++	src, _ = openFastGitSource(root, name, token)
++	require.Nil(t, src)
++	require.NoError(t, writer.Close())
++	for _, path := range []string{"other.bin", "missing.bin", "./" + name, "../" + name, filepath.Join(root, name)} {
++		src, got = openFastGitSource(root, path, token)
++		require.Nil(t, src, path)
++		require.Equal(t, int64(-1), got)
++	}
++	for _, bad := range []string{"", token + "1", token[:48] + ":065537"} {
++		src, _ = openFastGitSource(root, name, bad)
++		require.Nil(t, src)
++	}
++}
+diff --git a/git/fastgit_test.go b/git/fastgit_test.go
+new file mode 100644
+index 000000000000..695c30e89769
+--- /dev/null
++++ b/git/fastgit_test.go
+@@ -0,0 +1,99 @@
++package git
++
++import (
++	"bytes"
++	"io"
++	"runtime"
++	"testing"
++
++	"github.com/git-lfs/pktline"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitNegotiation(t *testing.T) {
++	for _, tc := range []struct {
++		name        string
++		offer       bool
++		bypass, cow string
++		active      bool
++	}{
++		{"stock", false, "", "", false},
++		{"enabled", true, "", "", runtime.GOOS == "windows"},
++		{"disabled", true, "", "0", false},
++		{"bypass", true, "1", "1", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Setenv("FASTGIT_BYPASS", tc.bypass)
++			t.Setenv("FASTGIT_LFS_COW", tc.cow)
++			var in, out bytes.Buffer
++			offer := []string{"capability=clean", "capability=smudge", "capability=delay"}
++			if tc.offer {
++				offer = append(offer, FastGitFileCapability)
++			}
++			require.NoError(t, pktline.NewPktline(nil, &in).WritePacketList(offer))
++			got, err := NewFilterProcessScanner(&in, &out).NegotiateCapabilities()
++			require.NoError(t, err)
++			if !tc.active {
++				offer = offer[:3]
++			}
++			require.Equal(t, offer, got)
++			reply, err := pktline.NewPktline(&out, nil).ReadPacketList()
++			require.NoError(t, err)
++			require.Equal(t, offer, reply)
++		})
++	}
++}
++
++func TestFastGitCleanFraming(t *testing.T) {
++	for _, body := range []string{"", "0001", "0004", "0005x0000"} {
++		s := NewFilterProcessScanner(bytes.NewBufferString(body), io.Discard)
++		require.Error(t, s.ReplyFastGitClean(true))
++	}
++	for _, accept := range []bool{false, true} {
++		var in, out bytes.Buffer
++		w := pktline.NewPktline(nil, &in)
++		if !accept {
++			require.NoError(t, w.WritePacket([]byte("original")))
++		}
++		require.NoError(t, w.WriteFlush())
++		require.NoError(t, w.WritePacketList([]string{"command=clean"}))
++		s := NewFilterProcessScanner(&in, &out)
++		require.NoError(t, s.ReplyFastGitClean(accept))
++		status := "status=fastgit-file"
++		if !accept {
++			status = "status=fastgit-stream"
++			data, err := io.ReadAll(pktline.NewPktlineReaderFromPktline(s.pl, 64))
++			require.NoError(t, err)
++			require.Equal(t, "original", string(data))
++		}
++		reply, err := pktline.NewPktline(&out, nil).ReadPacketList()
++		require.NoError(t, err)
++		require.Equal(t, []string{status}, reply)
++		require.True(t, s.Scan())
++		require.Equal(t, "clean", s.Request().Header["command"])
++	}
++}
++
++func TestFastGitSmudgeFraming(t *testing.T) {
++	const accept, stream = "status=fastgit-file", "status=fastgit-stream"
++	for _, answer := range [][]string{{accept}, {stream}, nil, {"status=success"}, {accept, stream}} {
++		var in, out bytes.Buffer
++		require.NoError(t, pktline.NewPktline(nil, &in).WritePacketList(answer))
++		s := NewFilterProcessScanner(&in, &out)
++		ok, err := s.OfferFastGitSmudge("oid", "token")
++		if len(answer) != 1 || (answer[0] != accept && answer[0] != stream) {
++			require.Error(t, err)
++			require.False(t, ok)
++			continue
++		}
++		require.NoError(t, err)
++		require.Equal(t, answer[0] == accept, ok)
++		r := pktline.NewPktline(&out, nil)
++		_, length, err := r.ReadPacketWithLength()
++		require.NoError(t, err)
++		require.Zero(t, length)
++		offer, err := r.ReadPacketList()
++		require.NoError(t, err)
++		require.Equal(t, []string{"status=fastgit-offer:oid:token"}, offer)
++	}
++}
+diff --git a/git/filter_process_scanner.go b/git/filter_process_scanner.go
+index 0021cc67dc17..5f4b980d8495 100644
+--- a/git/filter_process_scanner.go
++++ b/git/filter_process_scanner.go
+@@ -4,6 +4,8 @@ package git
+ 
+ import (
+ 	"io"
++	"os"
++	"runtime"
+ 	"slices"
+ 	"strings"
+ 
+@@ -13,6 +15,8 @@ import (
+ 	"github.com/rubyist/tracerx"
+ )
+ 
++const FastGitFileCapability = "capability=fastgit-file-v1"
++
+ // FilterProcessScanner provides a scanner-like interface capable of
+ // initializing the filter process with the Git parent, and scanning for
+ // requests across the protocol.
+@@ -111,6 +115,10 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+ 	if slices.Contains(supCaps, "capability=delay") {
+ 		reqCaps = append(reqCaps, "capability=delay")
+ 	}
++	if runtime.GOOS == "windows" && os.Getenv("FASTGIT_BYPASS") == "" &&
++		os.Getenv("FASTGIT_LFS_COW") != "0" && slices.Contains(supCaps, FastGitFileCapability) {
++		reqCaps = append(reqCaps, FastGitFileCapability)
++	}
+ 
+ 	for _, reqCap := range reqCaps {
+ 		if !slices.Contains(supCaps, reqCap) {
+@@ -123,7 +131,50 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+ 		return nil, errors.New(tr.Tr.Get("writing filter-process capabilities failed with %s", err))
+ 	}
+ 
+-	return supCaps, nil
++	return reqCaps, nil
++}
++
++// ReplyFastGitClean selects the source before Git sends any bytes. An accepted
++// file replaces the whole payload, so consume exactly one flush packet.
++func (o *FilterProcessScanner) ReplyFastGitClean(accept bool) error {
++	if !accept {
++		return o.WriteList([]string{"status=fastgit-stream"})
++	}
++	if err := o.WriteList([]string{"status=fastgit-file"}); err != nil {
++		return err
++	}
++	_, n, err := o.pl.ReadPacketWithLength()
++	if err != nil {
++		return err
++	}
++	if n != 0 {
++		return errors.New("expected an empty FastGit clean payload")
++	}
++	return nil
++}
++
++// OfferFastGitSmudge precedes the ordinary body and final status. Git must
++// answer while we still hold the object open, including when it wants bytes.
++func (o *FilterProcessScanner) OfferFastGitSmudge(oid, token string) (bool, error) {
++	if err := o.pl.WriteFlush(); err != nil {
++		return false, err
++	}
++	if err := o.WriteList([]string{"status=fastgit-offer:" + oid + ":" + token}); err != nil {
++		return false, err
++	}
++	reply, err := o.pl.ReadPacketList()
++	if err != nil {
++		return false, err
++	}
++	if len(reply) == 1 {
++		switch reply[0] {
++		case "status=fastgit-file":
++			return true, nil
++		case "status=fastgit-stream":
++			return false, nil
++		}
++	}
++	return false, errors.New("invalid FastGit smudge acknowledgment")
+ }
+ 
+ // Request represents a single command sent to LFS from the parent Git process.
+diff --git a/lfs/fastgit_test.go b/lfs/fastgit_test.go
+new file mode 100644
+index 000000000000..6209197f5c59
+--- /dev/null
++++ b/lfs/fastgit_test.go
+@@ -0,0 +1,66 @@
++package lfs
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/git-lfs/git-lfs/v3/config"
++	"github.com/git-lfs/git-lfs/v3/tools"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitCleanSnapshot(t *testing.T) {
++	root := t.TempDir()
++	cfg := config.NewIn(root, "")
++	cfg.Git = config.NewFrom(config.Values{}).Git
++	gf := NewGitFilter(cfg)
++	path := filepath.Join(root, "asset.bin")
++	data := bytes.Repeat([]byte("asset"), 28001)
++	require.NoError(t, os.WriteFile(path, data, 0644))
++	f, err := os.Open(path)
++	require.NoError(t, err)
++	refs := tools.IsReFS(f)
++	src := &FastGitSource{File: f}
++	defer src.Release()
++	want := int64(len(data))
++	var progress int64
++	oid, size, tmp, err := gf.copyToTemp(src, want, func(total, done int64, _ int) error {
++		require.Equal(t, want, total)
++		if progress == 0 && refs {
++			// While hashing the snapshot, allow an editor to replace the source.
++			require.Nil(t, src.File)
++			require.NoError(t, os.WriteFile(path, []byte("new"), 0644))
++		}
++		progress = done
++		return nil
++	})
++	require.NoError(t, err)
++	require.Equal(t, want, progress)
++	require.Equal(t, want, size)
++	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(data)), oid)
++	content, err := os.ReadFile(tmp.Name())
++	require.NoError(t, err)
++	require.True(t, bytes.Equal(data, content))
++}
++
++func TestFastGitCleanRejectsSizeChange(t *testing.T) {
++	root := t.TempDir()
++	cfg := config.NewIn(root, "")
++	cfg.Git = config.NewFrom(config.Values{}).Git
++	gf := NewGitFilter(cfg)
++	path := filepath.Join(root, "asset.bin")
++	require.NoError(t, os.WriteFile(path, make([]byte, 65536), 0644))
++	f, err := os.Open(path)
++	require.NoError(t, err)
++	src := &FastGitSource{File: f}
++	defer src.Release()
++	oid, _, tmp, err := gf.copyToTemp(src, 65537, nil)
++	require.Error(t, err)
++	require.Empty(t, oid)
++	_, err = os.Stat(tmp.Name())
++	require.ErrorIs(t, err, os.ErrNotExist)
++}
+diff --git a/lfs/gitfilter_clean.go b/lfs/gitfilter_clean.go
+index 46888cc533b9..9fedf68c6c24 100644
+--- a/lfs/gitfilter_clean.go
++++ b/lfs/gitfilter_clean.go
+@@ -9,8 +9,56 @@ import (
+ 
+ 	"github.com/git-lfs/git-lfs/v3/errors"
+ 	"github.com/git-lfs/git-lfs/v3/tools"
++	"github.com/rubyist/tracerx"
+ )
+ 
++// FastGitSource is a whole file verified against the input Git has open.
++// Other callers, including stdin redirected from a file, stay streams.
++type FastGitSource struct{ *os.File }
++
++// Release lets writers resume as soon as the snapshot is complete. The
++// caller also defers Release for fallback and error paths.
++func (s *FastGitSource) Release() {
++	if s.File != nil {
++		s.File.Close()
++		s.File = nil
++	}
++}
++
++func (s *FastGitSource) copyTo(tmp *os.File, want int64, cb tools.CopyCallback) (string, int64, error) {
++	hash := sha256.New()
++	var reader io.Reader = s.File
++	var writer io.Writer = hash
++	if cloned, _ := tools.CloneFile(tmp, s.File); cloned {
++		// Hash the actual snapshot that will be published, never a
++		// second read of the live working file.
++		s.Release()
++		reader = tmp
++		tracerx.Printf("fastgit-lfs: clean cloned=%d", want)
++	} else {
++		// CloneFile can fail after resizing or cloning part of tmp.
++		if err := tmp.Truncate(0); err != nil {
++			return "", 0, err
++		}
++		if _, err := s.Seek(0, io.SeekStart); err != nil {
++			return "", 0, err
++		}
++		writer = io.MultiWriter(hash, tmp)
++		tracerx.Printf("fastgit-lfs: clean copy=%d", want)
++	}
++	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
++		return "", 0, err
++	}
++	n, err := tools.CopyWithCallback(writer, reader, want, cb)
++	if err != nil {
++		return "", 0, err
++	}
++	if n != want {
++		return "", 0, errors.New("FastGit clean input changed size")
++	}
++	return hex.EncodeToString(hash.Sum(nil)), n, nil
++}
++
+ type cleanedAsset struct {
+ 	Filename string
+ 	*Pointer
+@@ -65,6 +113,18 @@ func (f *GitFilter) copyToTemp(reader io.Reader, fileSize int64, cb tools.CopyCa
+ 		return
+ 	}
+ 
++	// A verified, full-sized input cannot already be an LFS pointer.
++	if source, ok := reader.(*FastGitSource); ok && fileSize >= BlobSizeCutoff {
++		oid, size, err = source.copyTo(tmp, fileSize, cb)
++		if closeErr := tmp.Close(); err == nil {
++			err = closeErr
++		}
++		if err != nil {
++			os.Remove(tmp.Name())
++		}
++		return
++	}
++
+ 	defer tmp.Close()
+ 
+ 	oidHash := sha256.New()
+diff --git a/lfs/gitfilter_smudge.go b/lfs/gitfilter_smudge.go
+index 2dcc366b9227..dc468674a971 100644
+--- a/lfs/gitfilter_smudge.go
++++ b/lfs/gitfilter_smudge.go
+@@ -229,6 +229,15 @@ func (f *GitFilter) readLocalFile(writer io.Writer, ptr *Pointer, mediafile stri
+ 			return 0, errors.Wrap(err, tr.Tr.Get("Error opening smudged file: %s", err))
+ 		}
+ 		defer reader.Close()
++	} else if dst, ok := writer.(interface {
++		OfferFastGitFile(*os.File, *Pointer) bool
++	}); ok && dst.OfferFastGitFile(reader, ptr) {
++		// As for a local clone in CopyWithCallback, report completion
++		// without sending any object bytes through the packet stream.
++		if cb != nil {
++			cb(ptr.Size, ptr.Size, 0)
++		}
++		return ptr.Size, nil
+ 	}
+ 
+ 	n, err := tools.CopyWithCallback(writer, reader, ptr.Size, cb)
+diff --git a/tools/fastgit_other.go b/tools/fastgit_other.go
+new file mode 100644
+index 000000000000..59ee8e15210c
+--- /dev/null
++++ b/tools/fastgit_other.go
+@@ -0,0 +1,12 @@
++//go:build !windows
++
++package tools
++
++import (
++	"errors"
++	"os"
++)
++
++func ReopenWithoutWriters(*os.File) (*os.File, error) { return nil, errors.ErrUnsupported }
++
++func IsReFS(*os.File) bool { return false }
+diff --git a/tools/fastgit_windows.go b/tools/fastgit_windows.go
+new file mode 100644
+index 000000000000..d3a8d71a9728
+--- /dev/null
++++ b/tools/fastgit_windows.go
+@@ -0,0 +1,32 @@
++package tools
++
++import (
++	"os"
++	"runtime"
++	"strings"
++
++	"golang.org/x/sys/windows"
++)
++
++var reOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
++
++// ReopenWithoutWriters takes a separate read handle to the same file.
++// Callers own the returned handle, keeping it open only through the snapshot.
++func ReopenWithoutWriters(f *os.File) (*os.File, error) {
++	defer runtime.KeepAlive(f)
++	h, _, err := reOpenFile.Call(f.Fd(), windows.GENERIC_READ,
++		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, 0)
++	if windows.Handle(h) == windows.InvalidHandle {
++		return nil, err
++	}
++	return os.NewFile(h, f.Name()), nil
++}
++
++// IsReFS checks the open handle so the answer applies to this file.
++func IsReFS(f *os.File) bool {
++	defer runtime.KeepAlive(f)
++	var fs [16]uint16
++	err := windows.GetVolumeInformationByHandle(windows.Handle(f.Fd()),
++		nil, 0, nil, nil, nil, &fs[0], uint32(len(fs)))
++	return err == nil && strings.EqualFold(windows.UTF16ToString(fs[:]), "ReFS")
++}

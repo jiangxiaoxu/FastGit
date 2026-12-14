@@ -2,8 +2,8 @@
 
 This fork starts at the
 [Git for Windows v2.56.1.windows.2 tag](https://github.com/git-for-windows/git/tree/v2.56.1.windows.2),
-commit `730154c22e58a84361cf27e1c3a7fdfaee756f69`. Git LFS stays at the
-version shipped by the matching x64 PortableGit release. See
+commit `730154c22e58a84361cf27e1c3a7fdfaee756f69`. Git LFS is rebuilt
+from the matching 3.8.1 source with the patches in `lfs/`. See
 [PORTABLE.md](PORTABLE.md) for installation, updates and diagnostics.
 
 ## Build
@@ -19,8 +19,9 @@ just test-setup
 ```
 
 `just package` builds a complete installer and portable ZIP. It runs
-`just prepare`, `just native`, `just accelerator`, the ZIP assembler and
-`just setup`. Use `just portable` for the ZIP alone. The installer build
+`just prepare`, `just native`, `just accelerator`, `just lfs`, the ZIP
+assembler and `just setup`. Use `just portable` for the ZIP alone.
+The installer build
 reads the verified ZIP, extracts the uninitialized upstream PortableGit
 tree and adds the matching binaries, notices and source archive.
 
@@ -30,15 +31,15 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.3 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.4 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.3-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.3-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.3-SHA256SUMS` with both hashes
+- `FastGit-0.5.4-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.4-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.4-SHA256SUMS` with both hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.3-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.4-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Build inputs
@@ -49,6 +50,12 @@ Keep these inputs in the corresponding directories for offline builds.
 - `artifacts/sdk/git-sdk-x86_64-minimal.tar.gz`, the [UCRT64 SDK][sdk].
 - `artifacts/portable-base/PortableGit-2.56.1.2-64-bit.7z.exe`, from
   the matching [Windows release][release].
+- `artifacts/lfs`, populated by `scripts/Build-Lfs.ps1`. It verifies
+  `go1.27.3.windows-amd64.zip`, `goversioninfo-v1.7.0.zip`,
+  `rsrc-v0.10.2.zip` and `git-lfs-vendor-v3.8.1.tar.gz`. The last archive
+  and its license ship in `usr/share/fastgit/lfs`. The build applies the
+  patches in file name order, then uses local Go tools with the module
+  proxy disabled. Use `-Offline` to reject missing inputs.
 - `artifacts/gfw-installer`, populated by `scripts/Prepare-Setup.ps1`.
   The [build-extra archive][extra] supplies the Git installer sources,
   resources and Inno Setup 7 compiler. Other inputs include 7zr,
@@ -67,6 +74,28 @@ C SHA1_DC implementation instead of the optional Rust variant. It checks
 the stripped executable's imported DLLs against the stock portable tree.
 The root `git.exe` is an unstripped build product. Test the assembled
 `cmd/git.exe` to include the normal launcher and portable environment.
+
+## Git LFS data paths
+
+`convert.c` offers `fastgit-file-v1` only to the standard
+`git-lfs filter-process` command. Both ends must agree. A clean request
+can describe an open ReFS file by its Windows volume serial, 128-bit ID
+and length. Git LFS reopens the matching worktree file without writers
+and accepts or declines before Git sends any data. It hashes the private
+snapshot after cloning. A failed clone rewinds the source and truncates
+the temporary file before copying.
+
+For smudge, only a regular checkout in `entry.c` can take a file.
+After applying skip, download and extension policies, Git LFS can offer
+an object ID and file identity. `compat/win32/fastgit-lfs.c` resolves
+the store from Git's own configuration. A mismatch requests the original
+stream. An accepted source stays open until the exclusive checkout file
+is ready. Git clones aligned ranges of at most 1 GiB and copies the
+remainder. Neither direction replays the filter.
+
+`lfs/local-transfer.patch` covers local remotes and reference stores.
+For eligible ReFS objects a busy source or failed clone uses a bounded
+copy checked against the expected SHA-256 before publication.
 
 ## Integration points
 
@@ -251,6 +280,7 @@ $stock = "$PWD\artifacts\portable-base\PortableGit-2.56.1.2-64-bit"
 $env:Path = "$stock\cmd;$env:Path"
 just test
 just test-publish
+just test-lfs
 just test-portable
 just test-setup
 just benchmark D:\Repos\Example 30
@@ -278,6 +308,14 @@ Writer route and sequencer tests cover subdirectories, temporary
 configuration, alternate indexes, interactive and apply-based rebase,
 local pull, am, partial staging, autostash, conflict recovery,
 cherry-pick and revert.
+
+`just test-lfs` runs Go protocol, snapshot and local transfer tests.
+`PortableLfs.ps1` and `PortableLfsCow.ps1` also verify the packaged
+command. Set the test process's `TEMP` and `TMP` to a ReFS directory
+for physical checks. `LfsCowBlocks.cs` flushes dense fixtures and uses
+retrieval pointers to compare allocated clusters and distinct file IDs.
+NTFS exercises the normal stream and content checks. Run Git's
+`t0021-conversion.sh` when changing the packet protocol.
 
 Run the Git test harness against the packaged command for native stash
 changes. Set `GIT_TEST_INSTALLED` to the extracted `cmd` directory and

@@ -2,3 +2,6 @@
 *.exe binary
 *.dll binary
 *.pdb binary
+# Unified context lines carry one space before empty lines or Go tabs.
+# Build-Lfs checks every added line with git apply --whitespace=error-all.
+lfs/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

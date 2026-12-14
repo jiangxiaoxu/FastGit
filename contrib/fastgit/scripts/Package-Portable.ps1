@@ -7,6 +7,7 @@ param(
 	[Parameter(Mandatory)][string] $GitExe,
 	[Parameter(Mandatory)][string] $ClientDll,
 	[Parameter(Mandatory)][string] $FastGitExe,
+	[Parameter(Mandatory)][string] $LfsDirectory,
 	[string] $BaseDirectory,
 	[string] $SourceArchive,
 	[string] $OutputDirectory = "$PSScriptRoot/../../../artifacts/dist"
@@ -56,10 +57,17 @@ if (!$runtime) { throw 'Publish both NativeAOT targets first.' }
 $runtimeVersion = $runtime.version.TrimStart('[').Split(',')[0]
 $runtimeDir = [Path]::Combine($packages, $runtime.name, $runtimeVersion)
 $buildName = "$out/fastgit.$([guid]::NewGuid()).build"
-$components = $GitExe, $ClientDll, $FastGitExe
+$lfs = Get-Item -LiteralPath "$LfsDirectory/git-lfs.exe"
+$vendor = 'git-lfs-vendor-v3.8.1.tar.gz'
+$components = $GitExe, $ClientDll, $FastGitExe, $lfs.FullName
 $digests = (Get-FileHash -LiteralPath $components -Algorithm SHA256).Hash
 [File]::WriteAllText($buildName, ($digests -join "`n") + "`n")
 $product = [ordered]@{
+	'ucrt64/bin/git-lfs.exe' = $lfs
+	'usr/share/fastgit/lfs/LICENSE.md' =
+		Get-Item -LiteralPath "$LfsDirectory/LICENSE.md"
+	"usr/share/fastgit/lfs/$vendor" =
+		Get-Item -LiteralPath "$LfsDirectory/$vendor"
 	'usr/share/fastgit/source.zip' = Get-Item -LiteralPath $SourceArchive
 	'usr/share/fastgit/COPYING' = Get-Item -LiteralPath "$repo/COPYING"
 	'usr/share/fastgit/dotnet/LICENSE.TXT' =

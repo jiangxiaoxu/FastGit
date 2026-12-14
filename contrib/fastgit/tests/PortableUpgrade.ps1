@@ -92,6 +92,11 @@ try {
 	try {
 		$files = $source.Entries.FullName
 		foreach ($file in 'COPYING', 'git.c', 'compat/win32/fastgit.c',
+			'compat/win32/fastgit-lfs.c',
+			'compat/win32/fastgit-lfs.h',
+			'contrib/fastgit/lfs/filter-process.patch',
+			'contrib/fastgit/lfs/local-transfer.patch',
+			'contrib/fastgit/scripts/Build-Lfs.ps1',
 			'contrib/fastgit/src/FastGit/NativeClient.cs',
 			'contrib/fastgit/scripts/Build-NativeGit.ps1') {
 			if ($files -cnotcontains "$($names.SourceRoot)/$file") {

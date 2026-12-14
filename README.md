@@ -9,6 +9,11 @@ Use the usual `git` commands. An editor or build tool can use the same
 cache by pointing at the same installation's `cmd\git.exe`. Git Bash,
 Git CMD and Git LFS are included.
 
+On ReFS, the bundled Git LFS can share blocks between large working
+files and local objects during ordinary `git add` and checkout. See
+[Git LFS on ReFS](contrib/fastgit/PORTABLE.md#git-lfs-on-refs) for
+requirements and fallback behavior.
+
 [Install and update](contrib/fastgit/PORTABLE.md) |
 [Build and test](contrib/fastgit/BUILD.md) |
 [Accelerator source](contrib/fastgit/src/FastGit)
@@ -84,6 +89,7 @@ clean checkout with stock Git first on the test process's PATH.
 ```powershell
 just test
 just test-publish
+just test-lfs
 just package
 just test-setup
 just test-portable

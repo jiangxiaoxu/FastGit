@@ -2127,6 +2127,7 @@ ifneq ($(uname_S),MINGW)
 endif
 	BASIC_CFLAGS += -DWITH_FASTGIT
 	LIB_OBJS += compat/win32/fastgit.o
+	LIB_OBJS += compat/win32/fastgit-lfs.o
 endif
 
 # Simple IPC requires threads and platform-specific IPC support.

@@ -18,6 +18,15 @@ prepare:
 native: prepare
     pwsh -NoProfile -File {{backend}}/scripts/Build-NativeGit.ps1; exit $LASTEXITCODE
 
+# Compile the pinned Git LFS with ReFS file transfers.
+lfs: prepare
+    pwsh -NoProfile -File {{backend}}/scripts/Build-Lfs.ps1; exit $LASTEXITCODE
+
+# Run Git LFS protocol and snapshot tests without replacing the binary.
+test-lfs: prepare
+    pwsh -NoProfile -File {{backend}}/scripts/Build-Lfs.ps1 -Test; \
+        exit $LASTEXITCODE
+
 # Build the Windows x64 service and the in-process NativeAOT client.
 accelerator:
     dotnet publish {{backend}}/src/FastGit/FastGit.csproj -c Release \
@@ -29,11 +38,12 @@ accelerator:
 package source="": (portable source) setup
 
 # Create the portable distribution with matching source.
-portable $source="": native accelerator
+portable $source="": native accelerator lfs
     pwsh -NoProfile -File {{backend}}/scripts/Package-Portable.ps1 \
         -GitExe artifacts/native/git.exe \
         -ClientDll {{managed}}/client/fastgit-client.dll \
         -FastGitExe {{managed}}/host/fastgit-daemon.exe \
+        -LfsDirectory artifacts/lfs \
         -SourceArchive ([string]$env:source); exit $LASTEXITCODE
 
 # Compile the installer from the verified portable ZIP.
@@ -74,6 +84,8 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/PortablePriority.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableLfsCow.ps1 \
+        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableUpgrade.ps1 \
         -Dist artifacts/dist; exit $LASTEXITCODE
 

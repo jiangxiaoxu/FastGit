@@ -15,6 +15,9 @@
 #include "fsmonitor.h"
 #include "entry.h"
 #include "parallel-checkout.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit-lfs.h"
+#endif
 
 static void create_directories(const char *path, int path_len,
 			       const struct checkout *state)
@@ -309,6 +312,9 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 	const struct submodule *sub;
 	struct checkout_metadata meta;
 	static int scratch_nr_checkouts;
+#ifdef WITH_FASTGIT
+	struct fastgit_lfs_file lfs_file = { 0 };
+#endif
 
 	clone_checkout_metadata(&meta, &state->meta, &ce->oid);
 
@@ -343,6 +349,10 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 		break;
 
 	case S_IFREG:
+#ifdef WITH_FASTGIT
+		if (!to_tempfile)
+			meta.lfs_file = &lfs_file;
+#endif
 		/*
 		 * We do not send the blob in case of a retry, so do not
 		 * bother reading it at all.
@@ -393,11 +403,20 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 	write_file_entry:
 		fd = open_output_fd(path, ce, to_tempfile);
 		if (fd < 0) {
+#ifdef WITH_FASTGIT
+			fastgit_lfs_release(&lfs_file);
+#endif
 			free(new_blob);
 			return error_errno("unable to create file %s", path);
 		}
 
-		wrote = write_in_full(fd, new_blob, size);
+#ifdef WITH_FASTGIT
+		if (lfs_file.handle) {
+			wrote = fastgit_lfs_write(&lfs_file, fd);
+			fastgit_lfs_release(&lfs_file);
+		} else
+#endif
+			wrote = write_in_full(fd, new_blob, size);
 		if (!to_tempfile)
 			fstat_done = fstat_checkout_output(fd, state, &st);
 		close(fd);

@@ -186,6 +186,8 @@ function Assert-Payload {
 		'usr/bin/bash.exe', 'usr/bin/sh.exe', 'usr/bin/ssh.exe'
 		'usr/bin/perl.exe', 'usr/bin/mintty.exe'
 		'usr/share/fastgit/source.zip', 'usr/share/fastgit/COPYING'
+		'usr/share/fastgit/lfs/LICENSE.md'
+		'usr/share/fastgit/lfs/git-lfs-vendor-v3.8.1.tar.gz'
 		'usr/share/fastgit/dotnet/LICENSE.TXT'
 		'usr/share/fastgit/dotnet/THIRD-PARTY-NOTICES.TXT'
 	)
@@ -266,7 +268,7 @@ function Test-ExtractedGit {
 	$lfs = Invoke-GitText @('lfs', 'version')
 	if ($line -cne "git version $gitVersion (FastGit $tag)" -or
 		$fast -cne "FastGit $tag" -or
-		$lfs -cnotmatch '^git-lfs/3\.8\.1\s') {
+		!$lfs.StartsWith("git-lfs/3.8.1 (FastGit/$tag; ")) {
 		throw "Unexpected component versions. $line, $fast, $lfs"
 	}
 	& "$PSScriptRoot/UpdateGuide.ps1" -Root $root

@@ -1,0 +1,179 @@
+diff --git a/lfs/fastgit_transfer_windows_test.go b/lfs/fastgit_transfer_windows_test.go
+new file mode 100644
+index 000000000000..0ceffffffc70
+--- /dev/null
++++ b/lfs/fastgit_transfer_windows_test.go
+@@ -0,0 +1,49 @@
++package lfs
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/git-lfs/git-lfs/v3/config"
++	"github.com/git-lfs/git-lfs/v3/tools"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitLocalTransfer(t *testing.T) {
++	root := t.TempDir()
++	cfg := config.NewIn(root, "")
++	cfg.Git = config.NewFrom(config.Values{}).Git
++	src := filepath.Join(root, "asset.bin")
++	data := bytes.Repeat([]byte("local"), 15201)
++	size := int64(len(data))
++	oid := fmt.Sprintf("%x", sha256.Sum256(data))
++	require.NoError(t, os.WriteFile(src, data, 0644))
++	f, err := os.OpenFile(src, os.O_RDWR, 0)
++	require.NoError(t, err)
++	defer f.Close()
++	if !tools.IsReFS(f) {
++		t.Skip("local object cloning requires ReFS")
++	}
++	t.Setenv("FASTGIT_BYPASS", "")
++	t.Setenv("FASTGIT_LFS_COW", "1")
++	busy := filepath.Join(root, "busy")
++	require.NoError(t, LinkOrCopy(cfg, src, busy, oid, size))
++	_, err = f.WriteAt([]byte("x"), 0)
++	require.NoError(t, err)
++	got, err := os.ReadFile(busy)
++	require.NoError(t, err)
++	require.True(t, bytes.Equal(data, got))
++	// Do not replace an existing destination with an unverified copy.
++	require.Error(t, LinkOrCopy(cfg, src, busy, oid, size))
++	require.Error(t, LinkOrCopy(cfg, src, busy, oid, size+1))
++	got, err = os.ReadFile(busy)
++	require.NoError(t, err)
++	require.True(t, bytes.Equal(data, got))
++	entries, err := os.ReadDir(cfg.TempDir())
++	require.NoError(t, err)
++	require.Empty(t, entries)
++}
+diff --git a/lfs/lfs.go b/lfs/lfs.go
+index 576a6a3ba08c..682de8b15dbd 100644
+--- a/lfs/lfs.go
++++ b/lfs/lfs.go
+@@ -117,7 +117,7 @@ func LinkOrCopyFromReference(cfg *config.Configuration, oid string, size int64)
+ 	for _, altMediafile := range altMediafiles {
+ 		tracerx.Printf("altMediafile: %s", altMediafile)
+ 		if altMediafile != "" && tools.FileExistsOfSize(altMediafile, size) {
+-			err = LinkOrCopy(cfg, altMediafile, mediafile)
++			err = LinkOrCopy(cfg, altMediafile, mediafile, oid, size)
+ 			if err == nil {
+ 				break
+ 			}
+diff --git a/lfs/util.go b/lfs/util.go
+index d1a0753bd5e0..3198f83083aa 100644
+--- a/lfs/util.go
++++ b/lfs/util.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/git-lfs/git-lfs/v3/tasklog"
+ 	"github.com/git-lfs/git-lfs/v3/tools"
+ 	"github.com/git-lfs/git-lfs/v3/tr"
++	"github.com/rubyist/tracerx"
+ )
+ 
+ type Platform int
+@@ -236,10 +237,22 @@ func CopyFileContents(cfg *config.Configuration, src string, dst string) error {
+ 	return os.Rename(tmp.Name(), dst)
+ }
+ 
+-func LinkOrCopy(cfg *config.Configuration, src string, dst string) error {
++func LinkOrCopy(cfg *config.Configuration, src, dst, oid string, size int64) error {
+ 	if src == dst {
+ 		return nil
+ 	}
++	if runtime.GOOS == "windows" && size >= 64*1024 &&
++		os.Getenv("FASTGIT_BYPASS") == "" && os.Getenv("FASTGIT_LFS_COW") != "0" {
++		in, err := os.Open(src)
++		if err != nil {
++			return err
++		}
++		if tools.IsReFS(in) {
++			defer in.Close()
++			return cloneLocalObject(cfg, in, dst, oid, size)
++		}
++		in.Close()
++	}
+ 	err := os.Link(src, dst)
+ 	if err == nil {
+ 		return err
+@@ -247,6 +260,52 @@ func LinkOrCopy(cfg *config.Configuration, src string, dst string) error {
+ 	return CopyFileContents(cfg, src, dst)
+ }
+ 
++// Keep independent file IDs for ReFS local remotes and reference stores.
++// If a writer prevents cloning or the volumes differ, hash a bounded
++// copy before publishing it. A hard link could expose a later edit.
++func cloneLocalObject(cfg *config.Configuration, in *os.File, dst, oid string, size int64) (err error) {
++	tmp, err := TempFile(cfg, filepath.Base(dst))
++	if err != nil {
++		return err
++	}
++	defer func() {
++		if err != nil {
++			tmp.Close()
++			os.Remove(tmp.Name())
++		}
++	}()
++	var cloned bool
++	if stable, openErr := tools.ReopenWithoutWriters(in); openErr == nil {
++		info, statErr := stable.Stat()
++		if statErr == nil && info.Mode().IsRegular() && info.Size() == size {
++			cloned, _ = tools.CloneFile(tmp, stable)
++		}
++		stable.Close()
++	}
++	if cloned {
++		tracerx.Printf("fastgit-lfs: local cloned=%d", size)
++	} else {
++		if err := tmp.Truncate(0); err != nil {
++			return err
++		}
++		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
++			return err
++		}
++		h := tools.NewHashingReader(in)
++		if _, err := io.CopyN(tmp, h, size); err != nil {
++			return err
++		}
++		if h.Hash() != oid {
++			return errors.New("local LFS copy did not match expected OID")
++		}
++		tracerx.Printf("fastgit-lfs: local copy=%d", size)
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	return os.Rename(tmp.Name(), dst)
++}
++
+ // TempFile creates a temporary file in the temporary directory specified by the
+ // configuration that has the proper permissions for the repository.  On
+ // success, it returns an open, non-nil *os.File, and the caller is responsible
+diff --git a/lfshttp/standalone/standalone.go b/lfshttp/standalone/standalone.go
+index 677b119d20cf..53070dde3836 100644
+--- a/lfshttp/standalone/standalone.go
++++ b/lfshttp/standalone/standalone.go
+@@ -246,7 +246,7 @@ func (h *fileHandler) upload(oid string, size int64, path string) (string, strin
+ 	if err != nil {
+ 		return oid, "", err
+ 	}
+-	return oid, "", lfs.LinkOrCopy(h.remoteConfig, path, dest)
++	return oid, "", lfs.LinkOrCopy(h.remoteConfig, path, dest, oid, size)
+ }
+ 
+ // download performs the download action for the given OID and size. It returns
+@@ -269,7 +269,7 @@ func (h *fileHandler) download(oid string, size int64) (string, string, error) {
+ 	tmp.Close()
+ 	os.Remove(tmp.Name())
+ 	path := tmp.Name()
+-	return oid, path, lfs.LinkOrCopy(h.config, src, path)
++	return oid, path, lfs.LinkOrCopy(h.config, src, path, oid, size)
+ }
+ 
+ // ProcessStandaloneData is the primary endpoint for processing data with a

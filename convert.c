@@ -19,6 +19,9 @@
 #include "trace.h"
 #include "utf8.h"
 #include "merge-ll.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit-lfs.h"
+#endif
 
 /*
  * convert.c - convert a file when checking it out and checking it in.
@@ -745,6 +748,9 @@ static int apply_single_file_filter(const char *path, const char *src, size_t le
 #define CAP_CLEAN    (1u<<0)
 #define CAP_SMUDGE   (1u<<1)
 #define CAP_DELAY    (1u<<2)
+#ifdef WITH_FASTGIT
+#define CAP_FASTGIT_FILE (1u<<3)
+#endif
 
 struct cmd2process {
 	struct subprocess_entry subprocess; /* must be the first member! */
@@ -757,10 +763,13 @@ static struct hashmap subprocess_map;
 static int start_multi_file_filter_fn(struct subprocess_entry *subprocess)
 {
 	static int versions[] = {2, 0};
-	static struct subprocess_capability capabilities[] = {
+	struct subprocess_capability capabilities[] = {
 		{ "clean",  CAP_CLEAN  },
 		{ "smudge", CAP_SMUDGE },
 		{ "delay",  CAP_DELAY  },
+#ifdef WITH_FASTGIT
+		{ fastgit_lfs_capability(subprocess->cmd), CAP_FASTGIT_FILE },
+#endif
 		{ NULL, 0 }
 	};
 	struct cmd2process *entry = (struct cmd2process *)subprocess;
@@ -806,6 +815,10 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 	struct strbuf nbuf = STRBUF_INIT;
 	struct strbuf filter_status = STRBUF_INIT;
 	const char *filter_type;
+#ifdef WITH_FASTGIT
+	struct fastgit_lfs_file *lfs_file = NULL;
+	int lfs_request = 0;
+#endif
 
 	if (!subprocess_map_initialized) {
 		subprocess_map_initialized = 1;
@@ -881,7 +894,14 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 			goto done;
 	}
 
-	err = packet_flush_gently(process->in);
+#ifdef WITH_FASTGIT
+	if (entry->supported_capabilities & CAP_FASTGIT_FILE) {
+		lfs_file = meta ? meta->lfs_file : NULL;
+		lfs_request = fastgit_lfs_flush_headers(process, &fd, lfs_file);
+		err = lfs_request < 0;
+	} else
+#endif
+		err = packet_flush_gently(process->in);
 	if (err)
 		goto done;
 
@@ -896,7 +916,12 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 	if (err)
 		goto done;
 
-	err = subprocess_read_status(process->out, &filter_status);
+#ifdef WITH_FASTGIT
+	if (lfs_request)
+		err = fastgit_lfs_read_status(process->out, &filter_status);
+	else
+#endif
+		err = subprocess_read_status(process->out, &filter_status);
 	if (err)
 		goto done;
 
@@ -909,6 +934,13 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 		if (err)
 			goto done;
 
+#ifdef WITH_FASTGIT
+		if (lfs_request) {
+			err = fastgit_lfs_receive(process, lfs_file, &nbuf,
+						  &filter_status);
+			goto done;
+		}
+#endif
 		err = read_packetized_to_strbuf(process->out, &nbuf,
 						PACKET_READ_GENTLE_ON_EOF) < 0;
 		if (err)

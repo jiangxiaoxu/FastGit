@@ -30,10 +30,26 @@ and run a read-only query in a local working tree.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats --json
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.3)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.4)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
+
+## Git LFS on ReFS
+
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.4`.
+Use the standard `git-lfs filter-process` configuration. For LFS files
+of 64 KiB or more, `git add` and ordinary checkouts can share data
+blocks with the local LFS object on the same ReFS volume. Each file has
+its own identity. Editing the worktree does not change the stored bytes.
+Git LFS still computes the SHA-256 when adding content.
+
+Local remotes and reference stores can also use block cloning.
+Custom filters, skipped downloads and transformed data keep their
+usual behavior. Cross-volume copies and NTFS cannot use this ReFS
+optimization. Existing objects and worktrees are not rewritten on
+upgrade. Use `FASTGIT_LFS_COW=0` to disable the extra FastGit paths
+for comparison. Git LFS's own `git lfs checkout` support is unchanged.
 
 ## CPU scheduling
 
@@ -320,4 +336,5 @@ try {
 
 Both packages include the corresponding Git and accelerator sources,
 build scripts and notices under `usr/share/fastgit`. See `source.zip`,
-`COPYING`, the .NET notices in `dotnet` and Git's included licenses.
+`COPYING`, the Git LFS source and license in `lfs`, the .NET notices
+in `dotnet` and Git's included licenses.

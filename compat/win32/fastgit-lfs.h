@@ -1,0 +1,24 @@
+#ifndef COMPAT_WIN32_FASTGIT_LFS_H
+#define COMPAT_WIN32_FASTGIT_LFS_H
+
+struct child_process;
+struct strbuf;
+
+/* Owned by write_entry() only after the filter's final success. */
+struct fastgit_lfs_file {
+	HANDLE handle;
+	int64_t size;
+};
+
+const char *fastgit_lfs_capability(const char *cmd);
+/* Return 1 for a file request, 0 for ordinary framing, -1 on error. */
+int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
+			      const struct fastgit_lfs_file *dest);
+int fastgit_lfs_read_status(int fd, struct strbuf *status);
+int fastgit_lfs_receive(struct child_process *process,
+			struct fastgit_lfs_file *dest,
+			struct strbuf *body, struct strbuf *status);
+int fastgit_lfs_write(const struct fastgit_lfs_file *file, int fd);
+void fastgit_lfs_release(struct fastgit_lfs_file *file);
+
+#endif

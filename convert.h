@@ -65,6 +65,10 @@ struct checkout_metadata {
 	const char *refname;
 	struct object_id treeish;
 	struct object_id blob;
+#ifdef WITH_FASTGIT
+	/* Only write_entry() can consume a file instead of a buffer. */
+	struct fastgit_lfs_file *lfs_file;
+#endif
 };
 
 enum convert_crlf_action {
