@@ -30,11 +30,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-Distribute either of the following files from `artifacts/dist`.
-`SHA256SUMS` lists both hashes. The local build is unsigned.
+The FastGit prefix comes from `VERSION`. For example, a 0.5.2 build
+produces these files under `artifacts/dist`:
 
-- `Git-2.56.1.2-64-bit.exe`
-- `PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.2-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.2-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.2-SHA256SUMS` with both hashes
+
+The matching archive in `artifacts/source` is named
+`FastGit-0.5.2-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+not change the installed Git identity. The local build is unsigned.
 
 ## Build inputs
 

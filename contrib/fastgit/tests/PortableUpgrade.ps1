@@ -9,9 +9,9 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Commands.ps1"
 
 $Dist = (Get-Item -LiteralPath $Dist).FullName
-$version = '2.56.1.2-64-bit'
-$full = "$Dist/PortableGit-$version.zip"
-$sums = Get-Content -LiteralPath "$Dist/SHA256SUMS"
+$names = & "$PSScriptRoot/../scripts/Get-PackageNames.ps1"
+$full = Join-Path $Dist $names.Portable
+$sums = Get-Content -LiteralPath "$Dist/$($names.Checksums)"
 $hash = (Get-FileHash -LiteralPath $full).Hash
 if ($sums -notcontains "$hash  $([Path]::GetFileName($full))") {
 	throw "Missing or incorrect checksum for $full"
@@ -94,7 +94,7 @@ try {
 		foreach ($file in 'COPYING', 'git.c', 'compat/win32/fastgit.c',
 			'contrib/fastgit/src/FastGit/NativeClient.cs',
 			'contrib/fastgit/scripts/Build-NativeGit.ps1') {
-			if ($files -cnotcontains "Git-$version/$file") {
+			if ($files -cnotcontains "$($names.SourceRoot)/$file") {
 				throw "Missing release source: $file"
 			}
 		}
@@ -115,7 +115,7 @@ try {
 	$expected = Invoke-Program $git $query $repo $native
 
 	$client = Invoke-GitText @('fastgit', 'version')
-	if ($client -cnotmatch '^FastGit \d+\.\d+\.\d+$') {
+	if ($client -cne "FastGit $($names.Tag)") {
 		throw "Unexpected version in $root. $client"
 	}
 	$bash = "$root/usr/bin/bash.exe"

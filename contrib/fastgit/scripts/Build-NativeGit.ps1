@@ -12,12 +12,13 @@ $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Use PowerShell 7 on Windows.' }
 $root = [IO.Path]::GetFullPath("$PSScriptRoot/../../..")
 $artifacts = "$root/artifacts"
-$version = '2.56.1.windows.2'
+$names = & "$PSScriptRoot/Get-PackageNames.ps1"
+$version = $names.GitVersion
 if (!$SdkRoot) {
 	$SdkRoot = "$artifacts/sdk/git-sdk-x86_64-minimal"
 }
 if (!$PortableRoot) {
-	$PortableRoot = "$artifacts/portable-base/PortableGit-2.56.1.2-64-bit"
+	$PortableRoot = "$artifacts/portable-base/Portable$($names.SourceRoot)"
 }
 $sdk = [IO.Path]::GetFullPath($SdkRoot, $PWD.Path)
 $base = [IO.Path]::GetFullPath($PortableRoot, $PWD.Path)

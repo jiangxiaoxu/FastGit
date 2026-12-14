@@ -12,13 +12,14 @@ $ProgressPreference = 'SilentlyContinue'
 # Never launch the installer. Its upgrade workflow can uninstall the
 # current Git even if another destination was given on the command line.
 $Dist = (Get-Item -LiteralPath $Dist).FullName
-$gitVersion = '2.56.1.windows.2'
-$version = $gitVersion.Replace('.windows.', '.')
-$tag = [File]::ReadAllText("$PSScriptRoot/../VERSION").Trim()
-$installer = Join-Path $Dist "Git-$version-64-bit.exe"
-$portable = Join-Path $Dist "PortableGit-$version-64-bit.zip"
+$names = & "$PSScriptRoot/../scripts/Get-PackageNames.ps1"
+$gitVersion = $names.GitVersion
+$version = $names.FileVersion
+$tag = $names.Tag
+$installer = Join-Path $Dist $names.Installer
+$portable = Join-Path $Dist $names.Portable
 $daemon = 'ucrt64/libexec/fastgit/fastgit-daemon'
-$sums = [File]::ReadAllLines("$Dist/SHA256SUMS")
+$sums = [File]::ReadAllLines("$Dist/$($names.Checksums)")
 foreach ($artifact in $installer, $portable) {
 	$name = [Path]::GetFileName($artifact)
 	$hash = (Get-FileHash -LiteralPath $artifact).Hash

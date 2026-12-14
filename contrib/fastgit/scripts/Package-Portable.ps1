@@ -13,10 +13,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '2.56.1.2-64-bit'
+$names = & "$PSScriptRoot/Get-PackageNames.ps1"
 if (!$BaseDirectory) {
 	$cache = "$PSScriptRoot/../../../artifacts/portable-base"
-	$BaseDirectory = "$cache/PortableGit-$version"
+	$BaseDirectory = "$cache/Portable$($names.SourceRoot)"
 }
 $base = Get-Item -LiteralPath $BaseDirectory
 $out = [Path]::GetFullPath($OutputDirectory, $PWD.ProviderPath)
@@ -40,8 +40,8 @@ if (!$SourceArchive) {
 		throw 'Commit the release sources before archiving HEAD.'
 	}
 	[void][Directory]::CreateDirectory("$repo/artifacts/source")
-	$SourceArchive = "$repo/artifacts/source/Git-$version-source.zip"
-	& $stock -C $repo archive --format=zip "--prefix=Git-$version/" `
+	$SourceArchive = "$repo/artifacts/source/$($names.Source)"
+	& $stock -C $repo archive --format=zip "--prefix=$($names.SourceRoot)/" `
 		"--output=$SourceArchive" HEAD
 	$code = $LASTEXITCODE
 	if ($code) { throw "git archive failed ($code)" }
@@ -82,7 +82,7 @@ foreach ($name in 'ucrt64/bin/git.exe', 'ucrt64/libexec/git-core/git.exe',
 	'ucrt64/libexec/git-core/dlls-copied.exe') {
 	$path = Join-Path $base.FullName $name
 	if ((Get-FileHash -LiteralPath $path).Hash -ne $expected) {
-		throw "Expected stock PortableGit-$version at $path"
+		throw "Expected stock Portable$($names.SourceRoot) at $path"
 	}
 	$product[$name] = $git
 }
@@ -130,15 +130,14 @@ function Write-PortableZip($path, $files) {
 	}
 }
 
-$portable = "PortableGit-$version"
-$file = "$out/$portable.zip"
+$file = Join-Path $out $names.Portable
 $temp = "$file.$([guid]::NewGuid()).tmp"
 try {
 	Write-PortableZip $temp $full
 	$hash = (Get-FileHash -LiteralPath $temp).Hash.ToLowerInvariant()
 
 	# Re-extract from the ZIP so the build tests use the shipped payload.
-	$tree = "$out/$portable"
+	$tree = Join-Path $out ([Path]::GetFileNameWithoutExtension($file))
 	$mtab = "$tree/etc/mtab"
 	if ([File]::Exists($mtab)) {
 		[File]::SetAttributes($mtab, 'Normal')
@@ -151,8 +150,8 @@ try {
 		}
 	}
 	[File]::Move($temp, $file, $true)
-	$line = "$hash  $portable.zip"
-	[File]::WriteAllText("$out/SHA256SUMS", $line + "`n")
+	$line = "$hash  $($names.Portable)"
+	[File]::WriteAllText("$out/$($names.Checksums)", $line + "`n")
 	"Portable root: $tree"
 	$line
 } finally {

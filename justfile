@@ -1,8 +1,10 @@
 set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 
-portable := "artifacts/dist/PortableGit-2.56.1.2-64-bit"
-base := "artifacts/portable-base/PortableGit-2.56.1.2-64-bit"
 backend := "contrib/fastgit"
+tag := trim(read(backend / "VERSION"))
+stock := "PortableGit-2.56.1.2-64-bit"
+portable := "artifacts/dist/FastGit-" + tag + "-" + stock
+base := "artifacts/portable-base/" + stock
 managed := "artifacts/managed"
 
 default:

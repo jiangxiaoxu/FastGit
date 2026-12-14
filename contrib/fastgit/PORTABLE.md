@@ -6,13 +6,14 @@ neither a separate Git installation nor a .NET runtime.
 
 ## Choose a package
 
-- **Installer**. Run `Git-2.56.1.2-64-bit.exe`. It uses the Git for Windows
-  setup wizard, the usual Git app identity, Git Bash, Git CMD and PATH
-  choices. Setup can upgrade a registered Git installation. It neither
-  offers nor adds Explorer context menu commands. Updates to this fork
-  are distributed as new packages. Setup does not schedule the upstream
-  updater.
-- **Portable ZIP**. Extract `PortableGit-2.56.1.2-64-bit.zip` into its own
+- **Installer**. Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
+  It uses the Git for Windows setup wizard, the usual Git app identity,
+  Git Bash, Git CMD and PATH choices. Setup can upgrade a registered Git
+  installation. It omits Explorer context menu commands. Updates to this
+  fork are distributed as new packages. Setup does not schedule the
+  upstream updater.
+- **Portable ZIP**. Extract
+  `FastGit-<version>-PortableGit-2.56.1.2-64-bit.zip` into its own
   directory and keep the layout intact. This does not register an
   application or change PATH. Point clients at `cmd\git.exe`.
 
