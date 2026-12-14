@@ -86,15 +86,45 @@ function Assert-Metadata {
 	if (($parts -join '.') -ne $version) {
 		throw "Wrong installer version. $($info.FileVersion)"
 	}
+	$title = "FastGit $tag"
+	$description = "$title by jiangxiaoxu (based on Git for Windows)"
+	$parts = $info.ProductMajorPart, $info.ProductMinorPart,
+		$info.ProductBuildPart, $info.ProductPrivatePart
+	if (($parts -join '.') -cne "$tag.0" -or
+		$info.ProductVersion.Trim() -cne $tag -or
+		$info.ProductName.Trim() -cne 'FastGit' -or
+		$info.CompanyName.Trim() -cne 'jiangxiaoxu' -or
+		$info.FileDescription.Trim() -cne $description) {
+		throw "Wrong installer product metadata. $info"
+	}
 
 	$script = [File]::ReadAllText("$output/install_script.iss")
+	$setup = @{
+		AppId = 'Git'
+		AppName = 'FastGit'
+		AppPublisher = 'jiangxiaoxu'
+		AppVersion = $tag
+		AppVerName = "$title (Git for Windows $version)"
+		UninstallDisplayName = $title
+		DefaultDirName = '{commonpf}\Git'
+		DefaultGroupName = 'Git'
+	}
+	foreach ($key in $setup.Keys) {
+		$value = [regex]::Escape($setup[$key])
+		$field = '(?m)^\s*' + $key + '\s*=\s*"?' + $value + '"?\s*$'
+		if ($script -cnotmatch $field) {
+			throw "Expected $key=$($setup[$key]) in setup"
+		}
+	}
+	$gitVersionEntry = 'Subkey: "?Software\\GitForWindows"?; ' +
+		'ValueName: "?CurrentVersion"?; .*ValueData: "?' +
+		[regex]::Escape($version) + '"?;'
 	$fields = @(
-		'^\s*AppName\s*=\s*"?Git"?\s*$'
-		'^\s*AppVersion\s*=\s*"?' + [regex]::Escape($version) + '"?\s*$'
-		'^\s*DefaultDirName\s*=\s*"?\{commonpf\}\\Git"?\s*$'
 		'^\s*Name:\s*"?gitlfs"?\s*;'
-		'Software\\GitForWindows'
 		'ValueName:\s*"?InstallPath\b'
+		'Description:\s*"?View FastGit release notes\b'
+		"^Root: HKLM; $gitVersionEntry"
+		"^Root: HKCU; $gitVersionEntry"
 	)
 	foreach ($field in $fields) {
 		if ($script -notmatch "(?im)$field") {
@@ -112,6 +142,10 @@ function Assert-Metadata {
 	$code = [Text.Encoding]::ASCII.GetString($bytes).Replace("`0", '')
 	if (!$code.Contains('FastGit.stop.')) {
 		throw 'Missing FastGit daemon shutdown event in installer'
+	}
+	if (!$code.Contains('Uninstall\Git_is1') -or
+		!$code.Contains("$title Uninstall:")) {
+		throw 'Expected FastGit branding and Git upgrade identity'
 	}
 	if ($script -match '(?im)^\s*Name:\s*"?autoupdate"?\s*;' -or
 		$code.Contains('Git for Windows Updater')) {
@@ -187,7 +221,8 @@ function Assert-Payload {
 		}
 	}
 	$notes = [File]::ReadAllText("$root/ReleaseNotes.html")
-	if (!$notes.Contains("FastGit $tag") -or
+	if (!$notes.Contains("FastGit $tag by jiangxiaoxu") -or
+		!$notes.Contains('git update') -or
 		![File]::Exists("$root/usr/share/fastgit/README.md")) {
 		throw 'Missing release documentation'
 	}

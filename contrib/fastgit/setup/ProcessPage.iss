@@ -35,7 +35,7 @@ begin
         Caption := Processes[I].Name + ' (PID ' +
             IntToStr(Processes[I].ID) + ')';
         if GitProcesses[I].Daemon then
-            Caption := Caption + ' - Git cache service'
+            Caption := Caption + ' - FastGit cache service'
         else if GitProcesses[I].Image <> '' then
             Caption := Caption + ' - ' + GitProcesses[I].Image
         else

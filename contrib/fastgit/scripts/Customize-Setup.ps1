@@ -23,6 +23,17 @@ function Replace-Block([string] $Begin, [string] $End,
 		Insert($first, $With)
 }
 
+# Keep APP_NAME for Git's install paths, output filename and upgrade ID.
+# APP_VERSION still drives GitForWindows registry and downgrade checks.
+Replace-Block 'AppName={#APP_NAME}' 'ChangesAssociations=yes'
+Replace-Block 'UninstallDisplayName=' 'UninstallDisplayIcon='
+Replace-Block '[Messages]' '[Registry]' "#include `"Product.iss`"`n`n"
+$iss = $iss.Replace('View Release Notes', 'View FastGit release notes').
+	Replace('{group}\Git Release Notes', '{group}\FastGit Release Notes').
+	Replace('Git Uninstall:', '{#FASTGIT_TITLE} Uninstall:').
+	Replace('Do you really want to downgrade to Git for Windows ',
+		'Install {#FASTGIT_TITLE} and downgrade Git for Windows to ')
+
 # No Explorer commands, including upgrades with remembered components
 # or unattended installs which explicitly request the old component IDs.
 Replace-Block 'Name: ext;' 'Name: gitlfs;'
@@ -31,9 +42,7 @@ Replace-Block "    {`n        Create the Windows Explorer integrations" `
 Replace-Block "    {`n        Delete the Windows Explorer integrations" `
 	"`nend;"
 $iss = $iss.Replace('FileName,Cmd,Msg,Ico:String;', 'FileName,Cmd:String;').
-	Replace("    RootKey:Integer;`n", '').
-	Replace('AppPublisher=The Git Development Community',
-		'AppPublisher=Git for Windows (custom build)')
+	Replace("    RootKey:Integer;`n", '')
 
 # Upstream's scheduled task would replace this build with a stock release.
 Replace-Block 'Name: autoupdate;' 'Name: windowsterminal;'
@@ -46,7 +55,9 @@ Replace-Block "    {`n        Remove the scheduled task" `
 
 # Use the same controls at install and uninstall time. Do not use the
 # upstream unscoped FSMonitor/GPG shutdown or automatic termination loop.
-foreach ($name in 'ProcessPage.iss','Processes.iss','StopFSMonitor.iss') {
+$includes = 'Product.iss', 'ProcessPage.iss', 'Processes.iss',
+	'StopFSMonitor.iss'
+foreach ($name in $includes) {
 	[File]::Copy("$PSScriptRoot/../setup/$name", "$InstallerRoot/$name")
 }
 Replace-Block 'procedure DeleteContextMenuEntries;' `

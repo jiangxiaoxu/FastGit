@@ -92,13 +92,16 @@ Get-SetupFile "$versions/versions/$name" "$CacheRoot/$name" $hash
 $tag = [File]::ReadAllText("$PSScriptRoot/../VERSION").Trim()
 $notes = "$OutputRoot/ReleaseNotes.md"
 $description = @"
-## About this build
+## FastGit $tag by jiangxiaoxu
 
-This independent distribution includes FastGit $tag. Its worktree cache
-starts on demand. Use **git fastgit stats --json** to inspect it or
-**git fastgit stop** to release a worktree's memory. The installer adds
-no Explorer context menu commands. See the
-[user guide](usr/share/fastgit/README.md) for updates and diagnostics.
+This independent build of Git for Windows shares an in-memory worktree
+cache across compatible editors and terminals. The cache starts on
+demand. Use **git fastgit stats --json** to inspect it and
+**git fastgit stop** to release a worktree's memory.
+
+Run **git update** for manual update instructions. This installer adds
+no scheduled updater or Explorer context menu commands. See the
+[user guide](usr/share/fastgit/README.md) for details.
 The upstream release notes follow.
 
 ## Introduction

@@ -161,6 +161,7 @@ function Write-ReleaseConfig {
 	$lfs = "WizardIsComponentSelected('gitlfs') And "
 	$defines = @(
 		"#define APP_VERSION '$version'"
+		"#define FASTGIT_VERSION '$tag'"
 		"#define FILENAME_VERSION '$version'"
 		"#define MINGW_BITNESS 'ucrt64'"
 		'#define SOURCE_DIR "' + $tree + '"'
