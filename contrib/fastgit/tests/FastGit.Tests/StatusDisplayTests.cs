@@ -69,6 +69,8 @@ public sealed class StatusDisplayTests
             ["COLUMNS"] = "160", ["HOME"] = "unrelated"
         };
         var style = Assert.IsType<StatusDisplay>(StatusDisplay.Capture(env));
+        Assert.Equal("30422160", style.Key);
+        Assert.False(style.RequiresExtendedTable);
         var decoded = Assert.IsType<StatusDisplay>(
             StatusDisplay.Decode(style.Key));
         Assert.True(decoded.Dumb);
@@ -90,8 +92,38 @@ public sealed class StatusDisplayTests
         Assert.False(start.Environment.ContainsKey("LANGUAGE"));
     }
 
+    [Fact]
+    public void LegacyMaximumsAndWidthNeedNoNegotiation()
+    {
+        var style = Assert.IsType<StatusDisplay>(
+            StatusDisplay.Decode("666539999"));
+        Assert.False(style.RequiresExtendedTable);
+    }
+
+    [Theory]
+    [InlineData("LC_ALL", "zh_CN.UTF-8", "70000")]
+    [InlineData("LC_CTYPE", "zh_CN.utf8", "08000")]
+    [InlineData("LANG", "zh_TW.UTF-8", "00900")]
+    [InlineData("TERM", "screen-256color", "00060")]
+    [InlineData("TERM", "tmux-256color", "00070")]
+    public void PreservesDisplaySpelling(string name, string value, string key)
+    {
+        var env = new Dictionary<string, string?> { [name] = value };
+        var style = Assert.IsType<StatusDisplay>(StatusDisplay.Capture(env));
+        Assert.Equal(key, style.Key);
+        Assert.True(style.RequiresExtendedTable);
+        var decoded = Assert.IsType<StatusDisplay>(StatusDisplay.Decode(key));
+        var start = new ProcessStartInfo();
+        start.Environment.Clear();
+        decoded.Apply(start);
+        Assert.Single(start.Environment);
+        Assert.Equal(value, start.Environment[name]);
+    }
+
     [Theory]
     [InlineData("LC_ALL", "fr_FR.UTF-8")]
+    [InlineData("LC_MESSAGES", "zh_CN.UTF-8")]
+    [InlineData("LANGUAGE", "zh_CN")]
     [InlineData("LC_TIME", "C")]
     [InlineData("COLUMNS", "65536")]
     [InlineData("COLUMNS", "01")]
@@ -111,6 +143,8 @@ public sealed class StatusDisplayTests
     [InlineData("00000-1")]
     [InlineData("0000010000")]
     [InlineData("000/0")]
+    [InlineData(":0000")]
+    [InlineData("00080")]
     public void RejectsInvalidKeys(string key) =>
         Assert.Null(StatusDisplay.Decode(key));
 }

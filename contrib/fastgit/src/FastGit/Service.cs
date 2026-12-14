@@ -75,6 +75,22 @@ internal static partial class Service
             if (kind != InputKind.Strict &&
                 Route.LocalReadSetting(name, environment[key]))
                 continue;
+            // Preserve the exact environment digest above for external
+            // filters. Match only known equivalents in local Git reads.
+            if (kind != InputKind.Strict &&
+                name is "GIT_ATTR_NOSYSTEM" or "GIT_CONFIG_NOSYSTEM")
+            {
+                switch (environment[key]?.ToLowerInvariant())
+                {
+                    case "": case "0": case "no": case "false": case "off":
+                        continue;
+                    case "1": case "yes": case "true": case "on":
+                        git.Append('\0').Append(name).Append("=1");
+                        continue;
+                }
+            }
+            if (kind != InputKind.Strict && name == "FASTGIT_LFS_COW" &&
+                environment[key] is "" or "1") continue;
             // These change presentation in a terminal, not the bytes
             // of porcelain records or index and untracked path lists.
             if (kind == InputKind.Records &&
@@ -218,13 +234,17 @@ internal static partial class Service
         var kind = Inputs(route);
         var display = kind == InputKind.Display
             ? StatusDisplay.Capture(Git.CallerEnvironment) : null;
-        string context = Context(display != null ? InputKind.Records : kind,
-            kind == InputKind.Strict ? null : MissingHomeBin());
-        string output = (route.Terminal ? "1" : "0") + display?.Key;
-        byte[] request = Encoding.UTF8.GetBytes(string.Join('\0',
-            [context, output,
-             route.OptionalLocks ? "1" : "0", .. route.Config,
-             route.Command, .. route.Args]));
+        byte[] Request(StatusDisplay? settings)
+        {
+            var input = settings != null ? InputKind.Records : kind;
+            string context = Context(input, input == InputKind.Strict ?
+                null : MissingHomeBin());
+            string output = (route.Terminal ? "1" : "0") + settings?.Key;
+            return Encoding.UTF8.GetBytes(string.Join('\0',
+                [context, output, route.OptionalLocks ? "1" : "0",
+                 .. route.Config, route.Command, .. route.Args]));
+        }
+        byte[] request = Request(display);
         if (request.Length > RequestLimit) return null;
 
         using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.CurrentUserOnly);
@@ -252,6 +272,15 @@ internal static partial class Service
             return null;
         }
 
+        // An older service decodes the presentation key before checking
+        // the build. Give it a request it can decline before execution.
+        if (display?.RequiresExtendedTable == true)
+        {
+            if (!EventWaitHandle.TryOpenExisting(name + ".display2",
+                out var marker))
+                request = Request(null);
+            marker?.Dispose();
+        }
         using var stopping = self && route.Args is ["stop"] ? ServerProcess(client) : null;
         Span<byte> header = stackalloc byte[12];
         BinaryPrimitives.WriteInt32LittleEndian(header, request.Length);
@@ -371,6 +400,8 @@ internal static partial class Service
             EventResetMode.ManualReset, StopEventName());
         using var published = new EventWaitHandle(false,
             EventResetMode.AutoReset, name + ".published");
+        using var displayTable = new EventWaitHandle(true,
+            EventResetMode.ManualReset, name + ".display2");
         string context = Context();
         string? missingBin = MissingHomeBin();
         string statusContext = Context(InputKind.Display, missingBin);
@@ -452,13 +483,6 @@ internal static partial class Service
                 if (fields[1] is not ['0' or '1', ..]) continue;
                 var route = Route.Parse([.. prefix, .. fields[3..]],
                     fields[1][0] == '1');
-                if (fields[1].Length != 1)
-                {
-                    if (Inputs(route) != InputKind.Display ||
-                        StatusDisplay.Decode(fields[1][1..]) is not { } style)
-                        continue;
-                    route = route with { Display = style };
-                }
                 bool self = route.Operation == Operation.Self;
                 if (self && route.Args is ["stop"])
                 {
@@ -487,6 +511,13 @@ internal static partial class Service
                     Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
                     Respond(pipe, new Result(Retire, [], []));
                     return 0;
+                }
+                if (fields[1].Length != 1)
+                {
+                    if (Inputs(route) != InputKind.Display ||
+                        StatusDisplay.Decode(fields[1][1..]) is not { } style)
+                        continue;
+                    route = route with { Display = style };
                 }
                 string expected = route.Display != null
                     ? recordContext : Inputs(route) switch

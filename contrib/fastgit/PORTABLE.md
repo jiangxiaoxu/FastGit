@@ -137,9 +137,11 @@ Use `git fastgit verify --full` to check against a disk scan.
 
 Compatible editor, Codex and terminal queries can share file records.
 Human-readable output has separate entries for common Windows, C and
-UTF-8 display settings and column widths. Other locales require a
-matching environment. Git handles long status directly on a terminal
-when column layout is configured.
+UTF-8 display settings and column widths. Supported presets include
+`zh_CN.UTF-8`, `zh_CN.utf8`, `zh_TW.UTF-8` and the `screen-256color`
+and `tmux-256color` terminal types. Other locales, `LANGUAGE` and
+`LC_MESSAGES` require a matching environment. Git handles long status
+directly on a terminal when column layout is configured.
 Compatible clients can also run `git fastgit verify --full` against
 that shared snapshot. Custom filters, partial clones, submodules and
 different configuration paths can require the original environment.

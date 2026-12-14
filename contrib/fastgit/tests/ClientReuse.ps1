@@ -118,6 +118,19 @@ function Test-PassiveCommands {
 	if ((Get-Stats).running) { throw 'Unexpected daemon restart' }
 }
 
+function Test-DisplayOverrides {
+	foreach ($key in 'LANGUAGE', 'LC_MESSAGES') {
+		$clients.Override = $shell + @{ $key = 'zh_CN' }
+		$before = Get-Stats
+		$after = Read-Client Override $long
+		if ($after.pid -ne $before.pid -or
+			$after.forwarded -ne $before.forwarded + 1 -or
+			$after.hits -ne $before.hits) {
+			throw "Expected native status for $key"
+		}
+	}
+}
+
 $sandbox = New-TestSandbox
 $repo = "$sandbox/client reuse"
 $ideDir = "$sandbox/IDE tools"
@@ -173,6 +186,15 @@ $clients = @{
 		NO_COLOR = '1'
 	}
 }
+$clients.CnShell = $shell.Clone()
+$clients.CnShell.LC_ALL = 'zh_CN.UTF-8'
+$clients.CnShell.TERM = 'screen-256color'
+$clients.CnIDE = $clients.IDE.Clone()
+$clients.CnIDE.LC_ALL = 'zh_CN.utf8'
+$clients.CnIDE.TERM = 'tmux-256color'
+$clients.TwShell = $shell.Clone()
+$clients.TwShell.LANG = 'zh_TW.UTF-8'
+$clients.TwShell.LC_ALL = 'zh_TW.UTF-8'
 try {
 	foreach ($dir in $ideDir, $codexDir, "$repo/base", "$repo/tools") {
 		[void][Directory]::CreateDirectory($dir)
@@ -216,13 +238,15 @@ try {
 	}
 
 	# Reverse who seeds the daemon. Every query uses redirected streams.
-	$seeds = 'PowerShell', 'IDE', 'Codex'
+	$seeds = 'PowerShell', 'IDE', 'Codex', 'CnIDE'
 	if ($manage -eq 'fastgit') {
 		$direct = "$root/ucrt64/bin/git.exe"
 		$clients.Direct = $shell
 		$seeds += 'Direct'
 	}
 	foreach ($first in $seeds) {
+		$seed = $porcelain
+		if ($first -eq 'CnIDE') { $seed = $long }
 		Invoke-MonitoredTrial {
 			param($retry)
 			if ($retry) {
@@ -231,7 +255,7 @@ try {
 				$null = Invoke-Program $Exe $reset $repo $clients[$first]
 			}
 			$script:last = Get-HotReadStats {
-				Read-Client $first $porcelain
+				Read-Client $first $seed
 			}
 			if (!$last.nativeScans -or $last.forwarded) {
 				throw "No native scan: $first. $($last.scanFallback)"
@@ -251,10 +275,21 @@ try {
 			Assert-Shared PowerShell $normal -NewView
 			# Different display environments share the same worktree
 			# records. Each gets its own exact long-format reply.
-			foreach ($caller in 'PowerShell', 'Codex', 'IDE') {
+			$views = 'PowerShell', 'Codex', 'IDE',
+				'CnShell', 'CnIDE', 'TwShell'
+			foreach ($caller in $views) {
+				if ($caller -eq 'CnIDE' -and
+					$first -eq 'CnIDE') {
+					Assert-Shared $caller $long
+					continue
+				}
+				$prior = $last
 				Assert-Shared $caller $long -NewView
+				if ($last.misses -le $prior.misses) {
+					throw "Reused text for $caller"
+				}
 			}
-			foreach ($caller in 'IDE', 'PowerShell', 'Codex') {
+			foreach ($caller in $views) {
 				Assert-Shared $caller $long
 			}
 
@@ -297,6 +332,7 @@ try {
 				"$updates updates."
 		}
 		if ($first -eq 'PowerShell') {
+			Test-DisplayOverrides
 			Test-PassiveCommands
 			continue
 		}

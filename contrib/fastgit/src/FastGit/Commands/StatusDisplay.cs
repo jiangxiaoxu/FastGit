@@ -6,20 +6,29 @@ namespace FastGit;
 // accepts only indices into this table and a bounded column count.
 internal sealed class StatusDisplay
 {
+    // Keep existing positions. Each value uses one decimal digit.
     private static readonly string?[] Locales =
-        [null, "", "C", "POSIX", "C.UTF-8", "C.utf8", "en_US.UTF-8"];
+        [null, "", "C", "POSIX", "C.UTF-8", "C.utf8", "en_US.UTF-8",
+         "zh_CN.UTF-8", "zh_CN.utf8", "zh_TW.UTF-8"];
     private static readonly (string Name, string?[] Values)[] Fields =
     [
         ("LC_ALL", Locales),
         ("LC_CTYPE", Locales),
         ("LANG", Locales),
-        ("TERM", [null, "", "dumb", "cygwin", "xterm", "xterm-256color"]),
+        ("TERM", [null, "", "dumb", "cygwin", "xterm", "xterm-256color",
+                  "screen-256color", "tmux-256color"]),
         ("NO_COLOR", [null, "", "1", "0"])
     ];
 
     public string Key { get; }
     private StatusDisplay(string key) => Key = key;
     public bool Dumb => Value(3) == "dumb";
+
+    // Version 0.5.5 accepts locale digits 0-6, TERM 0-5 and NO_COLOR
+    // 0-3. The optional width suffix uses the same encoding throughout.
+    public bool RequiresExtendedTable =>
+        Key[0] > '6' || Key[1] > '6' || Key[2] > '6' ||
+        Key[3] > '5' || Key[4] > '3';
 
     private string? Value(int i) => Fields[i].Values[Key[i] - '0'];
 
