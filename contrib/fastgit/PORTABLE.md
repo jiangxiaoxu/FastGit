@@ -67,11 +67,13 @@ to Git. Restart the service to adopt the new setting.
 
 ## CPU scheduling
 
-The Git executable behind `cmd\git.exe` and newly started daemons default
-to `AboveNormal`. Set `FASTGIT_PRIORITY` to `normal`, `above-normal` or
-`high` in a shell to change that shell's Git processes. Unknown values
-use the default. This also applies to native Git in bypass mode. The
-launcher, hooks and unrelated applications keep their own priorities.
+By default FastGit leaves process priority to Windows. This usually
+means `Normal`. A caller running at `BelowNormal` or `Idle` can pass that
+class to its children. Set `FASTGIT_PRIORITY` to `normal`, `above-normal`
+or `high` to request a specific priority for Git and new daemons.
+Empty and unknown values leave priority unchanged. The setting also
+applies to native Git in bypass mode. The launcher, hooks and unrelated
+applications keep their own priorities.
 
 To leave performance cores available for other work, set
 `FASTGIT_AFFINITY=efficiency`. Git and new daemons use only CPUs in
@@ -96,9 +98,15 @@ git fastgit restart
 git fastgit stats --json
 ```
 
-Leave `FASTGIT_PRIORITY` unset for `AboveNormal`. Clear both variables
-and run `git fastgit restart` to restore the defaults. Repeat the
-restart in other worktrees that already have a running daemon.
+For efficiency cores alone, leave `FASTGIT_PRIORITY` unset. To restore
+Windows defaults, clear both settings in the same shell and restart
+each worktree's running daemon.
+
+```powershell
+$env:FASTGIT_PRIORITY = $null
+$env:FASTGIT_AFFINITY = $null
+git fastgit restart
+```
 
 ## Worktree cache
 

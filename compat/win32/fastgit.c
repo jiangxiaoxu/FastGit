@@ -37,16 +37,20 @@ static HANDLE index_event(const char *name)
 	return event;
 }
 
-/* Match DaemonProcess.Start. This setting is local to the process. */
+/* Match DaemonProcess.Start. Zero leaves the Windows priority alone. */
 static DWORD fastgit_priority(void)
 {
 	const char *value = getenv("FASTGIT_PRIORITY");
 
-	if (value && !strcasecmp(value, "normal"))
+	if (!value)
+		return 0;
+	if (!strcasecmp(value, "normal"))
 		return NORMAL_PRIORITY_CLASS;
-	if (value && !strcasecmp(value, "high"))
+	if (!strcasecmp(value, "above-normal"))
+		return ABOVE_NORMAL_PRIORITY_CLASS;
+	if (!strcasecmp(value, "high"))
 		return HIGH_PRIORITY_CLASS;
-	return ABOVE_NORMAL_PRIORITY_CLASS;
+	return 0;
 }
 
 static void restrict_to_efficiency_cores(void)
@@ -94,13 +98,15 @@ void fastgit_initialize(void)
 {
 	const char *bypass = getenv("FASTGIT_BYPASS");
 	const char *affinity = getenv("FASTGIT_AFFINITY");
+	DWORD priority = fastgit_priority();
 	char name[64];
 
 	/* A restricted job may decline the request. Git can still run. */
 	if (affinity && skip_iprefix(affinity, "efficiency", &affinity) &&
 	    !*affinity)
 		restrict_to_efficiency_cores();
-	SetPriorityClass(GetCurrentProcess(), fastgit_priority());
+	if (priority)
+		SetPriorityClass(GetCurrentProcess(), priority);
 	bypassed = bypass && *bypass;
 
 	/*

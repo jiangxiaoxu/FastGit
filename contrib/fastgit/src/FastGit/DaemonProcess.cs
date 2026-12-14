@@ -9,14 +9,16 @@ internal static unsafe partial class DaemonProcess
     private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint CreateNoWindow = 0x08000000;
 
-    // Windows does not inherit AboveNormal or High from a parent.
+    // Only request a priority class when explicitly configured. Without
+    // a flag, Windows can inherit BelowNormal or Idle from the caller.
     // Match fastgit_priority() in compat/win32/fastgit.c.
-    internal static ProcessPriorityClass Priority(string? value) =>
+    internal static ProcessPriorityClass? Priority(string? value) =>
         value?.ToUpperInvariant() switch
         {
             "NORMAL" => ProcessPriorityClass.Normal,
+            "ABOVE-NORMAL" => ProcessPriorityClass.AboveNormal,
             "HIGH" => ProcessPriorityClass.High,
-            _ => ProcessPriorityClass.AboveNormal
+            _ => null
         };
 
     public static bool Start(ProcessStartInfo start)
@@ -47,11 +49,11 @@ internal static unsafe partial class DaemonProcess
         var startup = new StartupInfo { Size = sizeof(StartupInfo) };
         start.Environment.TryGetValue("FASTGIT_PRIORITY", out var value);
         uint flags = CreateUnicodeEnvironment | CreateNoWindow;
-        uint priority = (uint)Priority(value);
+        if (Priority(value) is { } priority) flags |= (uint)priority;
         fixed (char* line = buffer, block = environment)
         {
             if (CreateProcessW(start.FileName, line, 0, 0, inheritHandles: 0,
-                flags | priority, block,
+                flags, block,
                 start.WorkingDirectory, &startup, out var info) == 0)
                 return false;
             CloseHandle(info.Thread);

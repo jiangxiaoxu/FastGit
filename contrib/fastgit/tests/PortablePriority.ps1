@@ -111,10 +111,12 @@ function Test-Settings($Priority, $Affinity, $Expected, $Mask,
 		TEMP = $sandbox
 		TMP = $sandbox
 	}
-	if ($Priority) { $settings.FASTGIT_PRIORITY = $Priority }
+	if ($null -ne $Priority) { $settings.FASTGIT_PRIORITY = $Priority }
 	if ($Affinity) { $settings.FASTGIT_AFFINITY = $Affinity }
 	if ($Bypass) { $settings.FASTGIT_BYPASS = '1' }
-	Write-Host "Priority=$Priority affinity=$Affinity mask=$Mask bypass=$Bypass"
+	$label = $Priority ?? '<unset>'
+	Write-Host "Priority='$label' ($Expected) affinity=$Affinity mask=$Mask" `
+		"bypass=$Bypass"
 	Test-GitPriority 'ucrt64/bin/git.exe' $Expected $Mask
 	Test-GitPriority 'ucrt64/libexec/git-core/git.exe' $Expected $Mask
 	if ($Bypass) { return }
@@ -140,30 +142,37 @@ function Test-Settings($Priority, $Affinity, $Expected, $Mask,
 
 $inherited = $efficient = $null
 $systemEfficiency = 0
-if ([FastGit.TestCpuSets]::GetActiveProcessorGroupCount() -eq 1) {
-	$parent = [Process]::GetCurrentProcess()
-	try { $allowed = $parent.ProcessorAffinity.ToInt64() }
-	finally { $parent.Dispose() }
-	$inherited = '0x{0:X}' -f $allowed
-	$systemEfficiency = [FastGit.TestCpuSets]::EfficiencyMask()
-	$limit = $systemEfficiency -band $allowed
-	$efficient = if ($limit) { '0x{0:X}' -f $limit } else { $inherited }
-}
+$parent = [Process]::GetCurrentProcess()
+try {
+	# With no priority flags Windows inherits only Idle and BelowNormal.
+	$default = $parent.PriorityClass.ToString()
+	if ($default -notin 'Idle', 'BelowNormal') { $default = 'Normal' }
+	if ([FastGit.TestCpuSets]::GetActiveProcessorGroupCount() -eq 1) {
+		$allowed = $parent.ProcessorAffinity.ToInt64()
+		$inherited = '0x{0:X}' -f $allowed
+		$systemEfficiency = [FastGit.TestCpuSets]::EfficiencyMask()
+		$limit = $systemEfficiency -band $allowed
+		$efficient = if ($limit) { '0x{0:X}' -f $limit } else { $inherited }
+	}
+} finally { $parent.Dispose() }
 
 $sandbox = New-TestSandbox
 $repo = "$sandbox/repo"
 try {
 	[void][Directory]::CreateDirectory($repo)
 	$null = Invoke-Program $git @('init', '-q', '-b', 'main')
-	Test-Settings '' '' AboveNormal $inherited
+	Test-Settings $null '' $default $inherited
+	Test-Settings '' '' $default $inherited
 	Test-Settings normal '' Normal $inherited
 	Test-Settings HIGH '' High $inherited
 	Test-Settings above-normal '' AboveNormal $inherited
-	Test-Settings invalid '' AboveNormal $inherited
+	Test-Settings invalid '' $default $inherited
 	Test-Settings HIGH efficiency-extra High $inherited
-	Test-Settings '' efficiency AboveNormal $efficient
+	Test-Settings $null efficiency $default $efficient
+	Test-Settings above-normal efficiency AboveNormal $efficient
 	Test-Settings HIGH EfFiCiEnCy High $efficient
 	Test-Settings HIGH efficiency High $efficient -Bypass
+	Test-Settings $null efficiency $default $efficient -Bypass
 } finally {
 	Remove-TestSandbox @($repo)
 }

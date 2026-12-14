@@ -142,9 +142,10 @@ copy checked against the expected SHA-256 before publication.
 
 ## Integration points
 
-- `compat/win32/fastgit.c` sets the real Git process priority at
-  `cmd_main`. `DaemonProcess.cs` passes the same class to `CreateProcessW`
-  when starting a service. With `FASTGIT_AFFINITY=efficiency`, Git
+- `compat/win32/fastgit.c` calls `SetPriorityClass` at `cmd_main` only
+  for a recognized `FASTGIT_PRIORITY` value. `DaemonProcess.cs` uses the
+  same mapping for `CreateProcessW` and omits the priority class flag
+  by default. With `FASTGIT_AFFINITY=efficiency`, Git
   intersects its current process mask with the lowest efficiency class
   on a single-group heterogeneous system. The daemon inherits that
   mask at process creation. For the standalone CLI, `CpuAffinity.cs`
