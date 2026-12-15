@@ -79,8 +79,10 @@ try {
 		$held = [Collections.Generic.List[IDisposable]]::new()
 		try {
 			# ReFS records a link change at unlink and a zero-parent
-			# delete when the last handle closes. Keep all four open.
-			foreach ($i in 1..4) {
+			# delete when the last handle closes. One batch of 36
+			# exceeded the previous limit during a five-minute idle.
+			$count = if ($case -eq 'batch') { 36 } else { 4 }
+			foreach ($i in 1..$count) {
 				$tmp = "$parent/$case-$i.tmp"
 				$name = "$parent/$case-$i.bin"
 				[File]::WriteAllBytes($tmp, [byte[]](1, 2, 3, 4))

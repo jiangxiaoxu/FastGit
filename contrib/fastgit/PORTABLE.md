@@ -238,13 +238,14 @@ cannot establish that a file was deleted.
 
 On ReFS, a file can stay open after its name has been removed. When
 the last handle closes, the USN journal can record the deletion with
-a zero parent ID. FastGit requires a continuous journal history showing
-that the same regular file stayed in one directory from creation through
-deletion. If the first 64 KiB page of a batch already contains the
-complete sequence from creation through unlink, the daemon can retain
-that evidence for up to 128 file IDs per worktree. It checks subsequent
-records for conflicts and verifies the directory again on final close.
-This can cover delays longer than the journal read window.
+a zero parent ID. FastGit can check up to 64 such closes per batch.
+Each regular file needs a continuous journal history showing that it
+stayed in one directory from creation through deletion. If the first
+64 KiB page contains the complete sequence from creation through
+unlink, the daemon can retain that evidence for up to 128 file IDs
+per worktree. It checks subsequent records for conflicts and verifies
+the directory again on final close. This can cover delays longer than
+the journal read window.
 
 If any file lacks that evidence, FastGit checks the whole batch on
 disk. It starts with 512 KiB and widens the search only if the creation

@@ -320,11 +320,14 @@ public sealed class DeferredDeletesTests
         }
     }
 
-    [Fact]
-    public void OneReopenedFileCanShareAParentWithEighteenOrdinaryUnlinks()
+    [Theory]
+    [InlineData(19)]
+    [InlineData(36)]
+    [InlineData(DeferredDeletes.Limit)]
+    public void OneReopenedFileCanShareAParentWithOrdinaryUnlinks(int count)
     {
         List<Entry> births = [], terminals = [];
-        for (int i = 0; i < 19; i++)
+        for (int i = 0; i < count; i++)
         {
             UInt128 id = Child + ((UInt128)(uint)i << 64);
             Entry[] birth = i == 1 ? Reopened[..^1] : [.. History[..3], History[^2]];

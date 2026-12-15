@@ -8,7 +8,7 @@ namespace FastGit;
 // the complete history of a new, single-directory file, including its birth.
 internal sealed class DeferredDeletes
 {
-    internal const int Limit = 32;
+    internal const int Limit = 64;
     internal const int PendingLimit = 128;
     internal static bool IsDetail(string? detail) => detail is
         "parentless directory" or "parentless data change" or
