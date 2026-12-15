@@ -47,13 +47,33 @@ public sealed class StatsDisplayTests
             {"running":true,"pid":42,"cachedOutsideParents":{{parents}},
              "outsideParentHits":19,"transientDirectories":3}
             """;
+        string full = Display(payload, "--full").Utf8;
         Assert.Contains($"cached outside parents {parents}   cache hits 19   " +
-            "verified transient directories 3", Display(payload, "--full").Utf8);
+            "verified transient directories 3", full);
+        Assert.DoesNotContain("NTFS unlinks", full);
+        using var details = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        Assert.False(details.RootElement.TryGetProperty("ntfsUnlinks", out _));
         Assert.DoesNotContain("USN scope", Display(payload).Utf8);
         using var doc = JsonDocument.Parse(Display(payload, "--json").Output);
         Assert.False(doc.RootElement.TryGetProperty("cachedOutsideParents", out _));
         Assert.False(doc.RootElement.TryGetProperty("outsideParentHits", out _));
         Assert.False(doc.RootElement.TryGetProperty("transientDirectories", out _));
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(long.MaxValue)]
+    public void NtfsUnlinksOnlyAppearInFullStats(long unlinks)
+    {
+        string payload = $$"""
+            {"running":true,"pid":42,"ntfsUnlinks":{{unlinks}}}
+            """;
+        Assert.Matches($@"NTFS unlinks +verified {unlinks:N0}\n", Display(payload, "--full").Utf8);
+        Assert.DoesNotContain("NTFS unlinks", Display(payload).Utf8);
+        using var full = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        Assert.Equal(unlinks, full.RootElement.GetProperty("ntfsUnlinks").GetInt64());
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        Assert.False(summary.RootElement.TryGetProperty("ntfsUnlinks", out _));
     }
 
     [Theory]

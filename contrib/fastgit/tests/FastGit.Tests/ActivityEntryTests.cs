@@ -87,6 +87,7 @@ public sealed class ActivityEntryTests
     [InlineData("delete history changed")]
     [InlineData("delete parent in scope")]
     [InlineData("delete parent unavailable")]
+    [InlineData("NTFS unlink unavailable")]
     public void OnlyFixedDeletionDetailsCanBeReported(string reason)
     {
         Assert.Equal(reason, ActivityEntry.SafeGapDetail(reason));

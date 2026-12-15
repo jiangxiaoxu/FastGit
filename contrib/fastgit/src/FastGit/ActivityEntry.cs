@@ -111,7 +111,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
     {
         "directory casing" or "root deletion" or "mixed deletion" or
         "incomplete deletion" or "unmatched deletion" or "unverified ignored root" or
-        "relist unavailable" => detail,
+        "relist unavailable" or "NTFS unlink unavailable" => detail,
         _ when DeferredDeletes.IsDetail(detail) => detail,
         _ => null
     };

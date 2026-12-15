@@ -39,6 +39,7 @@ internal sealed class Observation : IDisposable
     internal int CachedOutsideParents => journal?.CachedOutsideParents ?? 0;
     internal long OutsideParentHits => journal?.OutsideParentHits ?? 0;
     internal long TransientDirectories => journal?.TransientDirectories ?? 0;
+    internal long NtfsUnlinks => journal?.NtfsUnlinks ?? 0;
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public string? RenewalBlocker => renewal.Blocker;
@@ -125,7 +126,7 @@ internal sealed class Observation : IDisposable
         if (!StillWatchingOriginalPaths()) return new("directory identity changed");
         if (layout.HasChanged) return new("configuration or rule changed");
         if (index != Stamp.Read(layout.IndexPath)) return new("index changed during scan");
-        return journal?.ScanGap(layout.Root, ref progress) is { } gap
+        return journal?.ScanGap(layout.Root, ref progress, snapshots) is { } gap
             ? new(gap, true, journal.GapDetail) : null;
     }
 

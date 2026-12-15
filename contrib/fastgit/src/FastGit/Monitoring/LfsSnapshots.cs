@@ -11,10 +11,14 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity)
     private const string Prefix = "lfs/tmp/";
     private const uint Create = 0x100, Extend = Create | 0x2,
         Overwrite = Extend | 0x1, Close = 0x80000000, Deleted = Close | 0x200;
+    private const uint OldName = 0x1000, NewName = 0x2000,
+        Unlinked = NewName | Deleted;
     private readonly Dictionary<uint, int> names = [];
     private readonly Dictionary<UInt128, uint> files = [];
     private HashSet<UInt128>? links;
     private int checking, removed, deleted, timestamps;
+    private int unlinks;
+    private UInt128 destination;
     private string? journalIssue;
 
     internal static bool IsDetail(string? value) => value is
@@ -26,6 +30,10 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity)
 
     internal bool Active => checking != 0 || names.Count != 0 || files.Count != 0 ||
         timestamps != 0 || journalIssue != null;
+
+    // The scan worker may still be updating this batch. Only share
+    // the original directory and its identity with a journal preview.
+    internal LfsSnapshots ForProbe() => new(directory, identity);
 
     internal LfsSnapshots NextBatch()
     {
@@ -86,8 +94,21 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity)
         if (parent != identity.Id)
         {
             if (file == identity.Id) journalIssue = "temporary directory";
-            else if (files.ContainsKey(file))
-                journalIssue = (reason & link) != 0 ? "temporary link" : "temporary journal";
+            else if (files.TryGetValue(file, out var state))
+            {
+                // A rename alone never proves a deletion. Wait for
+                // JournalFence to verify every file at this destination.
+                if (source == 0 && attributes == FileAttributes.Archive &&
+                    parent != 0 && parent != file &&
+                    (destination == 0 || parent == destination) &&
+                    (state, reason) is (OldName, NewName) or (NewName, Unlinked))
+                {
+                    destination = parent;
+                    files[file] = reason;
+                    if (reason == NewName) unlinks++;
+                }
+                else journalIssue = (reason & link) != 0 ? "temporary link" : "temporary journal";
+            }
             // An unrelated link can precede the first event in tmp.
             // Keep one extra ID to detect overflow, even on a busy volume.
             else if ((reason & link) != 0 && links is not { Count: > Limit })
@@ -115,7 +136,7 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity)
         {
             (0, Create) or (Create, Extend) or (Extend, Overwrite) => true,
             (Extend or Overwrite, _) when reason == (last | Close) => true,
-            (_, Deleted) => last == (Extend | Close) || last == (Overwrite | Close),
+            (_, Deleted or OldName) => last == (Extend | Close) || last == (Overwrite | Close),
             _ => false
         }))
         {
@@ -126,9 +147,21 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity)
         if (reason == Deleted) deleted++;
     }
 
+    internal bool IsUnlinkSource(UInt128 source, UInt128 target) =>
+        source == identity.Id && unlinks > 0 && target == destination &&
+        journalIssue == null && FileIdentity.At(directory) == identity;
+
+    internal void ConfirmUnlinks(UInt128 target)
+    {
+        if (target != destination) return;
+        deleted += unlinks;
+        unlinks = 0;
+    }
+
     internal string? Check()
     {
         if (journalIssue != null) return journalIssue;
+        if (unlinks != 0) return "temporary journal";
         if (checking != 0) return "unfinished check";
         if (names.Count != removed || files.Count != deleted || removed != deleted)
             return "incomplete temporary file";

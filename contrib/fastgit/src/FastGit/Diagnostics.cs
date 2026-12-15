@@ -35,6 +35,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public int? CachedOutsideParents { get; init; }
     public long? OutsideParentHits { get; init; }
     public long? TransientDirectories { get; init; }
+    public long? NtfsUnlinks { get; init; }
     public long ImportedTrees { get; init; }
     public long ScanBatches { get; init; }
     public long? AbortedScans { get; init; }
@@ -215,6 +216,7 @@ internal sealed partial class Repository
             CachedOutsideParents = watch?.CachedOutsideParents ?? 0,
             OutsideParentHits = priorOutsideParentHits + (watch?.OutsideParentHits ?? 0),
             TransientDirectories = priorTransientDirectories + (watch?.TransientDirectories ?? 0),
+            NtfsUnlinks = priorNtfsUnlinks + (watch?.NtfsUnlinks ?? 0),
             ImportedTrees = importedTrees,
             ScanBatches = scanBatches,
             AbortedScans = abortedScans,

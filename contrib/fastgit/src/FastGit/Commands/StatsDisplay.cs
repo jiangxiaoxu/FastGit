@@ -174,6 +174,8 @@ internal static class StatsDisplay
                 s.TransientDirectories is { } transient)
                 Line("USN scope", $"cached outside parents {parents:N0}   cache hits {hits:N0}" +
                     $"   verified transient directories {transient:N0}");
+            if (s.NtfsUnlinks is { } unlinks)
+                Line("NTFS unlinks", $"verified {unlinks:N0}");
             Line("Watch buffer", $"{MiB(s.WatchBufferBytes)}   peak batch {s.PeakBatchBytes:N0} B" +
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");

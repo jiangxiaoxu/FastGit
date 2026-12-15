@@ -25,6 +25,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private LfsSnapshots? snapshots;
     private DeferredDeletes? deferred;
     private DeferredDeletes? pendingDeletes;
+    private NtfsDeletes? pendingNtfs;
+    private bool scanProbe;
     private readonly OutsideDirectories outside = new();
     private (UInt128 Id, bool Extended)? deniedParent;
 
@@ -34,6 +36,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal int CachedOutsideParents => outside.Count;
     internal long OutsideParentHits { get; private set; }
     internal long TransientDirectories { get; private set; }
+    internal long NtfsUnlinks { get; private set; }
     public bool LinksChanged { get; private set; }
     public string? GapDetail { get; private set; }
     internal long Batch { get; private set; }
@@ -327,7 +330,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     // A long scan may be invalid before it finishes. Read from the same
     // starting point in an independent fence. Never advance the real
     // cursor or consume notifications, including on a successful probe.
-    internal string? ScanGap(string root, ref ScanProgress progress)
+    internal string? ScanGap(string root, ref ScanProgress progress, LfsSnapshots? lfs)
     {
         if (_cursor is not { } start || Query(_volume) is not { } end)
         {
@@ -344,10 +347,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
         probe._cursor = start;
         probe.pendingDeletes = pendingDeletes?.CopyExcept();
-        var issue = probe.Drain([], out _, out _, out _);
+        probe.pendingNtfs = pendingNtfs;
+        probe.scanProbe = true;
+        var issue = probe.Drain([], out _, out _, out _, lfs: lfs?.ForProbe());
+        // The last handle may close before the real drain. Preserve only
+        // the proof for the exact rename, not any progress or notifications.
+        if (issue == null) pendingNtfs = probe.pendingNtfs;
         if (progress.Confirm(end.Next, probe.deniedParent))
         {
             RetryLater = true;
+            GapDetail = probe.GapDetail;
             return issue;
         }
         if (issue == "USN missing parent")
@@ -396,9 +405,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
             !end.Covers(start))
         {
             outside.Clear();
+            pendingNtfs = null;
             return "USN journal discontinuity";
         }
         if (pending != null && pending.First < end.First) pending = null;
+        if (pendingNtfs?.First < end.First) pendingNtfs = null;
         if (start.Next == end.Next)
         {
             pendingDeletes = pending;
@@ -461,6 +472,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 var error = Resolve(parents.Items, buffer, ref budget, changed,
                     LinksChanged ? null : ignored, gitChanges,
                     start, consumed, out int outsideHits, out int transient,
+                    out int unlinks,
                     out var uncertain, out var candidate, out var vanished,
                     out var write);
                 if (error == null)
@@ -483,6 +495,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     capture?.Complete(this);
                     OutsideParentHits += outsideHits;
                     TransientDirectories += transient;
+                    NtfsUnlinks += unlinks;
                     complete = true;
                     return null;
                 }
@@ -507,7 +520,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
         finally
         {
-            if (!complete) outside.Clear();
+            if (!complete)
+            {
+                outside.Clear();
+                pendingNtfs = null;
+            }
             capture = null;
             indexObserver = null;
             snapshots = null;
@@ -521,13 +538,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ref ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
         GitMetadataBatch? gitChanges,
         Watermark start, Watermark end, out int outsideHits, out int transient,
+        out int unlinks,
         out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
         out FileWrite? write)
     {
         outsideHits = 0;
         transient = 0;
+        unlinks = 0;
         List<ParentId>? missing = null;
+        NtfsDeletes? verified = null;
+        UInt128 unlinkTarget = 0;
         ambiguous = false;
         candidate = null;
         vanished = null;
@@ -547,6 +568,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 const int accessDenied = 5, invalidParameter = 87;
                 int error = Marshal.GetLastPInvokeError();
+                if (error == accessDenied && id.Extended && !id.DeletedSubtree &&
+                    unlinkTarget == 0)
+                {
+                    // Keep the first access error if a later parent
+                    // includes the same unlink in a deleted subtree.
+                    budget.Extend();
+                    if (ConfirmNtfsDeletes(id.Value, start, end, buffer, budget,
+                        out verified, out unlinks))
+                    {
+                        unlinkTarget = id.Value;
+                        capture = null;
+                        continue;
+                    }
+                }
                 if (error == invalidParameter && id.Extended &&
                     !id.DeletedSubtree && !id.Ambiguous &&
                     id.Edits is { Unsafe: false, Created: 0 or 1, Removed: 1 } &&
@@ -608,7 +643,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
             transient = missing.Count;
             capture = null;
         }
-        return budget.Expired ? TimeLimit() : null;
+        if (budget.Expired) return TimeLimit();
+        if (unlinkTarget != 0)
+        {
+            pendingNtfs = verified;
+            snapshots?.ConfirmUnlinks(unlinkTarget);
+        }
+        return null;
     }
 
     private string TimeLimit()
@@ -727,6 +768,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
             var attrs = (FileAttributes)ReadUInt32LittleEndian(
                 data[(offset + 12)..]);
             bool directory = (attrs & FileAttributes.Directory) != 0;
+            if (source?.pendingNtfs is { } saved &&
+                saved.Conflicts(id.Value, child.Value, usn, reason))
+                source.pendingNtfs = null;
             if (directory) source?.outside.Observe(child, reason);
             const uint closedDelete = 0x80000200;
             const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;

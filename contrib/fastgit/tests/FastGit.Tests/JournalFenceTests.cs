@@ -895,7 +895,7 @@ public sealed partial class JournalFenceTests
                 File.AppendAllText(file, "x");
                 long batch = fence.Batch;
                 ScanProgress progress = default;
-                var preview = fence.ScanGap(root, ref progress);
+                var preview = fence.ScanGap(root, ref progress, null);
                 Assert.Equal(batch, fence.Batch);
                 HashSet<string> paths = [];
                 var gap = fence.Drain(paths, out _, out var deleted,

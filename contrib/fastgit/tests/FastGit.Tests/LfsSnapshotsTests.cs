@@ -176,6 +176,63 @@ public sealed class LfsSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public void ATemporaryRenameNeedsIndependentProofOfTheDestination()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = Watched();
+        Journal(snapshots, 1, [.. Ntfs[..^1], 0x1000]);
+        snapshots.Observe(Other, 1, 0x2000, Archive, 0);
+        Assert.True(snapshots.IsUnlinkSource(identity.Id, Other));
+        Assert.False(snapshots.IsUnlinkSource(identity.Id, Other + 1));
+        Assert.False(snapshots.IsUnlinkSource(Other, Other));
+        snapshots.ConfirmUnlinks(Other + 1);
+        Assert.Equal("temporary journal", snapshots.Check());
+
+        Journal(snapshots, 2, [.. Ntfs[..^1], 0x1000]);
+        snapshots.Observe(Other, 2, 0x2000, Archive, 0);
+        snapshots.Observe(Other, 1, 0x80002200, Archive, 0);
+        Assert.Equal("temporary journal", snapshots.Check());
+        snapshots.ConfirmUnlinks(Other);
+        Assert.Equal("incomplete temporary file", snapshots.Check());
+        Notifications(snapshots, Second);
+        Assert.Null(snapshots.Check());
+        Assert.False(snapshots.NextBatch().Active);
+    }
+
+    [Fact]
+    public void AScanProbeDoesNotShareAnInProgressBatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var active = Watched();
+        active.BeginCheck();
+        var probe = active.ForProbe();
+        Assert.False(probe.Active);
+        Journal(probe, 1, [.. Ntfs[..^1], 0x1000]);
+        probe.Observe(Other, 1, 0x2000, Archive, 0);
+        Assert.True(probe.IsUnlinkSource(identity.Id, Other));
+        Assert.False(active.IsUnlinkSource(identity.Id, Other));
+        active.EndCheck();
+        Journal(active, 1, Ntfs);
+        Assert.Null(active.Check());
+    }
+
+    [Fact]
+    public void AConfirmedUnlinkCannotCoverAnUnrelatedMoveOrPublication()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var reason in new uint[] { 0x2000, 0x80002000, 0x80002200, 0x10000 })
+        {
+            var snapshots = Watched();
+            Journal(snapshots, 1, [.. Ntfs[..^1], 0x1000]);
+            snapshots.Observe(Other, 1, 0x2000, Archive, 0);
+            snapshots.Observe(Other + 1, 1, reason, Archive, 0);
+            Assert.False(snapshots.IsUnlinkSource(identity.Id, Other));
+            snapshots.ConfirmUnlinks(Other);
+            Assert.NotNull(snapshots.Check());
+        }
+    }
+
+    [Fact]
     public void OnlyUnrelatedVolumeLinksCanCoexistWithATemporaryFile()
     {
         if (!OperatingSystem.IsWindows()) return;

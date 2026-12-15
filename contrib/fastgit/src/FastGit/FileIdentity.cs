@@ -66,6 +66,16 @@ internal readonly partial record struct FileIdentity(ulong Volume, UInt128 Id)
     // directory notification and the journal-only cases.
     internal static Links Inspect(SafeFileHandle file) => Inspect(file, out _);
 
+    internal static unsafe bool IsUnlinkedFile(SafeFileHandle file)
+    {
+        const int standardInfo = 1;
+        Span<byte> data = stackalloc byte[24];
+        fixed (byte* p = data)
+            return GetFileInformationByHandleEx(file, standardInfo, p, data.Length) != 0 &&
+                BinaryPrimitives.ReadUInt32LittleEndian(data[16..]) == 0 &&
+                data[20] != 0 && data[21] == 0;
+    }
+
     // Keep the multiple-link veto even if the file is pending deletion
     // or its attributes cannot be verified. Only regular files get a count.
     internal static unsafe Links Inspect(SafeFileHandle file, out uint count)
