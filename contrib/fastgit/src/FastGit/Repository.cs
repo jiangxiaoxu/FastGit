@@ -256,6 +256,10 @@ internal sealed partial class Repository(string root) : IDisposable
             largeRead: foregroundRead && index is { Entries.Length: > 4096 },
             gitlinks: index?.HasGitlinks ?? cachedOutput);
         RecordDrain(changes);
+        // The same rule file can have another name outside the watch.
+        // Drop every dependent result before any retry or writer probe,
+        // leaving index listings and the continuous watch intact.
+        if (changes.IgnoreRules) DropWorktreeResults();
         if (changes.RelistImport) importedTrees++;
         if (ignored != null && (changes.Metadata || changes.Lost ||
             changes.Index || changes.Refs ||
@@ -292,7 +296,10 @@ internal sealed partial class Repository(string root) : IDisposable
             large ? "pending path budget" : changes.Reason ?? first.Reason,
             first.Index || changes.Index,
             first.Refs || changes.Refs, first.Objects || changes.Objects,
-            first.PreviousIndex);
+            first.PreviousIndex)
+        {
+            IgnoreRules = first.IgnoreRules || changes.IgnoreRules
+        };
 
         UntrackedPaths? RelistPaths() =>
             records.Count != 0 && CanLimitUntracked ? Boundaries : null;
@@ -445,11 +452,14 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             else if (changes.Objects)
                 exact.Clear();
+            else if (changes.IgnoreRules)
+                generation++;
         }
         if (watch != null) return;
         layout = new RepositoryLayout(root, git);
+        if (Git.InstallRoot == null) git.SurveyNames = CanVerifyNames;
         watch = new Observation(layout,
-            Environment.TickCount64 >= retryJournalAt);
+            Environment.TickCount64 >= retryJournalAt, git.IgnoreInputs);
         baselineStarts++;
         generation++;
         if (saved != null) RestoreListings(saved);
@@ -948,6 +958,7 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private void DropWorktreeResults()
     {
+        git.ClearNames();
         ignored = null;
         files = null;
         scopedStatus = false;

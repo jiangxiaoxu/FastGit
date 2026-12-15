@@ -1236,7 +1236,7 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 	} else {
 #ifdef WITH_FASTGIT
 		if (fastgit_check_others)
-			fastgit_check_excludes(fd);
+			fastgit_check_excludes(fd, fname);
 #endif
 		size = xsize_t(st.st_size);
 		if (size == 0) {

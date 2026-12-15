@@ -386,16 +386,19 @@ copy checked against the expected SHA-256 before publication.
   tracked edits until the next content query. A concurrent change still
   requires a retry.
   `Commands/OtherListings.cs` can run just `ls-files --others` on a miss.
-  For both status and listings, the bundled Git signals a private
-  Windows event after checking the inputs during directory traversal.
-  Check every `check-ignore` reader as well. When all candidates are
-  ignored, no later traversal will read those rules.
+  For both status and listings, the bundled Git reports the identity,
+  change time and path of each exclude file from its open handle.
+  Each reader gets a private 128 KiB mapping. An incomplete or oversized
+  reply cannot certify a view. Merge every `check-ignore` reader too.
+  If all candidates are ignored, no later traversal reads those rules.
+  The standalone backend checks a bounded set of directories before
+  running stock Git. `Monitoring/IgnoreInputs.cs` matches file IDs before
+  filtering journal parents, including links created after a cache hit.
+  Recheck file versions on disk when a journal does not cover them.
   A linked ignore file or an external gitdir can change without a
   notification. Check even invalid gitfiles and empty listings.
-  A child Git process cannot signal its parent's event. The standalone
-  backend uses a bounded directory check with stock Git. Discard an
-  unverified view before retrying a concurrent edit or serving another
-  request. Both paths require a quiet final drain to retain results.
+  Discard an unverified view before retrying a concurrent edit or
+  serving another request. Only retain results after a quiet final drain.
   `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
   `Monitoring/JournalFence.cs` keeps 128 parent IDs inline. More parents,
   more than four journal pages or a retry after ReFS error 87 share a

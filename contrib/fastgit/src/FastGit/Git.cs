@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
 using System.Text;
 
 namespace FastGit;
@@ -83,10 +84,27 @@ internal sealed class Git(string root)
     // Accumulate failed checks across all the scoped reads of one
     // request. A later successful walk cannot certify an earlier one.
     private bool unverifiedNames;
+    private bool surveyed;
+    internal IgnoreInputs IgnoreInputs { get; } = new();
+    internal Func<bool>? SurveyNames { private get; set; }
+
+    private void CheckStockInputs()
+    {
+        if (surveyed) return;
+        surveyed = true;
+        unverifiedNames |= SurveyNames?.Invoke() != true;
+    }
+
+    internal void ClearNames()
+    {
+        surveyed = false;
+        IgnoreInputs.Clear();
+    }
 
     internal bool TakeUnverifiedNames()
     {
         bool value = unverifiedNames;
+        surveyed = false;
         unverifiedNames = false;
         return value;
     }
@@ -114,6 +132,7 @@ internal sealed class Git(string root)
     {
         var visible = new HashSet<string>(names, StringComparer.Ordinal);
         if (visible.Count == 0) return visible;
+        if (InstallRoot == null) CheckStockInputs();
         int count = Math.Clamp(names.Length / 4096, 1,
             Math.Min(4, Environment.ProcessorCount));
         Git[] readers = new Git[count];
@@ -142,6 +161,7 @@ internal sealed class Git(string root)
                 Calls += reader.Calls;
                 CpuSeconds += reader.CpuSeconds;
                 unverifiedNames |= reader.TakeUnverifiedNames();
+                unverifiedNames |= !IgnoreInputs.Merge(reader.IgnoreInputs);
             }
         }
         foreach (var reply in replies)
@@ -161,7 +181,7 @@ internal sealed class Git(string root)
             var input = Encoding.UTF8.GetBytes(lines + "\0");
             var reader = readers[part] = new Git(root);
             replies[part] = reader.Query(input, null,
-                ["check-ignore", "--no-index", "--stdin", "-z"], checkNames: true);
+                ["check-ignore", "--no-index", "--stdin", "-z"], checkNames: InstallRoot != null);
         }
     }
 
@@ -186,11 +206,11 @@ internal sealed class Git(string root)
         // still clone LFS snapshots during status and index refreshes.
         start.Environment["FASTGIT_BYPASS"] = InstallRoot == null
             ? "1" : "client";
+        if (checkNames && InstallRoot == null) CheckStockInputs();
         string? id = checkNames && InstallRoot != null ? Guid.NewGuid().ToString("N") : null;
-        bool created = false;
-        using var verified = id == null ? null : new EventWaitHandle(false,
-            EventResetMode.ManualReset, @"Local\FastGit.others.v1." + id, out created);
-        if (id != null) start.Environment["FASTGIT_OTHERS_EVENT"] = id;
+        using var inputs = id == null ? null : MemoryMappedFile.CreateNew(
+            @"Local\FastGit.others.v2." + id, IgnoreInputs.Capacity);
+        if (id != null) start.Environment["FASTGIT_OTHERS_MAP"] = id;
         // These bulk queries close stdin and read stdout to EOF. Do
         // not force a separate pipe flush for every input path.
         if (input != null && args is ["check-ignore" or "check-attr", ..])
@@ -214,7 +234,7 @@ internal sealed class Git(string root)
         }
         process.WaitForExit();
         Task.WhenAll(readOut, readErr).GetAwaiter().GetResult();
-        if (checkNames && (!created || !verified!.WaitOne(0))) unverifiedNames = true;
+        if (inputs != null && !IgnoreInputs.Read(inputs, root)) unverifiedNames = true;
         double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
         ElapsedSeconds += elapsed;
         CpuSeconds += process.TotalProcessorTime.TotalSeconds;

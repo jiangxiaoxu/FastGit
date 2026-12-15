@@ -193,6 +193,9 @@ and their clean filters. The bundled Git checks for nested repositories
 and hard-linked ignore files on the same walk. If an external Git
 directory or another name for an ignore file can affect the result,
 the daemon discards the unverified worktree view after the request.
+If a new hard link appears later, FastGit checks changes to the rule
+file by ID even when the new name is outside the worktree. Without
+journal coverage, it rechecks the file's identity and change time.
 After an ordinary edit to a tracked file, either listing can leave
 the content check for the next status or index refresh.
 

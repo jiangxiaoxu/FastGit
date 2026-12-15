@@ -137,6 +137,62 @@ function Test-OtherInputs([string]$Repo) {
 	}
 }
 
+function Assert-RuleReads([string[]]$Read, [string]$Context, [byte[]]$Initial, [datetime]$Stamp) {
+	# A reference read can itself deliver a delayed notification for
+	# .gitignore. Check both client calls before starting Git.
+	$first = Invoke-Program $client $Read
+	$second = Invoke-Program $client $Read
+	$expected = Invoke-Native $Read
+	Assert-ProgramEqual $first $expected $Context
+	Assert-ProgramEqual $second $expected "repeat $Context"
+	if ([File]::GetLastWriteTimeUtc($index) -ne $Stamp -or
+		![Linq.Enumerable]::SequenceEqual($Initial, [File]::ReadAllBytes($index))) {
+		throw "Ignore check changed the index for $Context"
+	}
+	$expected
+}
+
+function Test-LateLinkedIgnore([string[]]$Command, [string]$Hidden, [string]$Visible) {
+	$file = "$repo/.gitignore"
+	$read = @('--no-optional-locks') + $Command
+	$initial = [File]::ReadAllBytes($index)
+	$stamp = [File]::GetLastWriteTimeUtc($index)
+	foreach ($timing in 'combined', 'separate', 'transient', 'index-first') {
+		# Give every trial a fresh, single-link rule and a cold cache.
+		[File]::Delete($rules)
+		[File]::Delete($file)
+		[File]::WriteAllText($file, $Hidden)
+		$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+		$empty = Invoke-Native $read
+		if ($empty.Stdout.Length) { throw "Expected all paths ignored for $Command" }
+		$before = Get-Stats
+		$cold = Read-Checked $Command
+		if ($Command[0] -eq 'status' -and ($cold.nativeScans -ne $before.nativeScans + 1 -or
+			$cold.untrackedCandidates -ne 2 -or $cold.untrackedScans -ne $before.untrackedScans)) {
+			throw 'Expected native check-ignore discovery for both candidates'
+		}
+		$warm = Assert-Hit $Command $cold
+		if ($timing -eq 'index-first') { $warm = Read-Checked $stage }
+
+		$null = New-Item -ItemType HardLink -Path $rules -Target $file
+		if ($timing -eq 'separate') {
+			Assert-ProgramEqual (Invoke-Program $client $read) $empty "before $timing edit $Command"
+		}
+		Set-SameStamp $rules ($utf8.GetBytes($Visible))
+		if ($timing -eq 'transient') { [File]::Delete($rules) }
+		if ($timing -eq 'index-first') {
+			# Consuming the link event must retire the old names even if
+			# this particular read needs only the unchanged index.
+			$again = Assert-Hit $stage $warm
+			if ($again.baselineStarts -ne $warm.baselineStarts) {
+				throw 'A rule change discarded the index watch'
+			}
+		}
+		$result = Assert-RuleReads $read "$timing external edit $Command" $initial $stamp
+		if (!$result.Stdout.Length) { throw "Expected an untracked path for $Command" }
+	}
+}
+
 function Test-LinkedIgnore([string]$Repo) {
 	if ([DriveInfo]::new($repo).DriveFormat -notin 'NTFS', 'ReFS') { return }
 	[void][Directory]::CreateDirectory($repo)
@@ -154,18 +210,9 @@ function Test-LinkedIgnore([string]$Repo) {
 	$null = Read-Checked $others
 	foreach ($rule in '/bar', '/foo') {
 		[File]::WriteAllText($rules, "$rule`n")
-		# A reference read can itself deliver a delayed notification
-		# for .gitignore. Check both client calls before starting Git.
-		$first = Invoke-Program $client $read
-		$second = Invoke-Program $client $read
-		$expected = Invoke-Native $read
-		Assert-ProgramEqual $first $expected "external rule $rule"
-		Assert-ProgramEqual $second $expected "repeat external rule $rule"
-		if ([File]::GetLastWriteTimeUtc($index) -ne $stamp -or
-			![Linq.Enumerable]::SequenceEqual($initial, [File]::ReadAllBytes($index))) {
-			throw 'Ignore check changed the index'
-		}
+		$null = Assert-RuleReads $read "external rule $rule" $initial $stamp
 	}
+	Test-LateLinkedIgnore $others "/foo`n" "/bar`n"
 }
 
 function Test-LargeListing([string]$Repo) {
@@ -210,6 +257,7 @@ function Test-LargeListing([string]$Repo) {
 	[File]::WriteAllText($rules, "/.gitignore`n/other/`n")
 	$null = Read-Checked $others
 	$null = Read-Checked ($status + '-uall')
+	Test-LateLinkedIgnore ($status + '-uall') "/.gitignore`n/loose/`n" "/.gitignore`n/other/`n"
 }
 
 function Test-Overflow([string[]]$Command, $Before, [bool]$Reuse) {

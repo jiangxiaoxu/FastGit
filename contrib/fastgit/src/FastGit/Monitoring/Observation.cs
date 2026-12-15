@@ -5,9 +5,10 @@ internal sealed record Changes(bool Metadata, bool Lost,
     bool Objects, Stamp PreviousIndex)
 {
     public bool Any =>
-        Metadata || Lost || Index || Refs || Objects || Paths.Count != 0;
+        Metadata || Lost || IgnoreRules || Index || Refs || Objects || Paths.Count != 0;
     public bool RefsOrObjectsOnly => (Refs || Objects) &&
-        !Index && !Metadata && !Lost && Paths.Count == 0;
+        !Index && !Metadata && !Lost && !IgnoreRules && Paths.Count == 0;
+    public bool IgnoreRules { get; init; }
     public bool UntrackedRemoval { get; init; }
     public bool JournalWrite { get; init; }
     public string[]? LinkedWrite { get; init; }
@@ -18,6 +19,7 @@ internal sealed record Changes(bool Metadata, bool Lost,
 internal sealed class Observation : IDisposable
 {
     private readonly RepositoryLayout layout;
+    private readonly IgnoreInputs ignoreInputs;
     private readonly DirectoryWatch worktree;
     private readonly DirectoryWatch? repository;
     private readonly DirectoryWatch? common;
@@ -64,9 +66,10 @@ internal sealed class Observation : IDisposable
     // until Collect or Drain. Never use this preview to certify a reply.
     public ReadOnlySpan<PathChange> CollectedPaths => worktree.CollectedPaths;
 
-    public Observation(RepositoryLayout layout, bool useJournal)
+    public Observation(RepositoryLayout layout, bool useJournal, IgnoreInputs ignoreInputs)
     {
         this.layout = layout;
+        this.ignoreInputs = ignoreInputs;
         headPath = Path.Combine(layout.GitDir, "HEAD");
         packedPath = Path.Combine(layout.CommonDir, "packed-refs");
         worktree = new DirectoryWatch(layout.Root, true, worktree: true);
@@ -276,7 +279,7 @@ internal sealed class Observation : IDisposable
         IReadOnlyList<JournalFence.DeletedTree> trees,
         UntrackedPaths? knownPaths, Changes changes)
     {
-        if (changes.Metadata || changes.Lost || changes.Index ||
+        if (changes.Metadata || changes.Lost || changes.IgnoreRules || changes.Index ||
             changes.Refs || changes.Objects || trees.Count == 0 ||
             knownPaths is not { Ready: true })
             return false;
@@ -424,6 +427,7 @@ internal sealed class Observation : IDisposable
         void ObserveFile(UInt128 id)
         {
             Tracked?.Observe(id);
+            ignoreInputs.Observe(id);
             // The write can name another link to our index, even under
             // an unrelated journal parent. Publication writes a new ID.
             if (expectedIndex is { } expected && expected.Id == id &&
@@ -616,6 +620,9 @@ internal sealed class Observation : IDisposable
                 snapshots = lfs.NextBatch();
             }
         }
+        bool ignoreRules = ignoreInputs.Changed(layout.Root,
+            HasJournal ? RootIdentity.Volume : null, paths);
+        if (ignoreRules) renewal.Block("rule");
         // An ID match alone cannot explain a missing notification.
         int notified = paths.Count;
         Tracked?.AppendTo(paths);
@@ -686,6 +693,7 @@ internal sealed class Observation : IDisposable
         }
         reason ??= lost ? "watcher overflow" : metadata
             ? invalidation ?? "Git metadata event" :
+            ignoreRules ? "configuration or rule changed" :
             paths.Count > 0 ? $"{paths.Count} worktree events " +
                 $"({paths[0].Kind} {paths[0].Path})" :
             changedIndex ? "index update" :
@@ -694,6 +702,7 @@ internal sealed class Observation : IDisposable
         var changes = new Changes(metadata, lost, paths, reason,
             changedIndex, refs, objects, previous)
         {
+            IgnoreRules = ignoreRules,
             JournalWrite = journalWrite,
             LinkedWrite = linkedWrite,
             RelistImport = relistImport,

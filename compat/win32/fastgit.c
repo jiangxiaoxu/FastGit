@@ -2,6 +2,7 @@
 #include "../../lockfile.h"
 #include "../../read-cache-ll.h"
 #include "../../repository.h"
+#include "../../strbuf.h"
 #include "fastgit.h"
 #include "lazyload.h"
 
@@ -22,37 +23,60 @@ static int bypassed;
 static HANDLE index_protocol;
 int fastgit_active;
 int fastgit_check_others;
-static char others_event[64];
+static char others_map[64];
+static struct strbuf exclude_files = STRBUF_INIT;
+#define EXCLUDE_MAP_SIZE (128 * 1024)
 /* The last byte stays zero even when the client fills its buffer. */
 char fastgit_dirty_paths[16384 + 1];
 
 void fastgit_begin_others(void)
 {
-	fastgit_check_others = !!others_event[0];
+	fastgit_check_others = !!others_map[0];
 }
 
-void fastgit_check_excludes(int fd)
+void fastgit_check_excludes(int fd, const char *path)
 {
+	HANDLE file = (HANDLE)_get_osfhandle(fd);
 	FILE_STANDARD_INFO info;
+	FILE_ID_INFO id;
+	FILE_BASIC_INFO basic;
+	size_t len = strlen(path) + 1;
 
 	/* mingw_fstat reports one link even for a file with other names. */
-	if (!GetFileInformationByHandleEx((HANDLE)_get_osfhandle(fd),
-					  FileStandardInfo, &info, sizeof(info)) ||
-	    info.NumberOfLinks != 1 || info.DeletePending || info.Directory)
+	if (len + sizeof(id) + sizeof(basic.ChangeTime) + sizeof(uint32_t) >
+	    EXCLUDE_MAP_SIZE - exclude_files.len ||
+	    !GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) ||
+	    info.NumberOfLinks != 1 || info.DeletePending || info.Directory ||
+	    !GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) ||
+	    !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
 		fastgit_check_others = 0;
+		return;
+	}
+
+	/* Record the input before reading it, including an empty file. */
+	strbuf_add(&exclude_files, &id, sizeof(id));
+	strbuf_add(&exclude_files, &basic.ChangeTime, sizeof(basic.ChangeTime));
+	strbuf_add(&exclude_files, path, len);
 }
 
-/* A private response to one daemon query. Leave both Git streams intact. */
+/* IgnoreInputs.cs reads the byte count, including itself, after exit. */
 void fastgit_end_others(int complete)
 {
 	if (fastgit_check_others && complete) {
-		HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, others_event);
+		HANDLE map = OpenFileMappingA(FILE_MAP_WRITE, FALSE, others_map);
 
-		if (event) {
-			SetEvent(event);
-			CloseHandle(event);
+		if (map) {
+			uint32_t *size = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0,
+						       EXCLUDE_MAP_SIZE);
+			if (size) {
+				memcpy(size + 1, exclude_files.buf, exclude_files.len);
+				*size = (uint32_t)(sizeof(*size) + exclude_files.len);
+				UnmapViewOfFile(size);
+			}
+			CloseHandle(map);
 		}
 	}
+	strbuf_release(&exclude_files);
 	fastgit_check_others = 0;
 }
 
@@ -129,7 +153,7 @@ static void restrict_to_efficiency_cores(void)
 void fastgit_initialize(void)
 {
 	const char *bypass = getenv("FASTGIT_BYPASS");
-	const char *others = getenv("FASTGIT_OTHERS_EVENT");
+	const char *others = getenv("FASTGIT_OTHERS_MAP");
 	const char *affinity = getenv("FASTGIT_AFFINITY");
 	DWORD priority = fastgit_priority();
 	char name[64];
@@ -144,9 +168,9 @@ void fastgit_initialize(void)
 	/* A submodule or filter process must not answer for its parent. */
 	if (others && bypass && !strcmp(bypass, "client")) {
 		if (strlen(others) == 32 && strspn(others, "0123456789abcdef") == 32)
-			xsnprintf(others_event, sizeof(others_event),
-				  "Local\\FastGit.others.v1.%s", others);
-		unsetenv("FASTGIT_OTHERS_EVENT");
+			xsnprintf(others_map, sizeof(others_map),
+				  "Local\\FastGit.others.v2.%s", others);
+		unsetenv("FASTGIT_OTHERS_MAP");
 	}
 
 	/*

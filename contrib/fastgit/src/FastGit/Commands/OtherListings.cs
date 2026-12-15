@@ -58,16 +58,18 @@ internal sealed partial class Repository
     // applies to a retry after a concurrent edit in the same request.
     private void DiscardUnverifiedNames()
     {
-        if (git.TakeUnverifiedNames() &&
-            (MayReconcileWorktree || exact.Count != 0 || ignored != null) &&
-            (Git.InstallRoot != null || !CanVerifyNames()))
-            DropWorktreeResults();
+        if (git.TakeUnverifiedNames()) DropWorktreeResults();
     }
 
     // A standalone backend using stock Git lacks the traversal signal.
-    // Bound its extra directory reads, including ignored subtrees.
+    // Take the versions before reading any rules. Bound the extra
+    // directory reads, including ignored subtrees.
     private bool CanVerifyNames()
     {
+        bool Remember(string path) =>
+            FileIdentity.VersionAt(path, requireSingleLink: true) is { } version &&
+            git.IgnoreInputs.Add(path, version);
+
         long start = Stopwatch.GetTimestamp();
         int entries = 32768, directories = 1024;
         var pending = new Stack<DirectoryInfo>();
@@ -75,6 +77,8 @@ internal sealed partial class Repository
         pending.Push(top);
         try
         {
+            foreach (string path in layout.ExcludePaths)
+                if (File.Exists(path) && !Remember(path)) return false;
             while (pending.TryPop(out var directory))
             {
                 if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > 160)
@@ -88,7 +92,7 @@ internal sealed partial class Repository
                             File.Exists(Path.Combine(item.FullName, "commondir")))) return false;
                     }
                     else if (item.Name.Equals(".gitignore", StringComparison.OrdinalIgnoreCase) &&
-                        FileIdentity.Inspect(item.FullName) != FileIdentity.Links.Single)
+                        !Remember(item.FullName))
                         return false;
                     else if (item is DirectoryInfo child)
                     {

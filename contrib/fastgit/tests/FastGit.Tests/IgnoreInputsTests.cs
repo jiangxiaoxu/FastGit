@@ -1,0 +1,153 @@
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
+using System.Text;
+using static System.Buffers.Binary.BinaryPrimitives;
+
+namespace FastGit;
+
+public sealed partial class IgnoreInputsTests
+{
+    private static readonly FileIdentity First = new(7, ((UInt128)1 << 80) | 9);
+    private static readonly FileIdentity Second = new(7, 9);
+    private const string Name = "docs/示例/.gitignore";
+
+    private static byte[] Record(FileIdentity id, string path)
+    {
+        var bytes = new byte[33 + Encoding.UTF8.GetByteCount(path)];
+        WriteUInt64LittleEndian(bytes, id.Volume);
+        WriteUInt128LittleEndian(bytes.AsSpan(8), id.Id);
+        WriteInt64LittleEndian(bytes.AsSpan(24), 123);
+        Encoding.UTF8.GetBytes(path, bytes.AsSpan(32));
+        return bytes;
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(-1, false)]
+    [InlineData(3, false)]
+    [InlineData(4, true)]
+    [InlineData(5, false)]
+    [InlineData(IgnoreInputs.Capacity + 1, false)]
+    public void RequiresACompleteReply(int length, bool valid)
+    {
+        using var map = MemoryMappedFile.CreateNew(null, IgnoreInputs.Capacity);
+        using var view = map.CreateViewAccessor();
+        view.Write(0, length);
+        Assert.Equal(valid, new IgnoreInputs().Read(map, Path.GetTempPath()));
+    }
+
+    [Fact]
+    public void RejectsAnIncompleteRecordEvenAfterAValidOne()
+    {
+        var bytes = Record(First, Name);
+        var next = Record(Second, ".gitignore");
+        foreach (int length in new[] { 1, 31, 32, next.Length - 1 })
+        {
+            byte[] truncated = [.. bytes, .. next[..length]];
+            Assert.False(new IgnoreInputs().Read(truncated, Path.GetTempPath()));
+        }
+        Assert.False(new IgnoreInputs().Read(Record(default, Name), Path.GetTempPath()));
+        Assert.False(new IgnoreInputs().Read(Record(First, ""), Path.GetTempPath()));
+    }
+
+    [Fact]
+    public void CombinesReadersAndMatchesTheFullIdBeforeFilteringParents()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        var reader = new IgnoreInputs();
+        Assert.True(inputs.Read(Record(First, Name), root));
+        inputs.Observe(Second.Id);
+        Assert.False(inputs.Changed(root, 7, []));
+        Assert.True(reader.Read(Record(Second, ".gitignore"), root));
+        Assert.True(inputs.Merge(reader));
+        inputs.Observe(Second.Id);
+        Assert.True(inputs.Changed(root, 7, []));
+        inputs.Observe(First.Id);
+        Assert.True(inputs.Changed(root, 7, [new(".gitignore", ChangeKind.Modified)]));
+        inputs.Clear();
+        inputs.Observe(First.Id);
+        Assert.False(inputs.Changed(root, 7, []));
+    }
+
+    [Fact]
+    public void PreservesOrdinaryIncrementalRuleEdits()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        byte[] bytes = [.. Record(First, Name), .. Record(Second, ".gitignore")];
+        Assert.True(inputs.Read(bytes, root));
+        inputs.Observe(First.Id);
+        Assert.False(inputs.Changed(root, 7, [new(Name, ChangeKind.Modified)]));
+        Assert.True(inputs.Read(Record(Second, Name), root));
+        inputs.Observe(Second.Id);
+        Assert.True(inputs.Changed(root, 7, []));
+    }
+
+    [Fact]
+    public void RejectsAConflictingScopedReadUntilTheViewIsDiscarded()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        var conflict = new IgnoreInputs();
+        Assert.True(inputs.Read(Record(First, Name), root));
+        Assert.True(conflict.Read(Record(Second, Name), root));
+        Assert.False(inputs.Merge(conflict));
+        Assert.True(inputs.Read(Record(First, Name), root));
+        Assert.True(inputs.Changed(root, 7, []));
+        inputs.Clear();
+        Assert.True(inputs.Merge(conflict));
+        Assert.False(inputs.Changed(root, 7, []));
+    }
+
+    [Fact]
+    public void ReplacesAnInputOnAnAtomicLocalSaveWithoutAnOldIdWrite()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        Assert.True(inputs.Read(Record(First, Name), root));
+        Assert.False(inputs.Changed(root, 7, [new(Name, ChangeKind.Added)]));
+        Assert.True(inputs.Read(Record(Second, Name), root));
+        Assert.False(inputs.Changed(root, 7, []));
+        var changes = new Changes(false, false, [], null, false, false, false, default)
+        {
+            IgnoreRules = true
+        };
+        Assert.True(changes.Any);
+        Assert.False((changes with { Refs = true }).RefsOrObjectsOnly);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RechecksRulesBeyondTheJournalEvenAfterTheAliasIsGone(bool otherVolume)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("fastgit-exclude-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, ".gitignore");
+            string alias = Path.Combine(dir.FullName, "alias");
+            File.WriteAllText(path, "foo");
+            var stamp = File.GetLastWriteTimeUtc(path);
+            var version = FileIdentity.VersionAt(path, requireSingleLink: true)!.Value;
+            ulong? volume = otherVolume ? version.Id.Volume ^ 1 : null;
+            var inputs = new IgnoreInputs();
+            Assert.True(inputs.Add(path, version));
+            Assert.False(inputs.Changed(dir.FullName, volume, []));
+            Assert.True(CreateHardLinkW(alias, path, 0));
+            Assert.True(inputs.Changed(dir.FullName, volume, []));
+            File.WriteAllText(alias, "bar");
+            File.SetLastWriteTimeUtc(alias, stamp);
+            File.Delete(alias);
+            Assert.Equal(stamp, File.GetLastWriteTimeUtc(path));
+            Assert.Equal(version.Id, FileIdentity.At(path));
+            Assert.True(inputs.Changed(dir.FullName, volume, []));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CreateHardLinkW(string alias, string file, nint reserved);
+}

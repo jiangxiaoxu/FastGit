@@ -6,7 +6,7 @@ extern int fastgit_active;
 extern char fastgit_dirty_paths[];
 extern int fastgit_check_others;
 void fastgit_begin_others(void);
-void fastgit_check_excludes(int fd);
+void fastgit_check_excludes(int fd, const char *path);
 void fastgit_end_others(int complete);
 struct lock_file;
 struct repository;

@@ -19,6 +19,7 @@ internal sealed class RepositoryLayout
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> worktreeInputs =
         new(StringComparer.OrdinalIgnoreCase);
+    internal List<string> ExcludePaths { get; } = [];
     private readonly MetadataInputs metadata;
     private readonly string? head;
     private readonly byte[]? rules;
@@ -174,7 +175,7 @@ internal sealed class RepositoryLayout
         Observe(Path.Combine(CommonDir, "config"));
         Observe(Path.Combine(GitDir, "config.worktree"));
         Observe(Path.Combine(CommonDir, "info", "attributes"));
-        Observe(Path.Combine(CommonDir, "info", "exclude"));
+        ObserveExclude(Path.Combine(CommonDir, "info", "exclude"));
         string home = HomeDirectory();
         ReadConfig(git, home);
         if (Flag("core.sparsecheckout", false) || config.ContainsKey("extensions.refstorage") &&
@@ -205,12 +206,19 @@ internal sealed class RepositoryLayout
 
         if (head != null && !NeedsExactEnvironment) rules = RuleSignature();
 
+        void ObserveExclude(string path)
+        {
+            Observe(path);
+            ExcludePaths.Add(Path.GetFullPath(path, Root));
+        }
+
         void ObserveRules(string key, string? fallback)
         {
             string? standard = fallback == null ? null : Path.Combine(xdg, "git", fallback);
             foreach (var file in RuleFiles(config.GetValueOrDefault(key),
                 home, standard, Expand))
-                Observe(file);
+                if (key == "core.excludesfile") ObserveExclude(file);
+                else Observe(file);
 
             // Ask this installation to expand its prefix or a named
             // user's home. Omit the optional marker so even a path
