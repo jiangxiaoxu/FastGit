@@ -199,6 +199,10 @@ journal coverage, it also compares the rule bytes by SHA-256. A
 same-size edit can preserve the change time within a clock tick.
 After an ordinary edit to a tracked file, either listing can leave
 the content check for the next status or index refresh.
+For example, appending to an existing log during `ls-files --others`
+need not restart the enumeration. FastGit checks that the journal
+and directory notifications refer to the same single-link file and
+that the write cannot affect ignore rules or add or remove names.
 
 After a watch notification, an idle daemon can read up to four 64 KiB
 journal pages ahead. The next request checks the journal identity and

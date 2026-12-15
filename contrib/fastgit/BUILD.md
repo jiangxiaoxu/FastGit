@@ -399,6 +399,11 @@ copy checked against the expected SHA-256 before publication.
   tracked edits until the next content query. A late edit during an
   index-only listing can also wait for that query. A gap or change
   to the index or layout still requires a retry.
+  For a name-only query, match a pure data write to one ordinary
+  single-link file by ID and path. Keep the edit pending for status,
+  diff and writers. A delayed notification for that path must pass
+  the same identity checks with no new worktree record. Never use
+  this proof for rules, nested Git metadata or a changed set of names.
   Record standard configuration paths before reading the options.
   If Git discovers another source, confirm the parsed values after
   recording its version. Match writes to these IDs even under an
@@ -423,7 +428,8 @@ copy checked against the expected SHA-256 before publication.
   A linked ignore file or an external gitdir can change without a
   notification. Check even invalid gitfiles and empty listings.
   Discard an unverified view before retrying a concurrent edit or
-  serving another request. Only retain results after a quiet final drain.
+  serving another request. Retain results only if the final drain
+  confirms that their inputs stayed unchanged.
   `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
   `Monitoring/JournalFence.cs` keeps 128 parent IDs inline. More parents,
   more than four journal pages or a retry after ReFS error 87 share a

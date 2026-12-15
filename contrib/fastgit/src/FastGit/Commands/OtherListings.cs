@@ -40,8 +40,9 @@ internal sealed partial class Repository
                 is { } expanded)
             return Render(expanded);
 
-        // Publish only after the final drain. Any worktree edit drops
-        // this unkeyed reply, even if the normal view still folds alike.
+        // Publish only after the final drain. A verified content write
+        // can wait. Any possible name change invalidates this reply,
+        // even if the normal view still folds alike.
         var result = ScanWithNotifications(_ => git.ListOthers(route.Args));
         if (result.Code != 0 || result.Error.Length != 0 ||
             result.Output.Length > 256 * 1024 * 1024) return null;

@@ -1,5 +1,7 @@
 namespace FastGit;
 
+internal sealed record ListingWrite(string Path, JournalFence.FileWrite File);
+
 internal sealed record Changes(bool Metadata, bool Lost,
     List<PathChange> Paths, string? Reason, bool Index, bool Refs,
     bool Objects, Stamp PreviousIndex)
@@ -12,6 +14,7 @@ internal sealed record Changes(bool Metadata, bool Lost,
     public HashSet<UInt128>? Written { get; init; }
     public bool UntrackedRemoval { get; init; }
     public bool JournalWrite { get; init; }
+    public ListingWrite? ListingWrite { get; init; }
     public string[]? LinkedWrite { get; init; }
     public bool RelistImport { get; init; }
     public string? GapDetail { get; init; }
@@ -398,7 +401,8 @@ internal sealed class Observation : IDisposable
     public Changes Drain(bool publishing = false, bool cachedOutput = false,
         Func<UntrackedPaths?>? relist = null,
         IgnoredDirectories? ignored = null, bool ownIndexLock = false,
-        WorktreeFiles? trackedFiles = null, bool largeRead = false, bool gitlinks = false)
+        WorktreeFiles? trackedFiles = null, bool largeRead = false, bool gitlinks = false,
+        bool listing = false, ListingWrite? previousWrite = null)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -569,6 +573,7 @@ internal sealed class Observation : IDisposable
             publication != null ? publication.Observe :
                 gitChanges != null ? gitChanges.Observe : null,
             imports == null ? null : ignored, lfs, largeRead, gitChanges);
+        bool quietJournal = parents.Count == 0 && journal?.LinksChanged == false;
         if (reason != null) renewal.Block("gap");
         if (ambiguous) renewal.Block("ambiguous-usn");
         bool lost = reason != null;
@@ -655,6 +660,28 @@ internal sealed class Observation : IDisposable
         bool journalWrite = false;
         string[]? linkedWrite = null;
         bool relistImport = false;
+        // A data write can reach the journal before the corresponding
+        // Modified notification. With no intervening worktree record,
+        // recheck the pending file by ID under the same name.
+        var writeToCheck = edits.DataWrite;
+        if (listing && quietJournal && previousWrite != null && paths.Count != 0 &&
+            paths[0].Path == previousWrite.Path)
+            writeToCheck = previousWrite.File;
+        // A notification alone cannot exclude an alias, a replacement
+        // or a change to a sibling. Require one ordinary, non-rule file.
+        ListingWrite? listingWrite = null;
+        if (listing && !lost && !metadata && !changedIndex && !refs &&
+            !objects && !ignoreRules && !ambiguous && deleted == null &&
+            !edits.WorktreeLinksChanged && !edits.Incomplete &&
+            writeToCheck is { } dataOnly && paths.Count <= 512 &&
+            journal!.ResolveWrite(dataOnly) is { } name &&
+            IgnoredDirectories.ValidPath(name) && !layout.IsGitInput(name) &&
+            paths.TrueForAll(item => item.Kind == ChangeKind.Modified && item.Path == name))
+        {
+            if (paths.Count == 0) paths.Add(new(name, ChangeKind.Modified));
+            parents.Remove(dataOnly.Parent);
+            listingWrite = new(name, dataOnly);
+        }
         if (parents.Any(p =>
             !p.Equals(".git", StringComparison.OrdinalIgnoreCase) &&
             !p.StartsWith(".git/", StringComparison.OrdinalIgnoreCase)))
@@ -702,9 +729,8 @@ internal sealed class Observation : IDisposable
             !p.StartsWith(".git/", StringComparison.Ordinal) ||
             !IsCookieDirectory(p.AsSpan(5))))
             renewal.Block("unmatched-usn");
-        // Keep every ordinary path in Changes. Writer probes queue it and
-        // EnsureFresh reconciles it or drops the affected views before a
-        // reply. Any path arriving during the query still forces a retry.
+        // Keep the original path even when a listing can defer the edit.
+        // A content reader or writer must still reconcile its snapshot.
         if (lost) renewal.Block("gap");
         if (changedIndex) renewal.Block("index");
         if (metadata) renewal.Block();
@@ -736,6 +762,7 @@ internal sealed class Observation : IDisposable
             Written = journalWrite || linkedWrite != null || relistImport
                 ? null : edits.Written,
             JournalWrite = journalWrite,
+            ListingWrite = listingWrite,
             LinkedWrite = linkedWrite,
             RelistImport = relistImport,
             GapDetail = journal?.GapDetail

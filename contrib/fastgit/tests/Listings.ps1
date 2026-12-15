@@ -31,12 +31,16 @@ function Invoke-Native([string[]]$Command, [string]$Directory = $repo) {
 	Invoke-Program $Git $Command $Directory -Environment @{ FASTGIT_BYPASS = '1' }
 }
 
-function Read-Checked([string[]]$Command) {
+function Read-Checked([string[]]$Command, [string]$Pattern) {
 	$data = [File]::ReadAllBytes($index)
 	$mtime = [File]::GetLastWriteTimeUtc($index)
 	$read = @('--no-optional-locks') + $Command
 	$actual = Invoke-Program $client $read -ExpectedExit -1
-	Assert-ProgramEqual $actual (Invoke-Native $read) "$Command"
+	$expected = Invoke-Native $read
+	Assert-ProgramEqual $actual $expected "$Command"
+	if ($Pattern -and $utf8.GetString($expected.Stdout) -cnotmatch $Pattern) {
+		throw "Unexpected Git output for $Command. Expected /$Pattern/"
+	}
 	if ([File]::GetLastWriteTimeUtc($index) -ne $mtime -or
 		![Linq.Enumerable]::SequenceEqual($data, [File]::ReadAllBytes($index))) {
 		throw "$Command changed the index"
@@ -63,7 +67,7 @@ function Assert-Hit([string[]]$Command, $Before) {
 	$after
 }
 
-function Test-IndependentListing {
+function Test-IndependentListing([scriptblock]$OnWarm) {
 	Invoke-MonitoredTrial {
 		param($retry)
 		if ($retry) {
@@ -83,8 +87,77 @@ function Test-IndependentListing {
 				backgroundBatches, incrementalScans | ConvertTo-Json -Compress
 			throw "Cold ls-files --others must enumerate only untracked paths. $data"
 		}
-		$null = Assert-Hit $others $after
+		if ($OnWarm -and !$after.journal) {
+			Write-Host 'USN unavailable. Checking listing output without requiring reuse across writes.'
+			return
+		}
+		$warm = Assert-Hit $others $after
+		if ($OnWarm) { & $OnWarm $warm }
 	}
+}
+
+function Test-SavedWrites([string]$Repo) {
+	$index = "$repo/.git/index"
+	$log = "$repo/Saved/Logs/Editor/session"
+	[void][Directory]::CreateDirectory([Path]::GetDirectoryName($log))
+	[void][Directory]::CreateDirectory("$repo/src")
+	$null = Invoke-Native @('init', '-q', '-b', 'main')
+	[File]::WriteAllText("$repo/.gitignore", "/Saved/`n")
+	[File]::WriteAllText("$repo/src/anchor", 'base')
+	$null = Invoke-Native @('add', '--', 'src/anchor', '.gitignore')
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
+	[File]::WriteAllText("$repo/leaf", 'untracked')
+	[File]::WriteAllText($log, 'start')
+	if ($utf8.GetString((Invoke-Native $others).Stdout) -cne "leaf`0") {
+		throw 'Expected only leaf outside the ignored Saved tree'
+	}
+	# The standalone survey also walks ignored directories. Settle
+	# first-enumeration timestamps before measuring edits to the log.
+	$null = [Directory]::GetFiles("$repo/Saved", '*', [SearchOption]::AllDirectories)
+	$null = Get-HotReadStats { Read-Checked $stage }
+	Test-IndependentListing {
+		param($warm)
+		# A closed append and repeated writes on one open log handle
+		# must both leave the independent list of names reusable.
+		[File]::AppendAllText($log, ' closed')
+		$last = Assert-Hit $others $warm
+		$writer = [File]::Open($log, [FileMode]::Append,
+			[FileAccess]::Write, [FileShare]'ReadWrite, Delete')
+		try {
+			foreach ($i in 1..3) {
+				$writer.WriteByte($i)
+				$writer.Flush()
+				$last = Assert-Hit $others $last
+			}
+		} finally { $writer.Dispose() }
+		if (!$last.journal -or $last.observedAt -or $last.baselineStarts -ne $warm.baselineStarts -or
+			$last.untrackedScans -ne $warm.untrackedScans) {
+			throw 'Log writes invalidated the independent listing'
+		}
+	}
+
+	[File]::WriteAllText("$repo/extra", 'new')
+	$null = Read-Checked $others '^extra\0leaf\0$'
+	[File]::Move("$repo/extra", "$repo/next")
+	$null = Read-Checked $others '^leaf\0next\0$'
+	[File]::Delete("$repo/next")
+	$null = Read-Checked $others '^leaf\0$'
+
+	# The listing may defer a tracked write, but a cached diff cannot.
+	$diff = 'diff', '--name-only', '-z', '--'
+	$null = Get-HotReadStats { Read-Checked $diff '\A\z' }
+	$before = Read-Checked $others '^leaf\0$'
+	[File]::AppendAllText("$repo/src/anchor", ' changed')
+	if ($before.journal) { $null = Assert-Hit $others $before }
+	else { $null = Read-Checked $others '^leaf\0$' }
+	$null = Read-Checked $diff '^src/anchor\0$'
+	$view = Read-Checked ($status + '-uall') '^1 \.M [^\0]+ src/anchor\0\? leaf\0$'
+	[File]::AppendAllText($log, ' more')
+	if ($view.journal) { $null = Assert-Hit $others $view }
+	else { $null = Read-Checked $others '^leaf\0$' }
+	[File]::AppendAllText("$repo/.gitignore", "/leaf`n")
+	$null = Read-Checked $others '\A\z'
 }
 
 function Set-SameStamp([string]$Path, [byte[]]$Data) {
@@ -289,6 +362,7 @@ $sandbox = New-TestSandbox
 $main = "$sandbox/main"
 $repo = "$sandbox/tree"
 $special = "$sandbox/other"
+$saved = "$sandbox/saved"
 $large = "$sandbox/large"
 $linkedRule = "$sandbox/linked-rule"
 $private = "$main/.git/worktrees/tree"
@@ -395,10 +469,11 @@ try {
 		}
 		$before = $after
 	}
+	Test-SavedWrites $saved
 	Test-OtherInputs $special
 	Test-LinkedIgnore $linkedRule
 	if ($client -ne $Exe) { Test-LargeListing $large }
 	Write-Host 'Index and independent untracked listings passed.'
 } finally {
-	Remove-TestSandbox @($repo, $special, $linkedRule, $large)
+	Remove-TestSandbox @($repo, $saved, $special, $linkedRule, $large)
 }

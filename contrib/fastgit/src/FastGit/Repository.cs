@@ -85,6 +85,7 @@ internal sealed partial class Repository(string root) : IDisposable
             bool foregroundRead = route.Operation != Operation.Refresh;
             long started = Stopwatch.GetTimestamp();
             long before = fullScans;
+            long beforeOthers = git.UntrackedScans;
             bool expensive = false;
             // ReFS 可在基线读取期间补送父目录的 Modified 事件. 最多重建一次只读快照,
             // 持续写入则直接交给 Git. 此循环从不跨越写入点.
@@ -109,8 +110,12 @@ internal sealed partial class Repository(string root) : IDisposable
                     canRelist: attempt == 0 || status,
                     checkObjects: cacheKey.HasValue,
                     ignoreWrites: ordinary && cacheKey is not { Names: null },
-                    foregroundRead: foregroundRead, keepPending: listing);
-                if (concurrent.Any) DiscardUnverifiedWorktree();
+                    foregroundRead: foregroundRead,
+                    listing: listing ? ListingCheck.After : ListingCheck.None);
+                bool defer = concurrent.Any && CanReconcile(concurrent) &&
+                    (route.Operation == Operation.Files ||
+                     route.Operation == Operation.Others && concurrent.ListingWrite != null);
+                if (concurrent.Any && !defer) DiscardUnverifiedWorktree();
                 if (attempt != 0 && status && concurrent.UntrackedRemoval)
                 {
                     // A second removal can arrive during the retry.
@@ -125,16 +130,11 @@ internal sealed partial class Repository(string root) : IDisposable
                     concurrent = DrainChanges(ignoreWrites: ordinary,
                         foregroundRead: true);
                 }
-                if (!concurrent.Any ||
-                    route.Operation == Operation.Files && CanReconcile(concurrent))
+                if (!concurrent.Any || defer)
                 {
-                    // A pure index listing has already checked the index
-                    // and layout. Keep late worktree edits for the next
-                    // reader or writer without rendering this reply twice.
-                    if (concurrent.Any) pending = concurrent;
-                    // Git may have printed a transient name even when
-                    // both surrounding snapshots list the same files.
-                    // Only publish text after a quiet final check.
+                    // Only defer events that cannot change this listing.
+                    // A later status, diff or writer still needs the edit.
+                    if (defer) pending = concurrent;
                     if (cacheKey is { } key) exact.Add(key, result);
                     if (links != null && links.StillEmpty() &&
                         CachedStatus(route, out _) is { } snapshot)
@@ -154,7 +154,8 @@ internal sealed partial class Repository(string root) : IDisposable
                     concurrent.Reason;
                 // Retrying an incremental read is cheap. Do not commit
                 // to a second long full scan before returning to Git.
-                expensive = fullScans != before &&
+                expensive = (fullScans != before || route.Operation == Operation.Others &&
+                    git.UntrackedScans != beforeOthers) &&
                     Stopwatch.GetElapsedTime(started).TotalSeconds >= 1;
                 if (CanReconcile(concurrent))
                 {
@@ -238,10 +239,12 @@ internal sealed partial class Repository(string root) : IDisposable
         return view.UntrackedKey == names;
     }
 
+    private enum ListingCheck { None, Before, After }
+
     private Changes DrainChanges(bool canRelist = false,
         bool checkObjects = false, bool ignoreWrites = false,
         bool ownIndexLock = false, bool foregroundRead = false,
-        bool keepPending = false)
+        ListingCheck listing = ListingCheck.None)
     {
         // Only the immediate foreground read may use this batch's
         // speculative stat information. Writers and retries drop it.
@@ -262,7 +265,8 @@ internal sealed partial class Repository(string root) : IDisposable
             ignored: known, ownIndexLock: ownIndexLock,
             trackedFiles: checkLinks ? Files : null,
             largeRead: foregroundRead && index is { Entries.Length: > 4096 },
-            gitlinks: index?.HasGitlinks ?? cachedOutput);
+            gitlinks: index?.HasGitlinks ?? cachedOutput,
+            listing: listing != ListingCheck.None, previousWrite: pending?.ListingWrite);
         RecordDrain(changes);
         if (changes.RelistImport) importedTrees++;
         if (ignored != null && (changes.Metadata || changes.Lost ||
@@ -276,7 +280,11 @@ internal sealed partial class Repository(string root) : IDisposable
                 checkLinks, canRelist ? 8192 : 512);
         // Drop affected views before any retry or writer probe. Index
         // listings do not depend on ignore rules or worktree links.
-        if (changes.RebuildWorktree) DropWorktreeResults();
+        if (changes.RebuildWorktree)
+        {
+            DropWorktreeResults();
+            if (changes.ListingWrite != null) changes = changes with { ListingWrite = null };
+        }
         if (prefetched != null &&
             (changes.Index || changes.Metadata || changes.Lost))
         {
@@ -286,7 +294,7 @@ internal sealed partial class Repository(string root) : IDisposable
         // A listing can leave tracked content checks for the next status.
         // Merge any concurrent changes before the caller decides
         // whether the current reply can still be used.
-        if (pending == null || keepPending && !changes.Any)
+        if (pending == null || listing == ListingCheck.After && !changes.Any)
         {
             Coalesce(changes.Paths);
             return changes;
@@ -307,7 +315,9 @@ internal sealed partial class Repository(string root) : IDisposable
             first.Refs || changes.Refs, first.Objects || changes.Objects,
             first.PreviousIndex)
         {
-            RebuildWorktree = first.RebuildWorktree || changes.RebuildWorktree
+            RebuildWorktree = first.RebuildWorktree || changes.RebuildWorktree,
+            ListingWrite = first.ListingWrite == null || !changes.Any
+                ? first.ListingWrite : changes.ListingWrite
         };
 
         UntrackedPaths? RelistPaths() =>
@@ -455,7 +465,8 @@ internal sealed partial class Repository(string root) : IDisposable
         {
             var previews = statPreviews;
             var changes = DrainChanges(canRelist: true,
-                ignoreWrites: ignoreWrites, foregroundRead: foregroundRead);
+                ignoreWrites: ignoreWrites, foregroundRead: foregroundRead,
+                listing: listing ? ListingCheck.Before : ListingCheck.None);
             if (changes.Metadata || changes.Lost)
             {
                 // Keep candidates local to this one gap. All other resets,
@@ -481,7 +492,7 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             else if (changes.Paths.Count > 0)
             {
-                if (listing && CanDeferContentChecks(changes))
+                if (listing && (changes.ListingWrite != null || CanDeferContentChecks(changes)))
                 {
                     pending = changes;
                     return;
