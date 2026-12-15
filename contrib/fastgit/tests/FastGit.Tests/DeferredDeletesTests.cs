@@ -57,9 +57,38 @@ public sealed class DeferredDeletesTests
         return page;
     }
 
+    private static DeferredDeletes? RememberPage(byte[] page, long start,
+        long end, DeferredDeletes? pending) =>
+        new DeferredDeletes.Prefix().Remember(page, start, end, false, true, pending);
+
     private static DeferredDeletes Remember(params Entry[] birth) =>
-        Assert.IsType<DeferredDeletes>(DeferredDeletes.Remember(Page(0, birth),
+        Assert.IsType<DeferredDeletes>(RememberPage(Page(0, birth),
             Usn(0), Usn(birth.Length), null));
+
+    private static DeferredDeletes? RememberPrefix(params Entry[][] pages)
+    {
+        var prefix = new DeferredDeletes.Prefix();
+        DeferredDeletes? pending = null;
+        int offset = 0;
+        bool linksChanged = false;
+        try
+        {
+            for (int i = 0; i < pages.Length; i++)
+            {
+                var page = Page(offset, pages[i]);
+                Assert.True(page.Length <= JournalFence.PageSize);
+                long start = Usn(offset), end = Usn(offset += pages[i].Length);
+                linksChanged |= pages[i].Any(e => (e.Reason & 0x10000) != 0);
+                if (pending != null && !pending.Continue(page, start, end, null))
+                    return null;
+                pending = prefix.Remember(page, start, end, i + 1 < pages.Length,
+                    linksChanged, pending);
+                Array.Clear(page); // The next journal read reuses the buffer.
+            }
+            return pending;
+        }
+        finally { prefix.Dispose(); }
+    }
 
     [Theory]
     [InlineData(false)]
@@ -108,7 +137,7 @@ public sealed class DeferredDeletesTests
         var birth = Page(8, History[..^1]);
         Assert.True(pending.Continue(birth, Usn(8), Usn(15), null));
         pending = Assert.IsType<DeferredDeletes>(
-            DeferredDeletes.Remember(birth, Usn(8), Usn(15), pending));
+            RememberPage(birth, Usn(8), Usn(15), pending));
         Assert.Equal(2, pending.Count);
 
         var close = new DeferredDeletes();
@@ -158,7 +187,7 @@ public sealed class DeferredDeletesTests
     public void CoverageIncludesPageAlignmentAndTheWholeDrain(int mib, int tail, bool expected)
     {
         int window = mib * 1024 * 1024;
-        var pending = Assert.IsType<DeferredDeletes>(DeferredDeletes.Remember(
+        var pending = Assert.IsType<DeferredDeletes>(RememberPage(
             Page(1, History[..^1]), Usn(1), Usn(8), null));
         long terminal = Usn(0) + window + tail;
         var page = Page(8, History[^1]);
@@ -181,7 +210,7 @@ public sealed class DeferredDeletesTests
         Assert.Equal(1, pending.Count);
         // The same directory event still vetoes proof if it is our parent.
         var page = Page(0, [.. History[..^1], directory with { Child = Parent }]);
-        Assert.Null(DeferredDeletes.Remember(page, Usn(0), Usn(8), null));
+        Assert.Null(RememberPage(page, Usn(0), Usn(8), null));
     }
 
     [Fact]
@@ -196,8 +225,73 @@ public sealed class DeferredDeletesTests
             [.. History[..^2], History[^2] with { Source = 1 }],
             [.. History[..^2], History[^2] with { Attributes = 0x420 }]
         })
-            Assert.Null(DeferredDeletes.Remember(Page(0, birth),
+            Assert.Null(RememberPage(Page(0, birth),
                 Usn(0), Usn(birth.Length), null));
+    }
+
+    [Fact]
+    public void UnlinksOnEitherSideOfAFullPageCoverTheSameLookback()
+    {
+        const int count = 128, split = (JournalFence.PageSize - 8) / Size;
+        static UInt128 Id(int i) => Child + ((UInt128)(uint)i << 64);
+        var births = History[..^1].SelectMany(e => Enumerable.Range(0, count)
+            .Select(i => e with { Child = Id(i) })).ToArray();
+        Assert.Equal(0x80010000u, births[split - 1].Reason);
+        Assert.Equal(0x80010000u, births[split].Reason);
+        var pending = Assert.IsType<DeferredDeletes>(RememberPrefix(
+            births[..split], births[split..]));
+        Assert.Equal(count, pending.Count);
+        var terminals = Enumerable.Range(0, count)
+            .Select(i => History[^1] with { Child = Id(i) }).ToArray();
+        var close = new DeferredDeletes();
+        for (int i = 0; i < count; i++)
+            Assert.True(close.Add(Id(i), Usn(births.Length + i)));
+        long start = Usn(births.Length), end = Usn(births.Length + count);
+        Assert.True(pending.Continue(Page(births.Length, terminals), start, end, close));
+        Assert.False(close.Restore(pending, start, new(1, Usn(1), end), MaxHistory));
+        Assert.True(close.Restore(pending, start, new(1, Usn(0), end), MaxHistory));
+        Assert.True(close.Confirm(id => id == Parent));
+    }
+
+    [Fact]
+    public void ALinkOnPageFourNeedsEveryEarlierPageAndEveryLaterEvent()
+    {
+        Entry[] noise = [new(7, 8, 1)];
+        Entry[] create = History[..3], unlink = History[3..^1];
+        Entry[] move = [new(7, 8, 0x1000, Attributes: 0x10)];
+        var pending = Assert.IsType<DeferredDeletes>(RememberPrefix(
+            noise, create, noise, unlink, noise));
+        Assert.Equal(Usn(0), pending.First);
+        Assert.Null(RememberPrefix([new(7, Child, 1)], create, noise, unlink));
+        Assert.Null(RememberPrefix([new(Child, Parent, 1)], create, noise, unlink));
+        Assert.Null(RememberPrefix(noise, create, move, unlink));
+        Assert.Null(RememberPrefix(noise, create, noise, unlink, move));
+        Assert.Null(RememberPrefix(noise, create, noise, unlink, create));
+        Assert.Null(RememberPrefix(noise, create, noise, unlink, [History[^2]]));
+        Assert.Null(RememberPrefix(noise, noise, noise, noise, History[..^1]));
+    }
+
+    [Fact]
+    public void AGapOrAnInvalidPageCannotStartANewPrefix()
+    {
+        foreach (var fault in new[] { "gap", "minor", "order", "range", "size" })
+        {
+            var prefix = new DeferredDeletes.Prefix();
+            try
+            {
+                int count = fault == "size" ? JournalFence.PageSize / Size + 1 : 2;
+                var page = Page(0, Enumerable.Repeat(new Entry(7, 8, 1), count).ToArray());
+                var second = page.AsSpan(8 + Size);
+                if (fault == "minor") WriteUInt16LittleEndian(second[6..], 1);
+                if (fault == "order") WriteInt64LittleEndian(second[40..], Usn(0));
+                if (fault == "range") WriteInt64LittleEndian(second[40..], Usn(2));
+                Assert.Null(prefix.Remember(page, Usn(0), Usn(count), true, false, null));
+                int next = fault == "gap" ? count + 1 : count;
+                Assert.Null(prefix.Remember(Page(next, History[..^1]), Usn(next),
+                    Usn(next + 7), false, true, null));
+            }
+            finally { prefix.Dispose(); }
+        }
     }
 
     [Fact]
@@ -245,7 +339,7 @@ public sealed class DeferredDeletesTests
     public void SeparateCloseGroupsShareTheBoundWithoutLosingEarlierUnlinks()
     {
         static UInt128 Id(int i) => Child + ((UInt128)(uint)i << 64);
-        const int limit = DeferredDeletes.PendingLimit, batch = DeferredDeletes.Limit;
+        const int limit = DeferredDeletes.PendingLimit, batch = 64;
         DeferredDeletes? pending = null;
         int offset = 0;
         for (int first = 0; first <= limit; first += batch)
@@ -255,7 +349,7 @@ public sealed class DeferredDeletesTests
             var page = Page(offset, births);
             long start = Usn(offset), end = Usn(offset += births.Length);
             if (pending != null) Assert.True(pending.Continue(page, start, end, null));
-            pending = DeferredDeletes.Remember(page, start, end, pending);
+            pending = RememberPage(page, start, end, pending);
             Assert.NotNull(pending);
             Assert.Equal(Math.Min(first + batch, limit), pending.Count);
         }
@@ -321,17 +415,22 @@ public sealed class DeferredDeletesTests
     }
 
     [Theory]
-    [InlineData(19)]
-    [InlineData(36)]
-    [InlineData(DeferredDeletes.Limit)]
-    public void OneReopenedFileCanShareAParentWithOrdinaryUnlinks(int count)
+    [InlineData(19, 1, true)]
+    [InlineData(36, 1, true)]
+    [InlineData(65, 1, true)]
+    [InlineData(128, 1, true)]
+    [InlineData(128, 64, true)]
+    [InlineData(65, 65, false)]
+    public void ReopenedAndOrdinaryUnlinksShareASeparateParentLimit(
+        int count, int directories, bool accepted)
     {
         List<Entry> births = [], terminals = [];
         for (int i = 0; i < count; i++)
         {
             UInt128 id = Child + ((UInt128)(uint)i << 64);
+            UInt128 parent = Parent + ((UInt128)(uint)(i % directories) << 64);
             Entry[] birth = i == 1 ? Reopened[..^1] : [.. History[..3], History[^2]];
-            births.AddRange(birth.Select(e => e with { Child = id }));
+            births.AddRange(birth.Select(e => e with { Child = id, Parent = parent }));
             terminals.Add(History[^1] with { Child = id });
         }
         var pending = Remember([.. births]);
@@ -345,8 +444,21 @@ public sealed class DeferredDeletesTests
                 Assert.True(close.Add(terminals[i].Child, Usn(births.Count + i)));
             Assert.True(reader.Continue(page, start, end, close));
             Assert.True(close.Restore(reader, start, new(1, Usn(0), end), MaxHistory));
-            Assert.True(close.Confirm(id => id == Parent));
+            CheckParents(close);
             Assert.Null(reader.CopyExcept(close));
+
+            close.Rewind();
+            long position = Usn(0);
+            Assert.True(close.Replay(Page(0, [.. births, .. terminals]), ref position, end));
+            CheckParents(close);
+        }
+
+        void CheckParents(DeferredDeletes close)
+        {
+            HashSet<UInt128> expected = [.. births.Select(e => e.Parent)];
+            Assert.Equal(!accepted, close.ParentLimitExceeded);
+            Assert.Equal(accepted, close.Confirm(expected.Remove));
+            Assert.Equal(accepted ? 0 : directories, expected.Count);
         }
     }
 
@@ -438,7 +550,7 @@ public sealed class DeferredDeletesTests
         })
         {
             Assert.False(Accepts(records));
-            Assert.Null(DeferredDeletes.Remember(Page(0, records[..^1]),
+            Assert.Null(RememberPage(Page(0, records[..^1]),
                 Usn(0), Usn(records.Length - 1), null));
         }
         Assert.False(Accepts([.. Reopened[..^1], new(Child, 0, 0x80000201)]));
@@ -518,9 +630,22 @@ public sealed class DeferredDeletesTests
         Assert.True(deletes.Add(Child, Usn(0)));
         Assert.False(deletes.Add(Child, Usn(1)));
         deletes = new DeferredDeletes();
-        for (int i = 0; i < DeferredDeletes.Limit; i++)
+        for (int i = 0; i < 128; i++)
             Assert.True(deletes.Add(Child + (uint)i, Usn(i)));
-        Assert.False(deletes.Add(Child + (uint)DeferredDeletes.Limit,
-            Usn(DeferredDeletes.Limit)));
+        Assert.False(deletes.Add(Child, Usn(128)));
+        Assert.False(deletes.FileLimitExceeded);
+        Assert.False(deletes.Add(Child + 128, Usn(128)));
+        Assert.True(deletes.FileLimitExceeded);
+    }
+
+    [Theory]
+    [InlineData("delete file limit")]
+    [InlineData("delete parent limit")]
+    [InlineData("delete history time limit")]
+    [InlineData("delete history span limit")]
+    public void LimitDiagnosticsHaveDistinctFixedNames(string reason)
+    {
+        Assert.Equal(reason, ActivityEntry.SafeGapDetail(reason));
+        Assert.Null(ActivityEntry.SafeGapDetail(reason + ": private"));
     }
 }

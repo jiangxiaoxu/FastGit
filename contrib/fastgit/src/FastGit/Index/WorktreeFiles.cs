@@ -96,11 +96,12 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
     // every preview, even if no second notification has arrived.
     public IEnumerable<(IndexEntry Entry, FileCheck State)> Inspect(
         IEnumerable<IndexEntry> entries, bool refreshing,
-        Dictionary<string, Probe>? previews = null)
+        Dictionary<string, Probe>? previews = null, CancellationToken stop = default)
     {
         List<(IndexEntry Entry, Probe Stat)>? pending = null;
         foreach (var entry in entries)
         {
+            stop.ThrowIfCancellationRequested();
             if (!refreshing) checkedPaths.Remove(entry.Path);
             var stat = InspectStat(entry, refreshing,
                 previews != null && previews.TryGetValue(entry.Path,
@@ -112,11 +113,15 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
                 (pending ??= []).Add((entry, stat));
         }
         if (pending == null) yield break;
+        stop.ThrowIfCancellationRequested();
         LoadAttributes(pending.Select(x => x.Entry.Path));
         foreach (var (entry, stat) in pending)
         {
+            // A filter already running must finish. Do not start the
+            // next one if the service has rejected this baseline.
+            stop.ThrowIfCancellationRequested();
             bool dirty = !MatchesContent(entry,
-                Path.Combine(layout.Root, entry.Path), stat.Stamp);
+                Path.Combine(layout.Root, entry.Path), stat.Stamp, stop);
             var result = new FileCheck(stat.Stamp, dirty,
                 dirty ? null : stat.Update);
             checkedPaths[entry.Path] = result;
@@ -152,7 +157,8 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         }
     }
 
-    private bool MatchesContent(IndexEntry entry, string path, Stamp stamp)
+    private bool MatchesContent(IndexEntry entry, string path, Stamp stamp,
+        CancellationToken stop)
     {
         var conversion = conversions[entry.Path];
         if (conversion != Conversion.Raw)
@@ -183,13 +189,17 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         try
         {
             int n;
-            while ((n = input.Read(buffer)) > 0) digest.AppendData(buffer, 0, n);
+            while ((n = input.Read(buffer)) > 0)
+            {
+                stop.ThrowIfCancellationRequested();
+                digest.AppendData(buffer, 0, n);
+            }
             return digest.GetHashAndReset().AsSpan().SequenceEqual(index.ObjectId(entry));
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
-    public RefreshPlan Prepare(IndexEntry[]? scanned = null)
+    public RefreshPlan Prepare(IndexEntry[]? scanned = null, CancellationToken stop = default)
     {
         if (!layout.CanWrite) throw new NotSupportedException("native hooks or repository settings");
         if (index.Extensions.Any(x => x.Signature is not ("TREE" or "REUC" or "IEOT" or "EOIE" or "UNTR" or "FSMN")))
@@ -202,7 +212,7 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         var plan = new RefreshPlan();
         if (index.Entries.Length <= 4096)
         {
-            foreach (var (e, check) in Inspect(index.Entries, true))
+            foreach (var (e, check) in Inspect(index.Entries, true, stop: stop))
                 plan.Set(e, check);
         }
         else
@@ -211,6 +221,7 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
             var special = candidates.Where(e => !IsRegular(e)).Select(e => e.Path).ToArray();
             if (special.Length != 0)
             {
+                stop.ThrowIfCancellationRequested();
                 if (special.Sum(x => x.Length + 3) > 16000)
                     throw new NotSupportedException("bulk special entries");
                 var check = git.Worktree(["--literal-pathspecs", "diff-files", "--name-only", "-z", "--", .. special]);
@@ -218,7 +229,7 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
                     throw new NotSupportedException("special file requires Git");
             }
             foreach (var (entry, state) in Inspect(
-                candidates.Where(IsRegular), true)) plan.Set(entry, state);
+                candidates.Where(IsRegular), true, stop: stop)) plan.Set(entry, state);
         }
         return plan;
     }

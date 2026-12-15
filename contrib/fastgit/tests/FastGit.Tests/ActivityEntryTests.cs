@@ -88,6 +88,15 @@ public sealed class ActivityEntryTests
     [InlineData("delete parent in scope")]
     [InlineData("delete parent unavailable")]
     [InlineData("NTFS unlink unavailable")]
+    [InlineData("transient unsupported ID")]
+    [InlineData("transient mixed edits")]
+    [InlineData("transient directory limit")]
+    [InlineData("transient deletion unconfirmed")]
+    [InlineData("transient input unavailable")]
+    [InlineData("transient history mismatch")]
+    [InlineData("transient history window")]
+    [InlineData("transient time limit")]
+    [InlineData("transient suffix changed")]
     public void OnlyFixedDeletionDetailsCanBeReported(string reason)
     {
         Assert.Equal(reason, ActivityEntry.SafeGapDetail(reason));

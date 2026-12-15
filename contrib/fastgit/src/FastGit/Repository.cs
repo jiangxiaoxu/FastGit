@@ -686,7 +686,7 @@ internal sealed partial class Repository(string root) : IDisposable
         untrackedCandidates = tree?.OtherCount ?? 0;
         if (tree == null) statScans++;
         stop.ThrowIfCancellationRequested();
-        var plan = Files.Prepare(tree?.Candidates);
+        var plan = Files.Prepare(tree?.Candidates, stop);
         stop.ThrowIfCancellationRequested();
         var snapshot = StatusRecords.FromWorktree(Index, Files, plan);
         if (tree != null)

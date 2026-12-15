@@ -111,7 +111,12 @@ internal sealed record ActivityEntry(string Kind, string Command,
     {
         "directory casing" or "root deletion" or "mixed deletion" or
         "incomplete deletion" or "unmatched deletion" or "unverified ignored root" or
-        "relist unavailable" or "NTFS unlink unavailable" => detail,
+        "relist unavailable" or "NTFS unlink unavailable" or
+        "transient unsupported ID" or "transient mixed edits" or
+        "transient directory limit" or "transient deletion unconfirmed" or
+        "transient input unavailable" or "transient history mismatch" or
+        "transient history window" or "transient time limit" or
+        "transient suffix changed" => detail,
         _ when DeferredDeletes.IsDetail(detail) => detail,
         _ => null
     };

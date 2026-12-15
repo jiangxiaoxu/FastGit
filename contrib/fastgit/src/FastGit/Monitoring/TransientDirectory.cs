@@ -12,19 +12,23 @@ internal sealed unsafe partial class JournalFence
         out ParentId failed)
     {
         failed = candidates[0];
-        if (_layout == null || !IsReFS() || budget.Expired ||
+        GapDetail = null;
+        if (_layout == null || VolumeFormat != "ReFS" || budget.Expired ||
             FileIdentity.At(_root) is not { } root ||
-            _layout.InputAnchors(root.Volume) is not { } anchors) return false;
-        string? detail = GapDetail;
-        try
+            _layout.InputAnchors(root.Volume) is not { } anchors)
         {
-            return VerifyTransientDirectories(candidates, start, end, budget, anchors,
-                position => ReadPage(_volume, start.Journal, position,
-                    buffer.AsSpan(0, PageSize), out int size)
-                    ? buffer.AsMemory(0, size) : default,
-                OutsideWatch, () => Query(_volume), out failed);
+            GapDetail = budget.Expired
+                ? "transient time limit" : "transient input unavailable";
+            return false;
         }
-        finally { GapDetail = detail; }
+        bool verified = VerifyTransientDirectories(candidates, start, end, budget, anchors,
+            position => ReadPage(_volume, start.Journal, position,
+                buffer.AsSpan(0, PageSize), out int size)
+                ? buffer.AsMemory(0, size) : default,
+            OutsideWatch, () => Query(_volume), out failed, out var detail);
+        // OutsideWatch can identify an in-scope parent or Git metadata.
+        GapDetail ??= detail;
+        return verified;
     }
 
     private sealed class TransientHistory(ParentId id)
@@ -59,11 +63,13 @@ internal sealed unsafe partial class JournalFence
     internal static bool VerifyTransientDirectories(IReadOnlyList<ParentId> candidates,
         Watermark start, Watermark end, ReadBudget budget, HashSet<UInt128> anchors,
         Func<long, ReadOnlyMemory<byte>> read, Func<UInt128, bool> outside,
-        Func<Watermark?> query, out ParentId failed)
+        Func<Watermark?> query, out ParentId failed, out string? detail)
     {
         failed = default;
+        detail = "transient input unavailable";
         if (candidates.Count is 0 or > TransientLimit || start.Next < 0 ||
             !end.Covers(start)) return false;
+        detail = "transient history mismatch";
         var members = new Dictionary<UInt128, TransientHistory>();
         var outers = new Dictionary<UInt128, ParentId>();
         foreach (var id in candidates)
@@ -83,15 +89,16 @@ internal sealed unsafe partial class JournalFence
         int limit = BasePages;
         ParentId problem = candidates[0];
         bool missingBirth = false;
+        string? conflict = null;
         long first = start.Next, position = first;
-        if (!Replay(end.Next, out failed))
+        if (!Replay(end.Next, out failed, out detail))
         {
             if (!missingBirth || first <= end.First || budget.Expired) return false;
             first = position = Math.Max(end.First, (first - 512 * 1024) & ~4095L);
             limit = 16;
             outers.Clear();
             foreach (var id in candidates) members[id.Value].Step = 0;
-            if (!Replay(end.Next, out failed)) return false;
+            if (!Replay(end.Next, out failed, out detail)) return false;
         }
         // A suffix can disprove a lifetime, never complete it. Return the
         // actual unresolved ID for an ordinary directory deletion race.
@@ -99,27 +106,61 @@ internal sealed unsafe partial class JournalFence
             if (members[id.Value].Step != 7)
             {
                 failed = id;
+                detail = "transient history mismatch";
                 return false;
             }
         foreach (var (outer, id) in outers)
-            if (budget.Expired || !outside(outer))
+            if (!InTime(out detail) || !outside(outer))
             {
                 failed = id;
+                detail ??= "delete parent unavailable";
                 return false;
             }
-        if (budget.Expired || query() is not { } mark || !mark.Covers(end) ||
-            mark.First > first) return false;
-        if (mark.Next > end.Next && (!Replay(mark.Next, out failed) ||
-            query() is not { } latest || !latest.Covers(mark) ||
-            latest.First > first)) return false;
-        return !budget.Expired;
+        if (!InTime(out detail) || Recheck(end, out detail) is not { } mark) return false;
+        if (mark.Next > end.Next && (!Replay(mark.Next, out failed, out detail) ||
+            Recheck(mark, out detail) == null)) return false;
+        return InTime(out detail);
 
-        bool Replay(long through, out ParentId unresolved)
+        bool InTime(out string? reason)
+        {
+            bool expired = budget.Expired;
+            reason = expired ? "transient time limit" : null;
+            return !expired;
+        }
+
+        Watermark? Recheck(Watermark previous, out string? reason)
+        {
+            reason = "transient input unavailable";
+            if (query() is not { } current) return null;
+            reason = "transient suffix changed";
+            if (!current.Covers(previous) || current.First > first) return null;
+            reason = null;
+            return current;
+        }
+
+        bool Replay(long through, out ParentId unresolved, out string? reason)
         {
             problem = candidates[0];
-            bool ok = historyReader.Replay(ref position, through, Record, limit);
+            missingBirth = false;
+            conflict = null;
+            bool ok = historyReader.Replay(ref position, through, Check, limit);
             unresolved = problem;
+            if (ok) reason = null;
+            else if (budget.Expired) reason = "transient time limit";
+            else if (missingBirth || historyReader.Exceeded(limit))
+                reason = "transient history window";
+            else reason = conflict ?? "transient input unavailable";
             return ok;
+        }
+
+        // A malformed or unreadable page can fail before Record sees a conflict.
+        bool Check(long usn, UInt128 child, UInt128 parent, uint reason,
+            uint source, FileAttributes attributes)
+        {
+            if (Record(usn, child, parent, reason, source, attributes)) return true;
+            conflict ??= usn >= end.Next
+                ? "transient suffix changed" : "transient history mismatch";
+            return false;
         }
 
         bool Record(long usn, UInt128 child, UInt128 parent, uint reason,
@@ -138,8 +179,12 @@ internal sealed unsafe partial class JournalFence
                         missingBirth = true;
                         return false;
                     }
-                    if (parent == 0 || members.ContainsKey(parent) ||
-                        anchors.Contains(parent)) return false;
+                    if (parent == 0 || members.ContainsKey(parent)) return false;
+                    if (anchors.Contains(parent))
+                    {
+                        conflict = "delete parent in scope";
+                        return false;
+                    }
                     history.Outer = parent;
                     outers.TryAdd(parent, history.Id);
                 }

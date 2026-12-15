@@ -46,7 +46,7 @@ function Read-Status([string]$Context, $Before, [switch]$Hit, [switch]$Modified)
 		$after.baselineStarts -ne $Before.baselineStarts -or
 		$after.fullScans -ne $Before.fullScans -or $after.statScans -ne $Before.statScans)) {
 		$data = @($Before, $after) | Select-Object hits, misses, overflows,
-			fullScans, statScans, baselineStarts, lastGap, lastInvalidation,
+			fullScans, statScans, baselineStarts, lastGap, lastGapDetail, lastInvalidation,
 			recoveredDeletes, transientDirectories | ConvertTo-Json -Compress
 		throw "$Context lost the warm snapshot. $data"
 	}
@@ -74,14 +74,19 @@ try {
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 	$before = Get-HotReadStats { Read-Status 'warmup' }
 
-	foreach ($case in 'batch', 'split', 'worktree', 'link') {
+	foreach ($case in 'batch', 'split', 'overflow', 'worktree', 'link') {
 		$parent = if ($case -eq 'worktree') { $repo } else { $outside }
 		$held = [Collections.Generic.List[IDisposable]]::new()
 		try {
 			# ReFS records a link change at unlink and a zero-parent
-			# delete when the last handle closes. One batch of 36
-			# exceeded the previous limit during a five-minute idle.
-			$count = if ($case -eq 'batch') { 36 } else { 4 }
+			# delete when the last handle closes. Renaming 128 files
+			# fills more than one journal page even before the closes.
+			$count = switch ($case) {
+				'batch' { 65 }
+				'split' { 128 }
+				'overflow' { 129 }
+				default { 4 }
+			}
 			foreach ($i in 1..$count) {
 				$tmp = "$parent/$case-$i.tmp"
 				$name = "$parent/$case-$i.bin"
@@ -93,6 +98,9 @@ try {
 			}
 			if ($case -eq 'split') {
 				$before = Read-Status 'before last close' $before -Hit
+			}
+			if ($case -in 'split', 'overflow') {
+				[File]::WriteAllText($tracked, 'edit')
 			} elseif ($case -eq 'worktree') {
 				[File]::WriteAllText($tracked, 'in-tree edit')
 			} elseif ($case -eq 'link') {
@@ -106,11 +114,20 @@ try {
 		} finally {
 			foreach ($handle in $held) { $handle.Dispose() }
 		}
-		if ($case -in 'batch', 'split') {
-			$before = Read-Status $case $before -Hit
-		} else {
-			# Mixed histories may rebuild, but must include the edit.
-			$before = Read-Status $case $before -Modified
+		$recover = $case -in 'batch', 'split'
+		$after = Read-Status $case $before -Hit:$recover -Modified:($case -ne 'batch')
+		$delta = $after.recoveredDeletes - $before.recoveredDeletes
+		if ($recover -and $delta -lt $count) {
+			throw "$case recovered only $delta of $count deferred deletes"
+		}
+		if ($case -eq 'overflow' -and ($after.fullScans -ne $before.fullScans + 1 -or
+			$after.overflows -ne $before.overflows + 1 -or $delta -ne 0 -or
+			$after.lastGap -cne 'USN missing parent' -or
+			$after.lastGapDetail -cne 'delete file limit')) {
+			throw "Expected one rebuild for $count closes. $($after | ConvertTo-Json -Compress)"
+		}
+		$before = $after
+		if ($case -ne 'batch') {
 			[File]::WriteAllText($tracked, 'base')
 			$before = Read-Status "restore after $case" $before
 		}

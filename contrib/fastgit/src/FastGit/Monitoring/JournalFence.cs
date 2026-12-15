@@ -19,6 +19,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly SafeFileHandle _volume;
     private readonly string _root;
     private readonly RepositoryLayout? _layout;
+    private string? volumeFormat;
     private Watermark? _cursor;
     private ImportedDirectories? capture;
     private Action<UInt128, UInt128, uint>? indexObserver;
@@ -309,6 +310,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
         _volume.Dispose();
     }
 
+    private string? VolumeFormat
+    {
+        get
+        {
+            if (_layout == null) return null;
+            try { return volumeFormat ??= new DriveInfo(_layout.Root).DriveFormat; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+    }
+
     internal bool Watches(string root) =>
         FileIdentity.At(_root) is { } id && FileIdentity.At(root) == id;
 
@@ -363,24 +377,23 @@ internal sealed unsafe partial class JournalFence : IDisposable
             GapDetail = probe.GapDetail;
             return issue;
         }
-        if (issue == "USN missing parent")
-        {
-            // The final foreground drain can look further back than
-            // this short probe. Do not abandon a recoverable baseline.
-            if (probe.GapDetail is "delete history limit" or "delete history changed"
-                or "delete history window exhausted")
-                return null;
-            GapDetail = probe.GapDetail;
-        }
-        // Timeouts, unfinished deletes and lagging watch notifications
-        // can resolve before the final drain. Do not cancel on those.
-        return issue switch
-        {
-            "USN missing parent" or "USN journal discontinuity" => issue,
-            DeletedDirectory when probe.GapDetail == "mixed deletion" => issue,
-            _ => null
-        };
+        if (!StopsScan(issue, probe.GapDetail)) return null;
+        if (issue == "USN parent limit") RetryLater = true;
+        GapDetail = probe.GapDetail;
+        return issue;
     }
+
+    // Fixed capacities apply to the final read too. Its longer history
+    // and time budgets can still resolve a short probe's other limits.
+    internal static bool StopsScan(string? issue, string? detail) => issue switch
+    {
+        "USN parent limit" or "USN journal discontinuity" => true,
+        "USN missing parent" => detail is not ("delete history time limit" or
+            "delete history span limit" or "delete history changed" or
+            "delete history window exhausted"),
+        DeletedDirectory => detail == "mixed deletion",
+        _ => false
+    };
 
     // A non-null result requires a fresh baseline. Do not report the
     // names or file IDs of other directories on the volume.
@@ -422,6 +435,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
 
         var parents = new ParentBatch(stackalloc ParentId[InlineParents]);
+        var prefix = new DeferredDeletes.Prefix();
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
         bool complete = false;
         try
@@ -454,10 +468,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             _ => "USN invalid page"
                         };
                     }
+                    // Only ReFS can use a saved prefix for a parentless
+                    // close. Leave ordinary single-page reads untouched.
+                    if (before == start.Next && (position < end.Next || LinksChanged) &&
+                        VolumeFormat != "ReFS")
+                        prefix.Dispose();
                     if (pending != null && !pending.Continue(page, before, position, deferred))
+                    {
                         pending = null;
-                    else if (before == start.Next && LinksChanged && _layout != null)
-                        pending = DeferredDeletes.Remember(page, before, position, pending);
+                        prefix.Dispose();
+                    }
+                    else if (_layout != null)
+                        pending = prefix.Remember(page, before, position, position < end.Next,
+                            LinksChanged, pending);
                 }
 
                 // Recheck extended reads even on an exact page boundary.
@@ -472,7 +495,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 }
 
                 if (!parents.CanResolve)
+                {
+                    GapDetail = "transient deletion unconfirmed";
                     return "USN parent open failed: 87";
+                }
 
                 var error = Resolve(parents.Items, buffer, ref budget, changed,
                     LinksChanged ? null : ignored, gitChanges,
@@ -520,6 +546,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return "USN journal discontinuity";
                 if (latest.Next == position) return error;
                 end = latest;
+                GapDetail = null;
                 changed.Clear();
             }
         }
@@ -534,6 +561,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             indexObserver = null;
             snapshots = null;
             deferred = null;
+            prefix.Dispose();
             parents.Dispose();
             ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
         }
@@ -587,20 +615,21 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         continue;
                     }
                 }
-                if (error == invalidParameter && id.Extended &&
-                    !id.DeletedSubtree && !id.Ambiguous &&
-                    id.Edits is { Unsafe: false, Created: 0 or 1, Removed: 1 } &&
-                    id.Edits.Pending == 0 && (missing?.Count ?? 0) < TransientLimit)
+                if (error == invalidParameter)
                 {
-                    // The file may have been created before this read.
-                    // Recheck all vanished directories in one replay.
-                    budget.Extend();
-                    (missing ??= []).Add(id);
-                    continue;
+                    GapDetail = TransientBlocker(id, missing?.Count ?? 0);
+                    if (GapDetail == null)
+                    {
+                        // The file may have been created before this read.
+                        // Recheck all vanished directories in one replay.
+                        budget.Extend();
+                        (missing ??= []).Add(id);
+                        continue;
+                    }
+                    vanished = id;
                 }
                 RetryLater = error == accessDenied;
                 if (error == accessDenied) deniedParent = (id.Value, id.Extended);
-                if (error == invalidParameter) vanished = id;
                 return $"USN parent open failed: {error}";
             }
             int length = ReadPath(directory, path);
@@ -655,6 +684,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
             snapshots?.ConfirmUnlinks(unlinkTarget);
         }
         return null;
+    }
+
+    internal static string? TransientBlocker(ParentId id, int count)
+    {
+        if (!id.Extended) return "transient unsupported ID";
+        if (id.DeletedSubtree || id.Ambiguous || id.Edits.Pending != 0 ||
+            id.Edits is not { Unsafe: false, Created: 0 or 1, Removed: 1 })
+            return "transient mixed edits";
+        return count >= TransientLimit ? "transient directory limit" : null;
     }
 
     private string TimeLimit()
@@ -717,6 +755,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             uint reason, uint source, FileAttributes attributes);
 
         private int pages;
+
+        internal bool Exceeded(int limit) => pages > limit;
 
         internal bool Replay(ref long position, long through, Accept accept,
             int limit = BasePages)
@@ -801,8 +841,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         source.GapDetail = directory ? "parentless directory" :
                             (reason & hardLink) != 0 ? "parentless link change" :
                             (reason & dataWrite) != 0 ? "parentless data change" :
-                            source.deferred?.Count == DeferredDeletes.Limit
-                                ? "delete history limit" : "unclassified parentless record";
+                            source.deferred?.FileLimitExceeded == true
+                                ? "delete file limit" : "unclassified parentless record";
                     error = PageError.MissingParent;
                     return false;
                 }

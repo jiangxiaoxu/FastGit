@@ -28,6 +28,44 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void AShortProbeCancelsOnlyForLimitsThatAlsoBindTheForeground()
+    {
+        Assert.True(StopsScan("USN parent limit", null));
+        Assert.True(StopsScan("USN journal discontinuity", null));
+        Assert.True(StopsScan("USN missing parent", "delete file limit"));
+        Assert.True(StopsScan("USN missing parent", "delete parent limit"));
+        Assert.True(StopsScan("USN missing parent", "delete history mismatch"));
+        Assert.True(StopsScan(DeletedDirectory, "mixed deletion"));
+        Assert.False(StopsScan(DeletedDirectory, "incomplete deletion"));
+        Assert.False(StopsScan("USN time limit", null));
+        Assert.False(StopsScan("USN parent open failed: 87", "transient history window"));
+        foreach (var detail in new[] { "delete history time limit", "delete history span limit",
+            "delete history changed", "delete history window exhausted" })
+            Assert.False(StopsScan("USN missing parent", detail));
+    }
+
+    [Fact]
+    public void OnlySingleFileDeletionsUseTheTransientDirectoryBudget()
+    {
+        var edits = new TreeEdits { Removed = 1 };
+        var id = new ParentId(2, true) { Edits = edits };
+        Assert.Null(TransientBlocker(id, TransientLimit - 1));
+        Assert.Null(TransientBlocker(id with { Edits = edits with { Created = 1 } }, 0));
+        Assert.Equal("transient directory limit", TransientBlocker(id, TransientLimit));
+        Assert.Equal("transient unsupported ID", TransientBlocker(id with { Extended = false }, 0));
+        foreach (var mixed in new[]
+        {
+            id with { Ambiguous = true }, id with { DeletedSubtree = true },
+            id with { Edits = edits with { Pending = 3 } },
+            id with { Edits = edits with { Unsafe = true } },
+            id with { Edits = edits with { Created = 2 } },
+            id with { Edits = edits with { Removed = 0 } },
+            id with { Edits = edits with { Removed = 2 } }
+        })
+            Assert.Equal("transient mixed edits", TransientBlocker(mixed, 0));
+    }
+
+    [Fact]
     public void SlowSmallBatchesStillHaveFourPages()
     {
         var clock = new TestClock();

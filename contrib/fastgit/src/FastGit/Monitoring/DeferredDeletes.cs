@@ -1,3 +1,4 @@
+using System.Buffers;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
@@ -8,12 +9,15 @@ namespace FastGit;
 // the complete history of a new, single-directory file, including its birth.
 internal sealed class DeferredDeletes
 {
-    internal const int Limit = 64;
+    internal const int Limit = 128;
+    internal const int ParentLimit = 64;
     internal const int PendingLimit = 128;
     internal static bool IsDetail(string? detail) => detail is
         "parentless directory" or "parentless data change" or
         "parentless link change" or "unclassified parentless record" or
         "delete in Git metadata" or "delete history limit" or
+        "delete file limit" or "delete parent limit" or
+        "delete history time limit" or "delete history span limit" or
         "delete history incomplete" or "delete history window exhausted" or
         "delete history mismatch" or
         "delete history changed" or "delete parent in scope" or
@@ -66,11 +70,18 @@ internal sealed class DeferredDeletes
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
+    internal bool FileLimitExceeded { get; private set; }
+    internal bool ParentLimitExceeded => parents.Count > ParentLimit;
 
     internal bool Add(UInt128 child, long usn)
     {
-        if (child == 0 || usn < 0 || files.Count >= Limit ||
-            !files.TryAdd(child, new History(usn))) return false;
+        if (child == 0 || usn < 0) return false;
+        if (files.Count >= Limit)
+        {
+            FileLimitExceeded = !files.ContainsKey(child);
+            return false;
+        }
+        if (!files.TryAdd(child, new History(usn))) return false;
         First = Math.Min(First, usn);
         return true;
     }
@@ -86,14 +97,60 @@ internal sealed class DeferredDeletes
         }
     }
 
-    // On the first page of a drain we already have the whole batch
-    // prefix in memory. Keep only complete births through LINK | CLOSE.
-    // Later pages cannot rule out an earlier conflict in the batch.
-    internal static DeferredDeletes? Remember(ReadOnlySpan<byte> page,
-        long position, long end, DeferredDeletes? pending)
+    // A LINK on a later page still needs the entire prefix, including
+    // any earlier use of its ID as a parent. Keep at most three prior
+    // pages for this drain only. Continue checks the remaining suffix.
+    internal struct Prefix : IDisposable
     {
-        if (page.Length <= 8 || ReadInt64LittleEndian(page) != end) return pending;
-        var links = new DeferredDeletes { First = position, through = end };
+        private const int PriorPages = 3;
+        private (byte[] Buffer, int Size)[]? prior;
+        private int count;
+        private long first, through;
+        private bool done;
+
+        internal DeferredDeletes? Remember(ReadOnlySpan<byte> page,
+            long position, long end, bool more, bool linksChanged,
+            DeferredDeletes? pending)
+        {
+            if (done) return pending;
+            done = true;
+            // Check the first record's V3.0 version before renting a buffer.
+            // Replay validates every record before saving any new history.
+            if (!more && !linksChanged || pending?.Count == PendingLimit ||
+                page.Length is < 16 or > JournalFence.PageSize ||
+                ReadInt64LittleEndian(page) != end || position < 0 || end <= position ||
+                count != 0 && position != through || ReadUInt32LittleEndian(page[12..]) != 3)
+                return pending;
+            if (count == 0) first = position;
+            if (linksChanged)
+                pending = Seed(page, position, end, prior.AsSpan(0, count), first, pending);
+            if (more && count < PriorPages && pending?.Count != PendingLimit)
+            {
+                prior ??= new (byte[], int)[PriorPages];
+                var buffer = ArrayPool<byte>.Shared.Rent(page.Length);
+                page.CopyTo(buffer);
+                prior[count++] = (buffer, page.Length);
+                through = end;
+                done = false;
+            }
+            return pending;
+        }
+
+        public void Dispose()
+        {
+            done = true;
+            for (int i = 0; i < count; i++)
+                ArrayPool<byte>.Shared.Return(prior![i].Buffer, clearArray: true);
+            count = 0;
+            prior = null;
+        }
+    }
+
+    private static DeferredDeletes? Seed(ReadOnlySpan<byte> page,
+        long position, long end, ReadOnlySpan<(byte[] Buffer, int Size)> prior,
+        long first, DeferredDeletes? pending)
+    {
+        DeferredDeletes? links = null;
         for (var data = page[8..]; !data.IsEmpty;)
         {
             int size = JournalFence.RecordSize(data, position, end,
@@ -104,13 +161,20 @@ internal sealed class DeferredDeletes
                 ReadUInt32LittleEndian(data[68..]) == (uint)FileAttributes.Archive)
             {
                 var child = ReadUInt128LittleEndian(data[8..]);
+                links ??= new DeferredDeletes { First = first, through = end };
                 if (child == 0 || pending?.files.ContainsKey(child) == true ||
                     links.Count + (pending?.Count ?? 0) >= PendingLimit ||
-                    !links.files.TryAdd(child, new History(long.MaxValue, position))) return pending;
+                    !links.files.TryAdd(child, new History(long.MaxValue, first)))
+                    return pending;
             }
             data = data[size..];
         }
-        if (links.Count == 0 || !links.Replay(page, ref position, end) ||
+        if (links == null) return pending;
+        foreach (var (buffer, size) in prior)
+            if (!links.Replay(buffer.AsSpan(0, size), ref first,
+                ReadInt64LittleEndian(buffer)))
+                return pending;
+        if (first != position || !links.Replay(page, ref position, end) ||
             !links.files.Values.All(file => file.Step == Sequence.Length - 1))
             return pending;
         if (pending == null) return links;
@@ -224,8 +288,8 @@ internal sealed class DeferredDeletes
     }
 
     internal bool Confirm(Func<UInt128, bool> outside) =>
-        files.Count != 0 && files.Values.All(file => file.Step == Sequence.Length) &&
-        parents.All(outside);
+        files.Count != 0 && !ParentLimitExceeded &&
+        files.Values.All(file => file.Step == Sequence.Length) && parents.All(outside);
 }
 
 internal sealed unsafe partial class JournalFence
@@ -237,7 +301,7 @@ internal sealed unsafe partial class JournalFence
         Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending)
     {
         GapDetail = "delete history incomplete";
-        if (_layout == null || !IsReFS()) return false;
+        if (VolumeFormat != "ReFS") return false;
         int maxHistory = budget.BeginHistory();
         if (pending != null && deletes.Restore(pending, start, end, maxHistory))
         {
@@ -265,7 +329,11 @@ internal sealed unsafe partial class JournalFence
 
         bool Confirm(long first)
         {
-            if (!deletes.Confirm(id => InBudget() && OutsideWatch(id))) return false;
+            if (!deletes.Confirm(id => InBudget() && OutsideWatch(id)))
+            {
+                if (deletes.ParentLimitExceeded) GapDetail = "delete parent limit";
+                return false;
+            }
 
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
@@ -276,7 +344,9 @@ internal sealed unsafe partial class JournalFence
                  Query(_volume) is not { } latest || !latest.Covers(mark) ||
                  latest.First > first))
             {
-                if (GapDetail != "delete history limit") GapDetail = "delete history changed";
+                if (GapDetail is not ("delete history time limit" or
+                    "delete history span limit"))
+                    GapDetail = "delete history changed";
                 return false;
             }
             if (!InBudget()) return false;
@@ -287,7 +357,7 @@ internal sealed unsafe partial class JournalFence
         bool InBudget()
         {
             if (!budget.Expired) return true;
-            GapDetail = "delete history limit";
+            GapDetail = "delete history time limit";
             return false;
         }
 
@@ -296,7 +366,7 @@ internal sealed unsafe partial class JournalFence
             // Leave room for the current drain and page alignment.
             if (through - position > maxHistory + 1024 * 1024)
             {
-                GapDetail = "delete history limit";
+                GapDetail = "delete history span limit";
                 return false;
             }
             while (position < through)
@@ -310,15 +380,6 @@ internal sealed unsafe partial class JournalFence
                 }
             }
             return true;
-        }
-    }
-
-    private bool IsReFS()
-    {
-        try { return new DriveInfo(_layout!.Root).DriveFormat == "ReFS"; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return false;
         }
     }
 
