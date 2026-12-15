@@ -12,7 +12,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private const uint ReadUnprivilegedJournal = 0x903ab;
     private const int BackupSemantics = 0x02000000;
     private const FileShare ShareAll = FileShare.ReadWrite | FileShare.Delete;
-    private const int PageSize = 64 * 1024;
+    internal const int PageSize = 64 * 1024;
     private const int BasePages = 4;
     private const int InlineParents = 128;
 
@@ -303,7 +303,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
         return null;
     }
 
-    public void Dispose() => _volume.Dispose();
+    public void Dispose()
+    {
+        TakeJournalCache()?.Dispose();
+        _volume.Dispose();
+    }
 
     internal bool Watches(string root) =>
         FileIdentity.At(_root) is { } id && FileIdentity.At(root) == id;
@@ -389,6 +393,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         bool largeRead = false, GitMetadataBatch? gitChanges = null)
     {
         Batch++;
+        using var preview = TakeJournalCache();
         deniedParent = null;
         LinksChanged = false;
         GapDetail = null;
@@ -432,7 +437,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 while (position < end.Next)
                 {
                     if (!budget.TryBeginPage()) return TimeLimit();
-                    if (!ReadPage(_volume, start.Journal, position,
+                    if (!ReadDrainPage(preview, start, end, position,
                         buffer.AsSpan(0, PageSize), out int size))
                         return "USN read failed";
                     long before = position;

@@ -29,6 +29,7 @@ internal sealed partial class Repository
         try
         {
             coalescedEvents += watch.Collect();
+            warmJournal = true;
             backgroundBatches++;
         }
         catch (Exception e) when (e is IOException or Win32Exception or
@@ -105,11 +106,13 @@ internal sealed partial class Repository
 
     private Dictionary<string, WorktreeFiles.Probe>? statPreviews;
     private int previewed;
+    private bool warmJournal;
 
     private void ClearPreviews()
     {
         statPreviews = null;
         previewed = 0;
+        warmJournal = false;
     }
 
     private bool CanInspect => watch != null &&
@@ -118,14 +121,20 @@ internal sealed partial class Repository
 
     // Work in small slices. The service checks for readers, writers,
     // shutdown and new notifications between consecutive slices.
-    public bool CanWarmPaths =>
+    public bool CanWarm => CanWarmPaths || warmJournal;
+
+    private bool CanWarmPaths =>
         index != null && records.Count != 0 && pending == null &&
         (CanInspect || index.Entries.Length > 4096 &&
             untracked is not { Ready: true });
 
-    public void WarmPaths()
+    public void Warm()
     {
-        if (!CanWarmPaths) return;
+        if (!CanWarmPaths)
+        {
+            warmJournal = watch?.WarmJournal() == true;
+            return;
+        }
         if (CanInspect)
         {
             PreviewChanges();

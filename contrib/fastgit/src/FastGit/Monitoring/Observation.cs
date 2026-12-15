@@ -110,6 +110,10 @@ internal sealed class Observation : IDisposable
         return duplicates;
     }
 
+    // Only the idle service loop schedules this, never a scan worker.
+    internal bool WarmJournal() => CanCollect && !CollectedPaths.IsEmpty &&
+        journal?.WarmJournal() == true;
+
     public bool StillWatchingOriginalPaths() =>
         FileIdentity.At(layout.Root) == worktree.Identity &&
         (repository == null ||

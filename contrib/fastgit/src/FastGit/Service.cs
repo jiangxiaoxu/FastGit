@@ -470,13 +470,13 @@ internal static partial class Service
                             [.. foreground, .. signals];
                         subscribed = signals;
                     }
-                    bool warm = repository.CanWarmPaths;
+                    bool warm = repository.CanWarm;
                     int ready = WaitHandle.WaitAny(handles,
                         warm ? 0 : HealthIntervalMs);
                     if (ready == 0 || ready == 1) break;
                     if (ready == WaitHandle.WaitTimeout && warm)
                     {
-                        repository.WarmPaths();
+                        repository.Warm();
                         continue;
                     }
                     if (ready >= foreground.Length &&
