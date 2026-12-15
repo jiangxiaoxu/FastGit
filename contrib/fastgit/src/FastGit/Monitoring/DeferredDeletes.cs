@@ -19,13 +19,22 @@ internal sealed class DeferredDeletes
         "delete history changed" or "delete parent in scope" or
         "delete parent unavailable";
 
-    private const uint Create = 0x100, Extend = 2, Delete = 0x200;
+    private const uint Overwrite = 1, Extend = 2, Truncate = 4;
+    private const uint Create = 0x100, Delete = 0x200;
     private const uint OldName = 0x1000, NewName = 0x2000;
     private const uint Link = 0x10000, Close = 0x80000000;
     private static ReadOnlySpan<uint> Sequence =>
     [
         Create, Create | Extend, Create | Extend | Close,
         OldName, NewName, NewName | Close, Link | Close, Delete | Close
+    ];
+    // An empty file can be closed, then reopened with CREATE_ALWAYS.
+    // Require the complete second write before the same unlink and delete.
+    private static ReadOnlySpan<uint> ReopenedSequence =>
+    [
+        Create, Create | Close, Truncate, Truncate | Extend,
+        Truncate | Extend | Overwrite, Truncate | Extend | Overwrite | Close,
+        Link | Close, Delete | Close
     ];
 
     private sealed class History(long terminal, long from = 0)
@@ -34,15 +43,18 @@ internal sealed class DeferredDeletes
         internal readonly long From = from;
         internal UInt128 Parent;
         internal int Step;
+        internal bool Reopened;
 
         internal bool Record(long usn, UInt128 parent, uint reason)
         {
             if (Step == 0) Parent = parent;
-            // A temporary file need not have been renamed.
-            if (Step == 3 && reason == (Link | Close)) Step = 6;
-            if (Step >= Sequence.Length || reason != Sequence[Step])
+            if (Step == 1) Reopened = reason == (Create | Close);
+            // Only the original sequence has an optional rename.
+            if (!Reopened && Step == 3 && reason == (Link | Close)) Step = 6;
+            var sequence = Reopened ? ReopenedSequence : Sequence;
+            if (Step >= sequence.Length || reason != sequence[Step])
                 return false;
-            return ++Step == Sequence.Length
+            return ++Step == sequence.Length
                 ? parent == 0 && usn == Terminal
                 : parent != 0 && parent == Parent && usn < Terminal;
         }
@@ -67,7 +79,11 @@ internal sealed class DeferredDeletes
     {
         parents.Clear();
         MissingStart = false;
-        foreach (var file in files.Values) file.Step = 0;
+        foreach (var file in files.Values)
+        {
+            file.Step = 0;
+            file.Reopened = false;
+        }
     }
 
     // On the first page of a drain we already have the whole batch
@@ -138,6 +154,7 @@ internal sealed class DeferredDeletes
                 return false;
             file.Parent = saved.Parent;
             file.Step = saved.Step;
+            file.Reopened = saved.Reopened;
             parents.Add(file.Parent);
         }
         return true;
@@ -151,7 +168,7 @@ internal sealed class DeferredDeletes
             if (closing?.files.ContainsKey(id) == true) continue;
             copy.First = Math.Min(copy.First, file.From);
             copy.files.Add(id, new History(file.Terminal, file.From)
-                { Parent = file.Parent, Step = file.Step });
+                { Parent = file.Parent, Step = file.Step, Reopened = file.Reopened });
             copy.parents.Add(file.Parent);
         }
         return copy.Count == 0 ? null : copy;

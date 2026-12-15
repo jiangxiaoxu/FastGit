@@ -24,6 +24,17 @@ public sealed class DeferredDeletesTests
         new(Child, 0, 0x80000200)
     ];
 
+    private static readonly Entry[] Reopened =
+    [
+        History[0],
+        new(Child, Parent, 0x80000100),
+        new(Child, Parent, 4),
+        new(Child, Parent, 6),
+        new(Child, Parent, 7),
+        new(Child, Parent, 0x80000007),
+        .. History[^2..]
+    ];
+
     private static long Usn(int index) => (1L << 36) + index * Size;
 
     private static byte[] Page(int start, params Entry[] records)
@@ -289,6 +300,53 @@ public sealed class DeferredDeletesTests
         Assert.True(deletes.Confirm(parent => parent == Parent));
     }
 
+    [Fact]
+    public void RewindingSelectsTheWriteSequenceAgainAcrossPages()
+    {
+        var deletes = new DeferredDeletes();
+        Assert.True(deletes.Add(Child, Usn(7)));
+        long position = Usn(3);
+        Assert.False(deletes.Replay(Page(3, Reopened[3..]), ref position, Usn(8)));
+        Assert.True(deletes.MissingStart);
+        foreach (var records in new[] { Reopened, History })
+        {
+            deletes.Rewind();
+            Assert.False(deletes.MissingStart);
+            position = Usn(0);
+            for (int i = 0; i < records.Length; i++)
+                Assert.True(deletes.Replay(Page(i, records[i]), ref position, Usn(8)));
+            Assert.False(deletes.Confirm(_ => false));
+            Assert.True(deletes.Confirm(parent => parent == Parent));
+        }
+    }
+
+    [Fact]
+    public void OneReopenedFileCanShareAParentWithEighteenOrdinaryUnlinks()
+    {
+        List<Entry> births = [], terminals = [];
+        for (int i = 0; i < 19; i++)
+        {
+            UInt128 id = Child + ((UInt128)(uint)i << 64);
+            Entry[] birth = i == 1 ? Reopened[..^1] : [.. History[..3], History[^2]];
+            births.AddRange(birth.Select(e => e with { Child = id }));
+            terminals.Add(History[^1] with { Child = id });
+        }
+        var pending = Remember([.. births]);
+        var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
+        long start = Usn(births.Count), end = Usn(births.Count + terminals.Count);
+        var page = Page(births.Count, [.. terminals]);
+        foreach (var reader in new[] { probe, pending })
+        {
+            var close = new DeferredDeletes();
+            for (int i = 0; i < terminals.Count; i++)
+                Assert.True(close.Add(terminals[i].Child, Usn(births.Count + i)));
+            Assert.True(reader.Continue(page, start, end, close));
+            Assert.True(close.Restore(reader, start, new(1, Usn(0), end), MaxHistory));
+            Assert.True(close.Confirm(id => id == Parent));
+            Assert.Null(reader.CopyExcept(close));
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -332,15 +390,18 @@ public sealed class DeferredDeletesTests
             deletes.Confirm(_ => true);
     }
 
-    [Fact]
-    public void MissingOrAlteredRecordsCannotCertifyADelete()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MissingOrAlteredRecordsCannotCertifyADelete(bool reopened)
     {
-        Assert.False(Accepts([History[0] with { Parent = 0 }, .. History[1..]]));
-        for (int i = 0; i < History.Length; i++)
+        var records = reopened ? Reopened : History;
+        Assert.False(Accepts([records[0] with { Parent = 0 }, .. records[1..]]));
+        for (int i = 0; i < records.Length; i++)
         {
-            var entry = History[i];
-            Assert.False(Accepts([.. History[..i], .. History[(i + 1)..]]));
-            var copy = History.ToArray();
+            var entry = records[i];
+            Assert.False(Accepts([.. records[..i], .. records[(i + 1)..]]));
+            var copy = records.ToArray();
             copy[i] = entry with { Parent = 8 };
             Assert.False(Accepts(copy));
             copy[i] = entry with { Child = 7 };
@@ -352,6 +413,34 @@ public sealed class DeferredDeletesTests
             copy[i] = entry with { Attributes = 0x420 };
             Assert.False(Accepts(copy));
         }
+    }
+
+    [Fact]
+    public void ReopenedFilesRequireTheExactWriteAndNoOtherLinkOrMove()
+    {
+        foreach (var records in new Entry[][]
+        {
+            // FileMode.Truncate on an empty file reports a different write.
+            [.. Reopened[..2], new(Child, Parent, 2), new(Child, Parent, 3),
+                new(Child, Parent, 0x80000003), .. Reopened[^2..]],
+            // Step three cannot skip a partially observed rewrite.
+            [.. Reopened[..3], .. Reopened[^2..]],
+            [.. Reopened[..3], .. History[3..]],
+            [.. History[..3], .. Reopened[3..]],
+            [.. Reopened[..^2], .. History[3..]],
+            [.. Reopened[..^1], .. Reopened[^2..]],
+            [.. Reopened[..^1], new(Child, 0, 1), Reopened[^1]],
+            [.. Reopened[..3], new(7, Child, 1), .. Reopened[3..]],
+            [.. Reopened[..3], new(7, 8, 0x1000, Attributes: 0x10), .. Reopened[3..]]
+        })
+        {
+            Assert.False(Accepts(records));
+            Assert.Null(DeferredDeletes.Remember(Page(0, records[..^1]),
+                Usn(0), Usn(records.Length - 1), null));
+        }
+        Assert.False(Accepts([.. Reopened[..^1], new(Child, 0, 0x80000201)]));
+        Assert.False(Accepts(Reopened, terminal: 6));
+        Assert.False(Accepts(Reopened, end: 7));
     }
 
     [Fact]
