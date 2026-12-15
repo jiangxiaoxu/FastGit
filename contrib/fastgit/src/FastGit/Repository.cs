@@ -80,6 +80,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 return Self(route.Args, sameEnvironment);
             if (route.Operation == Operation.Forward) return null;
             bool status = route.Operation == Operation.Status;
+            bool listing = route.Operation is Operation.Files or Operation.Others;
             bool ordinary = status && OrdinaryStatus(route);
             bool foregroundRead = route.Operation != Operation.Refresh;
             long started = Stopwatch.GetTimestamp();
@@ -89,7 +90,7 @@ internal sealed partial class Repository(string root) : IDisposable
             // 持续写入则直接交给 Git. 此循环从不跨越写入点.
             for (int attempt = 0; ; ++attempt)
             {
-                EnsureFresh(ordinary, foregroundRead);
+                EnsureFresh(ordinary, foregroundRead, listing);
                 if (expensive && records.Count == 0)
                     return Fallback("baseline changed during scan");
                 if (!sameEnvironment && layout.NeedsExactEnvironment) return Fallback("external filter environment changed");
@@ -108,7 +109,8 @@ internal sealed partial class Repository(string root) : IDisposable
                     canRelist: attempt == 0 || status,
                     checkObjects: cacheKey.HasValue,
                     ignoreWrites: ordinary && cacheKey is not { Names: null },
-                    foregroundRead: foregroundRead);
+                    foregroundRead: foregroundRead, keepPending: listing);
+                if (concurrent.Any) DiscardUnverifiedNames();
                 if (attempt != 0 && status && concurrent.UntrackedRemoval)
                 {
                     // A second removal can arrive during the retry.
@@ -180,9 +182,15 @@ internal sealed partial class Repository(string root) : IDisposable
             NotSupportedException or ArgumentException or Win32Exception or OverflowException)
         {
             Reset();
-            if (writing || route.Operation == Operation.Self || e is UnconfirmedDeletionException)
+            if (writing || route.Operation == Operation.Self ||
+                e is UnconfirmedDeletionException &&
+                route.Operation is not (Operation.Files or Operation.Others))
                 return Result.Failure(e.Message, 128);
             return Fallback(e.Message);
+        }
+        finally
+        {
+            DiscardUnverifiedNames();
         }
     }
 
@@ -227,7 +235,8 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private Changes DrainChanges(bool canRelist = false,
         bool checkObjects = false, bool ignoreWrites = false,
-        bool ownIndexLock = false, bool foregroundRead = false)
+        bool ownIndexLock = false, bool foregroundRead = false,
+        bool keepPending = false)
     {
         // Only the immediate foreground read may use this batch's
         // speculative stat information. Writers and retries drop it.
@@ -262,7 +271,9 @@ internal sealed partial class Repository(string root) : IDisposable
             spare = prefetched.Index;
             prefetched = null;
         }
-        if (pending == null)
+        // A listing can leave tracked content checks for the next status.
+        // A concurrent change still forces the normal merge and retry.
+        if (pending == null || keepPending && !changes.Any)
         {
             Coalesce(changes.Paths);
             return changes;
@@ -382,15 +393,28 @@ internal sealed partial class Repository(string root) : IDisposable
         }
     }
 
-    private void EnsureFresh(bool ignoreWrites = false, bool foregroundRead = false)
+    private sealed record SavedListings(FileIdentity Root, RepositoryLayout Layout,
+        GitIndex Index, (string Key, Result Value)[] Replies);
+
+    private void EnsureFresh(bool ignoreWrites = false, bool foregroundRead = false,
+        bool listing = false)
     {
+        SavedListings? saved = null;
         if (watch != null)
         {
             var previews = statPreviews;
             var changes = DrainChanges(canRelist: true,
                 ignoreWrites: ignoreWrites, foregroundRead: foregroundRead);
             if (changes.Metadata || changes.Lost)
+            {
+                // Keep candidates local to this one gap. All other resets,
+                // including expiry and explicit invalidation, remain final.
+                if (!changes.Metadata && index != null && listings.Count != 0 &&
+                    watch.HasCurrentBaseline)
+                    saved = new(watch.RootIdentity, layout, index,
+                        listings.Entries.ToArray());
                 Reset(changes.Reason);
+            }
             else if (!watch.WithinLifetime(git))
                 Reset("snapshot renewal unavailable");
             // Moving the replacement directory out can produce just one
@@ -406,18 +430,16 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             else if (changes.Paths.Count > 0)
             {
+                if (listing && CanDeferContentChecks(changes))
+                {
+                    pending = changes;
+                    return;
+                }
                 if (changes.Objects) exact.Clear();
                 if (!Incremental(changes.Paths, previews))
                 {
                     exact.Clear();
-                    if (!Advance(changes))
-                    {
-                        records.Clear();
-                        refresh = null;
-                        files = null;
-                        observedAt = null;
-                        scopedStatus = false;
-                    }
+                    if (!Advance(changes)) DropWorktreeResults();
                 }
                 generation++;
             }
@@ -430,6 +452,28 @@ internal sealed partial class Repository(string root) : IDisposable
             Environment.TickCount64 >= retryJournalAt);
         baselineStarts++;
         generation++;
+        if (saved != null) RestoreListings(saved);
+    }
+
+    private void RestoreListings(SavedListings saved)
+    {
+        if (watch!.RootIdentity != saved.Root ||
+            !layout.SameListingInputs(saved.Layout)) return;
+        try
+        {
+            // Compare the complete file even with index.skipHash. Check
+            // its identity again after releasing the comparison handle.
+            if (!IndexWriter.Matches(layout.IndexPath, saved.Index.Data,
+                    out var id, FileShare.Read | FileShare.Delete) || id == null ||
+                FileIdentity.At(layout.IndexPath) != id) return;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return; // A busy index must not prevent an unrelated query.
+        }
+        index = saved.Index;
+        foreach (var (key, result) in saved.Replies)
+            listings.Add(key, result);
     }
 
     private GitIndex Index => index ??= GitIndex.Read(layout.IndexPath, layout.HashLength);
@@ -568,8 +612,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 return result;
             }
             case Operation.Others:
-                return Result.Ok(Records("all").Others(
-                    args.Contains("-z"), layout.QuotePath, allFiles: true));
+                return ListOthers(route, out cacheKey);
             case Operation.Status:
             {
                 var request = StatusRequest.Parse(args, layout.Untracked, route.Terminal);
@@ -599,8 +642,8 @@ internal sealed partial class Repository(string root) : IDisposable
     private StatusRecords ReadBaseline(string mode)
     {
         var result = ScanWithNotifications(_ =>
-            git.Worktree("status", "--porcelain=v2", "-z",
-                "--no-show-stash", $"--untracked-files={mode}"));
+            git.Query(null, null, [.. Git.DiskOptions, "status", "--porcelain=v2", "-z",
+                "--no-show-stash", $"--untracked-files={mode}"], checkNames: mode != "no"));
         if (result.Code != 0 || result.Error.Length > 0 || result.Output.Length > 16 * 1024 * 1024)
             throw new NotSupportedException("Git status requires direct execution");
         var snapshot = StatusRecords.Parse(result.Output);
@@ -616,7 +659,8 @@ internal sealed partial class Repository(string root) : IDisposable
     private static bool CanReadBaseline(Exception error) =>
         error is NotSupportedException or IOException and not UnconfirmedDeletionException;
 
-    private StatusRecords? TryNative(string mode, bool interruptible)
+    private StatusRecords? TryNative(string mode, bool interruptible,
+        bool allowFullListing = true)
     {
         StatusRecords snapshot;
         // Only the untracked listing differs across -uno, -unormal
@@ -639,8 +683,8 @@ internal sealed partial class Repository(string root) : IDisposable
                     Index.CanScopeStatus)
                     complete = !source.Value.HasUntracked ||
                         Boundaries.Expand(git, source.Value, snapshot);
-                if (!complete &&
-                    !UntrackedPaths.ListOthers(git, snapshot, mode, null))
+                if (!complete && (!allowFullListing ||
+                    !UntrackedPaths.ListOthers(git, snapshot, mode, null)))
                     return null;
             }
             records.Add(mode, snapshot);
@@ -767,7 +811,8 @@ internal sealed partial class Repository(string root) : IDisposable
         // The final disk-validation options also disable stale FSMonitor
         // bits for clients which explicitly enabled the built-in monitor.
         var result = git.Query(null, route.Display,
-            [.. route.Config, .. Git.DiskOptions, .. color, .. command]);
+            [.. route.Config, .. Git.DiskOptions, .. color, .. command],
+            checkNames: !narrowed && status is { Mode: not "no" });
         bool difference = route.Operation == Operation.Diff && result.Code == 1 &&
             command.TakeWhile(x => x != "--").Any(x => x is "--quiet" or "--exit-code");
         if ((result.Code != 0 && !difference) || result.Error.Length > 0) return null;
@@ -893,13 +938,18 @@ internal sealed partial class Repository(string root) : IDisposable
         pending = null;
         prefetched = null;
         spare = null;
-        files = null;
         untracked = null;
-        ignored = null;
         // Keep the effective timeout visible in stats after eviction.
         if (index != null) lastIndexCount = index.Entries.Length;
         index = null;
         listings.Clear();
+        DropWorktreeResults();
+    }
+
+    private void DropWorktreeResults()
+    {
+        ignored = null;
+        files = null;
         scopedStatus = false;
         refresh = null;
         records.Clear();

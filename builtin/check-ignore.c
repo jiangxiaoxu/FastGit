@@ -9,6 +9,9 @@
 #include "parse-options.h"
 #include "submodule.h"
 #include "write-or-die.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static int quiet, verbose, stdin_paths, show_non_matching, no_index;
 static const char * const check_ignore_usage[] = {
@@ -196,6 +199,10 @@ int cmd_check_ignore(int argc,
 		maybe_flush_or_die(stdout, "ignore to stdout");
 	}
 
+#ifdef WITH_FASTGIT
+	/* An all-ignored result may be the only read of these rules. */
+	fastgit_end_others(1);
+#endif
 	dir_clear(&dir);
 
 	return !num_ignored;

@@ -125,12 +125,18 @@ function Test-ReadReset($Before, $After) {
 
 # Call only after confirming the output and index invariants.
 function Assert-ReadContinuity($Before, $After, [string]$Context,
-	[switch]$IndexOnly) {
+	[switch]$IndexOnly, [switch]$Others) {
 	if (!(Test-ReadReset $Before $After)) { return }
+	$reused = $IndexOnly -and $After.hits -eq $Before.hits + 1 -and
+		$After.misses -eq $Before.misses -and $After.cachedReplies -gt 0
 	if ($After.baselineStarts -ne $Before.baselineStarts + 1 -or
 		$After.forwarded -ne $Before.forwarded -or
-		$After.misses -ne $Before.misses + 1 -or
-		(!$IndexOnly -and (!$After.observedAt -or
+		(!$reused -and $After.misses -ne $Before.misses + 1) -or
+		(($IndexOnly -or $Others) -and ($After.observedAt -or
+		 $After.fullScans -ne $Before.fullScans -or
+		 $After.statScans -ne $Before.statScans)) -or
+		($Others -and $After.untrackedScans -ne $Before.untrackedScans + 1) -or
+		(!$IndexOnly -and !$Others -and (!$After.observedAt -or
 		 $After.fullScans -ne $Before.fullScans + 1))) {
 		throw "$Context did not rebuild safely after $($After.lastGap)"
 	}
@@ -161,7 +167,7 @@ function Invoke-MonitoredTrial([scriptblock]$Trial) {
 function Get-HotReadStats([scriptblock]$Sample) {
 	$cold = & $Sample
 	if (!$cold.running -or !$cold.watching) {
-		throw "No active watch after $Sample"
+		throw "No active watch after $Sample. $($cold | ConvertTo-Json -Compress)"
 	}
 	$hot = & $Sample
 	if (Test-JournalFallback $cold $hot) {
@@ -196,12 +202,14 @@ function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
 		$listed.lastGap -eq $Prior.lastGap -and
 		$listed.overflows -eq $Prior.overflows
 	$gap = Test-ReadReset $Prior $listed
+	$reused = $gap -and $listed.hits -eq $Prior.hits + 1 -and
+		$listed.misses -eq $Prior.misses -and $listed.cachedReplies -gt 0
 	if ((!$expired -and !$gap) -or
 		$listed.baselineStarts -ne $Prior.baselineStarts + 1 -or
 		$listed.generation -ne $Prior.generation + 1 -or
 		$listed.indexTransitions -ne $Prior.indexTransitions -or
 		$listed.fullScans -ne $Prior.fullScans -or
-		$listed.misses -ne $Prior.misses + 1 -or
+		(!$reused -and $listed.misses -ne $Prior.misses + 1) -or
 		$listed.indexWrites -ne $Prior.indexWrites) {
 		$data = @($Prior, $listed) | ConvertTo-Json -Compress
 		throw "Unexpected loss of status during ls-files. $data"

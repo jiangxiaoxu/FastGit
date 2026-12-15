@@ -80,14 +80,31 @@ internal sealed class Git(string root)
         "-c", "core.untrackedCache=false", "-c", "core.fscache=false"];
     public Result Worktree(params string[] args) => Read([.. DiskOptions, .. args]);
 
+    // Accumulate failed checks across all the scoped reads of one
+    // request. A later successful walk cannot certify an earlier one.
+    private bool unverifiedNames;
+
+    internal bool TakeUnverifiedNames()
+    {
+        bool value = unverifiedNames;
+        unverifiedNames = false;
+        return value;
+    }
+
+    public Result ListOthers(string[] args)
+    {
+        UntrackedScans++;
+        return Query(null, null, [.. DiskOptions, "ls-files", .. args], checkNames: true);
+    }
+
     public Result ListOthers(bool normal, HashSet<string>? scopes)
     {
         if (scopes == null) UntrackedScans++;
         string[] collapse = normal
             ? ["--directory", "--no-empty-directory"] : [];
-        return Worktree(["--literal-pathspecs", "ls-files", "-z",
+        return Query(null, null, [.. DiskOptions, "--literal-pathspecs", "ls-files", "-z",
             "--others", "--exclude-standard", .. collapse, "--",
-            .. scopes ?? []]);
+            .. scopes ?? []], checkNames: true);
     }
 
     // Each path is independent under --no-index. Keep adjacent paths
@@ -124,6 +141,7 @@ internal sealed class Git(string root)
                 if (reader == null) continue;
                 Calls += reader.Calls;
                 CpuSeconds += reader.CpuSeconds;
+                unverifiedNames |= reader.TakeUnverifiedNames();
             }
         }
         foreach (var reply in replies)
@@ -142,15 +160,16 @@ internal sealed class Git(string root)
             var lines = string.Join('\0', names, offset, end - offset);
             var input = Encoding.UTF8.GetBytes(lines + "\0");
             var reader = readers[part] = new Git(root);
-            replies[part] = reader.Query(input, "check-ignore",
-                "--no-index", "--stdin", "-z");
+            replies[part] = reader.Query(input, null,
+                ["check-ignore", "--no-index", "--stdin", "-z"], checkNames: true);
         }
     }
 
     public Result Query(byte[]? input, params string[] args) =>
         Query(input, null, args);
 
-    public Result Query(byte[]? input, StatusDisplay? display, string[] args)
+    public Result Query(byte[]? input, StatusDisplay? display, string[] args,
+        bool checkNames = false)
     {
         var start = new ProcessStartInfo(Reader)
         {
@@ -167,6 +186,11 @@ internal sealed class Git(string root)
         // still clone LFS snapshots during status and index refreshes.
         start.Environment["FASTGIT_BYPASS"] = InstallRoot == null
             ? "1" : "client";
+        string? id = checkNames && InstallRoot != null ? Guid.NewGuid().ToString("N") : null;
+        bool created = false;
+        using var verified = id == null ? null : new EventWaitHandle(false,
+            EventResetMode.ManualReset, @"Local\FastGit.others.v1." + id, out created);
+        if (id != null) start.Environment["FASTGIT_OTHERS_EVENT"] = id;
         // These bulk queries close stdin and read stdout to EOF. Do
         // not force a separate pipe flush for every input path.
         if (input != null && args is ["check-ignore" or "check-attr", ..])
@@ -190,6 +214,7 @@ internal sealed class Git(string root)
         }
         process.WaitForExit();
         Task.WhenAll(readOut, readErr).GetAwaiter().GetResult();
+        if (checkNames && (!created || !verified!.WaitOne(0))) unverifiedNames = true;
         double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
         ElapsedSeconds += elapsed;
         CpuSeconds += process.TotalProcessorTime.TotalSeconds;

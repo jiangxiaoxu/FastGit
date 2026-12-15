@@ -75,6 +75,7 @@ function Assert-Shared(
 		throw "$first -> $Caller lost PID $($before.pid) on $Command"
 	}
 	Assert-ReadContinuity $before $after "$first -> $Caller $Command" `
+		-Others:($Command -contains '--others') `
 		-IndexOnly:($Command[0] -eq 'ls-files' -and
 			$Command -notcontains '--others')
 	# A native bypass can leave fullScans and forwarded unchanged.
@@ -284,8 +285,10 @@ try {
 			param($retry)
 			if ($retry) {
 				[File]::Delete($loose)
-				$reset = 'self', 'cache', 'invalidate'
-				$null = Invoke-Program $Exe $reset $repo $clients[$first]
+				# Match the seeding launcher's environment, including PATH.
+				$program = if ($first -eq 'Direct') { $direct } else { $client }
+				$reset = $manage, 'cache', 'invalidate'
+				$null = Invoke-Program $program $reset $repo $clients[$first]
 			}
 			$script:last = Get-HotReadStats {
 				Read-Client $first $seed

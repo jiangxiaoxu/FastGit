@@ -36,6 +36,9 @@
 #include "trace2.h"
 #include "tree.h"
 #include "hex.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
  /*
   * The maximum size of a pattern/exclude file. If the file exceeds this size
@@ -294,6 +297,10 @@ int fill_directory(struct dir_struct *dir,
 	/* Read the directory and prune it */
 	read_directory(dir, istate, prefix_len ? matched_prefix : "",
 		       prefix_len, pathspec);
+#ifdef WITH_FASTGIT
+	fastgit_end_others(!dir->untracked &&
+			   (dir->internal.visited_directories || prefix_len));
+#endif
 
 	return prefix_len;
 }
@@ -1227,6 +1234,10 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 		if (r != 1)
 			return r;
 	} else {
+#ifdef WITH_FASTGIT
+		if (fastgit_check_others)
+			fastgit_check_excludes(fd);
+#endif
 		size = xsize_t(st.st_size);
 		if (size == 0) {
 			if (oid_stat) {
@@ -3543,6 +3554,9 @@ void setup_standard_excludes(struct dir_struct *dir)
 {
 	const char *excludes_file = repo_excludes_file(the_repository);
 
+#ifdef WITH_FASTGIT
+	fastgit_begin_others();
+#endif
 	dir->exclude_per_dir = ".gitignore";
 
 	/* core.excludesfile defaulting to $XDG_CONFIG_HOME/git/ignore */

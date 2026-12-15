@@ -63,6 +63,19 @@ internal sealed class RepositoryLayout
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value) ||
         externalInputs.Any(x => FileIdentity.VersionAt(x.Key) != x.Value);
 
+    // A new watch cannot explain changes to the old inputs. Require the
+    // same resolved layout, rules (including their paths) and options.
+    internal bool SameListingInputs(RepositoryLayout previous) =>
+        Root == previous.Root && GitDir == previous.GitDir &&
+        CommonDir == previous.CommonDir && IndexPath == previous.IndexPath &&
+        HashLength == previous.HashLength && QuotePath == previous.QuotePath &&
+        head == previous.head && rules != null && previous.rules != null &&
+        rules.AsSpan().SequenceEqual(previous.rules) &&
+        inputs.SequenceEqual(previous.inputs) &&
+        externalInputs.SequenceEqual(previous.externalInputs) &&
+        config.SequenceEqual(previous.config) && !HasChanged &&
+        RuleSignature() is { } current && rules.AsSpan().SequenceEqual(current);
+
     // A worktree notification is evidence even if an editor restored
     // the file's size and timestamps. DirectoryWatch uses forward slashes.
     public bool IsGitInput(string path) =>

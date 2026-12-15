@@ -141,6 +141,7 @@ internal sealed partial class Repository
         };
         if (watch != null && DrainChanges() is { Any: true } changes)
         {
+            DiscardUnverifiedNames();
             bool keep = CanReconcile(changes);
             if (keep) pending = changes;
             else Reset(changes.Reason);

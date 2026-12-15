@@ -1,0 +1,113 @@
+using System.Diagnostics;
+
+namespace FastGit;
+
+internal sealed partial class Repository
+{
+    // Both kinds of listing are independent of a tracked file's contents.
+    // A replacement, an ignore rule or another hard link can affect names.
+    private bool CanDeferContentChecks(Changes changes) =>
+        !changes.Objects && index != null && MayReconcileWorktree &&
+        changes.Paths.Count <= 512 && changes.Paths.TrueForAll(item =>
+            item.Kind == ChangeKind.Modified && !IsRule(item.Path) &&
+            Files.TryFind(item.Path, out var entry) && Files.IsRegular(entry) &&
+            FileIdentity.Inspect(Path.Combine(root, item.Path)) == FileIdentity.Links.Single);
+
+    private Result? ListOthers(Route route,
+        out (string Request, string? Names)? cacheKey)
+    {
+        cacheKey = null;
+        if (records.TryGetValue("all", out var all))
+        {
+            hits++;
+            return Render(all);
+        }
+        string key = ExactKey(route, [route.Command, .. route.Args]);
+        if (exact.TryGetValue((key, null), out var cached))
+        {
+            hits++;
+            return cached;
+        }
+        misses++;
+        // Validate the index before starting Git. Reading a split index
+        // can itself touch sharedindex.* and trigger another lookup.
+        if (watch!.IndexStamp == default) return null;
+        var current = Index;
+        // Only expand an existing tracked view. Without it TryNative
+        // could start tracked discovery, including content filters.
+        if (records.ContainsKey("normal") && !current.HasGitlinks &&
+            TryNative("all", interruptible: true, allowFullListing: false)
+                is { } expanded)
+            return Render(expanded);
+
+        // Publish only after the final drain. Any worktree edit drops
+        // this unkeyed reply, even if the normal view still folds alike.
+        var result = ScanWithNotifications(_ => git.ListOthers(route.Args));
+        if (result.Code != 0 || result.Error.Length != 0 ||
+            result.Output.Length > 256 * 1024 * 1024) return null;
+        if (result.Output.Length <= 16 * 1024 * 1024)
+            cacheKey = (key, null);
+        return result;
+
+        Result Render(StatusRecords view) => Result.Ok(view.Others(
+            route.Args.Contains("-z"), layout.QuotePath, allFiles: true));
+    }
+
+    // An external gitdir or another name for an ignore file can change
+    // the next answer without any worktree notification. This also
+    // applies to a retry after a concurrent edit in the same request.
+    private void DiscardUnverifiedNames()
+    {
+        if (git.TakeUnverifiedNames() &&
+            (MayReconcileWorktree || exact.Count != 0 || ignored != null) &&
+            (Git.InstallRoot != null || !CanVerifyNames()))
+            DropWorktreeResults();
+    }
+
+    // A standalone backend using stock Git lacks the traversal signal.
+    // Bound its extra directory reads, including ignored subtrees.
+    private bool CanVerifyNames()
+    {
+        long start = Stopwatch.GetTimestamp();
+        int entries = 32768, directories = 1024;
+        var pending = new Stack<DirectoryInfo>();
+        var top = new DirectoryInfo(root);
+        pending.Push(top);
+        try
+        {
+            while (pending.TryPop(out var directory))
+            {
+                if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > 160)
+                    return false;
+                foreach (var item in directory.EnumerateFileSystemInfos())
+                {
+                    if (--entries < 0) return false;
+                    if (item.Name.Equals(".git", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (directory != top && (item is not DirectoryInfo ||
+                            File.Exists(Path.Combine(item.FullName, "commondir")))) return false;
+                    }
+                    else if (item.Name.Equals(".gitignore", StringComparison.OrdinalIgnoreCase) &&
+                        FileIdentity.Inspect(item.FullName) != FileIdentity.Links.Single)
+                        return false;
+                    else if (item is DirectoryInfo child)
+                    {
+                        if (--directories < 0 ||
+                            (child.Attributes & FileAttributes.ReparsePoint) != 0)
+                            return false;
+                        if (index is { HasGitlinks: true } &&
+                            Files.TryFind(Path.GetRelativePath(root, child.FullName)
+                                .Replace('\\', '/'), out var entry) && entry.Mode == 0xe000)
+                            continue;
+                        pending.Push(child);
+                    }
+                }
+            }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+}

@@ -77,12 +77,12 @@ internal static class IndexWriter
 
     // index.skipHash 可让校验尾部全零. 比较全部原始字节, 无需再分配一份大型索引.
     internal static bool Matches(string path, ReadOnlySpan<byte> baseline,
-        out FileIdentity? identity)
+        out FileIdentity? identity, FileShare share = FileShare.Read)
     {
         identity = null;
         try
         {
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, share,
                 bufferSize: 1, FileOptions.SequentialScan);
             if (file.Length != baseline.Length)
                 return false;

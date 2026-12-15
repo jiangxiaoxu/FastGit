@@ -21,8 +21,40 @@ static int status_query;
 static int bypassed;
 static HANDLE index_protocol;
 int fastgit_active;
+int fastgit_check_others;
+static char others_event[64];
 /* The last byte stays zero even when the client fills its buffer. */
 char fastgit_dirty_paths[16384 + 1];
+
+void fastgit_begin_others(void)
+{
+	fastgit_check_others = !!others_event[0];
+}
+
+void fastgit_check_excludes(int fd)
+{
+	FILE_STANDARD_INFO info;
+
+	/* mingw_fstat reports one link even for a file with other names. */
+	if (!GetFileInformationByHandleEx((HANDLE)_get_osfhandle(fd),
+					  FileStandardInfo, &info, sizeof(info)) ||
+	    info.NumberOfLinks != 1 || info.DeletePending || info.Directory)
+		fastgit_check_others = 0;
+}
+
+/* A private response to one daemon query. Leave both Git streams intact. */
+void fastgit_end_others(int complete)
+{
+	if (fastgit_check_others && complete) {
+		HANDLE event = OpenEventA(EVENT_MODIFY_STATE, FALSE, others_event);
+
+		if (event) {
+			SetEvent(event);
+			CloseHandle(event);
+		}
+	}
+	fastgit_check_others = 0;
+}
 
 static HANDLE index_event(const char *name)
 {
@@ -97,6 +129,7 @@ static void restrict_to_efficiency_cores(void)
 void fastgit_initialize(void)
 {
 	const char *bypass = getenv("FASTGIT_BYPASS");
+	const char *others = getenv("FASTGIT_OTHERS_EVENT");
 	const char *affinity = getenv("FASTGIT_AFFINITY");
 	DWORD priority = fastgit_priority();
 	char name[64];
@@ -108,6 +141,13 @@ void fastgit_initialize(void)
 	if (priority)
 		SetPriorityClass(GetCurrentProcess(), priority);
 	bypassed = bypass && *bypass;
+	/* A submodule or filter process must not answer for its parent. */
+	if (others && bypass && !strcmp(bypass, "client")) {
+		if (strlen(others) == 32 && strspn(others, "0123456789abcdef") == 32)
+			xsnprintf(others_event, sizeof(others_event),
+				  "Local\\FastGit.others.v1.%s", others);
+		unsetenv("FASTGIT_OTHERS_EVENT");
+	}
 
 	/*
 	 * A bypassed Git skips the client, including waiting and recovery.
