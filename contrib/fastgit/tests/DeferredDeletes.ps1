@@ -20,22 +20,23 @@ $client = "$Root/cmd/git.exe"
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 if (![File]::Exists($Exe)) { throw "Missing daemon at $Exe" }
 $status = '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall'
+$listing = '--no-optional-locks', 'ls-files', '--others', '--exclude-standard', '-z'
 
-function Read-Status([string]$Context, $Before, [switch]$Hit, [switch]$Modified) {
-	$actual = Invoke-Program $client $status
-	$expected = Invoke-Program $Git $status
+function Read-View([string]$Context, $Before, [string]$Pattern, [switch]$Hit, [switch]$Others) {
+	$command = if ($Others) { $listing } else { $status }
+	$actual = Invoke-Program $client $command
+	$expected = Invoke-Program $Git $command
 	Assert-ProgramEqual $actual $expected $Context
 	if ([File]::GetLastWriteTimeUtc($index) -ne $stamp -or
 		![Linq.Enumerable]::SequenceEqual([File]::ReadAllBytes($index), $initial)) {
 		throw "$Context changed the index"
 	}
 	$text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
-	if (($Modified -and $text -cnotmatch '^1 \.M [^\0]+ tracked\.txt\0$') -or
-		(!$Modified -and $text)) {
-		throw "Unexpected Git status for $Context. [$text]"
+	if ($text -cnotmatch $Pattern) {
+		throw "Unexpected Git output for $Context. [$text]"
 	}
 	$after = Get-Stats
-	if (!$after.running -or !$after.watching -or !$after.observedAt -or
+	if (!$after.running -or !$after.watching -or (!$Others -and !$after.observedAt) -or
 		!$after.journal -or $after.forwarded -or
 		($Before -and ($after.pid -ne $Before.pid -or
 			$after.hits + $after.misses -le $Before.hits + $Before.misses))) {
@@ -53,6 +54,11 @@ function Read-Status([string]$Context, $Before, [switch]$Hit, [switch]$Modified)
 	$after
 }
 
+function Read-Status([string]$Context, $Before, [switch]$Hit, [switch]$Modified) {
+	$pattern = if ($Modified) { '^1 \.M [^\0]+ tracked\.txt\0$' } else { '\A\z' }
+	Read-View $Context $Before $pattern -Hit:$Hit
+}
+
 $sandbox = New-TestSandbox
 $seed = "$sandbox/seed"
 $repo = "$sandbox/tree"
@@ -62,11 +68,14 @@ $tracked = "$repo/tracked.txt"
 try {
 	# Replacements of config and index during setup can themselves
 	# close late. Keep their original parent outside the watched tree.
-	[void][Directory]::CreateDirectory($seed)
+	[void][Directory]::CreateDirectory("$seed/Code")
 	[void][Directory]::CreateDirectory($outside)
 	$null = Invoke-Program $Git @('init', '-q', '-b', 'main') $seed
 	[File]::WriteAllText("$seed/tracked.txt", 'base')
-	$null = Invoke-Program $Git @('add', '--', 'tracked.txt') $seed
+	foreach ($path in 'anchor', 'leaf', 'Code/anchor', 'Code/leaf') {
+		[File]::WriteAllText("$seed/$path", 'base')
+	}
+	$null = Invoke-Program $Git @('add', '--', 'tracked.txt', 'anchor', 'leaf', 'Code') $seed
 	$null = Invoke-Program $Git @('-c', 'user.name=Test', '-c',
 		'user.email=test@example.invalid', 'commit', '-qm', 'base') $seed
 	Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
@@ -162,6 +171,49 @@ try {
 		}
 		Write-Output "ReFS held directories ($count) passed. Recovered $delta."
 		$before = $after
+	}
+
+	# Start a fresh watch after the overflow and late-close cases.
+	$null = Invoke-Program $Exe @('self', 'stop')
+	[File]::WriteAllText($tracked, 'base')
+	$before = Get-HotReadStats { Read-Status 'held unlink warmup' }
+	foreach ($prefix in 'Code/', '') {
+		$anchor = $prefix + 'anchor'
+		foreach ($others in $false, $true) {
+			$leaf = if ($others) { $prefix + 'other' } else { $prefix + 'leaf' }
+			$file = "$repo/$leaf"
+			if ($others) { [File]::WriteAllText($file, 'base') }
+			$pattern = if ($others) { "^\? $leaf\0$" } else { '\A\z' }
+			$before = Read-View "before edit $leaf" $before $pattern
+			[File]::AppendAllText($file, ' edit')
+			if (!$others) { $pattern = "^1 \.M [^\0]+ $leaf\0$" }
+			$before = Get-HotReadStats { Read-View "edited $leaf" $before $pattern }
+			if ($others) {
+				$shared = Read-View "shared $leaf" $before "^$leaf\0$" -Others -Hit
+				if (!$shared.observedAt -or $shared.untrackedScans -ne $before.untrackedScans) {
+					throw "Listing did not reuse the status snapshot for $leaf"
+				}
+				$before = $shared
+			}
+
+			$changed = "^1 \.M [^\0]+ $anchor\x00"
+			if (!$others) { $changed += "1 \.D [^\0]+ $leaf\0" }
+			$changed += '$'
+			$deleted = if ($others) { '\A\z' } else { $changed }
+			$reader = [File]::OpenHandle($file, [FileMode]::Open,
+				[FileAccess]::Read, [FileShare]'ReadWrite, Delete')
+			try {
+				# ReFS can notify only the sibling edit. Looking up the
+				# deleted name before FastGit reads can mask the stale view.
+				[File]::Delete($file)
+				[File]::AppendAllText("$repo/$anchor", ' edit')
+				$after = Read-View "held $leaf" $before $deleted -Others:$others
+			} finally { $reader.Dispose() }
+			$before = Read-View "closed $leaf" $after $changed
+			[File]::WriteAllText("$repo/$anchor", 'base')
+			if (!$others) { [File]::WriteAllText($file, 'base') }
+			Write-Output "ReFS held unlink with sibling edit ($leaf) passed."
+		}
 	}
 } finally {
 	Remove-TestSandbox @($repo)

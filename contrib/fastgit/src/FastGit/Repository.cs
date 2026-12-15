@@ -110,7 +110,7 @@ internal sealed partial class Repository(string root) : IDisposable
                     checkObjects: cacheKey.HasValue,
                     ignoreWrites: ordinary && cacheKey is not { Names: null },
                     foregroundRead: foregroundRead, keepPending: listing);
-                if (concurrent.Any) DiscardUnverifiedNames();
+                if (concurrent.Any) DiscardUnverifiedWorktree();
                 if (attempt != 0 && status && concurrent.UntrackedRemoval)
                 {
                     // A second removal can arrive during the retry.
@@ -190,7 +190,7 @@ internal sealed partial class Repository(string root) : IDisposable
         }
         finally
         {
-            DiscardUnverifiedNames();
+            DiscardUnverifiedWorktree();
         }
     }
 
@@ -256,19 +256,19 @@ internal sealed partial class Repository(string root) : IDisposable
             largeRead: foregroundRead && index is { Entries.Length: > 4096 },
             gitlinks: index?.HasGitlinks ?? cachedOutput);
         RecordDrain(changes);
-        // The same rule file can have another name outside the watch.
-        // Drop every dependent result before any retry or writer probe,
-        // leaving index listings and the continuous watch intact.
-        if (changes.IgnoreRules) DropWorktreeResults();
         if (changes.RelistImport) importedTrees++;
         if (ignored != null && (changes.Metadata || changes.Lost ||
             changes.Index || changes.Refs ||
             ignored.InvalidatedBy(changes.Paths)))
             ignored = null;
-        if (changes.Paths.Count > 0 && !changes.Lost && !changes.Metadata &&
+        if (!changes.RebuildWorktree && changes.Paths.Count > 0 &&
+            !changes.Lost && !changes.Metadata &&
             (records.Count != 0 || refresh != null))
             changes = CheckWrites(changes, ignored != null && known != null,
                 checkLinks, canRelist ? 8192 : 512);
+        // Drop affected views before any retry or writer probe. Index
+        // listings do not depend on ignore rules or worktree links.
+        if (changes.RebuildWorktree) DropWorktreeResults();
         if (prefetched != null &&
             (changes.Index || changes.Metadata || changes.Lost))
         {
@@ -298,7 +298,7 @@ internal sealed partial class Repository(string root) : IDisposable
             first.Refs || changes.Refs, first.Objects || changes.Objects,
             first.PreviousIndex)
         {
-            IgnoreRules = first.IgnoreRules || changes.IgnoreRules
+            RebuildWorktree = first.RebuildWorktree || changes.RebuildWorktree
         };
 
         UntrackedPaths? RelistPaths() =>
@@ -337,6 +337,12 @@ internal sealed partial class Repository(string root) : IDisposable
             if (item.Kind != ChangeKind.Modified)
             {
                 canIgnore = false;
+                if (item.Kind is ChangeKind.Removed or ChangeKind.RenamedFrom &&
+                    !watch!.HasJournal && probes.Contains(item.Path))
+                    return changes with
+                    {
+                        RebuildWorktree = true, Reason = "unverified removed link"
+                    };
                 continue;
             }
             if (changes.JournalWrite) continue; // Already opened by ID.
@@ -347,12 +353,19 @@ internal sealed partial class Repository(string root) : IDisposable
                     Metadata = true, Reason = "modified path budget"
                 };
             string path = Path.Combine(root, item.Path);
-            var links = FileIdentity.Inspect(path);
+            using var file = FileIdentity.OpenLink(path);
+            var links = file.IsInvalid ? FileIdentity.Links.Unknown : FileIdentity.Inspect(file);
+            if (links != FileIdentity.Links.Unknown && changes.Written is { Count: > 0 } ids)
+            {
+                var id = FileIdentity.Read(file);
+                if (id.Volume == watch!.RootIdentity.Volume) ids.Remove(id.Id);
+            }
             if (links == FileIdentity.Links.Multiple)
             {
                 if (watch is { HasJournal: true, MayHaveLinkChanges: true })
                     return changes with { Metadata = true, Reason = "worktree links changed" };
-                if (!checkLinks || WorktreeLinks.Resolve(root, item.Path) is not { } group ||
+                if (!checkLinks ||
+                    WorktreeLinks.Resolve(root, item.Path, observed: file) is not { } group ||
                     !Include(group))
                     return changes with { Metadata = true, Reason = "multiple worktree links" };
                 continue;
@@ -363,6 +376,28 @@ internal sealed partial class Repository(string root) : IDisposable
                 return changes with { Metadata = true, Reason = "unresolved worktree link" };
             if (canIgnore && (links != FileIdentity.Links.Single ||
                 !ignored!.Covers(item.Path))) canIgnore = false;
+        }
+        if (changes.Written is { Count: > 0 } remaining)
+        {
+            // An atomic save can name the new file only at its destination.
+            foreach (var item in changes.Paths)
+            {
+                if (item.Kind is not (ChangeKind.Added or ChangeKind.RenamedTo) ||
+                    !probes.Add(item.Path)) continue;
+                if (probes.Count > limit) break;
+                using var file = FileIdentity.OpenLink(Path.Combine(root, item.Path));
+                if (file.IsInvalid || FileIdentity.Inspect(file) != FileIdentity.Links.Single)
+                    continue;
+                var id = FileIdentity.Read(file);
+                if (id.Volume == watch!.RootIdentity.Volume && remaining.Remove(id.Id) &&
+                    remaining.Count == 0) break;
+            }
+            // A replaced alias may hide an edit to another tracked name.
+            if (remaining.Count != 0)
+                return changes with
+                {
+                    RebuildWorktree = true, Reason = "unmatched worktree file write"
+                };
         }
         if (aliases != null) changes.Paths.AddRange(aliases);
         if (!canIgnore) return changes;
@@ -452,7 +487,7 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             else if (changes.Objects)
                 exact.Clear();
-            else if (changes.IgnoreRules)
+            else if (changes.RebuildWorktree)
                 generation++;
         }
         if (watch != null) return;

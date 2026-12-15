@@ -90,6 +90,16 @@ internal sealed class IgnoreInputs
         if (ids.Contains(id)) (touched ??= []).Add(id);
     }
 
+    internal bool Matches(string root, ulong volume, JournalFence.FileWrite write)
+    {
+        string parent = Path.GetFullPath(write.Parent, root);
+        string file = Path.Combine(parent, ".gitignore");
+        return files.TryGetValue(file, out var version) &&
+            version.Id == new FileIdentity(volume, write.Child) &&
+            FileIdentity.At(parent) == new FileIdentity(volume, write.ParentId) &&
+            FileIdentity.At(file) == version.Id;
+    }
+
     internal bool Changed(string root, ulong? journalVolume, List<PathChange> paths)
     {
         var seen = touched;

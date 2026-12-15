@@ -500,12 +500,46 @@ public sealed partial class JournalFenceTests
             Assert.Equal(1, count);
             Assert.Equal(position >= 400, ids[0].BlocksRenewal("Tools"));
             Assert.Equal(position < 400, ids[0].DataWrite);
+            Assert.Equal(position < 400, ids[0].RuleWrite);
         }
         Assert.True(ids[0].BlocksRenewal(""));
         Assert.False(ids[0].BlocksRenewal(".git"));
         Assert.False(ids[0].BlocksRenewal(".git/refs"));
         Assert.True(ids[0].BlocksRenewal(".github"));
         Assert.True(new ParentId(1, true).BlocksRenewal("Tools"));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void KeepsLinkChangesAcrossPagesAndApartFromRuleWrites(int format)
+    {
+        ushort version = (ushort)format;
+        ParentId[] ids = new ParentId[2];
+        int count = 0;
+        long position = 100;
+        void Append(UInt128 child, UInt128 parent, uint reason, bool directory = false)
+        {
+            var page = ChildPage(position, version, child, parent, reason, directory);
+            Assert.True(ParsePage(page, ref position, ids, ref count, out _));
+        }
+
+        Append(2, 1, 0x4);
+        Append(2, 1, 0x80000006);
+        Append(2, 1, 0x8000);
+        Append(2, 1, 0x80008000);
+        Assert.True(ids[0].RuleWrite);
+        Assert.False(ids[0].DataWrite);
+        Assert.False(ids[0].FileLinkChanged);
+
+        Append(3, 1, 0x80010000);
+        Append(2, 1, 0x80000002);
+        Append(5, 4, 0x80010000, directory: true);
+        Assert.Equal(2, count);
+        Assert.False(ids[0].RuleWrite);
+        Assert.True(ids[0].FileLinkChanged);
+        Assert.False(ids[1].FileLinkChanged);
+        Assert.False(ids[1].RuleWrite);
     }
 
     [Theory]
@@ -524,6 +558,7 @@ public sealed partial class JournalFenceTests
             Assert.True(ParsePage(page, ref position, ids, ref count,
                 out _));
             Assert.True(ids[0].DataWrite);
+            Assert.True(ids[0].RuleWrite);
             Assert.Equal(file, ids[0].FirstChild);
         }
         foreach (UInt128 child in new UInt128[] { 0, 1, file })
@@ -575,6 +610,7 @@ public sealed partial class JournalFenceTests
                 Assert.True(ParsePage(page, ref position, ids, ref count,
                     out _));
                 Assert.Equal(position == 200, ids[0].DataWrite);
+                Assert.Equal(position == 200 || reason == 0x8001, ids[0].RuleWrite);
             }
         }
     }
@@ -917,6 +953,31 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void KeepsWritesSeparateByParentAndBoundsTheirHistory()
+    {
+        var batch = new WriteBatch();
+        UInt128 high = (UInt128)1 << 96;
+        int first = batch.Record(0, high + 1);
+        Assert.Equal(first, batch.Record(first, high + 1));
+        int sibling = batch.Record(0, 1);
+        int last = batch.Record(first, high + 2);
+        FileEdits edits = default;
+        batch.Collect(last, ref edits);
+        Assert.True(edits.Written!.SetEquals([high + 1, high + 2]));
+        for (int i = 3; i < WriteBatch.Limit; ++i)
+            sibling = batch.Record(sibling, (uint)i);
+        Assert.Equal(WriteBatch.Limit, sibling);
+        Assert.Equal(sibling, batch.Record(sibling, WriteBatch.Limit - 1));
+        int overflow = batch.Record(sibling, high);
+        Assert.True(overflow < 0);
+        Assert.Equal(overflow, batch.Record(overflow, 1));
+        Assert.False(edits.Incomplete);
+        batch.Collect(overflow, ref edits);
+        Assert.True(edits.Incomplete);
+        Assert.True(batch.Record(0, 0) < 0);
+    }
+
+    [Fact]
     public void ResolveWriteRequiresTheOriginalParentAndOneLink()
     {
         var temp = Directory.CreateTempSubdirectory("fastgit-write-");
@@ -937,10 +998,10 @@ public sealed partial class JournalFenceTests
                 Assert.Equal(batch, fence.Batch);
                 HashSet<string> paths = [];
                 var gap = fence.Drain(paths, out _, out var deleted,
-                    out var writes);
+                    out var edits);
                 if (gap != null)
                 {
-                    Assert.Null(writes);
+                    Assert.Equal(default, edits);
                     Assert.Empty(paths);
                     continue;
                 }
@@ -948,7 +1009,10 @@ public sealed partial class JournalFenceTests
                 // cursor at the start of the write for the final drain.
                 Assert.Null(preview);
                 Assert.Null(deleted);
-                var write = Assert.Single(writes!);
+                var write = Assert.IsType<FileWrite>(edits.DataWrite);
+                Assert.Equal(write, edits.RuleWrite);
+                Assert.False(edits.WorktreeLinksChanged);
+                Assert.Equal(write.Child, Assert.Single(edits.Written!));
                 Assert.Equal("Saved/Db", Assert.Single(paths));
                 Assert.Equal("Saved/Db", write.Parent);
                 Assert.Equal("Saved/Db/test-wal", fence.ResolveWrite(write));
@@ -996,6 +1060,8 @@ public sealed partial class JournalFenceTests
             string root = temp.CreateSubdirectory("repo").FullName;
             string nested = temp.CreateSubdirectory(@"repo\Src\Child").FullName;
             string sibling = temp.CreateSubdirectory(@"repo-2\Other").FullName;
+            File.WriteAllText(Path.Combine(root, "a"), "a");
+            File.WriteAllText(Path.Combine(nested, "b"), "b");
             using var fence = TryOpen(root);
             if (fence is null)
                 return; // 支持关闭 USN 的本地卷, 不替用户启用.
@@ -1012,13 +1078,16 @@ public sealed partial class JournalFenceTests
                 File.AppendAllText(Path.Combine(root, "a"), "a");
                 File.AppendAllText(Path.Combine(nested, "b"), "b");
                 var gap = fence.Drain(changed, out _, out var candidate,
-                    out var writes);
-                Assert.Null(writes);
+                    out var edits);
+                Assert.Null(edits.DataWrite);
+                Assert.Null(edits.RuleWrite);
                 if (gap != null)
                 {
+                    Assert.Equal(default, edits);
                     Assert.Empty(changed);
                     continue;
                 }
+                Assert.Equal(2, edits.Written!.Count);
                 Assert.Null(candidate);
                 Assert.Equal(new[] { "", "Src/Child" }, changed.Order(StringComparer.Ordinal));
                 return;

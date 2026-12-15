@@ -53,12 +53,13 @@ internal sealed partial class Repository
             route.Args.Contains("-z"), layout.QuotePath, allFiles: true));
     }
 
-    // An external gitdir or another name for an ignore file can change
-    // the next answer without any worktree notification. This also
-    // applies to a retry after a concurrent edit in the same request.
-    private void DiscardUnverifiedNames()
+    // External rules, gitdirs and an unlink on ReFS without journal
+    // coverage can change the next answer without any notification.
+    // This also applies to a retry in the same request.
+    private void DiscardUnverifiedWorktree()
     {
-        if (git.TakeUnverifiedNames()) DropWorktreeResults();
+        if (git.TakeUnverifiedNames() || watch is { CanRetainWorktree: false })
+            DropWorktreeResults();
     }
 
     // A standalone backend using stock Git lacks the traversal signal.

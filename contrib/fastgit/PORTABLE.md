@@ -263,8 +263,15 @@ locations. A closed LFS temporary file cannot use this shortcut. A new
 daemon, a journal gap or a conflicting directory change requires fresh
 evidence from an open file.
 
-On ReFS, a file can stay open after its name has been removed. When
-the last handle closes, the USN journal can record the deletion with
+On ReFS, a file can stay open after its name has been removed. Windows
+may report only a link change in the journal. On both NTFS and ReFS
+an edit through a removed link can affect another directory. A file
+link change inside the worktree invalidates worktree views, even if
+the watch reported an edit to a sibling. Without journal access on
+ReFS, only index listings can be reused across requests.
+`cache rebuild` and `snapshot` report when a snapshot cannot be kept.
+
+When the last handle closes, the USN journal can record the deletion with
 a zero parent ID. FastGit can check up to 128 such closes under at most
 64 distinct parent directories per batch.
 Each regular file needs a continuous journal history showing that it

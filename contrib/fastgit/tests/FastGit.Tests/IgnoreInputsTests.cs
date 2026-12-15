@@ -111,10 +111,41 @@ public sealed partial class IgnoreInputsTests
         Assert.False(inputs.Changed(root, 7, []));
         var changes = new Changes(false, false, [], null, false, false, false, default)
         {
-            IgnoreRules = true
+            RebuildWorktree = true
         };
         Assert.True(changes.Any);
         Assert.False((changes with { Refs = true }).RefsOrObjectsOnly);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("Code/Sub")]
+    public void RequiresTheRecordedRuleAndItsCurrentParent(string relative)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory("fastgit-rule-");
+        try
+        {
+            string parent = Directory.CreateDirectory(Path.Combine(root.FullName, relative)).FullName;
+            string path = Path.Combine(parent, ".gitignore");
+            File.WriteAllText(path, "foo");
+            var version = FileIdentity.VersionAt(path)!.Value;
+            var write = new JournalFence.FileWrite(relative, version.Id.Id,
+                FileIdentity.At(parent)!.Value.Id, true);
+            var inputs = new IgnoreInputs();
+            bool Matches(JournalFence.FileWrite candidate) =>
+                inputs.Matches(root.FullName, version.Id.Volume, candidate);
+            Assert.False(Matches(write));
+            Assert.True(inputs.Add(path, version));
+            Assert.True(Matches(write));
+            Assert.False(inputs.Matches(root.FullName, version.Id.Volume ^ 1, write));
+            Assert.False(Matches(write with { ParentId = write.ParentId ^ 1 }));
+            Assert.False(Matches(write with { Child = write.Child ^ 1 }));
+            File.Move(path, path + ".bak");
+            File.WriteAllText(path, "bar");
+            Assert.False(Matches(write));
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     [Theory]

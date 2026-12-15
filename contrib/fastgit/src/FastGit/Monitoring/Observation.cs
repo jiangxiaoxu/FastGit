@@ -5,10 +5,11 @@ internal sealed record Changes(bool Metadata, bool Lost,
     bool Objects, Stamp PreviousIndex)
 {
     public bool Any =>
-        Metadata || Lost || IgnoreRules || Index || Refs || Objects || Paths.Count != 0;
+        Metadata || Lost || RebuildWorktree || Index || Refs || Objects || Paths.Count != 0;
     public bool RefsOrObjectsOnly => (Refs || Objects) &&
-        !Index && !Metadata && !Lost && !IgnoreRules && Paths.Count == 0;
-    public bool IgnoreRules { get; init; }
+        !Index && !Metadata && !Lost && !RebuildWorktree && Paths.Count == 0;
+    public bool RebuildWorktree { get; init; }
+    public HashSet<UInt128>? Written { get; init; }
     public bool UntrackedRemoval { get; init; }
     public bool JournalWrite { get; init; }
     public string[]? LinkedWrite { get; init; }
@@ -36,6 +37,7 @@ internal sealed class Observation : IDisposable
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
+    public bool CanRetainWorktree { get; }
     internal long RecoveredDeletes => journal?.RecoveredDeletes ?? 0;
     internal long RecoveredDeletesFromMemory => journal?.RecoveredDeletesFromMemory ?? 0;
     internal int CachedOutsideParents => journal?.CachedOutsideParents ?? 0;
@@ -89,6 +91,10 @@ internal sealed class Observation : IDisposable
             if (repository != null) Signals[1] = repository.Signal;
             if (common != null) Signals[^1] = common.Signal;
             if (useJournal) journal = JournalFence.TryOpen(layout.Root, layout);
+            // On ReFS an open reader can hide a removal from both a
+            // directory watch and the parent directory timestamps.
+            CanRetainWorktree = HasJournal ||
+                JournalFence.GetVolumeFormat(layout.Root) is not ("ReFS" or null);
             renewal = new Renewal(HasJournal);
             index = Stamp.Read(layout.IndexPath);
             infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
@@ -279,7 +285,7 @@ internal sealed class Observation : IDisposable
         IReadOnlyList<JournalFence.DeletedTree> trees,
         UntrackedPaths? knownPaths, Changes changes)
     {
-        if (changes.Metadata || changes.Lost || changes.IgnoreRules || changes.Index ||
+        if (changes.Metadata || changes.Lost || changes.RebuildWorktree || changes.Index ||
             changes.Refs || changes.Objects || trees.Count == 0 ||
             knownPaths is not { Ready: true })
             return false;
@@ -544,12 +550,12 @@ internal sealed class Observation : IDisposable
 
         bool ambiguous = false;
         List<JournalFence.DeletedTree>? deleted = null;
-        List<JournalFence.FileWrite>? writes = null;
+        JournalFence.FileEdits edits = default;
         var imports = ignored != null && !publishing && !changedIndex &&
             !metadata && !refs && journal != null
             ? new ImportedDirectories() : null;
         string? reason = journal?.Drain(parents, out ambiguous, out deleted,
-            out writes, imports, ObserveFile,
+            out edits, imports, ObserveFile,
             publication != null ? publication.Observe :
                 gitChanges != null ? gitChanges.Observe : null,
             imports == null ? null : ignored, lfs, largeRead, gitChanges);
@@ -623,6 +629,14 @@ internal sealed class Observation : IDisposable
         bool ignoreRules = ignoreInputs.Changed(layout.Root,
             HasJournal ? RootIdentity.Volume : null, paths);
         if (ignoreRules) renewal.Block("rule");
+        // An external link can send all notifications outside the tree
+        // while USN attributes the writes to the original .gitignore.
+        // We already discard every view that depends on that rule.
+        if (ignoreRules && !publishing && !lost && !metadata && !changedIndex &&
+            !refs && !objects && deleted == null && parents.Count == 1 &&
+            edits.RuleWrite is { } rule && parents.Contains(rule.Parent) &&
+            ignoreInputs.Matches(layout.Root, RootIdentity.Volume, rule))
+            parents.Remove(rule.Parent);
         // An ID match alone cannot explain a missing notification.
         int notified = paths.Count;
         Tracked?.AppendTo(paths);
@@ -641,7 +655,7 @@ internal sealed class Observation : IDisposable
             if (!publishing && !lost && !metadata && !refs && !objects &&
                 !changedIndex && !ambiguous && deleted == null &&
                 paths.Count == 0 && ignored != null &&
-                parents.Count == 1 && writes is [var write] &&
+                parents.Count == 1 && edits.DataWrite is { } write &&
                 parents.Contains(write.Parent) &&
                 journal!.ResolveWrite(write) is { } file &&
                 ignored.Covers(file))
@@ -652,7 +666,7 @@ internal sealed class Observation : IDisposable
             else if (trackedFiles != null && !publishing && !lost && !metadata &&
                 !refs && !objects && !changedIndex && !ambiguous && deleted == null &&
                 !journal!.LinksChanged && parents.Count == 1 &&
-                writes is [var data] && parents.Contains(data.Parent) &&
+                edits.DataWrite is { } data && parents.Contains(data.Parent) &&
                 MatchTrackedWrite(data, trackedFiles, paths, notified, out linkedWrite))
             {
                 // Keep the path for the ordinary link and content checks.
@@ -691,9 +705,14 @@ internal sealed class Observation : IDisposable
             metadata = true;
             invalidation ??= "snapshot expired";
         }
+        // ReFS can omit a removal while the file is open. A link can
+        // also be replaced after writing through it, leaving a tracked
+        // name in a different directory. No sibling event rules this out.
         reason ??= lost ? "watcher overflow" : metadata
             ? invalidation ?? "Git metadata event" :
             ignoreRules ? "configuration or rule changed" :
+            edits.WorktreeLinksChanged ? "worktree links changed" :
+            edits.Incomplete ? "worktree write limit" :
             paths.Count > 0 ? $"{paths.Count} worktree events " +
                 $"({paths[0].Kind} {paths[0].Path})" :
             changedIndex ? "index update" :
@@ -702,7 +721,10 @@ internal sealed class Observation : IDisposable
         var changes = new Changes(metadata, lost, paths, reason,
             changedIndex, refs, objects, previous)
         {
-            IgnoreRules = ignoreRules,
+            RebuildWorktree = ignoreRules || edits.WorktreeLinksChanged || edits.Incomplete,
+            // These paths already passed a complete file ID check.
+            Written = journalWrite || linkedWrite != null || relistImport
+                ? null : edits.Written,
             JournalWrite = journalWrite,
             LinkedWrite = linkedWrite,
             RelistImport = relistImport,

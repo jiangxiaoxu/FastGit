@@ -63,7 +63,10 @@ public sealed class DirectoryWatchTests : IDisposable
 
         File.AppendAllText(file, " second");
         await Task.Run(() => Expect(watch, new PathChange(relative, ChangeKind.Modified)));
-        File.Delete(file);
+        // ReFS can omit Removed while another reader still holds the
+        // file. Exercise the final close here and held unlinks separately.
+        File.OpenHandle(file, FileMode.Open, FileAccess.Read, FileShare.None,
+            FileOptions.DeleteOnClose).Dispose();
         Expect(watch, new PathChange(relative, ChangeKind.Removed));
         File.WriteAllText(file, "third");
         Expect(watch, new PathChange(relative, ChangeKind.Added));

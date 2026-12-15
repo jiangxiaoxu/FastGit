@@ -64,7 +64,9 @@ fastgit self --help
 - 普通文件内容变化按路径检查. 文件属性由 Git 解释, 涉及 CRLF, LFS 或 clean filter 时交给 Git 复核. 纯未跟踪子树由 Git 重新列举, 替换旧结果. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
 - Notifications can arrive late. A query retries once if its inputs
   change during the scan. Continuing activity falls back to Git.
-  Watch-only snapshots expire after 30 seconds. With continuous USN
+  Watch-only snapshots expire after 30 seconds. On ReFS a reader can
+  hold a deleted file open without any removal notification. Without
+  USN, FastGit reuses only index listings there. With continuous USN
   coverage the first query after five minutes can renew a snapshot
   across ordinary edits and verified stat writes by this daemon after
   checking index identity, rule contents and HEAD. Pack and ref updates

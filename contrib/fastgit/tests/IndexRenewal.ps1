@@ -65,6 +65,15 @@ function Test-Refresh([string]$Index) {
     if ($before.journal -and $before.renewalBlocker) {
         throw "Baseline cannot renew: $($before.renewalBlocker)"
     }
+    $rescan = !$before.journal -and [IO.DriveInfo]::new($repo).DriveFormat -eq 'ReFS'
+    if ($rescan) {
+        if ($before.observedAt) { throw 'ReFS retained a status without USN' }
+        $null = Get-HotReadStats {
+            Assert-ProgramEqual (Invoke-Program $client $stage) $staged 'watch-only index'
+            Get-Stats
+        }
+        $before = Get-Stats
+    }
 
     # Neither an editor's private files nor the main worktree's
     # commit message affect this status, even in a linked worktree.
@@ -72,17 +81,32 @@ function Test-Refresh([string]$Index) {
     [void][IO.Directory]::CreateDirectory($editor)
     [IO.File]::WriteAllText("$editor/state", 'initial')
     [IO.File]::WriteAllText("$main/.git/COMMIT_EDITMSG", 'draft')
+    if ($rescan) {
+        $plain = Read-Status $expected
+        if ($plain.observedAt -or $plain.pid -ne $before.pid -or
+            $plain.baselineStarts -ne $before.baselineStarts -or
+            $plain.fullScans -ne $before.fullScans + 1 -or
+            $plain.cachedReplies -ne $before.cachedReplies) {
+            throw 'Ordinary scratch files disrupted the watch-only index'
+        }
+        $before = $plain
+    }
     # A peer's atomic index replacement touches both the old and new
     # file IDs under the same directory as its private references.
     $null = Invoke-Native @('-C', "$sandbox/peer", 'update-index',
         '--force-remove', '--', 'file')
     $prior = $before
     $before = Read-Status $expected
-    if ($before.pid -ne $prior.pid -or $before.hits -ne $prior.hits + 1 -or
-        $before.misses -ne $prior.misses -or
-        $before.generation -ne $prior.generation -or
-        $before.baselineStarts -ne $prior.baselineStarts -or
-        $before.fullScans -ne $prior.fullScans -or
+    # A vanished peer index.lock cannot be checked for hard links
+    # without a journal. Only that specific reset can reopen the watch.
+    $reopen = $rescan -and $before.lastInvalidation -ceq 'unverified metadata link'
+    if ($before.pid -ne $prior.pid -or $before.hits -ne $prior.hits + [int](!$rescan) -or
+        $before.misses -ne $prior.misses + [int]$rescan -or
+        $before.generation -ne $prior.generation + [int]$reopen -or
+        $before.baselineStarts -ne $prior.baselineStarts + [int]$reopen -or
+        $before.fullScans -ne $prior.fullScans + [int]$rescan -or
+        ($rescan -and $before.observedAt) -or
+        ($reopen -and $before.cachedReplies) -or
         $before.forwarded -ne $prior.forwarded -or
         $before.renewalBlocker -cne $prior.renewalBlocker) {
         $stats = @($prior, $before) | ConvertTo-Json -Compress
@@ -115,7 +139,8 @@ function Test-Refresh([string]$Index) {
         if ($after.pid -ne $before.pid -or
             $after.indexWrites -ne $before.indexWrites + 1 -or
             $after.forwarded -ne $before.forwarded -or
-            $after.fullScans -ne $before.fullScans -or
+            $after.fullScans -ne $before.fullScans + 2 * [int]$rescan -or
+            ($rescan -and $after.observedAt) -or
             $after.baselineStarts -ne $before.baselineStarts -or
             $after.renewalBlocker -cne $before.renewalBlocker) {
             $stats = @($before, $after) | ConvertTo-Json -Compress

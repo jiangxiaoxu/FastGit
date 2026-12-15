@@ -48,6 +48,21 @@ public sealed partial class WorktreeLinksTests : IDisposable
     }
 
     [Fact]
+    public void RejectsAReplacementWithItsOwnSetOfLinks()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Link(Ignored);
+        string alias = Path.Combine(root, Ignored);
+        using var original = FileIdentity.OpenLink(alias);
+        Assert.NotNull(WorktreeLinks.Resolve(root, Ignored, observed: original));
+        File.Move(alias, alias + ".old");
+        File.WriteAllText(alias, "other");
+        Assert.NotEqual(0, CreateHardLinkW(alias + ".new", alias, 0));
+        Assert.NotNull(WorktreeLinks.Resolve(root, Ignored));
+        Assert.Null(WorktreeLinks.Resolve(root, Ignored, observed: original));
+    }
+
+    [Fact]
     public void MatchesTheJournalChildAndAnExactParentOfAnyLink()
     {
         if (!OperatingSystem.IsWindows()) return;

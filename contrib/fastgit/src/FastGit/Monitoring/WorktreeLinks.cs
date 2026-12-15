@@ -12,12 +12,15 @@ internal static unsafe partial class WorktreeLinks
     // A count alone does not identify the tracked names. Require the
     // complete enumeration, including the exact notification spelling.
     internal static string[]? Resolve(string root, string modifiedPath,
-        JournalFence.FileWrite? write = null)
+        JournalFence.FileWrite? write = null, SafeFileHandle? observed = null)
     {
         if (Path.GetPathRoot(root) is not { Length: 3 } ||
             !ValidName(modifiedPath)) return null;
         string path = Path.Combine(root, modifiedPath.Replace('/', '\\'));
-        using var file = FileIdentity.OpenLink(path);
+        // Keep the same identity that accounted for the journal write.
+        // The notification name may already have been replaced.
+        using var opened = observed == null ? FileIdentity.OpenLink(path) : null;
+        var file = observed ?? opened!;
         if (file.IsInvalid || FileIdentity.Inspect(file, out uint count) !=
             FileIdentity.Links.Multiple || count is < 2 or > 64) return null;
 

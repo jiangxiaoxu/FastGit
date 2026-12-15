@@ -121,15 +121,19 @@ function Test-LfsRenewal([string]$Tree, [string]$Index, [string]$Common,
 			}
 			$scans++
 		}
+		$baselines = $scans
+		$rescan = $refs -and !$stats.journal
+		if ($rescan -and $Before) { $scans++ }
 		if (!$stats.watching -or $stats.forwarded -or $stats.indexWrites -or
 			$stats.incrementalScans -or $stats.scannedDirectories -lt 2 -or
 			$stats.fullScans -ne $scans -or $stats.nativeScans -ne $scans -or
-			$stats.baselineStarts -ne $scans -or $stats.misses -ne $scans) {
+			$stats.baselineStarts -ne $baselines -or $stats.misses -ne $scans -or
+			($rescan -and $stats.observedAt)) {
 			throw "Expected $scans native LFS scans. $($stats | ConvertTo-Json -Compress)"
 		}
 		if ((!$Before -and $stats.hits) -or
 			($Before -and ($stats.pid -ne $Before.pid -or
-				$stats.hits -ne $Before.hits + 1 -or
+				$stats.hits -ne $Before.hits + [int](!$rescan) -or
 				$stats.journal -ne $Before.journal -or
 				$stats.overflows -ne $Before.overflows))) {
 			throw "Unexpected LFS cache reuse. $($stats | ConvertTo-Json -Compress)"
@@ -346,9 +350,22 @@ try {
 		}
 	}
 
-	$null = Get-HotReadStats {
+	Assert-CloneStatus ''
+	$first = Get-PortableStats $clone
+	if ($drive.DriveFormat -eq 'ReFS' -and !$first.journal) {
 		Assert-CloneStatus ''
-		Get-PortableStats $clone
+		$second = Get-PortableStats $clone
+		if (!$second.watching -or $second.journal -or $second.pid -ne $first.pid -or
+			$first.observedAt -or $second.observedAt -or $second.hits -ne $first.hits -or
+			$second.misses -ne $first.misses + 1 -or $second.fullScans -ne $first.fullScans + 1 -or
+			$second.forwarded -or $second.overflows) {
+			throw 'Expected a fresh clone status on ReFS without USN'
+		}
+	} else {
+		$null = Get-HotReadStats {
+			Assert-CloneStatus ''
+			Get-PortableStats $clone
+		}
 	}
 	[IO.File]::AppendAllText($file, 'changed')
 	Assert-CloneStatus " M sample.bin`0"

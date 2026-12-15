@@ -320,6 +320,12 @@ copy checked against the expected SHA-256 before publication.
   read must relist the entire affected untracked scope. A tracked or
   unresolved parent can require a new baseline. Writer hints stay
   conservative.
+  A ReFS unlink can report only a file link change until the last
+  reader closes. A file written through a vanished alias can still
+  have a tracked name in another directory. Discard worktree views
+  on file link changes inside the tree even when the watch reports
+  a sibling edit. Without USN, retain only index listings across
+  ReFS requests.
   `Monitoring/OutsideDirectories.cs` remembers parent IDs outside
   the worktree across continuous reads. Process directory moves
   before parent lookups, even for writes earlier in the batch.
@@ -394,6 +400,9 @@ copy checked against the expected SHA-256 before publication.
   The standalone backend checks a bounded set of directories before
   running stock Git. `Monitoring/IgnoreInputs.cs` matches file IDs before
   filtering journal parents, including links created after a cache hit.
+  A write through an external alias may name the original parent in
+  USN. Keep the index watch only if a single known rule explains the
+  entire unmatched batch and both file and parent IDs still match.
   Recheck file versions on disk when a journal does not cover them.
   A linked ignore file or an external gitdir can change without a
   notification. Check even invalid gitfiles and empty listings.

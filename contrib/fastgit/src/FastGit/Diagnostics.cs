@@ -89,12 +89,15 @@ internal sealed partial class Repository
     private Result Self(string[] args, bool sameEnvironment,
         bool retry = true)
     {
+        static Result NoSnapshot() => Result.Failure(
+            "worktree snapshots require USN journal access on this volume.");
         if (args is ["stats" or "status", ..]) return Stats(args.Contains("--json"));
         if (args is ["start"])
             return Result.Text(
                 $"FastGit running (PID {Environment.ProcessId}).");
         if (args is ["snapshot"])
         {
+            if (watch is { CanRetainWorktree: false }) return NoSnapshot();
             if (layout is null || !records.TryGetValue(layout.Untracked, out var last))
                 return Result.Failure("no default snapshot. " +
                     $"Run '{Help.Command} cache rebuild'.");
@@ -131,7 +134,7 @@ internal sealed partial class Repository
         var result = args switch
         {
             ["doctor", ..] => Stats(args.Contains("--json")),
-            ["cache", "rebuild"] => Rebuild(),
+            ["cache", "rebuild"] => watch!.CanRetainWorktree ? Rebuild() : NoSnapshot(),
             ["check", "--", var file] => CheckFile(file),
             ["index", "inspect", ..] => Inspect(args.Contains("--json")),
             ["index", "verify"] => Verify(false, false),
@@ -141,7 +144,7 @@ internal sealed partial class Repository
         };
         if (watch != null && DrainChanges() is { Any: true } changes)
         {
-            DiscardUnverifiedNames();
+            DiscardUnverifiedWorktree();
             bool keep = CanReconcile(changes);
             if (keep) pending = changes;
             else Reset(changes.Reason);

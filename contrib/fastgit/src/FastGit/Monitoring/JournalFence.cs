@@ -23,6 +23,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private Watermark? _cursor;
     private ImportedDirectories? capture;
     private Action<UInt128, UInt128, uint>? indexObserver;
+    private WriteBatch? dataWrites;
     private LfsSnapshots? snapshots;
     private DeferredDeletes? deferred;
     private DeferredDeletes? pendingDeletes;
@@ -57,6 +58,44 @@ internal sealed unsafe partial class JournalFence : IDisposable
     }
     internal readonly record struct FileWrite(string Parent, UInt128 Child,
         UInt128 ParentId, bool Extended);
+
+    internal struct FileEdits
+    {
+        public FileWrite? DataWrite;
+        public FileWrite? RuleWrite;
+        public bool WorktreeLinksChanged;
+        public HashSet<UInt128>? Written;
+        public bool Incomplete;
+    }
+
+    // Each parent keeps an index into one bounded list for the drain.
+    // A retry can resolve the same parents again. Do not publish IDs
+    // for parents that turn out to be outside the worktree.
+    internal sealed class WriteBatch
+    {
+        internal const int Limit = 8192;
+        private readonly List<(UInt128 Child, int Previous)> writes = [];
+
+        internal int Record(int head, UInt128 child)
+        {
+            if (head < 0 || child == 0) return -1;
+            if (head != 0 && writes[head - 1].Child == child) return head;
+            if (writes.Count == Limit) return -1;
+            writes.Add((child, head));
+            return writes.Count;
+        }
+
+        internal void Collect(int head, ref FileEdits edits)
+        {
+            if (head < 0) edits.Incomplete = true;
+            while (head > 0)
+            {
+                var entry = writes[head - 1];
+                (edits.Written ??= []).Add(entry.Child);
+                head = entry.Previous;
+            }
+        }
+    }
 
     // Keep the original small batch even on slow volumes. A large
     // foreground read can spend longer on a busy volume to avoid a full
@@ -156,19 +195,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public UInt128 FirstChild { get; init; }
         public bool Ambiguous { get; init; }
         public bool DataWrite { get; init; }
+        public bool RuleWrite { get; init; }
+        public bool FileLinkChanged { get; init; }
+        public int WriteHead { get; init; }
         public RewriteStage Rewrite { get; init; }
 
-        // Require actual data, not an isolated CLOSE. Once any other
-        // record is seen for this parent the whole batch is ineligible.
-        public bool IsDataWrite(bool first, UInt128 child, uint reason,
-            FileAttributes attributes)
+        public bool SameFile(UInt128 child, FileAttributes attributes)
         {
-            const uint data = 0x7, close = 0x80000000;
             const FileAttributes special = FileAttributes.Directory |
                 FileAttributes.ReparsePoint | FileAttributes.Device;
-            return (first ? (reason & data) != 0 : DataWrite) &&
-                child != 0 && child != Value && child == FirstChild &&
-                reason != 0 && (reason & ~(data | close)) == 0 &&
+            return child != 0 && child != Value && child == FirstChild &&
                 (attributes & special) == 0;
         }
 
@@ -312,16 +348,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
         _volume.Dispose();
     }
 
-    private string? VolumeFormat
+    private string? VolumeFormat => _layout == null ? null :
+        volumeFormat ??= GetVolumeFormat(_layout.Root);
+
+    internal static string? GetVolumeFormat(string root)
     {
-        get
+        try { return new DriveInfo(root).DriveFormat; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            if (_layout == null) return null;
-            try { return volumeFormat ??= new DriveInfo(_layout.Root).DriveFormat; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                return null;
-            }
+            return null;
         }
     }
 
@@ -401,7 +436,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     // A non-null result requires a fresh baseline. Do not report the
     // names or file IDs of other directories on the volume.
     public string? Drain(HashSet<string> directories, out bool ambiguous,
-        out List<DeletedTree>? deleted, out List<FileWrite>? writes,
+        out List<DeletedTree>? deleted, out FileEdits edits,
         ImportedDirectories? imports = null,
         Action<UInt128>? observeFile = null,
         Action<UInt128, UInt128, uint>? observeIndex = null,
@@ -416,7 +451,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         imports?.Begin();
         ambiguous = false;
         deleted = null;
-        writes = null;
+        edits = default;
         // Publish pending histories only with a successful cursor advance.
         var pending = pendingDeletes;
         pendingDeletes = null;
@@ -511,7 +546,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     start, consumed, out int outsideHits, out int transient,
                     out var ntfs,
                     out var uncertain, out var candidate, out var vanished,
-                    out var write);
+                    out var files);
                 if (error == null)
                 {
                     if (deferred != null)
@@ -526,8 +561,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         pendingDeletes = pending;
                     ambiguous = uncertain;
                     deleted = candidate;
-                    if (changed.Count == 1 && write is { } single)
-                        writes = [single];
+                    if (changed.Count != 1)
+                        files.DataWrite = files.RuleWrite = null;
+                    edits = files;
                     directories.UnionWith(changed);
                     capture?.Complete(this);
                     OutsideParentHits += outsideHits;
@@ -568,6 +604,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             }
             capture = null;
             indexObserver = null;
+            dataWrites = null;
             snapshots = null;
             deferred = null;
             prefix.Dispose();
@@ -583,7 +620,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         out NtfsDeletes.Recovery ntfs,
         out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
-        out FileWrite? write)
+        out FileEdits files)
     {
         outsideHits = 0;
         transient = 0;
@@ -593,7 +630,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ambiguous = false;
         candidate = null;
         vanished = null;
-        write = null;
+        files = default;
         var path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
         foreach (ParentId id in parents)
         {
@@ -668,10 +705,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
             string parent = changed[^1];
             if (id.BlocksRenewal(parent)) ambiguous = true;
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
-            if (before == 0 && id.DataWrite && !id.Ambiguous &&
-                parent.Length != 0 && !parent.Equals(".git", cmp) &&
-                !parent.StartsWith(".git/", cmp))
-                write = new(parent, id.FirstChild, id.Value, id.Extended);
+            if (parent.Equals(".git", cmp) || parent.StartsWith(".git/", cmp))
+                continue;
+            files.WorktreeLinksChanged |= id.FileLinkChanged;
+            dataWrites?.Collect(id.WriteHead, ref files);
+            if (before == 0 && id.RuleWrite)
+                files.RuleWrite = new(parent, id.FirstChild, id.Value, id.Extended);
+            if (before == 0 && id.DataWrite && !id.Ambiguous && parent.Length != 0)
+                files.DataWrite = new(parent, id.FirstChild, id.Value, id.Extended);
         }
         if (missing != null)
         {
@@ -896,12 +937,31 @@ internal sealed unsafe partial class JournalFence : IDisposable
             // sequence can be checked against an ignored directory and
             // exact watch events. Removing one of several names reports
             // HARD_LINK_CHANGE, not the final FILE_DELETE | CLOSE.
-            bool pureWrite = current.IsDataWrite(first, child.Value, reason, attrs);
+            // A timestamp restored after writing a rule is still a rule
+            // change. Never extend the ordinary data-only proof to it.
+            const uint close = 0x80000000;
+            bool same = reason != 0 && current.SameFile(child.Value, attrs);
+            bool pureWrite = same && (reason & ~(dataWrite | close)) == 0 &&
+                (first ? (reason & dataWrite) != 0 : current.DataWrite);
+            const uint write = dataWrite | basic, oldName = 0x1000;
+            // A write through another link can be attributed to this
+            // parent even when only a sibling woke the directory watch.
+            // A rename out of the tree can hide an edit attributed to
+            // a different parent. Keep the old ID through name reuse.
+            int head = current.WriteHead;
+            if (source is { scanProbe: false } && !directory &&
+                (reason & (write | oldName)) != 0 && (reason & create) == 0)
+                head = (source.dataWrites ??= new()).Record(head, child.Value);
             current = current with
             {
                 Edits = current.Edits.Record(child.Value, reason, attrs),
+                WriteHead = head,
                 DataWrite = pureWrite,
-                Rewrite = pureWrite && (reason & 0x80000000) != 0
+                RuleWrite = same && (reason & ~(write | close)) == 0 &&
+                    (first ? (reason & write) != 0 : current.RuleWrite),
+                FileLinkChanged = current.FileLinkChanged ||
+                    !directory && (reason & hardLink) != 0,
+                Rewrite = pureWrite && (reason & close) != 0
                     ? RewriteStage.Closed
                     : current.Rewrite == RewriteStage.Closed && removed &&
                         !directory && child.Value == current.FirstChild
