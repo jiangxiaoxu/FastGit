@@ -59,15 +59,22 @@ internal sealed partial class Repository(string root) : IDisposable
         writing = false;
         try
         {
+            bool checksWorktree = route.Operation is Operation.Status or
+                Operation.Others or Operation.Refresh or Operation.Diff;
+            Result? RequireOriginal() => route.Operation is Operation.Status or Operation.Others
+                ? EnvironmentFallback("status requires the original environment")
+                : EnvironmentFallback();
             if (watch != null && !sameEnvironment &&
                 route.Operation != Operation.Self && !layout.HasChanged)
             {
                 if (layout.NeedsExactEnvironment)
                     return Fallback("external filter environment changed");
-                if (route.Operation is Operation.Status or Operation.Others &&
-                    layout.HasPromisor)
-                    return EnvironmentFallback(
-                        "status requires the original environment");
+                if (layout.HasPromisor && (checksWorktree ||
+                    route.Operation == Operation.Files && MayReconcileWorktree))
+                    return RequireOriginal();
+                // Decline before incremental status or a watch rebuild.
+                if (checksWorktree && HasCurrentGitlinks)
+                    return ReuseGitlinkStatus(route) ?? RequireOriginal();
             }
             if (route.Operation == Operation.Self)
                 return Self(route.Args, sameEnvironment);
@@ -86,16 +93,15 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (expensive && records.Count == 0)
                     return Fallback("baseline changed during scan");
                 if (!sameEnvironment && layout.NeedsExactEnvironment) return Fallback("external filter environment changed");
-                if (!sameEnvironment &&
-                    route.Operation is Operation.Status or Operation.Others &&
-                    !CanShareStatusEnvironment())
-                    return EnvironmentFallback(
-                        "status requires the original environment");
+                if (!sameEnvironment && checksWorktree && !CanShareStatusEnvironment())
+                    return RequireOriginal();
                 if (route.Terminal && layout.HasPager) return Fallback("configured pager");
                 if (route.Terminal && layout.HasColumns &&
                     route.Operation == Operation.Status &&
                     StatusRequest.MayUseColumns(route.Args))
                     return Fallback("terminal column layout");
+                var links = sameEnvironment && ordinary
+                    ? ObserveGitlinks(route) : null;
                 var result = Query(route, out var cacheKey);
                 if (result == null) return Fallback("unsupported output or arguments");
                 var concurrent = DrainChanges(
@@ -123,6 +129,9 @@ internal sealed partial class Repository(string root) : IDisposable
                     // both surrounding snapshots list the same files.
                     // Only publish text after a quiet final check.
                     if (cacheKey is { } key) exact.Add(key, result);
+                    if (links != null && links.StillEmpty() &&
+                        CachedStatus(route, out _) is { } snapshot)
+                        emptyGitlinks.AddOrUpdate(snapshot, links);
                     if (!sameEnvironment && route.Operation is
                         Operation.Files or Operation.Others or Operation.Status)
                         sharedReads++;
@@ -708,14 +717,17 @@ internal sealed partial class Repository(string root) : IDisposable
         return snapshot;
     }
 
+    private static string ExactKey(Route route, string[] command) =>
+        (route.Terminal ? "tty" : "pipe") + "\0" +
+        route.Display?.Key + "\0" +
+        string.Join('\0', route.Config) + "\0" + string.Join('\0', command);
+
     private Result? Exact(Route route, string[] command,
         out (string Request, string? Names)? cacheKey,
         StatusRequest? status = null)
     {
         cacheKey = null;
-        string key = (route.Terminal ? "tty" : "pipe") + "\0" +
-            route.Display?.Key + "\0" +
-            string.Join('\0', route.Config) + "\0" + string.Join('\0', command);
+        string key = ExactKey(route, command);
         if (exact.TryGetValue((key, null), out var output) ||
             status != null && records.TryGetValue(status.Mode, out var prior)
             && prior.UntrackedKey is { } names &&

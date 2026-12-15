@@ -750,6 +750,10 @@ internal sealed class Observation : IDisposable
             journal!.ResolveWrite(write) == item.Path;
     }
 
+    // A cache-only lookup must not run Git to renew an expired snapshot.
+    internal bool HasCurrentBaseline =>
+        renewal.Decide(Environment.TickCount64 - checkedSince) == Lifetime.Current;
+
     // Only a foreground query can perform the periodic Git check.
     // A writer probe may already have consumed events in this period.
     public bool WithinLifetime(Git git)

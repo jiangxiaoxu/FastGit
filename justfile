@@ -74,6 +74,9 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/ClientReuse.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/SubmoduleReuse.ps1 \
+        -Exe {{portable}}/cmd/git.exe \
+        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/WarmStatus.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE

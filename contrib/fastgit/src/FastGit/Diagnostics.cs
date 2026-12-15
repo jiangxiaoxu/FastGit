@@ -76,11 +76,15 @@ internal sealed partial class Repository
         string reason = "Git environment changed") =>
         Fallback($"{reason}. Run '{Help.Command} restart'.");
 
-    // An otherwise local status can fetch missing objects, or run Git
-    // with a submodule's own configuration and arbitrary clean filters.
+    // Executing a local query can fetch objects or invoke a submodule's
+    // arbitrary filters. Cache-only gitlink hits never pass this gate.
     private bool CanShareStatusEnvironment() =>
         !layout.HasPromisor &&
         (watch!.IndexStamp == default || !Index.HasGitlinks);
+
+    // Even index-only queries can enter Incremental or Advance while
+    // refreshing an existing worktree view. A listing alone cannot.
+    private bool MayReconcileWorktree => records.Count != 0 || refresh != null;
 
     private Result Self(string[] args, bool sameEnvironment,
         bool retry = true)
@@ -101,16 +105,29 @@ internal sealed partial class Repository
             Reset();
             return Result.Text("Cache cleared.");
         }
+        bool checksWorktree = args is ["verify", ..] or
+            ["cache", "rebuild"] or ["check", "--", _] or ["index", "plan"];
+        Result RequireOriginal() => Result.Failure(
+            (args is ["verify", ..] ? "verification" : "inspection") +
+            $" requires the original environment. Run '{Help.Command} restart'.");
+        static Result FilterChanged() => Result.Failure(
+            $"filter environment changed. Run '{Help.Command} restart'.");
+        if (!sameEnvironment && watch != null && !layout.HasChanged)
+        {
+            if (layout.NeedsExactEnvironment &&
+                (args[0] != "doctor" || MayReconcileWorktree))
+                return FilterChanged();
+            if (layout.HasPromisor && (checksWorktree || MayReconcileWorktree) ||
+                checksWorktree && HasCurrentGitlinks)
+                return RequireOriginal();
+        }
         if (args is ["cache", "rebuild"]) Reset();
         EnsureFresh();
         if (!sameEnvironment && layout.NeedsExactEnvironment &&
             args[0] != "doctor")
-            return Result.Failure("filter environment changed. " +
-                $"Run '{Help.Command} restart'.");
-        if (!sameEnvironment && args is ["verify", ..] &&
-            !CanShareStatusEnvironment())
-            return Result.Failure("verification requires the original " +
-                $"environment. Run '{Help.Command} restart'.");
+            return FilterChanged();
+        if (!sameEnvironment && checksWorktree && !CanShareStatusEnvironment())
+            return RequireOriginal();
         var result = args switch
         {
             ["doctor", ..] => Stats(args.Contains("--json")),

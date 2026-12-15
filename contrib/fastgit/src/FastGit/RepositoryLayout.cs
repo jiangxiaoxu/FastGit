@@ -48,6 +48,7 @@ internal sealed class RepositoryLayout
     public bool HasColumns => config.ContainsKey("column.ui") ||
         config.ContainsKey("column.status");
     public bool HasPager => config.ContainsKey("pager.status") || config.ContainsKey("pager.ls-files");
+    internal bool HasSubmoduleSummary => config.ContainsKey("status.submodulesummary");
     public bool CanWrite { get; }
     public bool AmbiguousFilters => config.Keys.Any(k => k.StartsWith("filter.unset.", StringComparison.OrdinalIgnoreCase)
         || k.StartsWith("filter.unspecified.", StringComparison.OrdinalIgnoreCase));
