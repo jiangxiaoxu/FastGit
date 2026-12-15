@@ -182,6 +182,14 @@ require a new scan. The JSON summary shows `overflows` and includes
 `lastInvalidation` explains the last snapshot reset, including rule
 changes and expiry.
 
+The worktree watch includes untracked files and new directories. Inside
+Git's own directories, FastGit checks changes against the inputs to
+cached queries. A tool's scratch file or another worktree's private
+index need not prevent renewal. Configured inputs take precedence,
+including files named by `include.path`, `core.excludesFile`,
+`core.attributesFile` and `diff.orderFile`. Linked worktrees check
+these inputs in both their private and common Git directories.
+
 Each fixed local worktree requests a 16 MiB notification buffer and
 has a 32 MiB queue budget, independent of the index size. The watch
 can retry with 1 MiB if allocation or startup fails. Network and other

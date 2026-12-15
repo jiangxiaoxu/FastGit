@@ -274,6 +274,14 @@ copy checked against the expected SHA-256 before publication.
   A stage-zero symlink can participate in scoped status. Git checks
   its target text. The daemon only refreshes stat data for regular
   files. Gitlinks still need a full submodule check.
+- `Monitoring/GitMetadata.cs` classifies Git inputs for invalidation
+  and renewal. `Monitoring/Observation.cs` maps duplicate notifications
+  from the common directory back to the linked worktree's private
+  directory. Configured paths such as `diff.orderFile` take priority
+  over the standard Git names. `RepositoryLayout.cs` matches these
+  inputs through other drive letters and checks ancestor replacements.
+  At the `.git` root, a scratch file can explain a journal batch only
+  if the notified names account for all the affected child IDs.
 - `Monitoring/JournalFence.cs` follows deletion chains to surviving
   parents. `Monitoring/Observation.cs` matches directory notifications
   for each parent, including short-lived entries created and removed
@@ -345,7 +353,7 @@ copy checked against the expected SHA-256 before publication.
   `Monitoring/PrefetchBatch.cs` recognizes prefetch notifications within
   one drain. They can keep the snapshot eligible for renewal.
   A prefetch ref update still requests a new comparison against HEAD.
-  Unmatched metadata or USN parents prevent renewal.
+  Unexplained USN parents can still prevent renewal.
   A renewal reads up to 4 MiB of rule files in total. Unknown filters,
   larger inputs or an unconfirmed HEAD require a new baseline.
   Uncertain or unsupported operations fall back to Git. A request that

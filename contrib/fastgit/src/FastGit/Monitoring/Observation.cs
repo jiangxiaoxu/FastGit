@@ -24,6 +24,7 @@ internal sealed class Observation : IDisposable
     private readonly JournalFence? journal;
     private Stamp index, head, packed;
     private readonly string headPath, packedPath;
+    private readonly string? linkedPath;
     private long checkedSince = Environment.TickCount64;
     private readonly Renewal renewal;
     private FileIdentity? expectedIndex;
@@ -67,7 +68,11 @@ internal sealed class Observation : IDisposable
             if (!layout.GitDir.Equals(Path.Combine(layout.Root, ".git"), StringComparison.OrdinalIgnoreCase))
                 repository = new DirectoryWatch(layout.GitDir, true);
             if (!layout.CommonDir.Equals(layout.GitDir, StringComparison.OrdinalIgnoreCase))
+            {
                 common = new DirectoryWatch(layout.CommonDir, true);
+                linkedPath = Path.GetRelativePath(layout.CommonDir, layout.GitDir)
+                    .Replace('\\', '/');
+            }
             Signals = new WaitHandle[1 + (repository == null ? 0 : 1) +
                 (common == null ? 0 : 1)];
             Signals[0] = worktree.Signal;
@@ -78,11 +83,10 @@ internal sealed class Observation : IDisposable
             index = Stamp.Read(layout.IndexPath);
             infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
                 "info"));
+            gitDirectory = repository?.Identity ?? FileIdentity.At(layout.GitDir);
             if (HasJournal)
             {
                 expectedIndex = FileIdentity.At(layout.IndexPath);
-                gitDirectory = repository?.Identity ??
-                    FileIdentity.At(layout.GitDir);
                 snapshots = BeginLfsChecks();
             }
             head = Stamp.Read(headPath);
@@ -166,10 +170,7 @@ internal sealed class Observation : IDisposable
             expectedIndex is not { } previous ||
             layout.IndexPath != Path.Combine(layout.GitDir, "index"))
             return null;
-        string? linked = common == null ? null :
-            Path.GetRelativePath(layout.CommonDir, layout.GitDir)
-                .Replace('\\', '/');
-        return new(directory, previous, linked);
+        return new(directory, previous, linkedPath);
     }
 
     // Stock Git and other worktrees can share this store. Capture its
@@ -372,7 +373,7 @@ internal sealed class Observation : IDisposable
     public Changes Drain(bool publishing = false, bool cachedOutput = false,
         Func<UntrackedPaths?>? relist = null,
         IgnoredDirectories? ignored = null, bool ownIndexLock = false,
-        bool checkLinks = false, bool largeRead = false)
+        bool checkLinks = false, bool largeRead = false, bool gitlinks = false)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -403,20 +404,83 @@ internal sealed class Observation : IDisposable
         snapshots = null;
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        var gitChanges = publication == null && repository == null &&
+            renewal.Eligible && gitDirectory is { } directory
+            ? new GitMetadataBatch(directory) : null;
+
+        void ObserveFile(UInt128 id)
+        {
+            Tracked?.Observe(id);
+            // The write can name another link to our index, even under
+            // an unrelated journal parent. Publication writes a new ID.
+            if (expectedIndex is { } expected && expected.Id == id &&
+                expected.Volume == RootIdentity.Volume)
+            {
+                changedIndex = true;
+                renewal.Block("index");
+            }
+        }
+
         void ObserveGitPath(string path, ChangeKind kind, string gitDir,
             string? worktreePath = null)
         {
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+            if (layout.IsMetadataInput(gitDir, path, kind))
+            {
+                metadata = true;
+                invalidation ??= "configuration or rule changed";
+                renewal.Block("rule");
+                return;
+            }
             // ReFS can deliver a late timestamp change for the info
-            // directory after init. Keep checking the rule files above,
-            // all child events and any replacement of the directory.
+            // directory after init. Keep checking each child independently.
             if (kind == ChangeKind.Modified && path.Equals("info", cmp) &&
                 infoDirectory != null &&
                 FileIdentity.At(Path.Combine(gitDir, path)) == infoDirectory)
                 return;
-            if (renewal.Eligible && path.StartsWith("lfs/", StringComparison.Ordinal))
+            int end = path.LastIndexOf('/');
+            if (end >= 0 && IsCookieDirectory(path.AsSpan(0, end))) return;
+
+            bool shared = common != null && gitDir == layout.CommonDir;
+            bool duplicate = shared && linkedPath != null &&
+                path.StartsWith(linkedPath + "/", cmp);
+            string local = duplicate ? path[(linkedPath!.Length + 1)..] : path;
+            var change = GitMetadata.Classify(local, kind,
+                shared && !duplicate, layout.HasAttributeTree, gitlinks);
+            bool own = publication != null &&
+                (worktreePath == null || repository == null &&
+                    worktreePath.StartsWith(".git/", StringComparison.Ordinal)) &&
+                publication.Accept(path, kind, publishing, shared);
+            if (change is GitChange.None or GitChange.Header && !own)
             {
-                if (gitDir != layout.CommonDir ||
+                // An editor's file might be a second name for a tracked
+                // file, the index or a rule. Only inspect actual writes.
+                string full = Path.Combine(gitDir, path);
+                if (kind == ChangeKind.Modified &&
+                    FileIdentity.Inspect(full) != FileIdentity.Links.Single &&
+                    !Directory.Exists(full) && (MayHaveLinkChanges || File.Exists(full)))
+                {
+                    metadata = true;
+                    invalidation ??= "unverified metadata link";
+                    renewal.Block();
+                    return;
+                }
+                if (change == GitChange.Header && cachedOutput) objects = true;
+                if (layout.CustomMetadata)
+                    renewal.Block();
+                else if (renewal.Eligible && worktreePath != null && parents.Count != 0)
+                {
+                    string parent = worktreePath[..worktreePath.LastIndexOf('/')];
+                    if (parents.Contains(parent) &&
+                        gitChanges?.Matches(parent, full, layout) == true)
+                        parents.Remove(parent);
+                }
+                return;
+            }
+
+            if (renewal.Eligible && change == GitChange.Lfs)
+            {
+                if (gitDir != layout.CommonDir || duplicate ||
                     worktreePath != null && (repository != null ||
                         !worktreePath.StartsWith(".git/", StringComparison.Ordinal)))
                     renewal.Block("lfs", "storage location");
@@ -427,64 +491,33 @@ internal sealed class Observation : IDisposable
             }
             else if (renewal.Eligible)
             {
-                int end = path.LastIndexOf('/');
-                if (end < 0 || !IsCookieDirectory(path.AsSpan(0, end)))
-                {
-                    bool own = publication != null &&
-                        (worktreePath == null || repository == null &&
-                            worktreePath.StartsWith(".git/", StringComparison.Ordinal)) &&
-                        publication.Accept(path, kind, publishing,
-                            common != null && gitDir == layout.CommonDir);
-                    if (!own && !(prefetch ??= new()).Accept(path, kind))
-                        renewal.Block(path switch
-                        {
-                            "index.lock" => "index-lock",
-                            "index" => "index",
-                            "HEAD" or "refs" or "packed-refs" => "refs",
-                            _ when path.StartsWith("refs/", StringComparison.Ordinal) => "refs",
-                            _ => "metadata"
-                        });
-                    else if (worktreePath != null && parents.Count != 0)
-                        parents.Remove(worktreePath[
-                            ..worktreePath.LastIndexOf('/')]);
-                }
+                if (!own && !(prefetch ??= new()).Accept(path, kind))
+                    renewal.Block(change switch
+                    {
+                        GitChange.Lock when local.Equals("index.lock", cmp) => "index-lock",
+                        GitChange.Index => "index",
+                        GitChange.Refs => "refs",
+                        _ => "metadata"
+                    });
+                else if (worktreePath != null && parents.Count != 0)
+                    parents.Remove(worktreePath[..worktreePath.LastIndexOf('/')]);
             }
             if (path.EndsWith(".lock", cmp)) return;
-            int slash = path.IndexOf('/');
-            string top = slash < 0 ? path : path[..slash];
-            switch (top.ToLowerInvariant())
+            switch (change)
             {
-                case "index":
+                case GitChange.Index:
                     changedIndex |= !publishing;
                     break;
-                // A pack or loose object can change abbreviated OIDs
-                // in diff --raw without any ref or index update.
-                case "objects" when cachedOutput:
+                case GitChange.Objects when cachedOutput || layout.HasAttributeTree:
                     objects = true;
                     break;
-                // Force a new HEAD comparison and fresh operation
-                // headers, retaining the continuous worktree watch.
-                case "head" or "orig_head" or "bisect_start" or
-                    "packed-refs" or "refs" or "merge_head" or
-                    "merge_msg" or "merge_mode" or "squash_msg" or
-                    "cherry_pick_head" or "revert_head" or "rebase_head" or
-                    "rebase-merge" or "rebase-apply" or "sequencer":
+                case GitChange.Refs:
                     refs = true;
                     break;
-                case "commondir" or "gitdir" or "config" or
-                    "config.worktree" or "hooks" or "info" or "reftable" or
-                    "shallow" or "modules" or "bisect_log":
+                case GitChange.Layout:
                     metadata = true;
-                    invalidation ??= "Git metadata: " + top;
-                    break;
-                // Detached HEAD and --show-stash read reflogs even
-                // when no ref moved. A directory rename can be the
-                // only notification for every log underneath it.
-                case "logs" when path.Equals("logs/HEAD", cmp) ||
-                    path.Equals("logs/refs/stash", cmp) ||
-                    kind != ChangeKind.Modified &&
-                    (slash < 0 || path.Equals("logs/refs", cmp)):
-                    refs = true;
+                    int slash = local.IndexOf('/');
+                    invalidation ??= "Git metadata: " + (slash < 0 ? local : local[..slash]);
                     break;
             }
         }
@@ -496,9 +529,10 @@ internal sealed class Observation : IDisposable
             !metadata && !refs && journal != null
             ? new ImportedDirectories() : null;
         string? reason = journal?.Drain(parents, out ambiguous, out deleted,
-            out writes, imports, Tracked == null ? null : Tracked.Observe,
-            publication == null ? null : publication.Observe,
-            imports == null ? null : ignored, lfs, largeRead);
+            out writes, imports, ObserveFile,
+            publication != null ? publication.Observe :
+                gitChanges != null ? gitChanges.Observe : null,
+            imports == null ? null : ignored, lfs, largeRead, gitChanges);
         if (reason != null) renewal.Block("gap");
         if (ambiguous) renewal.Block("ambiguous-usn");
         bool lost = reason != null;
@@ -524,9 +558,15 @@ internal sealed class Observation : IDisposable
                 StringComparison.OrdinalIgnoreCase))
             {
                 if (repository != null || item.Path != ".git" ||
-                    publication?.Accept("", item.Kind, publishing, false) != true)
+                    item.Kind != ChangeKind.Modified || gitDirectory == null ||
+                    FileIdentity.At(layout.GitDir) != gitDirectory)
+                {
+                    metadata = true;
+                    invalidation ??= "directory identity changed";
                     renewal.Block();
-                metadata |= repository != null;
+                }
+                else if (publication?.Accept("", item.Kind, publishing, false) == false)
+                    renewal.Block("index-lock");
             }
             else
             {
@@ -564,7 +604,8 @@ internal sealed class Observation : IDisposable
         // a missing directory notification or a gap in monitoring.
         int notified = paths.Count;
         Tracked?.AppendTo(paths);
-        metadata |= (refs || objects) && layout.RefDependentConfig;
+        metadata |= refs && layout.RefDependentConfig ||
+            objects && layout.HasAttributeTree;
         bool journalWrite = false;
         string[]? linkedWrite = null;
         bool relistImport = false;

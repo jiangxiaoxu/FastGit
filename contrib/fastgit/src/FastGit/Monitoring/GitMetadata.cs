@@ -1,0 +1,138 @@
+namespace FastGit;
+
+// The worktree, its private Git directory and the common store have
+// different owners. Classify the Git inputs once for both immediate
+// invalidation and periodic renewal. Configured paths take precedence.
+internal enum GitChange { None, Index, Lock, Refs, Objects, Header, Layout, Lfs }
+
+internal static class GitMetadata
+{
+    internal static GitChange Classify(string path, ChangeKind kind,
+        bool otherIndex, bool attributeTree, bool gitlinks = false)
+    {
+        const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+        int slash = path.IndexOf('/');
+        var top = (slash < 0 ? path : path[..slash]).ToLowerInvariant();
+        switch (top)
+        {
+            case "index":
+                return !otherIndex ? GitChange.Index :
+                    gitlinks ? GitChange.Layout : GitChange.None;
+            case "index.lock":
+                return otherIndex ? GitChange.None : GitChange.Lock;
+            case "objects":
+                return GitChange.Objects;
+            case "lfs":
+                return GitChange.Lfs;
+            case "head" or "orig_head" or "bisect_start" or
+                "packed-refs" or "refs" or "merge_head" or
+                "merge_msg" or "merge_mode" or "squash_msg" or
+                "cherry_pick_head" or "revert_head" or "rebase_head" or
+                "rebase-merge" or "rebase-apply" or "sequencer":
+                return GitChange.Refs;
+            case "commondir" or "gitdir" or "config" or "config.worktree" or
+                "hooks" or "info" or "reftable" or "shallow" or "modules" or
+                "bisect_log" or "branches" or "remotes":
+                return GitChange.Layout;
+            case "logs":
+                // A directory rename can be the only event for a whole
+                // reflog tree. Attribute sources can refer to other logs.
+                return attributeTree || path.Equals("logs/HEAD", cmp) ||
+                    path.Equals("logs/refs/stash", cmp) ||
+                    kind != ChangeKind.Modified &&
+                        (slash < 0 || path.Equals("logs/refs", cmp))
+                    ? GitChange.Refs : GitChange.None;
+            case "worktrees":
+                // Another worktree's index and tool files are private.
+                // Its HEAD and per-worktree refs can still be resolved.
+                if (gitlinks) return GitChange.Layout;
+                if (attributeTree) return GitChange.Refs;
+                int next = slash < 0 ? -1 : path.IndexOf('/', slash + 1);
+                if (next < 0)
+                    return kind == ChangeKind.Modified ? GitChange.None : GitChange.Header;
+                var tail = path.AsSpan(next + 1);
+                return IsRootRef(tail) || tail.Equals("refs", cmp) ||
+                    tail.StartsWith("refs/", cmp) ? GitChange.Header : GitChange.None;
+        }
+        if (top.StartsWith("sharedindex.", StringComparison.Ordinal))
+            return otherIndex && !gitlinks ? GitChange.None : GitChange.Layout;
+        if (top is "head.lock" or "packed-refs.lock" or "config.lock")
+            return GitChange.Lock;
+        // For example, a detached checkout may refer to FETCH_HEAD.
+        // Only the rendered text depends on it in an ordinary checkout.
+        if (IsRootRef(top))
+            return attributeTree ? GitChange.Refs : GitChange.Header;
+        // attr.tree accepts revision expressions. A new root ref can
+        // change a previously unresolved name.
+        return attributeTree ? GitChange.Layout : GitChange.None;
+    }
+
+    private static bool IsRootRef(ReadOnlySpan<char> name)
+    {
+        const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+        return name.Equals("HEAD", cmp) || name.EndsWith("_HEAD", cmp) ||
+            name.Equals("AUTO_MERGE", cmp) || name.Equals("MERGE_AUTOSTASH", cmp) ||
+            name.Equals("BISECT_EXPECTED_REV", cmp) ||
+            name.Equals("NOTES_MERGE_PARTIAL", cmp) || name.Equals("NOTES_MERGE_REF", cmp);
+    }
+
+    internal static bool HasSensitiveChildren(ReadOnlySpan<char> parent)
+    {
+        const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+        const string peers = "worktrees/";
+        return parent.Equals("logs", cmp) || parent.Equals("logs/refs", cmp) ||
+            parent.Equals("worktrees", cmp) ||
+            parent.StartsWith(peers, cmp) && !parent[peers.Length..].Contains('/');
+    }
+}
+
+// A name in .git must not excuse an unreported sibling such as index.
+// For otherwise unrelated root entries pair every journal ID with a
+// live, matching notification before removing that parent from the set.
+internal sealed class GitMetadataBatch(FileIdentity directory)
+{
+    private HashSet<UInt128>? children;
+    private Dictionary<string, JournalFence.ParentId>? subdirectories;
+    private bool ambiguous;
+
+    internal void Observe(UInt128 parent, UInt128 child, uint reason)
+    {
+        if (parent != directory.Id || ambiguous) return;
+        const uint delete = 0x200, security = 0x800, rename = 0x3000,
+            link = 0x10000, reparse = 0x100000;
+        if (child == 0 || child == parent || children is { Count: >= 4096 } ||
+            (reason & (delete | security | rename | link | reparse)) != 0)
+            ambiguous = true;
+        else
+            (children ??= []).Add(child);
+    }
+
+    internal bool NeedsNames => !ambiguous && children is { Count: > 0 };
+
+    internal bool Match(FileIdentity? child) =>
+        NeedsNames && child is { } file && file.Volume == directory.Volume &&
+        children!.Remove(file.Id) && children.Count == 0;
+
+    internal void ResetParents() => subdirectories?.Clear();
+
+    internal void Locate(string parent, JournalFence.ParentId id) =>
+        (subdirectories ??= new(StringComparer.OrdinalIgnoreCase))[parent] = id;
+
+    internal bool Matches(string parent, string path, RepositoryLayout layout)
+    {
+        if (parent == ".git")
+            return NeedsNames && Match(FileIdentity.At(path));
+        if (subdirectories == null || !subdirectories.TryGetValue(parent, out var id))
+            return false;
+        // A name in a private tool directory covers only unrelated
+        // activity. A mixed directory needs an unambiguous journal ID.
+        if (!GitMetadata.HasSensitiveChildren(parent.AsSpan(5)) &&
+            !layout.ContainsMetadataInput(Path.GetFullPath(parent, layout.Root),
+                new(directory.Volume, id.Value))) return true;
+        return MatchesChild(id, FileIdentity.At(path));
+    }
+
+    internal bool MatchesChild(JournalFence.ParentId id, FileIdentity? child) =>
+        !id.Ambiguous && !id.DeletedSubtree && id.FirstChild != 0 &&
+        child == new FileIdentity(directory.Volume, id.FirstChild);
+}

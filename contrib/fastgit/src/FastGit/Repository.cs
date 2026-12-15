@@ -226,11 +226,13 @@ internal sealed partial class Repository(string root) : IDisposable
             records.Count != 0 && CanLimitUntracked ? ignored : null;
         bool checkLinks = ignoreWrites && canRelist && pending == null &&
             records.Count != 0 && watch!.Tracked != null;
+        bool cachedOutput = checkObjects || exact.Count != 0;
         var changes = watch!.Drain(
-            cachedOutput: checkObjects || exact.Count != 0,
+            cachedOutput: cachedOutput,
             relist: canRelist && pending == null ? RelistPaths : null,
             ignored: known, ownIndexLock: ownIndexLock, checkLinks: checkLinks,
-            largeRead: foregroundRead && index is { Entries.Length: > 4096 });
+            largeRead: foregroundRead && index is { Entries.Length: > 4096 },
+            gitlinks: index?.HasGitlinks ?? cachedOutput);
         RecordDrain(changes);
         if (changes.RelistImport) importedTrees++;
         if (ignored != null && (changes.Metadata || changes.Lost ||

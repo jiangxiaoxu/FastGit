@@ -75,8 +75,95 @@ function Assert-Query(
 	}
 }
 
+function Test-GitAlias(
+	[string]$Path, [byte[]]$Replacement, [string[]]$Query,
+	[string]$Initial, [string]$Changed
+) {
+	$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo))
+	if ($drive.DriveFormat -notin 'NTFS', 'ReFS') { return }
+	$alias = "$repo/.git/editor-state"
+	$original = [IO.File]::ReadAllBytes($Path)
+	$mtime = [IO.File]::GetLastWriteTimeUtc($Path)
+	if ($Replacement.Length -ne $original.Length) {
+		throw "Alias edit would change the size of $Path"
+	}
+	$null = New-Item -ItemType HardLink -Path $alias -Target $Path
+	try {
+		# Begin monitoring after link creation. The write alone must
+		# invalidate the cached result despite its unrelated name.
+		$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+		$null = Get-HotReadStats {
+			Assert-Query "before alias edit of $Path" $Query $Initial
+			Get-Stats
+		}
+		[IO.File]::WriteAllBytes($alias, $Replacement)
+		[IO.File]::SetLastWriteTimeUtc($alias, $mtime)
+		Assert-Query "alias edit of $Path" $Query $Changed
+	} finally {
+		[IO.File]::Delete($alias)
+		[IO.File]::WriteAllBytes($Path, $original)
+		[IO.File]::SetLastWriteTimeUtc($Path, $mtime)
+	}
+}
+
+function Test-LinkedInputs([string]$Repo, [string]$Common) {
+	$Common = $Common.Replace('\', '/')
+	$private = "$Common/worktrees/linked"
+	$index = "$private/index"
+	$exclude = "$Common/tools/excludes"
+	$include = "$private/tools/options"
+	$order = "$private/tools/order"
+	foreach ($dir in $Common, $private) {
+		[void][IO.Directory]::CreateDirectory("$dir/tools")
+	}
+	[IO.File]::WriteAllText($exclude, "loose-a`n")
+	[IO.File]::WriteAllText($include, "[status]`nshowUntrackedFiles = all`n")
+	[IO.File]::WriteAllText($order, "stable/3.txt`nstable/2.txt`n")
+	$null = Invoke-Native @('config', 'core.excludesFile', $exclude)
+	$null = Invoke-Native @('config', 'include.path', $include)
+	$null = Invoke-Native @('config', 'diff.orderFile', $order)
+
+	# Leave the input's size and timestamps unchanged. Only the
+	# notification names the file that invalidates the cached reply.
+	function Update-Rule([string]$Path, [string]$Text) {
+		$file = [IO.FileInfo]::new($Path)
+		$mtime = $file.LastWriteTimeUtc
+		if ($file.Length -ne [Text.Encoding]::UTF8.GetByteCount($Text)) {
+			throw "Rule size changed for $Path"
+		}
+		[IO.File]::WriteAllText($Path, $Text)
+		[IO.File]::SetLastWriteTimeUtc($Path, $mtime)
+	}
+
+	[IO.File]::WriteAllText("$repo/loose-a", 'a')
+	[IO.File]::WriteAllText("$repo/loose-b", 'b')
+	$null = Get-HotReadStats {
+		Assert-Query 'linked rules' $status '^\? loose-b\0$'
+		Get-Stats
+	}
+	Update-Rule $exclude "loose-b`n"
+	$null = Get-HotReadStats {
+		Assert-Query 'common excludes' $status '^\? loose-a\0$'
+		Get-Stats
+	}
+	Update-Rule $include "[status]`nshowUntrackedFiles =  no`n"
+	Assert-Query 'private include' $status '^$'
+
+	foreach ($i in 2, 3) {
+		[IO.File]::WriteAllText("$repo/stable/$i.txt", "changed $i`n")
+	}
+	$diff = 'diff', '--name-only', '-z', '--', 'stable/'
+	$null = Get-HotReadStats {
+		Assert-Query 'linked order' $diff '^stable/3\.txt\0stable/2\.txt\0$'
+		Get-Stats
+	}
+	Update-Rule $order "stable/2.txt`nstable/3.txt`n"
+	Assert-Query 'private order' $diff '^stable/2\.txt\0stable/3\.txt\0$'
+}
+
 $sandbox = New-TestSandbox
 $repo = "$sandbox/index changes"
+$linked = "$sandbox/linked"
 $index = "$repo/.git/index"
 $tracked = "$repo/tracked.txt"
 try {
@@ -207,15 +294,18 @@ try {
 		$data = [IO.File]::ReadAllBytes($index)
 		if ($data[-20..-1] -ne 0) { throw 'Expected a zero checksum' }
 		if ($rev -eq 'main^') {
-			$length = $data.Length
+			$stagedIndex = $data
+			$stagedOid = $oid
 			Assert-Query 'external skipHash stage' $all '^1 MM '
 		} else {
-			if ($data.Length -ne $length) {
+			if ($data.Length -ne $stagedIndex.Length) {
 				throw 'skipHash index size changed'
 			}
 			Assert-Query 'external skipHash restore' $all '^$'
 		}
 	}
+	Test-GitAlias $index $stagedIndex $stage "$oid 0\ttracked\.txt\0" `
+		"$stagedOid 0\ttracked\.txt\0"
 	$null = Invoke-Native @('mv', 'old.txt', 'new name.txt')
 	$rename = '^2 R\. .* R100 new name\.txt\0old\.txt\0$'
 	Assert-Query 'staged rename' $all $rename
@@ -235,7 +325,12 @@ try {
 	Assert-Query 'same stat' $all '^$'
 	[IO.File]::SetLastWriteTimeUtc($index, $when)
 	Assert-Query 'index timestamp only' $all '^1 \.M .* old\.txt\0$'
+	# Keep Git's content check active, but skip the tree scan that
+	# could otherwise identify the tracked file by its USN file ID.
+	$edited = [IO.File]::ReadAllBytes($race)
 	[IO.File]::WriteAllBytes($race, $original)
+	[IO.File]::SetLastWriteTimeUtc($race, $when)
+	Test-GitAlias $race $edited ($status + '-uno') '^$' '^1 \.M .* old\.txt\0$'
 	$null = Invoke-Native @('update-index', '--refresh')
 	$null = Invoke-Native @('config', '--unset', 'core.trustctime')
 	Assert-Query 'restore racy path' $all '^$'
@@ -310,7 +405,11 @@ try {
 	Assert-Query 'untracked in submodule' $all $dirty
 	$null = Invoke-Native @('branch', 'another')
 	Assert-Query 'new ref with dirty submodule' $all $dirty
+
+	$null = Invoke-Native @('worktree', 'add', '-q', '--detach', $linked,
+		'detached-tip')
+	Test-LinkedInputs $linked "$repo/.git"
 	Write-Host 'Index change tests passed.'
 } finally {
-	Remove-TestSandbox @("$repo/sub", $repo)
+	Remove-TestSandbox @("$repo/sub", $repo, $linked)
 }

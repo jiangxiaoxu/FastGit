@@ -66,18 +66,40 @@ function Test-Refresh([string]$Index) {
         throw "Baseline cannot renew: $($before.renewalBlocker)"
     }
 
+    # Neither an editor's private files nor the main worktree's
+    # commit message affect this status, even in a linked worktree.
+    $editor = "$([IO.Path]::GetDirectoryName($Index))/tools/editor"
+    [void][IO.Directory]::CreateDirectory($editor)
+    [IO.File]::WriteAllText("$editor/state", 'initial')
+    [IO.File]::WriteAllText("$main/.git/COMMIT_EDITMSG", 'draft')
+    $prior = $before
+    $before = Read-Status $expected
+    if ($before.pid -ne $prior.pid -or $before.hits -ne $prior.hits + 1 -or
+        $before.misses -ne $prior.misses -or
+        $before.generation -ne $prior.generation -or
+        $before.baselineStarts -ne $prior.baselineStarts -or
+        $before.fullScans -ne $prior.fullScans -or
+        $before.forwarded -ne $prior.forwarded -or
+        $before.renewalBlocker -cne $prior.renewalBlocker) {
+        $stats = @($prior, $before) | ConvertTo-Json -Compress
+        throw "Unrelated Git files disrupted status reuse. $stats"
+    }
+
     # Two replacements must advance the expected ID twice. The third
     # must preserve the blocker from a different index.lock owner.
     foreach ($step in 1, 2, 3) {
         if ($step -eq 3) {
+            [IO.File]::WriteAllText("$editor/state", 'editing')
             [IO.File]::WriteAllText("$index.lock", 'external')
             [IO.File]::Delete("$index.lock")
+            [IO.File]::WriteAllText("$editor/state", 'saved')
             $prior = $before
             $before = Read-Status $expected
             if ($before.pid -ne $prior.pid -or
                 $before.baselineStarts -ne $prior.baselineStarts -or
-                ($before.journal -and !$before.renewalBlocker)) {
-                throw 'A foreign index lock should only block renewal'
+                ($before.journal -and $before.renewalBlocker -cne 'index-lock')) {
+                $stats = @($prior, $before) | ConvertTo-Json -Compress
+                throw "A foreign index lock should only block renewal. $stats"
             }
         }
         [IO.File]::SetLastWriteTimeUtc("$repo/file", $stamp.AddDays($step))

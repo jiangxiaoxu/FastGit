@@ -373,7 +373,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         Action<UInt128>? observeFile = null,
         Action<UInt128, UInt128, uint>? observeIndex = null,
         IgnoredDirectories? ignored = null, LfsSnapshots? lfs = null,
-        bool largeRead = false)
+        bool largeRead = false, GitMetadataBatch? gitChanges = null)
     {
         Batch++;
         deniedParent = null;
@@ -451,7 +451,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return "USN parent open failed: 87";
 
                 var error = Resolve(parents.Items, buffer, budget, changed,
-                    LinksChanged ? null : ignored,
+                    LinksChanged ? null : ignored, gitChanges,
                     out var uncertain, out var candidate, out var vanished,
                     out var write);
                 if (error == null)
@@ -482,6 +482,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return error;
                 // Never retain a partial parent map across a retry.
                 capture = null;
+                gitChanges?.ResetParents();
                 if (budget.Expired) return TimeLimit();
                 if (Query(_volume) is not { } latest ||
                     !latest.Covers(start) || latest.Next < position)
@@ -504,6 +505,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     private string? Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
         ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
+        GitMetadataBatch? gitChanges,
         out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
         out FileWrite? write)
@@ -543,6 +545,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 return DeletedDirectory;
             }
             capture?.Locate(id, changed.Count == before ? null : changed[^1]);
+            if (changed.Count != before && gitChanges != null &&
+                changed[^1].StartsWith(".git/", StringComparison.Ordinal))
+                gitChanges.Locate(changed[^1], id);
             // A deletion needs stronger proof from the watch below.
             // Keep unrelated ambiguity separate from that decision.
             if (changed.Count == before || id.DeletedSubtree) continue;

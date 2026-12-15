@@ -17,6 +17,7 @@ internal sealed class RepositoryLayout
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> worktreeInputs =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly MetadataInputs metadata;
     private readonly string? head;
     private readonly byte[]? rules;
     public bool RefDependentConfig { get; private set; }
@@ -52,6 +53,9 @@ internal sealed class RepositoryLayout
     public bool StandardLfs => !NeedsExactEnvironment && !HasPromisor &&
         !config.ContainsKey("lfs.storage") &&
         config.GetValueOrDefault("filter.lfs.process") == "git-lfs filter-process";
+    internal bool HasAttributeTree => config.ContainsKey("attr.tree");
+    internal bool CustomMetadata => NeedsExactEnvironment || HasPromisor ||
+        config.ContainsKey("lfs.storage") || HasAttributeTree;
     public bool MonitorConfigured { get; }
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value);
 
@@ -59,6 +63,12 @@ internal sealed class RepositoryLayout
     // the file's size and timestamps. DirectoryWatch uses forward slashes.
     public bool IsGitInput(string path) =>
         worktreeInputs.Contains(path.Replace('\\', '/'));
+
+    internal bool IsMetadataInput(string root, string path, ChangeKind kind) =>
+        metadata.Changed(root, path, kind);
+
+    internal bool ContainsMetadataInput(string directory, FileIdentity identity) =>
+        metadata.Contains(directory, identity);
 
     // Check only immediate parents, but account for inputs configured
     // through a different drive letter for the same physical directory.
@@ -146,13 +156,15 @@ internal sealed class RepositoryLayout
         Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitconfig"));
         ObserveRules("core.excludesfile", "ignore");
         ObserveRules("core.attributesfile", "attributes");
+        ObserveRules("diff.orderfile", null);
         Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitattributes"));
+        metadata = new(inputs.Keys);
 
         if (head != null && !NeedsExactEnvironment) rules = RuleSignature();
 
-        void ObserveRules(string key, string fallback)
+        void ObserveRules(string key, string? fallback)
         {
-            string standard = Path.Combine(xdg, "git", fallback);
+            string? standard = fallback == null ? null : Path.Combine(xdg, "git", fallback);
             foreach (var file in RuleFiles(config.GetValueOrDefault(key),
                 home, standard, Expand))
                 Observe(file);
@@ -176,9 +188,9 @@ internal sealed class RepositoryLayout
     // git_config_pathname falls back to XDG when an optional file
     // is absent. Keep watching the candidate as it can appear later.
     internal static string[] RuleFiles(string? value, string home,
-        string standard, Func<string, string> expand)
+        string? standard, Func<string, string> expand)
     {
-        if (value == null) return [standard];
+        if (value == null) return standard == null ? [] : [standard];
         const string marker = ":(optional)";
         bool optional = value.StartsWith(marker, StringComparison.Ordinal);
         if (optional) value = value[marker.Length..];
@@ -189,7 +201,7 @@ internal sealed class RepositoryLayout
         else if (value.StartsWith('~') ||
             value.StartsWith("%(prefix)/", StringComparison.Ordinal))
             value = expand(value);
-        return optional ? [value, standard] : [value];
+        return optional && standard != null ? [value, standard] : [value];
     }
 
     // Global rules and a linked worktree's current branch can live
@@ -269,7 +281,7 @@ internal sealed class RepositoryLayout
     {
         // 只读取会影响本工具行为的配置, 不收集其他配置的值.
         var result = git.Read("config", "--null", "--show-origin", "--get-regexp",
-            @"^(attr\.tree$|" +
+            @"^(attr\.tree$|diff\.orderfile$|" +
             @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|" +
             @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
@@ -321,5 +333,66 @@ internal sealed class RepositoryLayout
             if (key == "attr.tree") RefDependentConfig = true;
             config[key] = value;
         }
+    }
+}
+
+// Either metadata watch may report a config or rule file. A directory
+// swap can report just one of its ancestors, even for a missing include.
+internal sealed class MetadataInputs
+{
+    private readonly Dictionary<string, List<(string Path, bool Directory)>> byName =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal MetadataInputs(IEnumerable<string> files)
+    {
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string file in files)
+        {
+            Add(file, false);
+            for (string? dir = Path.GetDirectoryName(file);
+                dir != null && directories.Add(dir); dir = Path.GetDirectoryName(dir))
+                Add(dir, true);
+        }
+
+        void Add(string path, bool directory)
+        {
+            string name = Path.GetFileName(path);
+            if (name.Length == 0) return;
+            if (!byName.TryGetValue(name, out var paths))
+                byName[name] = paths = [];
+            paths.Add((path, directory));
+        }
+    }
+
+    internal bool Changed(string root, string path, ChangeKind kind)
+    {
+        if (!byName.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(
+            Path.GetFileName(path.AsSpan()), out var paths)) return false;
+
+        // The input may use another drive for the same location. Compare
+        // parents because the named entry may already have disappeared.
+        string? full = null;
+        FileIdentity? parent = null;
+        foreach (var (candidate, directory) in paths)
+        {
+            if (directory && kind == ChangeKind.Modified) continue;
+            full ??= Path.GetFullPath(path, root);
+            if (candidate.Equals(full, StringComparison.OrdinalIgnoreCase)) return true;
+            parent ??= FileIdentity.At(Path.GetDirectoryName(full)!);
+            if (parent != null && FileIdentity.At(Path.GetDirectoryName(candidate)!) == parent)
+                return true;
+        }
+        return false;
+    }
+
+    internal bool Contains(string directory, FileIdentity identity)
+    {
+        if (!byName.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(
+            Path.GetFileName(directory.AsSpan()), out var paths)) return false;
+        foreach (var (candidate, isDirectory) in paths)
+            if (isDirectory && (candidate.Equals(directory, StringComparison.OrdinalIgnoreCase) ||
+                FileIdentity.At(candidate) == identity))
+                return true;
+        return false;
     }
 }
