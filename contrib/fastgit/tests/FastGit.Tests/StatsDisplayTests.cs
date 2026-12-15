@@ -26,6 +26,18 @@ public sealed class StatsDisplayTests
     }
 
     [Fact]
+    public void RetainedHistoryIsASubsetOfVerifiedDeletes()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"recoveredDeletes":8,
+             "recoveredDeletesFromMemory":4}
+            """;
+        Assert.Contains("late final deletes 8   from retained history 4",
+            Display(payload, "--full").Utf8);
+        Assert.DoesNotContain("recoveredDeletes", Display(payload, "--json").Utf8);
+    }
+
+    [Fact]
     public void ReplyCapacityIsReportedOnlyInFullStats()
     {
         const string payload = """

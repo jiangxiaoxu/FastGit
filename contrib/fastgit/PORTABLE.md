@@ -215,11 +215,18 @@ the next status or run the disk check under [Diagnostics](#diagnostics).
 
 On ReFS, a file can stay open after its name has been removed. When
 the last handle closes, the USN journal can record the deletion with
-a zero parent ID. FastGit accepts the record only if a bounded journal
-read confirms that the same regular file stayed in one directory from
-creation through deletion. FastGit starts with 512 KiB and widens
-the search only if the creation record is missing. The final window
-is 8 MiB, or 16 MiB for a large foreground read with time remaining.
+a zero parent ID. FastGit requires a continuous journal history showing
+that the same regular file stayed in one directory from creation through
+deletion. If the first 64 KiB page of a batch already contains the
+complete sequence from creation through unlink, the daemon can retain
+that evidence for up to 128 file IDs per worktree. It checks subsequent
+records for conflicts and verifies the directory again on final close.
+This can cover delays longer than the journal read window.
+
+If any file lacks that evidence, FastGit checks the whole batch on
+disk. It starts with 512 KiB and widens the search only if the creation
+record is missing. The final window is 8 MiB, or 16 MiB for a large
+foreground read with time remaining.
 The directory must resolve outside the worktree and Git metadata and
 contain no monitored Git inputs. The daemon still checks directory
 moves and link changes. Unknown changes or incomplete evidence leave
@@ -305,6 +312,7 @@ Counters accumulate for the lifetime of the process.
 | `ignoredWrites` | Confirmed writes did not affect ordinary status. |
 | `journalWrites` | The journal alone identified an ignored write. |
 | `recoveredDeletes` | The daemon verified a late ReFS delete record against the USN journal. |
+| `recoveredDeletesFromMemory` | The subset verified with continuous history retained across requests. |
 | `importedTrees` | A directory import qualified for a scoped relist. |
 | `backgroundStats` | It checked ordinary files before the next query. |
 | `coalescedEvents` | Repeated notifications were combined. |

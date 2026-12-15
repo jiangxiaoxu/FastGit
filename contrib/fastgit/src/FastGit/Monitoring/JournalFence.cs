@@ -24,10 +24,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private Action<UInt128, UInt128, uint>? indexObserver;
     private LfsSnapshots? snapshots;
     private DeferredDeletes? deferred;
+    private DeferredDeletes? pendingDeletes;
     private (UInt128 Id, bool Extended)? deniedParent;
 
     public bool RetryLater { get; private set; }
     internal long RecoveredDeletes { get; private set; }
+    internal long RecoveredDeletesFromMemory { get; private set; }
     public bool LinksChanged { get; private set; }
     public string? GapDetail { get; private set; }
     internal long Batch { get; private set; }
@@ -337,6 +339,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             return null;
         }
         probe._cursor = start;
+        probe.pendingDeletes = pendingDeletes?.CopyExcept();
         var issue = probe.Drain([], out _, out _, out _);
         if (progress.Confirm(end.Next, probe.deniedParent))
         {
@@ -380,13 +383,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ambiguous = false;
         deleted = null;
         writes = null;
+        // Publish pending histories only with a successful cursor advance.
+        var pending = pendingDeletes;
+        pendingDeletes = null;
         var previous = _cursor;
         _cursor = Query(_volume);
         if (previous is not { } start || _cursor is not { } end ||
             !end.Covers(start))
             return "USN journal discontinuity";
+        if (pending != null && pending.First < end.First) pending = null;
         if (start.Next == end.Next)
+        {
+            pendingDeletes = pending;
             return null;
+        }
 
         var parents = new ParentBatch(stackalloc ParentId[InlineParents]);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
@@ -406,7 +416,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     if (!ReadPage(_volume, start.Journal, position,
                         buffer.AsSpan(0, PageSize), out int size))
                         return "USN read failed";
-                    if (!parents.Append(buffer.AsSpan(0, size), ref position,
+                    long before = position;
+                    var page = buffer.AsSpan(0, size);
+                    if (!parents.Append(page, ref position,
                         ref budget, out var pageError, this, observeFile))
                     {
                         if (budget.Expired) return TimeLimit();
@@ -418,6 +430,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             _ => "USN invalid page"
                         };
                     }
+                    if (pending != null && !pending.Continue(page, before, position, deferred))
+                        pending = null;
+                    else if (before == start.Next && LinksChanged && _layout != null)
+                        pending = DeferredDeletes.Remember(page, before, position, pending);
                 }
 
                 // Recheck extended reads even on an exact page boundary.
@@ -442,11 +458,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 {
                     if (deferred != null)
                     {
-                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget))
+                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending))
                             return "USN missing parent";
                         RecoveredDeletes += deferred.Count;
+                        pending = pending?.CopyExcept(deferred);
                     }
                     _cursor = consumed;
+                    if (pending != null && pending.First >= consumed.First)
+                        pendingDeletes = pending;
                     ambiguous = uncertain;
                     deleted = candidate;
                     if (changed.Count == 1 && write is { } single)

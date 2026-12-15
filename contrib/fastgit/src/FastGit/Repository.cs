@@ -15,7 +15,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private UntrackedPaths? untracked;
     private IgnoredDirectories? ignored;
     private long ignoredWrites, journalWrites, importedTrees;
-    private long priorRecoveredDeletes;
+    private long priorRecoveredDeletes, priorMemoryRecoveries;
     private int peakBatchBytes, peakQueueBytes;
     private RefreshPlan? refresh;
     private readonly Dictionary<string, StatusRecords> records = new();
@@ -847,6 +847,7 @@ internal sealed partial class Repository(string root) : IDisposable
             // The idle collector can retire a watch before its next drain.
             RecordWatchPeaks(watch);
             priorRecoveredDeletes += watch.RecoveredDeletes;
+            priorMemoryRecoveries += watch.RecoveredDeletesFromMemory;
             lastInvalidation = reason ?? "cache cleared";
             lastRenewalBlocker = reason is "snapshot expired" or
                 "snapshot renewal unavailable" or

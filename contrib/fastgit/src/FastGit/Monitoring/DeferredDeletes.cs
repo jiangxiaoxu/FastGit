@@ -9,6 +9,7 @@ namespace FastGit;
 internal sealed class DeferredDeletes
 {
     internal const int Limit = 32;
+    internal const int PendingLimit = 128;
     internal static bool IsDetail(string? detail) => detail is
         "parentless directory" or "parentless data change" or
         "parentless link change" or "unclassified parentless record" or
@@ -27,8 +28,10 @@ internal sealed class DeferredDeletes
         OldName, NewName, NewName | Close, Link | Close, Delete | Close
     ];
 
-    private sealed class History(long terminal)
+    private sealed class History(long terminal, long from = 0)
     {
+        internal long Terminal = terminal;
+        internal readonly long From = from;
         internal UInt128 Parent;
         internal int Step;
 
@@ -40,13 +43,14 @@ internal sealed class DeferredDeletes
             if (Step >= Sequence.Length || reason != Sequence[Step])
                 return false;
             return ++Step == Sequence.Length
-                ? parent == 0 && usn == terminal
-                : parent != 0 && parent == Parent && usn < terminal;
+                ? parent == 0 && usn == Terminal
+                : parent != 0 && parent == Parent && usn < Terminal;
         }
     }
 
     private readonly Dictionary<UInt128, History> files = [];
     private readonly HashSet<UInt128> parents = [];
+    private long through;
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
@@ -64,6 +68,91 @@ internal sealed class DeferredDeletes
         parents.Clear();
         MissingStart = false;
         foreach (var file in files.Values) file.Step = 0;
+    }
+
+    // On the first page of a drain we already have the whole batch
+    // prefix in memory. Keep only complete births through LINK | CLOSE.
+    // Later pages cannot rule out an earlier conflict in the batch.
+    internal static DeferredDeletes? Remember(ReadOnlySpan<byte> page,
+        long position, long end, DeferredDeletes? pending)
+    {
+        if (page.Length <= 8 || ReadInt64LittleEndian(page) != end) return pending;
+        var links = new DeferredDeletes { First = position, through = end };
+        for (var data = page[8..]; !data.IsEmpty;)
+        {
+            int size = JournalFence.RecordSize(data, position, end,
+                out _, out bool extended);
+            if (size == 0 || !extended) return pending;
+            if (ReadUInt32LittleEndian(data[56..]) == (Link | Close))
+            {
+                var child = ReadUInt128LittleEndian(data[8..]);
+                if (child == 0 || pending?.files.ContainsKey(child) == true ||
+                    links.Count + (pending?.Count ?? 0) >= PendingLimit ||
+                    !links.files.TryAdd(child, new History(long.MaxValue, position))) return pending;
+            }
+            data = data[size..];
+        }
+        if (links.Count == 0 || !links.Replay(page, ref position, end) ||
+            !links.files.Values.All(file => file.Step == Sequence.Length - 1))
+            return pending;
+        if (pending == null) return links;
+        foreach (var (id, file) in links.files) pending.files.Add(id, file);
+        pending.parents.UnionWith(links.parents);
+        return pending;
+    }
+
+    // The active reader registers the exact final USN. Replay keeps
+    // watching the closed IDs through the rest of this drain as well.
+    internal bool Continue(ReadOnlySpan<byte> page, long position, long end,
+        DeferredDeletes? closing)
+    {
+        if (position != through || page.Length <= 8 || ReadInt64LittleEndian(page) != end)
+            return false;
+        if (closing != null)
+            foreach (var (id, file) in closing.files)
+                if (files.TryGetValue(id, out var saved)) saved.Terminal = file.Terminal;
+        if (!Replay(page, ref position, end)) return false;
+        through = position;
+        return true;
+    }
+
+    // The original replay also checks for reused IDs before CREATE.
+    // Every closing file must cover its entire lookback, even when an
+    // earlier group in the same cache has a longer history.
+    internal long ReplayStart(long start, JournalFence.Watermark end, int distance) =>
+        Math.Max(end.First, Math.Min(start, (First - distance) & ~4095L));
+
+    internal bool Restore(DeferredDeletes pending, long start,
+        JournalFence.Watermark end, int maxHistory)
+    {
+        if (Count == 0 || pending.First < end.First || pending.through != end.Next)
+            return false;
+        long first = ReplayStart(start, end, maxHistory);
+        foreach (var (id, file) in files)
+        {
+            if (!pending.files.TryGetValue(id, out var saved) ||
+                saved.From > first || saved.Step != Sequence.Length ||
+                saved.Terminal != file.Terminal)
+                return false;
+            file.Parent = saved.Parent;
+            file.Step = saved.Step;
+            parents.Add(file.Parent);
+        }
+        return true;
+    }
+
+    internal DeferredDeletes? CopyExcept(DeferredDeletes? closing = null)
+    {
+        var copy = new DeferredDeletes { through = through };
+        foreach (var (id, file) in files)
+        {
+            if (closing?.files.ContainsKey(id) == true) continue;
+            copy.First = Math.Min(copy.First, file.From);
+            copy.files.Add(id, new History(file.Terminal, file.From)
+                { Parent = file.Parent, Step = file.Step });
+            copy.parents.Add(file.Parent);
+        }
+        return copy.Count == 0 ? null : copy;
     }
 
     // This is a separate, bounded read. Never deliver a historical event
@@ -123,26 +212,40 @@ internal sealed class DeferredDeletes
 internal sealed unsafe partial class JournalFence
 {
     // Only take this path for parentless final closes. The original
-    // cursor can be newer than both creation and unlink. Start with a
-    // short interval, then try a wider one only if creation was missing.
+    // cursor can be newer than both creation and unlink. Reuse complete
+    // history if available, otherwise widen a bounded journal read.
     private bool ConfirmDeletes(DeferredDeletes deletes, long start,
-        Watermark end, byte[] buffer, ReadBudget budget)
+        Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending)
     {
         GapDetail = "delete history incomplete";
         if (_layout == null || !IsReFS()) return false;
         int maxHistory = budget.BeginHistory();
+        if (pending != null && deletes.Restore(pending, start, end, maxHistory))
+        {
+            if (!Confirm(pending.First)) return false;
+            RecoveredDeletesFromMemory += deletes.Count;
+            return true;
+        }
         ReadOnlySpan<int> distances = [512 * 1024, 4 * 1024 * 1024, maxHistory];
         foreach (int distance in distances)
         {
             // Never cut off an earlier conflicting event in this drain.
-            long first = Math.Max(end.First, Math.Min(start,
-                (deletes.First - distance) & ~4095L));
+            long first = deletes.ReplayStart(start, end, distance);
             deletes.Rewind();
             if (!Replay(first, end.Next))
             {
                 if (deletes.MissingStart && first != end.First) continue;
                 return false;
             }
+            return Confirm(first);
+        }
+        // The journal still has older records. A foreground read may
+        // reach them even if the shorter scan probe could not.
+        GapDetail = "delete history window exhausted";
+        return false;
+
+        bool Confirm(long first)
+        {
             if (!deletes.Confirm(id => InBudget() && OutsideWatch(id))) return false;
 
             // The name returned by OpenFileById must still be covered
@@ -161,10 +264,6 @@ internal sealed unsafe partial class JournalFence
             GapDetail = null;
             return true;
         }
-        // The journal still has older records. A foreground read may
-        // reach them even if the shorter scan probe could not.
-        GapDetail = "delete history window exhausted";
-        return false;
 
         bool InBudget()
         {

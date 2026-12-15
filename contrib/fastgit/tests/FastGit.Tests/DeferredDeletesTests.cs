@@ -5,6 +5,7 @@ namespace FastGit;
 public sealed class DeferredDeletesTests
 {
     private const int Size = 80;
+    private const int MaxHistory = 16 * 1024 * 1024;
     private static readonly UInt128 Child = ((UInt128)1 << 96) + 7;
     private static readonly UInt128 Parent = Child + 1;
 
@@ -43,6 +44,219 @@ public sealed class DeferredDeletesTests
             data = data[Size..];
         }
         return page;
+    }
+
+    private static DeferredDeletes Remember(params Entry[] birth) =>
+        Assert.IsType<DeferredDeletes>(DeferredDeletes.Remember(Page(0, birth),
+            Usn(0), Usn(birth.Length), null));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RememberedUnlinkCanOutliveTheLargestReadWindow(bool renamed)
+    {
+        Entry[] birth = renamed ? History[..^1] : [.. History[..3], History[^2]];
+        var pending = Remember(birth);
+        const int far = 1 << 18; // 20 MiB of logical journal progress.
+        var filler = Page(birth.Length, new Entry(7, 8, 1));
+        WriteInt64LittleEndian(filler, Usn(far));
+        Assert.True(pending.Continue(filler, Usn(birth.Length), Usn(far), null));
+
+        // A scan probe must not consume the real reader's evidence.
+        var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
+        foreach (var reader in new[] { probe, pending })
+        {
+            var close = new DeferredDeletes();
+            Assert.True(close.Add(Child, Usn(far)));
+            var end = new JournalFence.Watermark(1, Usn(0), Usn(far + 1));
+            Assert.False(close.Restore(reader, Usn(far), end, MaxHistory));
+            Assert.True(reader.Continue(Page(far, History[^1]), Usn(far), end.Next, close));
+            Assert.False(close.Restore(reader, Usn(far), end with { First = Usn(1) }, MaxHistory));
+            Assert.False(close.Restore(reader, Usn(far), end with { Next = end.Next + 1 }, MaxHistory));
+            Assert.True(close.Restore(reader, Usn(far), end, MaxHistory));
+            Assert.False(close.Confirm(_ => false));
+            Assert.True(close.Confirm(id => id == Parent));
+            Assert.Null(reader.CopyExcept(close));
+
+            // A move during parent resolution still invalidates the result.
+            long position = end.Next;
+            Assert.False(close.Replay(Page(far + 1, new Entry(7, 8, 0x1000,
+                Attributes: (uint)FileAttributes.Directory)), ref position, Usn(far + 2)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OlderGroupsCannotHideAnEarlierUseOfANewId(bool asParent)
+    {
+        UInt128 older = Child + ((UInt128)1 << 64);
+        Entry conflict = asParent ? new(7, Child, 1) : new(Child, Parent, 1);
+        Entry[] first = [.. History[..^1].Select(e => e with { Child = older }), conflict];
+        var pending = Remember(first);
+        var birth = Page(8, History[..^1]);
+        Assert.True(pending.Continue(birth, Usn(8), Usn(15), null));
+        pending = Assert.IsType<DeferredDeletes>(
+            DeferredDeletes.Remember(birth, Usn(8), Usn(15), pending));
+        Assert.Equal(2, pending.Count);
+
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(older, Usn(15)));
+        Assert.True(close.Add(Child, Usn(16)));
+        var terminals = Page(15, History[^1] with { Child = older }, History[^1]);
+        Assert.True(pending.Continue(terminals, Usn(15), Usn(17), close));
+        Assert.False(close.Restore(pending, Usn(15), new(1, Usn(0), Usn(17)), MaxHistory));
+
+        // The original replay sees the conflict before the second birth.
+        close.Rewind();
+        long position = Usn(0);
+        Assert.False(close.Replay(Page(0, first), ref position, Usn(17)));
+    }
+
+    [Fact]
+    public void OneUncachedCloseRequiresAReplayForTheWholeGroup()
+    {
+        UInt128 other = Child + 10, directory = Parent + 10;
+        var pending = Remember(History[..^1]);
+        var birth = History[..^1].Select(e =>
+            e with { Child = other, Parent = directory }).ToArray();
+        Assert.True(pending.Continue(Page(7, birth), Usn(7), Usn(14), null));
+
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(14)));
+        Assert.True(close.Add(other, Usn(15)));
+        Entry[] terminals = [History[^1], History[^1] with { Child = other }];
+        Assert.True(pending.Continue(Page(14, terminals), Usn(14), Usn(16), close));
+        Assert.False(close.Restore(pending, Usn(7), new(1, Usn(0), Usn(16)), MaxHistory));
+        Assert.False(close.Confirm(_ => true));
+
+        close.Rewind();
+        long position = Usn(0);
+        var page = Page(0, [.. History[..^1], .. birth, .. terminals]);
+        Assert.True(close.Replay(page, ref position, Usn(16)));
+        HashSet<UInt128> expected = [Parent, directory];
+        Assert.True(close.Confirm(expected.Remove));
+        Assert.Empty(expected);
+    }
+
+    [Theory]
+    [InlineData(8, 4095, false)]
+    [InlineData(8, 4096, true)]
+    [InlineData(16, 4095, false)]
+    [InlineData(16, 4096, true)]
+    public void CoverageIncludesPageAlignmentAndTheWholeDrain(int mib, int tail, bool expected)
+    {
+        int window = mib * 1024 * 1024;
+        var pending = Assert.IsType<DeferredDeletes>(DeferredDeletes.Remember(
+            Page(1, History[..^1]), Usn(1), Usn(8), null));
+        long terminal = Usn(0) + window + tail;
+        var page = Page(8, History[^1]);
+        WriteInt64LittleEndian(page.AsSpan(8 + 40), terminal);
+        WriteInt64LittleEndian(page, terminal + Size);
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, terminal));
+        var end = new JournalFence.Watermark(1, Usn(0), terminal + Size);
+        Assert.True(pending.Continue(page, Usn(8), end.Next, close));
+        Assert.False(close.Restore(pending, Usn(0), end, window));
+        Assert.Equal(expected, close.Restore(pending, Usn(8), end, window));
+    }
+
+    [Fact]
+    public void IncompleteOrConflictingFirstPageDoesNotSeedLaterDeletes()
+    {
+        foreach (var birth in new Entry[][]
+        {
+            History[1..^1], History[..^2], History,
+            [new(7, Child, 1), .. History[..^1]],
+            [History[0], .. History[..^1]],
+            [.. History[..^2], History[^2] with { Parent = 8 }],
+            [.. History[..^2], History[^2] with { Source = 1 }],
+            [.. History[..^2], History[^2] with { Attributes = 0x420 }]
+        })
+            Assert.Null(DeferredDeletes.Remember(Page(0, birth),
+                Usn(0), Usn(birth.Length), null));
+    }
+
+    [Fact]
+    public void RememberedIdsRequireContinuousStrictPagesUntilTheEndOfTheDrain()
+    {
+        const uint directory = (uint)FileAttributes.Directory;
+        var birth = History[..^1];
+        var pending = Remember(birth);
+        long start = Usn(7), end = Usn(8);
+        var ordinary = Page(7, new Entry(7, 8, 1));
+        Assert.False(pending.Continue(ordinary, start + 1, end, null));
+        Assert.False(pending.Continue(ordinary, start, end - 1, null));
+        foreach (var offset in new[] { 4, 6 })
+        {
+            var changed = ordinary.ToArray();
+            WriteUInt16LittleEndian(changed.AsSpan(8 + offset), 2);
+            Assert.False(pending.Continue(changed, start, end, null));
+        }
+        var repeated = Page(7, new Entry(7, 8, 1), new Entry(7, 8, 1));
+        WriteInt64LittleEndian(repeated.AsSpan(8 + Size + 40), start);
+        Assert.False(pending.Continue(repeated, start, Usn(9), null));
+
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, start));
+        foreach (var conflict in new Entry[]
+        {
+            new(Child, Parent, 1), new(7, Child, 1), History[0], History[^2],
+            new(Parent, 8, 1), new(Parent, 8, 0x100, Attributes: directory),
+            new(Parent, 8, 0x80000200, Attributes: directory),
+            new(7, 8, 0x1000, Attributes: directory),
+            new(7, 8, 0x2000, Attributes: directory),
+            new(7, 8, 0x100000, Attributes: directory)
+        })
+        {
+            Assert.False(Remember(birth).Continue(Page(7, conflict), start, end, null));
+            Assert.False(Remember(birth).Continue(Page(7, History[^1], conflict),
+                start, Usn(9), close));
+        }
+        Assert.False(Remember(birth).Continue(Page(7, History[^1]), start, end, null));
+        Assert.False(Remember(birth).Continue(Page(7, History[^1] with { Source = 1 }),
+            start, end, close));
+    }
+
+    [Fact]
+    public void SeparateCloseGroupsShareTheBoundWithoutLosingEarlierUnlinks()
+    {
+        static UInt128 Id(int i) => Child + ((UInt128)(uint)i << 64);
+        const int limit = DeferredDeletes.PendingLimit, batch = DeferredDeletes.Limit;
+        DeferredDeletes? pending = null;
+        int offset = 0;
+        for (int first = 0; first <= limit; first += batch)
+        {
+            var births = History[..^1].SelectMany(entry => Enumerable.Range(first, batch)
+                .Select(i => entry with { Child = Id(i) })).ToArray();
+            var page = Page(offset, births);
+            long start = Usn(offset), end = Usn(offset += births.Length);
+            if (pending != null) Assert.True(pending.Continue(page, start, end, null));
+            pending = DeferredDeletes.Remember(page, start, end, pending);
+            Assert.NotNull(pending);
+            Assert.Equal(Math.Min(first + batch, limit), pending.Count);
+        }
+        var filler = Page(offset, new Entry(7, 8, 1));
+        long before = Usn(offset);
+        WriteInt64LittleEndian(filler, Usn(offset += 1 << 18));
+        Assert.NotNull(pending);
+        Assert.True(pending.Continue(filler, before, Usn(offset), null));
+        for (int last = limit; last > 0; last -= batch)
+        {
+            Assert.NotNull(pending);
+            var close = new DeferredDeletes();
+            var entries = Enumerable.Range(last - batch, batch)
+                .Select(i => History[^1] with { Child = Id(i) }).ToArray();
+            for (int i = 0; i < batch; i++)
+                Assert.True(close.Add(entries[i].Child, Usn(offset + i)));
+            var page = Page(offset, entries);
+            long start = Usn(offset), end = Usn(offset += batch);
+            Assert.True(pending.Continue(page, start, end, close));
+            Assert.True(close.Restore(pending, start, new(1, Usn(0), end), MaxHistory));
+            Assert.True(close.Confirm(id => id == Parent));
+            pending = pending.CopyExcept(close);
+        }
+        Assert.Null(pending);
     }
 
     [Theory]

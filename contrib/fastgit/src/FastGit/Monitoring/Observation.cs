@@ -34,6 +34,7 @@ internal sealed class Observation : IDisposable
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
     internal long RecoveredDeletes => journal?.RecoveredDeletes ?? 0;
+    internal long RecoveredDeletesFromMemory => journal?.RecoveredDeletesFromMemory ?? 0;
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public string? RenewalBlocker => renewal.Blocker;
