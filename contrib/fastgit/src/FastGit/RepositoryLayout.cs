@@ -15,6 +15,8 @@ internal sealed class RepositoryLayout
 {
     private readonly Dictionary<string, string> config = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (FileIdentity Id, long ChangeTime)> externalInputs =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> worktreeInputs =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly MetadataInputs metadata;
@@ -57,7 +59,8 @@ internal sealed class RepositoryLayout
     internal bool CustomMetadata => NeedsExactEnvironment || HasPromisor ||
         config.ContainsKey("lfs.storage") || HasAttributeTree;
     public bool MonitorConfigured { get; }
-    public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value);
+    public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value) ||
+        externalInputs.Any(x => FileIdentity.VersionAt(x.Key) != x.Value);
 
     // A worktree notification is evidence even if an editor restored
     // the file's size and timestamps. DirectoryWatch uses forward slashes.
@@ -267,9 +270,16 @@ internal sealed class RepositoryLayout
     {
         if (string.IsNullOrEmpty(path)) return;
         string full = Path.GetFullPath(path, Root);
-        if (inputs.TryAdd(full, Stamp.Read(full)) &&
-            WorktreeInput(Root, full) is { } relative)
+        var stamp = Stamp.Read(full);
+        if (!inputs.TryAdd(full, stamp)) return;
+        if (WorktreeInput(Root, full) is { } relative)
             worktreeInputs.Add(relative);
+        // A file outside all three watches can change even during an
+        // otherwise quiet batch, or live on a different journal volume.
+        else if (stamp != default && WorktreeInput(GitDir, full) == null &&
+            WorktreeInput(CommonDir, full) == null)
+            externalInputs.Add(full, FileIdentity.VersionAt(full) ??
+                throw new NotSupportedException("cannot identify external Git input"));
     }
 
     internal static string? WorktreeInput(string root, string full)

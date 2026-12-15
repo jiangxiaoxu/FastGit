@@ -123,8 +123,7 @@ function Test-LinkedInputs([string]$Repo, [string]$Common) {
 	$null = Invoke-Native @('config', 'include.path', $include)
 	$null = Invoke-Native @('config', 'diff.orderFile', $order)
 
-	# Leave the input's size and timestamps unchanged. Only the
-	# notification names the file that invalidates the cached reply.
+	# Leave the input's size and timestamps unchanged.
 	function Update-Rule([string]$Path, [string]$Text) {
 		$file = [IO.FileInfo]::new($Path)
 		$mtime = $file.LastWriteTimeUtc
@@ -146,6 +145,16 @@ function Test-LinkedInputs([string]$Repo, [string]$Common) {
 		Assert-Query 'common excludes' $status '^\? loose-a\0$'
 		Get-Stats
 	}
+	# No directory notification covers a rule outside both worktrees.
+	$external = "$sandbox/excludes".Replace('\', '/')
+	[IO.File]::Copy($exclude, $external)
+	$null = Invoke-Native @('config', 'core.excludesFile', $external)
+	$null = Get-HotReadStats {
+		Assert-Query 'external excludes' $status '^\? loose-a\0$'
+		Get-Stats
+	}
+	Update-Rule $external "loose-a`n"
+	Assert-Query 'external rule edit' $status '^\? loose-b\0$'
 	Update-Rule $include "[status]`nshowUntrackedFiles =  no`n"
 	Assert-Query 'private include' $status '^$'
 
@@ -159,6 +168,25 @@ function Test-LinkedInputs([string]$Repo, [string]$Common) {
 	}
 	Update-Rule $order "stable/2.txt`nstable/3.txt`n"
 	Assert-Query 'private order' $diff '^stable/2\.txt\0stable/3\.txt\0$'
+
+	$external = "$sandbox/order".Replace('\', '/')
+	[IO.File]::Copy($order, $external)
+	$null = Invoke-Native @('config', 'diff.orderFile', $external)
+	$null = Get-HotReadStats {
+		Assert-Query 'external order' $diff '^stable/2\.txt\0stable/3\.txt\0$'
+		Get-Stats
+	}
+	$prior = Get-Item -LiteralPath $external | Select-Object Length, CreationTimeUtc, LastWriteTimeUtc
+	[IO.File]::WriteAllText("$external.new", "stable/3.txt`nstable/2.txt`n")
+	[IO.File]::Move("$external.new", $external, $true)
+	[IO.File]::SetCreationTimeUtc($external, $prior.CreationTimeUtc)
+	[IO.File]::SetLastWriteTimeUtc($external, $prior.LastWriteTimeUtc)
+	$current = Get-Item -LiteralPath $external
+	if ($current.Length -ne $prior.Length -or $current.CreationTimeUtc -ne $prior.CreationTimeUtc -or
+		$current.LastWriteTimeUtc -ne $prior.LastWriteTimeUtc) {
+		throw 'External order replacement changed the file stamp'
+	}
+	Assert-Query 'external order replacement' $diff '^stable/3\.txt\0stable/2\.txt\0$'
 }
 
 $sandbox = New-TestSandbox
