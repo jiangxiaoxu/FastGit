@@ -22,6 +22,22 @@ public sealed class StatsDisplayTests
         Assert.False(summary.TryGetProperty("processorAffinity", out _));
         Assert.Contains("daemon unknown (PID 42)", Display(old).Utf8);
         Assert.DoesNotContain("Idle cache", Display(old, "--full").Utf8);
+        Assert.DoesNotContain("Reply cache", Display(old, "--full").Utf8);
+    }
+
+    [Fact]
+    public void ReplyCapacityIsReportedOnlyInFullStats()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"cachedReplies":9,
+             "cachedReplyBytes":1048576,"replyEvictions":3}
+            """;
+        var full = Display(payload, "--full").Utf8;
+        Assert.Contains("Reply cache", full);
+        Assert.Contains("9 entries", full);
+        Assert.Contains("capacity evictions 3", full);
+        Assert.DoesNotContain("Reply cache", Display(payload).Utf8);
+        Assert.DoesNotContain("cachedReplies", Display(payload, "--json").Utf8);
     }
 
     [Theory]

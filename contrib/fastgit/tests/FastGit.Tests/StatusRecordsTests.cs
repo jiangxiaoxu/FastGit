@@ -14,6 +14,26 @@ public sealed class StatusRecordsTests
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
 
     [Fact]
+    public void CachedNamesCanExceedTheCommandLineBudget()
+    {
+        var records = StatusRecords.Parse([]);
+        var names = Enumerable.Range(0, 4096).Select(i => $"dir/{i:D4}").ToArray();
+        Assert.True(records.ReplaceUntracked(null, names));
+        Assert.Equal(string.Join('\0', names), records.UntrackedKey);
+        Assert.False(StatusRecords.Fits([.. names]));
+        Assert.Equal("dir", Assert.Single(StatusRecords.Compact(names)!));
+        var before = records.UntrackedKey;
+        names[^1] = "dir/last";
+        Assert.True(records.ReplaceUntracked(null, names));
+        Assert.NotEqual(before, records.UntrackedKey);
+        Assert.True(records.ReplaceUntracked(null, [.. names, "extra"]));
+        Assert.Null(records.UntrackedKey);
+        var longNames = names.Select(x => x + new string('a', 64)).ToArray();
+        Assert.True(records.ReplaceUntracked(null, longNames));
+        Assert.Null(records.UntrackedKey);
+    }
+
+    [Fact]
     public void PreservesNulRecordsAndHandlesQuotedRenameDirections()
     {
         byte[] raw = Bytes($"{Rename}new name\0old é\0?  spaced\0? é\nfile\0");

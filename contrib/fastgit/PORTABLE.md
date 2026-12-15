@@ -142,9 +142,12 @@ version and `"daemonVersion": null`.
 
 `git fastgit start` starts an empty daemon. The first eligible query
 sets up monitoring and builds the requested data.
-After 30 minutes without an active request the daemon releases its
-snapshot, index and directory watches. It keeps the process and its
-counters. The next query rebuilds the data it needs. Polling `stats`
+The daemon keeps large indexes warm for two hours after the last
+active request. This applies once the daemon has read an index with
+more than 4,096 entries. For smaller indexes the timeout is 30 minutes.
+On expiry it releases the snapshot, cached replies, index and directory
+watches. It keeps the process and its counters. The next query rebuilds
+the data it needs. Polling `stats`
 or `status` under `git fastgit` and receiving file notifications do not
 extend the timeout. A pending response can delay reclamation.
 Set `FASTGIT_IDLE_TIMEOUT_MS` before starting the daemon to change this
@@ -157,6 +160,14 @@ serving requests.
 Moving, deleting or replacing a worktree retires the old process. The
 private executable lives under `%LOCALAPPDATA%\FastGit\runtime`. Cached
 worktree data stays in process memory.
+
+Switching between a full `ls-files --stage -z` and a short path query
+can reuse both replies. Each worktree keeps up to 32 index listings
+with a combined output limit of 256 MiB. Formatted status and diff
+replies share a separate cache of up to 32 entries and 64 MiB, with a
+16 MiB limit per reply. These caches grow on demand and evict the least
+recently used replies first. Index changes invalidate all listings.
+Keeping a reply longer does not extend the snapshot validation interval.
 
 The daemon collects Windows notifications between commands. It combines
 repeated edits, keeps both names of a rename and checks metadata for
@@ -299,6 +310,8 @@ Counters accumulate for the lifetime of the process.
 | `coalescedEvents` | Repeated notifications were combined. |
 | `baselineStarts` | Monitoring was initialized or reopened. |
 | `idleEvictions` | An idle snapshot was released. `idleTimeoutMs` shows the configured interval. |
+| `cachedReplies` | Current listings and formatted replies. `cachedReplyBytes` measures their output bytes. |
+| `replyEvictions` | The daemon removed a reply to stay within a capacity limit. |
 | `incrementalScans` | A set of changes was checked locally. |
 | `fullScans` | A baseline or an unrestricted Git query was needed. |
 | `untrackedScans` | Git was asked for an unrestricted untracked list. |

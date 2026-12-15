@@ -22,6 +22,9 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long BaselineStarts { get; init; }
     public int? IdleTimeoutMs { get; init; }
     public long? IdleEvictions { get; init; }
+    public int? CachedReplies { get; init; }
+    public long? CachedReplyBytes { get; init; }
+    public long? ReplyEvictions { get; init; }
     public long BackgroundBatches { get; init; }
     public long BackgroundStats { get; init; }
     public long CoalescedEvents { get; init; }
@@ -192,6 +195,9 @@ internal sealed partial class Repository
             BaselineStarts = baselineStarts,
             IdleTimeoutMs = this.IdleTimeoutMs,
             IdleEvictions = idleEvictions,
+            CachedReplies = exact.Count + listings.Count,
+            CachedReplyBytes = exact.Bytes + listings.Bytes,
+            ReplyEvictions = exact.Evictions + listings.Evictions,
             BackgroundBatches = backgroundBatches,
             BackgroundStats = backgroundStats,
             CoalescedEvents = coalescedEvents,

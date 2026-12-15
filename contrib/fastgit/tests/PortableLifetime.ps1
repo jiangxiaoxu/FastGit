@@ -101,9 +101,17 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 	# Prime the listing as well as status. Only the first query supplied
 	# the timeout, so subsequent clients must keep the daemon setting.
 	$list = 'ls-files', '--stage', '-z'
-	$null = Get-IdleReadStats $list 0
+	$listed = Get-IdleReadStats $list 0
 	$before = Get-IdleReadStats $query 0
-	if (!$before.observedAt) { throw "No status before idle. $before" }
+	# A verified USN reset during status also discarded the listing.
+	if ((Test-ReadReset $listed $before) -or
+		(Test-JournalFallback $listed $before)) {
+		$before = Get-IdleReadStats $list 0
+	}
+	if (!$before.observedAt -or $before.cachedReplies -lt 1 -or
+		$before.cachedReplyBytes -le 0) {
+		throw "Expected status and a cached listing before idle. $before"
+	}
 
 	# Neither notifications nor continuous passive stats should keep
 	# the snapshot alive. Poll across the service health check interval.
@@ -128,6 +136,8 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 		$idle.peakBatchBytes -lt $peakBatch -or
 		$idle.peakQueueBytes -lt $peakQueue -or
 		$idle.idleEvictions -ne 1 -or
+		$idle.cachedReplies -ne 0 -or $idle.cachedReplyBytes -ne 0 -or
+		$idle.replyEvictions -ne $before.replyEvictions -or
 		$idle.lastInvalidation -cne 'idle timeout' -or
 		$idle.journal -or $idle.watchBufferBytes -or
 		$null -ne $idle.indexPath -or $null -ne $idle.observedAt) {

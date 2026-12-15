@@ -166,6 +166,9 @@ internal static class StatsDisplay
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");
             Line("Memory", $"private {MiB(s.PrivateBytes)}   allocated {MiB(s.AllocatedBytes)}");
+            if (s.CachedReplies is { } replies && s.CachedReplyBytes is { } bytes &&
+                s.ReplyEvictions is { } evicted)
+                Line("Reply cache", $"{replies:N0} entries   {MiB(bytes)}   capacity evictions {evicted:N0}");
             if (s.IdleTimeoutMs is { } ms && s.IdleEvictions is { } evictions)
                 Line("Idle cache", ms == 0 ? "eviction disabled" :
                     $"timeout {TimeSpan.FromMilliseconds(ms):c}   evictions {evictions:N0}");

@@ -32,6 +32,7 @@ $editor = 'status', '-z', '-uall'
 $short = 'status', '--short', '-uall'
 $normal = 'status', '--short', '-unormal'
 $long = @('status')
+$expanded = '--no-optional-locks', 'status', '--long', '-uall'
 $branch = @(
 	'-c', 'safe.bareRepository=explicit',
 	'-c', 'core.hooksPath=NUL',
@@ -41,18 +42,22 @@ $branch = @(
 )
 $others = 'ls-files', '--others', '--exclude-standard'
 $tracked = 'ls-files', '-z'
+$stage = 'ls-files', '--stage', '-z'
+$filtered = 'ls-files', '-t', '--', 'base/0.txt', 'untracked-1.txt'
 
-function Invoke-Reference([string[]]$Command, [hashtable]$Settings = $shell) {
+function Invoke-Reference(
+	[string[]]$Command, [hashtable]$Settings = $shell, [int]$ExpectedExit = 0
+) {
 	$native = $Settings + @{ FASTGIT_BYPASS = '1' }
-	Invoke-Program $Git $Command -Environment $native
+	Invoke-Program $Git $Command -Environment $native -ExpectedExit $ExpectedExit
 }
 
-function Read-Client([string]$Caller, [string[]]$Command) {
+function Read-Client([string]$Caller, [string[]]$Command, [int]$ExpectedExit = 0) {
 	$settings = $clients[$Caller]
 	$program = if ($Caller -eq 'Direct') { $direct } else { $client }
 	$actual = Invoke-Program $program $Command -Environment $settings `
 		-ExpectedExit -1
-	$expected = Invoke-Reference $Command $settings
+	$expected = Invoke-Reference $Command $settings $ExpectedExit
 	Assert-ProgramEqual $actual $expected "$Caller $Command"
 	$stats = 'self', 'stats', '--full', '--json'
 	$result = Invoke-Program $Exe $stats -Environment $settings
@@ -60,10 +65,11 @@ function Read-Client([string]$Caller, [string[]]$Command) {
 }
 
 function Assert-Shared(
-	[string]$Caller, [string[]]$Command, [switch]$NewView, [switch]$Edit
+	[string]$Caller, [string[]]$Command, [switch]$NewView, [switch]$Edit,
+	[int]$ExpectedExit = 0
 ) {
 	$before = $script:last
-	$after = Read-Client $Caller $Command
+	$after = Read-Client $Caller $Command $ExpectedExit
 	if (!$after.running -or !$after.watching -or
 		$after.pid -ne $before.pid) {
 		throw "$first -> $Caller lost PID $($before.pid) on $Command"
@@ -74,7 +80,9 @@ function Assert-Shared(
 	# A native bypass can leave fullScans and forwarded unchanged.
 	$hits = $after.hits - $before.hits
 	$misses = $after.misses - $before.misses
-	if ($after.fullScans -ne $before.fullScans -or
+	# Only the first request for each exact diff needs a scan.
+	$scans = [int]($NewView -and $Command -contains 'diff')
+	if ($after.fullScans -ne $before.fullScans + $scans -or
 		$after.untrackedScans -ne $before.untrackedScans -or
 		$after.forwarded -ne $before.forwarded -or
 		$hits + $misses -lt 1 -or
@@ -87,6 +95,25 @@ function Assert-Shared(
 		throw "$first -> $Caller failed to reuse $Command. $info"
 	}
 	$script:last = $after
+}
+
+function Test-MixedReads {
+	# The six long layouts, the branch header and two diffs must all
+	# survive alongside three distinct index listings.
+	$names = '--no-optional-locks', 'diff', '--name-status', '-z', '--exit-code'
+	$raw = '--no-optional-locks', 'diff', '--raw', '--no-abbrev'
+	$before = $last
+	foreach ($cold in $true, $false) {
+		Assert-Shared IDE $branch
+		Assert-Shared PowerShell $tracked
+		Assert-Shared PowerShell $names -NewView:$cold -ExpectedExit 1
+		Assert-Shared IDE $stage -NewView:$cold
+		Assert-Shared PowerShell $raw -NewView:$cold
+		Assert-Shared Codex $filtered -NewView:$cold
+	}
+	if ($last.misses -ne $before.misses + 4) {
+		throw 'Expected two new diffs and two new index listings'
+	}
 }
 
 function Test-PassiveCommands {
@@ -231,6 +258,12 @@ try {
 	foreach ($i in 1..8) {
 		[File]::WriteAllText("$repo/untracked-$i.txt", 'other')
 	}
+	# More names than can be passed as individual pathspecs. Git can
+	# still format this list by receiving the parent directory once.
+	[void][Directory]::CreateDirectory("$repo/loose")
+	foreach ($i in 1..130) {
+		[File]::WriteAllText("$repo/loose/$i.txt", 'untracked')
+	}
 	$narrow = Invoke-Reference $long $clients.PowerShell
 	$wide = Invoke-Reference $long $clients.IDE
 	if ($utf8.GetString($narrow.Stdout) -ceq $utf8.GetString($wide.Stdout)) {
@@ -289,6 +322,12 @@ try {
 					throw "Reused text for $caller"
 				}
 			}
+			if ($first -eq 'PowerShell') {
+				Test-MixedReads
+				Assert-Shared PowerShell $expanded -NewView
+				[File]::WriteAllText("$repo/loose/1.txt", 'same name')
+				Assert-Shared PowerShell $expanded -Edit
+			}
 			foreach ($caller in $views) {
 				Assert-Shared $caller $long
 			}
@@ -310,9 +349,15 @@ try {
 			Assert-Shared Codex $branch -NewView
 			Assert-Shared PowerShell $short
 			Assert-Shared Codex $porcelain
+			if ($first -eq 'PowerShell') {
+				Assert-Shared PowerShell $expanded -NewView
+			}
 
 			[File]::Delete($loose)
 			Assert-Shared Codex $others -Edit
+			if ($first -eq 'PowerShell') {
+				Assert-Shared PowerShell $expanded
+			}
 			Assert-Shared IDE $normal
 			Assert-Shared PowerShell $short
 			Assert-Shared IDE $tracked
@@ -332,6 +377,18 @@ try {
 				"$updates updates."
 		}
 		if ($first -eq 'PowerShell') {
+			# Publishing the index changes all three cached listings.
+			# Keep the writer outside the retryable read trial.
+			$null = Invoke-Reference @('add', '--', 'untracked-1.txt')
+			$script:last = Get-Stats
+			$before = $last
+			foreach ($listing in $filtered, $stage, $tracked) {
+				Assert-Shared PowerShell $listing -NewView
+			}
+			if ($last.misses -ne $before.misses + 3) {
+				throw 'Expected fresh index listings after git add'
+			}
+			$null = Invoke-Reference @('rm', '-q', '--cached', '--', 'untracked-1.txt')
 			Test-DisplayOverrides
 			Test-PassiveCommands
 			continue

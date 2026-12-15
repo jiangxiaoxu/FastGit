@@ -31,7 +31,7 @@ internal sealed partial class Repository
             {
                 spare = index;
                 index = next;
-                listing = null;
+                listings.Clear();
                 untracked = null;
                 indexTransitions++;
             }
@@ -172,7 +172,7 @@ internal sealed partial class Repository
 
         if (changes.Index)
         {
-            listing = null;
+            listings.Clear();
             if (moved || untracked is { Ready: false }) untracked = after;
             // All dependent views now refer to the new table. No response
             // exposes the old index buffer directly.

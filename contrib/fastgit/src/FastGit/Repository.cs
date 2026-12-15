@@ -19,9 +19,9 @@ internal sealed partial class Repository(string root) : IDisposable
     private int peakBatchBytes, peakQueueBytes;
     private RefreshPlan? refresh;
     private readonly Dictionary<string, StatusRecords> records = new();
-    private readonly Dictionary<(string Request, string? Names), Result>
-        exact = new();
-    private (string Key, byte[] Data)? listing;
+    private readonly ResultCache<(string Request, string? Names)>
+        exact = new(64 * 1024 * 1024);
+    private readonly ResultCache<string> listings = new(256 * 1024 * 1024);
     private long hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites, generation, forwarded;
     private long indexTransitions;
     private bool scopedStatus;
@@ -39,8 +39,12 @@ internal sealed partial class Repository(string root) : IDisposable
     private bool writing;
     private long idleEvictions;
 
-    public int IdleTimeoutMs { get; } = DaemonProcess.IdleTimeout(
-        Environment.GetEnvironmentVariable("FASTGIT_IDLE_TIMEOUT_MS"));
+    private readonly string? idleSetting =
+        Environment.GetEnvironmentVariable("FASTGIT_IDLE_TIMEOUT_MS");
+    private int lastIndexCount;
+
+    public int IdleTimeoutMs => DaemonProcess.IdleTimeout(idleSetting,
+        index?.Entries.Length ?? lastIndexCount);
 
     public bool IsAttached(FileIdentity rootId) => watch == null
         ? FileIdentity.At(root) == rootId
@@ -114,11 +118,7 @@ internal sealed partial class Repository(string root) : IDisposable
                     // Git may have printed a transient name even when
                     // both surrounding snapshots list the same files.
                     // Only publish text after a quiet final check.
-                    if (cacheKey is { } key)
-                    {
-                        if (exact.Count == 8) exact.Clear();
-                        exact.Add(key, result);
-                    }
+                    if (cacheKey is { } key) exact.Add(key, result);
                     if (!sameEnvironment && route.Operation is
                         Operation.Files or Operation.Others or Operation.Status)
                         sharedReads++;
@@ -204,7 +204,7 @@ internal sealed partial class Repository(string root) : IDisposable
         bool rendered = route.Config.Length == 0 &&
             request.Format != null && layout.CanRender;
         // Never reuse --ignored, an arbitrary pathspec or unkeyed text.
-        if (!rendered && !exact.Any(pair => pair.Key.Names == names &&
+        if (!rendered && !exact.Entries.Any(pair => pair.Key.Names == names &&
             ReferenceEquals(pair.Value, result))) return false;
         if (!watch!.WithinLifetime(git) ||
             !Incremental(changes.Paths, null)) return false;
@@ -499,8 +499,7 @@ internal sealed partial class Repository(string root) : IDisposable
     {
         // Only Git's text for the same verified file list can survive
         // an untracked edit. Drop all diffs, --ignored and pathspecs.
-        foreach (var key in exact.Keys)
-            if (key.Names == null) exact.Remove(key);
+        exact.RemoveWhere(static key => key.Names == null);
     }
 
     private bool RefreshOthers(HashSet<string>? scopes)
@@ -540,16 +539,17 @@ internal sealed partial class Repository(string root) : IDisposable
             case Operation.Files:
             {
                 string key = string.Join('\0', args);
-                if (listing is { } last && last.Key == key)
+                if (listings.TryGetValue(key, out var cached))
                 {
                     hits++;
-                    return Result.Ok(last.Data);
+                    return cached;
                 }
                 misses++;
                 var bytes = LsFiles.Render(Index, args, layout.QuotePath);
                 if (bytes is null || bytes.Length > 256 * 1024 * 1024) return null;
-                if (bytes.Length <= 96 * 1024 * 1024) listing = (key, bytes);
-                return Result.Ok(bytes);
+                var result = Result.Ok(bytes);
+                listings.Add(key, result);
+                return result;
             }
             case Operation.Others:
                 return Result.Ok(Records("all").Others(
@@ -754,7 +754,7 @@ internal sealed partial class Repository(string root) : IDisposable
         if ((result.Code != 0 && !difference) || result.Error.Length > 0) return null;
         // Objects in alternate stores can change abbreviations without
         // generating a notification under either watched Git directory.
-        if (result.Output.Length <= 4 * 1024 * 1024 &&
+        if (result.Output.Length <= 16 * 1024 * 1024 &&
             !File.Exists(Path.Combine(layout.CommonDir, "objects", "info",
                 "alternates")))
             cacheKey = (key, untrackedKey);
@@ -868,8 +868,10 @@ internal sealed partial class Repository(string root) : IDisposable
         files = null;
         untracked = null;
         ignored = null;
+        // Keep the effective timeout visible in stats after eviction.
+        if (index != null) lastIndexCount = index.Entries.Length;
         index = null;
-        listing = null;
+        listings.Clear();
         scopedStatus = false;
         refresh = null;
         records.Clear();

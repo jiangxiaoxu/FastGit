@@ -27,8 +27,10 @@ internal sealed class StatusRecords
     public IReadOnlyList<string> Untracked => _others;
     // An exact, bounded identity for a Git-formatted untracked list.
     // A path cannot contain NUL. No lossy hash or path normalization.
-    public string? UntrackedKey => names ??= _others.Count <= 128 &&
-        _others.Sum(x => x.Length + 1) <= 16000
+    // This identity stays in memory. Fits() separately bounds the
+    // compacted pathspec that actually goes on Git's command line.
+    public string? UntrackedKey => names ??= _others.Count <= 4096 &&
+        _others.Sum(x => x.Length + 1) <= 256 * 1024
         ? string.Join('\0', _others) : null;
     public bool CanExpand => !HasDirectoryReplacements &&
         _changes.Values.All(c => c.Prefix[0] != 'u' &&
