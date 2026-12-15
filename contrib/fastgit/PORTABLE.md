@@ -37,14 +37,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.11)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.12)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.11`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.12`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -184,6 +184,23 @@ require a new scan. The JSON summary shows `overflows` and includes
 `lastInvalidation` explains the last snapshot reset, including rule
 changes and expiry.
 
+After a gap, FastGit can keep cached `ls-files --cached` and
+`ls-files --stage` replies if the new watch confirms the same worktree,
+configuration and complete index contents. It discards worktree status
+and any pending index write plan. A cold `ls-files --others --exclude-standard`
+can ask Git for untracked paths alone, avoiding a scan of tracked contents
+and their clean filters. The bundled Git checks for nested repositories
+and hard-linked ignore files on the same walk. If an external Git
+directory or another name for an ignore file can affect the result,
+the daemon discards the unverified worktree view after the request.
+After an ordinary edit to a tracked file, either listing can leave
+the content check for the next status or index refresh.
+
+After a watch notification, an idle daemon can read up to four 64 KiB
+journal pages ahead. The next request checks the journal identity and
+range before using them. The daemon does not poll for activity on the
+rest of the volume.
+
 The worktree watch includes untracked files and new directories. Inside
 Git's own directories, FastGit checks changes against the inputs to
 cached queries. A tool's scratch file or another worktree's private
@@ -233,15 +250,23 @@ system directory. Opening that parent by ID can return error 5. FastGit
 can verify the move through the still-open file and remember up to 128
 such files per worktree until their final close. The original directory
 must be outside the worktree, Git metadata and configured inputs, or be
-the verified default LFS temporary directory. A rename record alone
-cannot establish that a file was deleted.
+the verified default LFS temporary directory.
+
+If a later file has already closed, FastGit can recheck the last
+verified destination on the same volume and journal. It requires the
+original move to remain within four pages of history, a complete rename
+and final delete for the new file, and a source outside all monitored
+locations. A closed LFS temporary file cannot use this shortcut. A new
+daemon, a journal gap or a conflicting directory change requires fresh
+evidence from an open file.
 
 On ReFS, a file can stay open after its name has been removed. When
 the last handle closes, the USN journal can record the deletion with
-a zero parent ID. FastGit can check up to 64 such closes per batch.
+a zero parent ID. FastGit can check up to 128 such closes under at most
+64 distinct parent directories per batch.
 Each regular file needs a continuous journal history showing that it
 stayed in one directory from creation through deletion. If the first
-64 KiB page contains the complete sequence from creation through
+four 64 KiB pages contain the complete sequence from creation through
 unlink, the daemon can retain that evidence for up to 128 file IDs
 per worktree. It checks subsequent records for conflicts and verifies
 the directory again on final close. This can cover delays longer than
@@ -287,7 +312,8 @@ For indexes with more than 4,096 entries, a foreground read can use
 a 40 ms budget to check a large journal batch. Writer probes keep
 the shorter budget. During a long scan, two successive checks that
 cannot open the same parent due to access denial can end the scan
-early and hand the request back to Git.
+early and hand the request back to Git. Exceeding a hard limit on file
+or parent counts can stop the scan on the first check.
 If the journal exceeds its read budget or a denied parent remains
 unresolved, the service discards the snapshot and uses directory
 notifications for up to 30 seconds. The next baseline retries the journal.
@@ -316,6 +342,10 @@ directly on a terminal when column layout is configured.
 Compatible clients can also run `git fastgit verify --full` against
 that shared snapshot. Custom filters, partial clones, submodules and
 different configuration paths can require the original environment.
+With uninitialized submodules, a compatible `--no-optional-locks status`
+can share an existing result if all submodule directories are present,
+empty and unchanged. Updates, new output formats and initialized
+submodules still require the original caller's environment or native Git.
 Keep clients on the same installation and worktree root.
 The `cmd\git.exe` launcher and `ucrt64\bin\git.exe` can share reads
 when the only difference before the bundled tools is a missing
@@ -341,6 +371,8 @@ Unless marked as current, counts accumulate for the life of the process.
 | `hits` | A request reused a cached view, possibly after checking edits. |
 | `sharedReads` | A read used a compatible but different environment. |
 | `backgroundBatches` | The daemon collected queued notifications. |
+| `journalPagesPrefetched` | The idle daemon prepared a journal page after a notification. |
+| `journalPagesReused` | A foreground read used a prepared page. |
 | `scanBatches` | Notifications were collected during a baseline scan. |
 | `abortedScans` | The daemon stopped a status scan after the baseline became invalid. |
 | `ignoredWrites` | Confirmed writes did not affect ordinary status. |
@@ -349,6 +381,7 @@ Unless marked as current, counts accumulate for the life of the process.
 | `outsideParentHits` | FastGit reused a directory ID to skip a parent lookup. |
 | `transientDirectories` | FastGit verified a short-lived ReFS directory without a directory deletion record. |
 | `ntfsUnlinks` | FastGit verified a file's move into the NTFS deletion area. Its final close is not counted twice. |
+| `ntfsUnlinksFromHistory` | The subset verified after the last file handle had closed. |
 | `recoveredDeletes` | The daemon verified a late ReFS delete record against the USN journal. |
 | `recoveredDeletesFromMemory` | The subset verified with continuous history retained across requests. |
 | `importedTrees` | A directory import qualified for a scoped relist. |
@@ -515,7 +548,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.11 can update registered copies of FastGit 0.5.6 through 0.5.10
+FastGit 0.5.12 can update registered copies of FastGit 0.5.6 through 0.5.11
 on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
 confirm the installation path, or choose **Hot update** when the full
 installer offers it. Both use the same offline updater. It keeps your
@@ -534,7 +567,7 @@ git --no-optional-locks status --short -uall
 git fastgit stats
 ```
 
-If the first report shows `FastGit 0.5.11   daemon 0.5.10 (PID 1234)`,
+If the first report shows `FastGit 0.5.12   daemon 0.5.11 (PID 1234)`,
 the old daemon is still running. The read-only status query triggers the
 switch. The second report should show matching versions and a new PID.
 Use `git fastgit restart` to switch immediately without a scan.
@@ -544,7 +577,7 @@ elevated terminal to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.11-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.12-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
@@ -632,7 +665,11 @@ before PowerShell filters them. Each row includes the event type
   `invalidation` explains a reset, `gap` a loss of monitoring coverage
   and `scanFallback` a failed FastGit scan. `gapDetail` can identify
   which deletion check failed. For `USN missing parent`, look for
-  incomplete history, a read limit or an unavailable parent.
+  incomplete history or an unavailable parent. `delete file limit` and
+  `delete parent limit` refer to separate counts. The history read has
+  separate time and span limits. With error 87, a `transient` detail
+  distinguishes mixed edits, missing evidence, a changed suffix and
+  limits on the directory count, history window or time.
   `delete history window exhausted` means older records are available
   but the creation record was missing from the bounded search.
   `renewalBlocker` records the first reason a snapshot could not be
@@ -677,6 +714,41 @@ prune segments created or last written at least 14 days ago. A shared
 `git fastgit logs --clear` removes both segments for this worktree only.
 
 ## Diagnostics
+
+### Git LFS version startup
+
+For `git-lfs version`, `git-lfs --version` and `git-lfs -v`, a run taking
+at least 500 ms from LFS process creation through cleanup can replace
+`%LOCALAPPDATA%\FastGit\Logs\lfs-version.json`. This single per-user
+record is independent of worktree logs. Fast runs leave it unchanged.
+Check `timeUtc` and `pid` before attributing it to a particular run.
+`beforeMainMs` combines the Windows loader, scheduling, Go runtime and
+package initialization. `setupMs`, `versionMs` and `cleanupMs` measure
+setup, version output and cleanup. Git and its launcher are outside
+these intervals.
+
+To measure the whole command, run this from the source root with
+PowerShell 7.2 or later. The sources are also in `usr/share/fastgit/source.zip`.
+
+```powershell
+pwsh -NoProfile -File .\contrib\fastgit\scripts\Measure-LfsVersion.ps1 `
+    -Git 'C:\Program Files\Git\cmd\git.exe' -ThresholdMs 0
+```
+
+The script runs `git lfs version` once and keeps Trace2 in memory.
+It prints timings on failure or when the whole call reaches the
+threshold (default 500 ms). Zero always shows the breakdown and leaves
+the LFS logging threshold unchanged. Trace2 itself adds overhead.
+
+The values in `parts` add up to `elapsedMs`. `outsideTraceMs` includes
+the launcher and time outside Git's Trace2 clock. `gitSetupMs` runs
+until Git's start event. `gitOtherMs` covers the rest of Git outside
+the LFS child. With a matching slow event, the script splits
+`lfsChildMs` into the four LFS intervals above and `lfsLaunchAndExitMs`,
+which combines process launch, logging and exit handling. Incomplete
+traces can leave the entire call as `unattributedMs`.
+
+### Native Git comparison
 
 Set `FASTGIT_BYPASS=1` to run native Git in this
 executable without acceleration, lock waiting or stale lock recovery.

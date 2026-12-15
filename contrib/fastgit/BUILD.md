@@ -32,16 +32,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.11 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.12 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.11-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.11-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.11-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.11-SHA256SUMS` with all three hashes
+- `FastGit-0.5.12-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.12-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.12-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.12-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.11-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.12-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -125,6 +125,14 @@ See [Hot update](PORTABLE.md#hot-update) for recovery and cleanup.
 would probe Git's version. The fallback endpoint finder is initialized
 on demand so loading the package does not query the repository or its
 remotes. Extra arguments still use the normal command parser.
+
+For those three forms, `GetProcessTimes` supplies the Windows creation
+time. The first sample in `main` precedes signal and locale setup.
+Monotonic intervals cover setup, `versionCommand` and cleanup. Only a
+slow query writes a local event. `TestFastGitVersionTiming` uses synthetic
+times to check the threshold, a reversed clock and a busy log file.
+`scripts/Measure-LfsVersion.ps1` correlates the event with Trace2 by
+child PID and time. See [Diagnostics](PORTABLE.md#diagnostics).
 
 `convert.c` offers `fastgit-file-v1` only to the standard
 `git-lfs filter-process` command. Both ends must agree. A clean request
@@ -211,7 +219,11 @@ copy checked against the expected SHA-256 before publication.
   from settings immaterial to a local read at a known worktree root.
   `Service.cs` still includes the latter in the full caller digest.
   Custom clean filters, including LFS extensions, require an exact
-  match. Submodules and partial clones retain their status checks.
+  match. `GitlinkStatus.cs` lets a compatible read-only caller use an
+  existing status result when all gitlinks are still empty directories.
+  Check the identities of the directories and their ancestors, the
+  watch and the snapshot age. Only the original environment can build
+  this view. An initialized submodule or partial clone still requires it.
 - `WorktreeEvents.cs` consumes watch completions, prepares path lookups
   and checks ordinary file metadata in small batches. File content,
   Git commands and index writes stay on the request path. Before using
@@ -223,6 +235,15 @@ copy checked against the expected SHA-256 before publication.
   Long status scans check for invalidation once a second through a
   separate USN reader. Only the regular drain advances the real cursor.
   A confirmed loss can cancel `TreeScan` before any optional index write.
+  A hard capacity limit can stop the scan immediately. A short probe's
+  history or time budget can still be retried on the foreground read.
+  During content checks, cancellation stops further file reads and
+  filters after any synchronous call already in progress has returned.
+  After watch activity, `Monitoring/JournalCache.cs` reads one page per
+  idle turn, up to four 64 KiB pages. It checks a 2 ms budget before
+  issuing each synchronous read. The next drain checks the cursor and
+  journal, rereads a final page if more records arrived, and uses the
+  normal parser and observers. History checks always read the volume.
   Each fixed local worktree gets the same notification budget,
   including before the first index exists. See the
   [worktree cache](PORTABLE.md#worktree-cache) for fallback sizes.
@@ -315,6 +336,9 @@ copy checked against the expected SHA-256 before publication.
   Directory metadata alone can be stale after hard-link edits.
   `Monitoring/TrackedFileIds.cs` uses journal child IDs to add checks
   even when a write was reported through another name or parent.
+  If a notification preceded a journal write, a lone, unambiguous
+  data write can still enter normal reconciliation. Require a single
+  tracked name and verify both file and parent IDs on disk.
   `Monitoring/WorktreeLinks.cs` verifies the full list of hard links
   and their identities before ordinary status rechecks the affected
   names. A link outside the worktree still requires a new baseline.
@@ -355,6 +379,23 @@ copy checked against the expected SHA-256 before publication.
   client checks the server process before sending a quit packet.
 - `Repository.cs` owns snapshots. Baselines disable Git's filesystem
   caches. The file watcher and optional USN journal invalidate stale data.
+  After a gap, only pure index listings can cross a watch reset. Check
+  the worktree, repository layout, configuration, rule signatures and
+  complete index bytes, even for `index.skipHash`. Never carry a worktree
+  view or refresh plan across the gap. A listing can also defer ordinary
+  tracked edits until the next content query. A concurrent change still
+  requires a retry.
+  `Commands/OtherListings.cs` can run just `ls-files --others` on a miss.
+  For both status and listings, the bundled Git signals a private
+  Windows event after checking the inputs during directory traversal.
+  Check every `check-ignore` reader as well. When all candidates are
+  ignored, no later traversal will read those rules.
+  A linked ignore file or an external gitdir can change without a
+  notification. Check even invalid gitfiles and empty listings.
+  A child Git process cannot signal its parent's event. The standalone
+  backend uses a bounded directory check with stock Git. Discard an
+  unverified view before retrying a concurrent edit or serving another
+  request. Both paths require a quiet final drain to retain results.
   `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
   `Monitoring/JournalFence.cs` keeps 128 parent IDs inline. More parents,
   more than four journal pages or a retry after ReFS error 87 share a
@@ -370,8 +411,15 @@ copy checked against the expected SHA-256 before publication.
   against the child file's normalized path, identity, link count,
   delete disposition and last USN on one handle. A long scan can
   remember the result for that exact move. Only the regular drain
-  consumes the final close. Neither replay can advance the live cursor
-  or deliver notifications a second time.
+  consumes the final close. A successful drain can retain one verified
+  destination per watch. An already closed file needs an adjacent rename
+  pair, its final delete and an external source. Replay up to four more
+  pages from the verified move and check for identity conflicts through
+  the lookup suffix. Neither an inference nor a scan probe can establish
+  a new destination. No replay advances the live cursor or calls observers.
+  `Monitoring/DeferredDeletes.cs` can verify 128 ReFS closes under at most
+  64 distinct parents. It checks new unlink records against the entire
+  prefix of up to four pages, then checks subsequent pages for conflicts.
   With a continuous journal it checks for renewal after five minutes.
   Ordinary edits can renew with the same index identity, rule digests
   and HEAD. FSMonitor cookies under Git metadata are ignored.
@@ -447,17 +495,21 @@ isolated repositories. The packaged suite checks the Git entry point
 against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
 client among shells, IDEs and Codex, including Chinese UTF-8 locales.
+The `SubmoduleReuse.ps1` cases cover empty and initialized submodules.
+`Listings.ps1` checks independent untracked reads. Its optional
+`-Overflow` run stresses the metadata watch in a linked worktree.
 The packaged run also alternates launchers and checks a change to
 `HOME\bin`. `WarmStatus.ps1` checks mode changes, staged files, renames,
 racy timestamps, large edit batches, deleted directories, hard links and
 interrupted scans. `IndexRenewal.ps1` checks publication evidence in main
 and linked worktrees.
 
-`DeferredNtfsDeletes.ps1` covers pending unlinks, LFS temporary files,
-worktree changes and a same-timestamp external exclude replacement.
-`DeferredDeletes.ps1` covers ReFS late closes and holds an enumeration
-open during removal of several sibling directories. Run the portable
-tests with a temporary directory on each file system.
+`DeferredNtfsDeletes.ps1` covers pending and closed unlinks, LFS
+temporary files, worktree changes and a same-timestamp external exclude
+replacement. `DeferredDeletes.ps1` checks ReFS late closes across
+multiple pages and the file limit. It also holds an enumeration open
+during removal of several sibling directories. Run the portable tests
+with a temporary directory on each file system.
 
 `PortableLogs.ps1` checks event selection, fallback correlation, lock
 timeouts and redaction. It verifies that logs remain readable after
@@ -522,8 +574,8 @@ It checks unregistered directories, same-version retries, altered files
 and broken links. For a live upgrade, pass the absolute path to a verified
 older FastGit portable ZIP on the same Git base. The test reconstructs
 the installed layout, keeps Git commands running and checks rollback,
-interruption, recovery, daemon replacement and cleanup. Check all five
-supported upgrade paths for 0.5.11.
+interruption, recovery, daemon replacement and cleanup. Check all six
+supported upgrade paths for 0.5.12.
 
 ```powershell
 just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
@@ -531,6 +583,7 @@ just test-hot-update D:\Releases\FastGit-0.5.7-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.8-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.9-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.10-PortableGit-2.56.1.2-64-bit.zip
+just test-hot-update D:\Releases\FastGit-0.5.11-PortableGit-2.56.1.2-64-bit.zip
 ```
 
 The benchmark compares the portable and stock Git launchers. It reads
