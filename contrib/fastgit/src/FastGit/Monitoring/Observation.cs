@@ -108,14 +108,14 @@ internal sealed class Observation : IDisposable
 
     // A full queue can still be intact. Only a recorded loss or a
     // verified change of baseline can veto the in-progress tree walk.
-    internal ScanInterruption? CheckScan(ref long checkedThrough)
+    internal ScanInterruption? CheckScan(ref JournalFence.ScanProgress progress)
     {
         if ((worktree.LastLoss ?? repository?.LastLoss ?? common?.LastLoss) is { } loss)
             return new(loss, true);
         if (!StillWatchingOriginalPaths()) return new("directory identity changed");
         if (layout.HasChanged) return new("configuration or rule changed");
         if (index != Stamp.Read(layout.IndexPath)) return new("index changed during scan");
-        return journal?.ScanGap(layout.Root, ref checkedThrough) is { } gap
+        return journal?.ScanGap(layout.Root, ref progress) is { } gap
             ? new(gap, true, journal.GapDetail) : null;
     }
 
@@ -360,7 +360,7 @@ internal sealed class Observation : IDisposable
     public Changes Drain(bool publishing = false, bool cachedOutput = false,
         Func<UntrackedPaths?>? relist = null,
         IgnoredDirectories? ignored = null, bool ownIndexLock = false,
-        bool checkLinks = false)
+        bool checkLinks = false, bool largeRead = false)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -476,7 +476,7 @@ internal sealed class Observation : IDisposable
         string? reason = journal?.Drain(parents, out ambiguous, out deleted,
             out writes, imports, Tracked == null ? null : Tracked.Observe,
             publication == null ? null : publication.Observe,
-            imports == null ? null : ignored, lfs);
+            imports == null ? null : ignored, lfs, largeRead);
         if (reason != null) renewal.Block("gap");
         if (ambiguous) renewal.Block("ambiguous-usn");
         bool lost = reason != null;

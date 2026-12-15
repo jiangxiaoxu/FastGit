@@ -62,7 +62,8 @@ internal sealed partial class Repository
         {
             var done = ((IAsyncResult)scan).AsyncWaitHandle;
             WaitHandle[] handles = [done, .. current.Signals];
-            long nextCheck = Environment.TickCount64 + 1000, checkedThrough = 0;
+            long nextCheck = Environment.TickCount64 + 1000;
+            JournalFence.ScanProgress progress = default;
             while (current.CanCollect || stop != null)
             {
                 int timeout = stop == null ? Timeout.Infinite :
@@ -76,7 +77,7 @@ internal sealed partial class Repository
                     scanBatches++;
                 }
                 if (stop == null || Environment.TickCount64 < nextCheck) continue;
-                interruption = current.CheckScan(ref checkedThrough);
+                interruption = current.CheckScan(ref progress);
                 if (interruption != null)
                 {
                     stop.Cancel();

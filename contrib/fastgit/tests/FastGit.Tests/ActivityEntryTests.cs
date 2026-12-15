@@ -81,6 +81,7 @@ public sealed class ActivityEntryTests
     [InlineData("delete in Git metadata")]
     [InlineData("delete history limit")]
     [InlineData("delete history incomplete")]
+    [InlineData("delete history window exhausted")]
     [InlineData("delete history mismatch")]
     [InlineData("delete history changed")]
     [InlineData("delete parent in scope")]

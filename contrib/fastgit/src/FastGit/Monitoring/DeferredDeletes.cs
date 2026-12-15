@@ -13,7 +13,8 @@ internal sealed class DeferredDeletes
         "parentless directory" or "parentless data change" or
         "parentless link change" or "unclassified parentless record" or
         "delete in Git metadata" or "delete history limit" or
-        "delete history incomplete" or "delete history mismatch" or
+        "delete history incomplete" or "delete history window exhausted" or
+        "delete history mismatch" or
         "delete history changed" or "delete parent in scope" or
         "delete parent unavailable";
 
@@ -129,8 +130,8 @@ internal sealed unsafe partial class JournalFence
     {
         GapDetail = "delete history incomplete";
         if (_layout == null || !IsReFS()) return false;
-        budget.Extend();
-        ReadOnlySpan<int> distances = [512 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024];
+        int maxHistory = budget.BeginHistory();
+        ReadOnlySpan<int> distances = [512 * 1024, 4 * 1024 * 1024, maxHistory];
         foreach (int distance in distances)
         {
             // Never cut off an earlier conflicting event in this drain.
@@ -160,6 +161,9 @@ internal sealed unsafe partial class JournalFence
             GapDetail = null;
             return true;
         }
+        // The journal still has older records. A foreground read may
+        // reach them even if the shorter scan probe could not.
+        GapDetail = "delete history window exhausted";
         return false;
 
         bool InBudget()
@@ -171,7 +175,8 @@ internal sealed unsafe partial class JournalFence
 
         bool Replay(long position, long through)
         {
-            if (through - position > 9 * 1024 * 1024)
+            // Leave room for the current drain and page alignment.
+            if (through - position > maxHistory + 1024 * 1024)
             {
                 GapDetail = "delete history limit";
                 return false;

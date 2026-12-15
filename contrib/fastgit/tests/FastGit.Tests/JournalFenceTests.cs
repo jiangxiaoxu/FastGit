@@ -43,6 +43,92 @@ public sealed partial class JournalFenceTests
         Assert.True(budget.Expired);
     }
 
+    [Theory]
+    [InlineData(false, 12)]
+    [InlineData(true, 40)]
+    public void BusyBatchesUseTheOriginalStartTime(bool largeRead, int limit)
+    {
+        var clock = new TestClock();
+        var pages = new ReadBudget(clock, largeRead);
+        var parents = new ReadBudget(clock, largeRead);
+        var batch = new ParentBatch(stackalloc ParentId[128]);
+        try
+        {
+            clock.Milliseconds = limit - 1;
+            for (int i = 0; i < 5; i++) Assert.True(pages.TryBeginPage());
+            long position = 100;
+            Assert.True(batch.Append(DistinctPage(position, 1, 129),
+                ref position, ref parents, out _));
+            Assert.True(pages.Extended);
+            Assert.True(parents.Extended);
+            parents.Extend(); // A deletion retry shares this deadline.
+            Assert.False(parents.Expired);
+            clock.Milliseconds++;
+            Assert.True(pages.Expired);
+            Assert.True(parents.Expired);
+        }
+        finally { batch.Dispose(); }
+    }
+
+    [Fact]
+    public void ADirectoryDeletionRaceKeepsTheOriginalShortDeadline()
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock, largeRead: true);
+        budget.Extend();
+        clock.Milliseconds = 11;
+        Assert.Equal(8 * 1024 * 1024, budget.BeginHistory());
+        for (int i = 0; i < 5; i++) Assert.True(budget.TryBeginPage());
+        clock.Milliseconds++;
+        Assert.True(budget.Expired);
+    }
+
+    [Theory]
+    [InlineData(false, 8, 12)]
+    [InlineData(true, 16, 40)]
+    public void HistoryReadsShareTheInitialDeadline(bool largeRead, int mib, int ms)
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock, largeRead);
+        clock.Milliseconds = ms - 1;
+        Assert.Equal(mib * 1024 * 1024, budget.BeginHistory());
+        Assert.False(budget.Expired);
+        clock.Milliseconds++;
+        Assert.True(budget.Expired);
+    }
+
+    [Theory]
+    [InlineData(100)]
+    [InlineData(101)]
+    public void LongScanRequiresTheSameDeniedParentTwice(long next)
+    {
+        var progress = new ScanProgress();
+        UInt128 id = (UInt128)1 << 80;
+        Assert.True(progress.NeedsCheck(100));
+        Assert.False(progress.Confirm(100, (id, true)));
+        Assert.True(progress.NeedsCheck(next));
+        Assert.True(progress.Confirm(next, (id, true)));
+        Assert.False(progress.NeedsCheck(next));
+    }
+
+    [Fact]
+    public void InconclusiveScanProbesDoNotRepeatAnUnchangedRange()
+    {
+        var progress = new ScanProgress();
+        UInt128 id = 7;
+        Assert.False(progress.Confirm(100, (id, true)));
+        Assert.False(progress.Confirm(100, null));
+        Assert.False(progress.NeedsCheck(100));
+        Assert.True(progress.NeedsCheck(101));
+        Assert.False(progress.Confirm(101, (id, true)));
+        Assert.False(progress.Confirm(102, (id, false)));
+        Assert.False(progress.Confirm(102, (id + 1, false)));
+        Assert.False(progress.NeedsCheck(102));
+        Assert.False(progress.Confirm(103, (id + 1, false)));
+        Assert.False(progress.Confirm(104, null));
+        Assert.False(progress.NeedsCheck(104));
+    }
+
     [Fact]
     public void ExtendedReadsShareOneDeadlineThroughParentLookup()
     {
@@ -736,8 +822,9 @@ public sealed partial class JournalFenceTests
             for (int attempt = 0; attempt < 8; attempt++)
             {
                 File.AppendAllText(file, "x");
-                long through = 0, batch = fence.Batch;
-                var preview = fence.ScanGap(root, ref through);
+                long batch = fence.Batch;
+                ScanProgress progress = default;
+                var preview = fence.ScanGap(root, ref progress);
                 Assert.Equal(batch, fence.Batch);
                 HashSet<string> paths = [];
                 var gap = fence.Drain(paths, out _, out var deleted,

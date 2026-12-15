@@ -24,6 +24,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private Action<UInt128, UInt128, uint>? indexObserver;
     private LfsSnapshots? snapshots;
     private DeferredDeletes? deferred;
+    private (UInt128 Id, bool Extended)? deniedParent;
 
     public bool RetryLater { get; private set; }
     internal long RecoveredDeletes { get; private set; }
@@ -45,25 +46,37 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal readonly record struct FileWrite(string Parent, UInt128 Child,
         UInt128 ParentId, bool Extended);
 
-    // Keep the original small batch even on slow volumes. Extra pages,
-    // parents and a deletion race share one deadline to leave room for
-    // the rest of a 50 ms writer probe.
-    internal struct ReadBudget(TimeProvider clock)
+    // Keep the original small batch even on slow volumes. A large
+    // foreground read can spend longer on a busy volume to avoid a full
+    // scan. Leave room for the rest of a 50 ms writer probe otherwise.
+    internal struct ReadBudget(TimeProvider clock, bool largeRead = false)
     {
+        private const int LargeReadMs = 40;
         private readonly long started = clock.GetTimestamp();
-        private int pages;
+        private int pages, limitMs;
 
-        public bool Extended { get; private set; }
+        public readonly bool Extended => limitMs != 0;
         public readonly bool Expired => Extended &&
-            clock.GetElapsedTime(started) >= TimeSpan.FromMilliseconds(12);
+            clock.GetElapsedTime(started) >= TimeSpan.FromMilliseconds(limitMs);
 
         public bool TryBeginPage()
         {
-            if (++pages > BasePages) Extend();
+            if (++pages > BasePages) Extend(busy: true);
             return !Expired;
         }
 
-        public void Extend() => Extended = true;
+        // A directory deletion race alone keeps its short deadline. Never
+        // restart or lengthen a deadline already in effect.
+        public void Extend(bool busy = false)
+        {
+            if (!Extended) limitMs = busy && largeRead ? LargeReadMs : 12;
+        }
+
+        public int BeginHistory()
+        {
+            Extend(busy: true);
+            return (limitMs == LargeReadMs ? 16 : 8) * 1024 * 1024;
+        }
     }
 
     internal readonly record struct Watermark(ulong Journal, long First, long Next)
@@ -251,23 +264,56 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal bool Watches(string root) =>
         FileIdentity.At(_root) is { } id && FileIdentity.At(root) == id;
 
+    // Keep this evidence local to one scan. The next periodic check can
+    // retry a denied parent even if no new records appeared. A different
+    // or inconclusive result cannot keep retrying an unchanged range.
+    internal struct ScanProgress
+    {
+        private long through;
+        private (UInt128 Id, bool Extended)? denied;
+
+        public readonly bool NeedsCheck(long next) => next != through || denied != null;
+
+        public bool Confirm(long next, (UInt128 Id, bool Extended)? current)
+        {
+            bool repeated = current != null && current == denied && next >= through;
+            denied = next != through && !repeated ? current : null;
+            through = next;
+            return repeated;
+        }
+    }
+
     // A long scan may be invalid before it finishes. Read from the same
     // starting point in an independent fence. Never advance the real
     // cursor or consume notifications, including on a successful probe.
-    internal string? ScanGap(string root, ref long checkedThrough)
+    internal string? ScanGap(string root, ref ScanProgress progress)
     {
         if (_cursor is not { } start || Query(_volume) is not { } end)
+        {
+            progress = default;
             return null;
+        }
         if (!end.Covers(start)) return "USN journal discontinuity";
-        if (end.Next == start.Next || end.Next == checkedThrough) return null;
-        checkedThrough = end.Next;
+        if (end.Next == start.Next || !progress.NeedsCheck(end.Next)) return null;
         using var probe = TryOpen(root, _layout);
-        if (probe == null || probe._root != _root) return null;
+        if (probe == null || probe._root != _root)
+        {
+            progress.Confirm(end.Next, null);
+            return null;
+        }
         probe._cursor = start;
         var issue = probe.Drain([], out _, out _, out _);
+        if (progress.Confirm(end.Next, probe.deniedParent))
+        {
+            RetryLater = true;
+            return issue;
+        }
         if (issue == "USN missing parent")
         {
-            if (probe.GapDetail is "delete history limit" or "delete history changed")
+            // The final foreground drain can look further back than
+            // this short probe. Do not abandon a recoverable baseline.
+            if (probe.GapDetail is "delete history limit" or "delete history changed"
+                or "delete history window exhausted")
                 return null;
             GapDetail = probe.GapDetail;
         }
@@ -288,9 +334,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ImportedDirectories? imports = null,
         Action<UInt128>? observeFile = null,
         Action<UInt128, UInt128, uint>? observeIndex = null,
-        IgnoredDirectories? ignored = null, LfsSnapshots? lfs = null)
+        IgnoredDirectories? ignored = null, LfsSnapshots? lfs = null,
+        bool largeRead = false)
     {
         Batch++;
+        deniedParent = null;
         LinksChanged = false;
         GapDetail = null;
         imports?.Begin();
@@ -312,7 +360,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             capture = imports;
             indexObserver = observeIndex;
             snapshots = lfs;
-            var budget = new ReadBudget(TimeProvider.System);
+            var budget = new ReadBudget(TimeProvider.System, largeRead);
             var changed = new List<string>();
             long position = start.Next;
             while (true)
@@ -420,6 +468,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 const int accessDenied = 5, invalidParameter = 87;
                 int error = Marshal.GetLastPInvokeError();
                 RetryLater = error == accessDenied;
+                if (error == accessDenied) deniedParent = (id.Value, id.Extended);
                 if (error == invalidParameter) vanished = id;
                 return $"USN parent open failed: {error}";
             }
@@ -565,7 +614,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 if (count == InlineParents)
                 {
-                    budget.Extend();
+                    budget.Extend(busy: true);
                     if (budget.Expired) return false;
                 }
                 if (count == parents.Length)

@@ -62,6 +62,7 @@ internal sealed partial class Repository(string root) : IDisposable
             if (route.Operation == Operation.Forward) return null;
             bool status = route.Operation == Operation.Status;
             bool ordinary = status && OrdinaryStatus(route);
+            bool foregroundRead = route.Operation != Operation.Refresh;
             long started = Stopwatch.GetTimestamp();
             long before = fullScans;
             bool expensive = false;
@@ -69,7 +70,7 @@ internal sealed partial class Repository(string root) : IDisposable
             // 持续写入则直接交给 Git. 此循环从不跨越写入点.
             for (int attempt = 0; ; ++attempt)
             {
-                EnsureFresh(ordinary);
+                EnsureFresh(ordinary, foregroundRead);
                 if (expensive && records.Count == 0)
                     return Fallback("baseline changed during scan");
                 if (!sameEnvironment && layout.NeedsExactEnvironment) return Fallback("external filter environment changed");
@@ -88,7 +89,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 var concurrent = DrainChanges(
                     canRelist: attempt == 0 || status,
                     checkObjects: cacheKey.HasValue,
-                    ignoreWrites: ordinary && cacheKey is not { Names: null });
+                    ignoreWrites: ordinary && cacheKey is not { Names: null },
+                    foregroundRead: foregroundRead);
                 if (attempt != 0 && status && concurrent.UntrackedRemoval)
                 {
                     // A second removal can arrive during the retry.
@@ -100,7 +102,8 @@ internal sealed partial class Repository(string root) : IDisposable
                         Reset(concurrent.Reason);
                         return Fallback("untracked status changed");
                     }
-                    concurrent = DrainChanges(ignoreWrites: ordinary);
+                    concurrent = DrainChanges(ignoreWrites: ordinary,
+                        foregroundRead: true);
                 }
                 if (!concurrent.Any)
                 {
@@ -207,7 +210,7 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private Changes DrainChanges(bool canRelist = false,
         bool checkObjects = false, bool ignoreWrites = false,
-        bool ownIndexLock = false)
+        bool ownIndexLock = false, bool foregroundRead = false)
     {
         // Only the immediate foreground read may use this batch's
         // speculative stat information. Writers and retries drop it.
@@ -221,7 +224,8 @@ internal sealed partial class Repository(string root) : IDisposable
         var changes = watch!.Drain(
             cachedOutput: checkObjects || exact.Count != 0,
             relist: canRelist && pending == null ? RelistPaths : null,
-            ignored: known, ownIndexLock: ownIndexLock, checkLinks: checkLinks);
+            ignored: known, ownIndexLock: ownIndexLock, checkLinks: checkLinks,
+            largeRead: foregroundRead && index is { Entries.Length: > 4096 });
         RecordDrain(changes);
         if (changes.RelistImport) importedTrees++;
         if (ignored != null && (changes.Metadata || changes.Lost ||
@@ -353,13 +357,13 @@ internal sealed partial class Repository(string root) : IDisposable
         }
     }
 
-    private void EnsureFresh(bool ignoreWrites = false)
+    private void EnsureFresh(bool ignoreWrites = false, bool foregroundRead = false)
     {
         if (watch != null)
         {
             var previews = statPreviews;
             var changes = DrainChanges(canRelist: true,
-                ignoreWrites: ignoreWrites);
+                ignoreWrites: ignoreWrites, foregroundRead: foregroundRead);
             if (changes.Metadata || changes.Lost)
                 Reset(changes.Reason);
             else if (!watch.WithinLifetime(git))

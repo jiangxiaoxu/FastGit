@@ -186,8 +186,8 @@ Edits through a hard link outside the worktree may not produce a
 local notification. A native tree scan can match tracked file IDs
 against a continuous USN journal. For a stable set of links within
 one worktree, status can check all the names, even if the write used
-an ignored name. A Git-built baseline or a watch
-without journal access can miss those external writes. If another
+an ignored name. A Git-built baseline, an initial `-uno` stat scan or
+a watch without journal access can miss those external writes. If another
 tool edits such a link, use `git fastgit cache invalidate` before
 the next status or run the disk check under [Diagnostics](#diagnostics).
 
@@ -195,10 +195,13 @@ On ReFS, a file can stay open after its name has been removed. When
 the last handle closes, the USN journal can record the deletion with
 a zero parent ID. FastGit accepts the record only if a bounded journal
 read confirms that the same regular file stayed in one directory from
-creation through deletion. The directory must resolve outside the
-worktree and Git metadata and contain no monitored Git inputs. The
-daemon still checks directory moves and link changes. Unknown changes
-or incomplete evidence leave a gap and require a fresh baseline.
+creation through deletion. FastGit starts with 512 KiB and widens
+the search only if the creation record is missing. The final window
+is 8 MiB, or 16 MiB for a large foreground read with time remaining.
+The directory must resolve outside the worktree and Git metadata and
+contain no monitored Git inputs. The daemon still checks directory
+moves and link changes. Unknown changes or incomplete evidence leave
+a gap and require a fresh baseline.
 
 If a deleted directory cannot be resolved, the service checks its
 surviving parent. A parent outside the worktree or inside its Git
@@ -214,6 +217,12 @@ Busy volumes can report hundreds of unrelated directories between
 queries. FastGit checks a larger batch within a time budget. If a
 directory vanishes while being checked, the service can follow one
 additional journal range to confirm that exact deletion.
+
+For indexes with more than 4,096 entries, a foreground read can use
+a 40 ms budget to check a large journal batch. Writer probes keep
+the shorter budget. During a long scan, two successive checks that
+cannot open the same parent due to access denial can end the scan
+early and hand the request back to Git.
 If the journal exceeds its read budget or a parent denies access, the
 service discards the snapshot and uses directory notifications for up
 to 30 seconds. The next baseline retries the journal.
@@ -546,6 +555,8 @@ before PowerShell filters them. Each row includes the event type
   and `scanFallback` a failed FastGit scan. `gapDetail` can identify
   which deletion check failed. For `USN missing parent`, look for
   incomplete history, a read limit or an unavailable parent.
+  `delete history window exhausted` means older records are available
+  but the creation record was missing from the bounded search.
   `renewalBlocker` records the first reason a snapshot could not be
   renewed. A background watch failure appears as `command=watch`.
 - `recoveredDeletes` counts late delete records verified during this
