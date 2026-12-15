@@ -59,6 +59,58 @@ function Read-Status([string]$Context, $Before, [switch]$Hit, [switch]$Modified)
 	Read-View $Context $Before $pattern -Hit:$Hit
 }
 
+function Test-MetadataClose([string]$Case) {
+	$repo = "$sandbox/$Case"
+	Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
+	$common = "$repo/.git"
+	$index = "$common/index"
+	if ($Case -eq 'common') {
+		$null = Invoke-Program $Git @('worktree', 'add', '-q', '--detach',
+			"$sandbox/linked", 'HEAD')
+		$repo = "$sandbox/linked"
+		$index = "$common/worktrees/linked/index"
+	}
+	$initial = [File]::ReadAllBytes($index)
+	$stamp = [File]::GetLastWriteTimeUtc($index)
+	$recover = $Case -in 'main', 'common'
+	$pattern = if ($recover) { '\A\z' } else { '^\? loose\0$' }
+	$options = "$common/options"
+	$name = if ($Case -eq 'named') { "$common/other" } else { $options }
+	[File]::WriteAllText("$common/options.lock", "[core]`nexcludesFile = .git/hide`n")
+	[File]::Move("$common/options.lock", $name)
+	if ($Case -eq 'named') {
+		$null = New-Item -ItemType HardLink -Path $options -Target $name
+	}
+	if (!$recover) {
+		# Removing the last name changes the effective configuration.
+		[File]::AppendAllText("$common/config", "`n[include]`npath = options`n")
+		[File]::WriteAllText("$common/hide", "loose`n")
+		[File]::WriteAllText("$repo/loose", 'data')
+	}
+	$reader = [File]::OpenHandle($name, [FileMode]::Open,
+		[FileAccess]::Read, [FileShare]'ReadWrite, Delete')
+	try {
+		# A link change before startup can still leave a live name.
+		if ($Case -ne 'active') { [File]::Delete($name) }
+		$before = Get-HotReadStats { Read-Status "$Case metadata warmup" }
+		# Drain the active unlink and final close in the same request.
+		if (!$recover) { [File]::Delete($options) }
+	} finally { $reader.Dispose() }
+	$after = Read-View "$Case metadata close" $before $pattern -Hit:$recover
+	$delta = $after.recoveredDeletes - $before.recoveredDeletes
+	if ($recover) {
+		if ($delta -lt 1) { throw "Missing deferred close in $Case metadata" }
+	} else {
+		$detail = if ($Case -eq 'active') { 'delete in Git metadata' } else { 'delete history mismatch' }
+		if ($delta -or $after.fullScans -le $before.fullScans -or
+			$after.overflows -le $before.overflows -or $after.baselineStarts -le $before.baselineStarts -or
+			$after.lastGap -cne 'USN missing parent' -or $after.lastGapDetail -cne $detail) {
+			throw "Expected a rebuild for $Case metadata. $($after | ConvertTo-Json -Compress)"
+		}
+	}
+	Write-Output "ReFS metadata close ($Case) passed. Recovered $delta."
+}
+
 $sandbox = New-TestSandbox
 $seed = "$sandbox/seed"
 $repo = "$sandbox/tree"
@@ -215,6 +267,11 @@ try {
 			Write-Output "ReFS held unlink with sibling edit ($leaf) passed."
 		}
 	}
+
+	foreach ($case in 'main', 'active', 'named', 'common') {
+		Test-MetadataClose $case
+	}
 } finally {
-	Remove-TestSandbox @($repo)
+	Remove-TestSandbox @($repo, "$sandbox/main", "$sandbox/active",
+		"$sandbox/named", "$sandbox/linked")
 }

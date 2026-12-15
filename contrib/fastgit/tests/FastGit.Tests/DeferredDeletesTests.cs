@@ -8,6 +8,9 @@ public sealed class DeferredDeletesTests
     private const int MaxHistory = 16 * 1024 * 1024;
     private static readonly UInt128 Child = ((UInt128)1 << 96) + 7;
     private static readonly UInt128 Parent = Child + 1;
+    private static readonly FileIdentity GitDir = new((1UL << 48) + 1, Parent);
+    private static readonly FileIdentity CommonDir =
+        GitDir with { Id = Parent + ((UInt128)1 << 64) };
 
     private readonly record struct Entry(UInt128 Child, UInt128 Parent,
         uint Reason, uint Source = 0, uint Attributes = 0x20);
@@ -88,6 +91,154 @@ public sealed class DeferredDeletesTests
             return pending;
         }
         finally { prefix.Dispose(); }
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        public long Now { get; set; }
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Now;
+    }
+
+    private static JournalFence.Watermark Mark(int next) => new((1UL << 48) + 5, Usn(0), Usn(next));
+
+    private static InitialUnlinks? Capture(Entry[] records,
+        Func<UInt128, UInt128, long, bool>? confirm = null, FileIdentity? common = null,
+        Func<JournalFence.Watermark?>? query = null, Clock? clock = null) =>
+        InitialUnlinks.Capture(GitDir, common, Mark(records.Length), new(clock ?? new Clock()),
+            _ => Page(0, records), confirm ?? ((_, _, _) => true),
+            query ?? (() => Mark(records.Length)));
+
+    [Fact]
+    public void InitialProofBindsBothIdsTheVolumeAndTheJournalInterval()
+    {
+        var initial = Assert.IsType<InitialUnlinks>(Capture([History[^2]],
+            (child, parent, usn) => (child, parent, usn) == (Child, Parent, Usn(0)),
+            query: () => Mark(3)));
+        long unlink = Usn(0), terminal = Usn(3);
+        var end = Mark(4);
+        Assert.True(initial.Matches(GitDir, Child, unlink, terminal, end));
+        Assert.False(initial.Matches(CommonDir, Child, unlink, terminal, end));
+        Assert.False(initial.Matches(GitDir with { Volume = 1 }, Child, unlink, terminal, end));
+        Assert.False(initial.Matches(GitDir, 7, unlink, terminal, end));
+        Assert.False(initial.Matches(GitDir, Child, Usn(1), terminal, end));
+        Assert.False(initial.Matches(GitDir, Child, unlink, Usn(2), end));
+        Assert.False(initial.Matches(GitDir, Child, unlink, end.Next, end));
+        Assert.False(initial.Matches(GitDir, Child, unlink, terminal, end with { Journal = 5 }));
+        Assert.False(initial.Matches(GitDir, Child, unlink, terminal, end with { First = Usn(1) }));
+    }
+
+    [Fact]
+    public void OnlyTheLastEventInAnExactMetadataDirectoryCanSeedProof()
+    {
+        var link = History[^2];
+        foreach (var later in new[]
+        {
+            History[^1], History[0], link with { Parent = 0 }, link with { Parent = 8 },
+            link with { Source = 1 }, link with { Attributes = 0x420 },
+            link with { Reason = 0x80010001 }
+        })
+            Assert.Null(Capture([link, later]));
+        Assert.Null(Capture([link with { Child = 0 }]));
+        Assert.Null(Capture([link with { Child = Parent }]));
+        Assert.Null(Capture([link], (_, _, _) => false));
+
+        var foreign = link with { Child = 9, Parent = CommonDir.Id };
+        var initial = Capture([link, link, foreign], (child, parent, usn) =>
+        {
+            Assert.Equal((Child, Parent, Usn(1)), (child, parent, usn));
+            return true;
+        }, CommonDir with { Volume = 1 });
+        Assert.NotNull(initial);
+        Assert.False(initial.Matches(GitDir, Child, Usn(0), Usn(3), Mark(4)));
+        Assert.True(initial.Matches(GitDir, Child, Usn(1), Usn(3), Mark(4)));
+    }
+
+    [Fact]
+    public void InitialProofRequiresACompleteBoundedReadAndAFreshWatermark()
+    {
+        var links = Enumerable.Range(0, InitialUnlinks.Limit + 1)
+            .Select(i => History[^2] with { Child = Child + ((UInt128)(uint)i << 64) }).ToArray();
+        Assert.Null(Capture(links));
+        Assert.NotNull(Capture([links[0], History[^1], .. links[1..]]));
+        foreach (var mark in new JournalFence.Watermark?[]
+        {
+            null, Mark(0), Mark(1) with { Journal = 5 }, Mark(1) with { First = Usn(1) }
+        })
+            Assert.Null(Capture([History[^2]], query: () => mark));
+
+        var clock = new Clock();
+        Assert.Null(Capture([History[^2]], (_, _, _) => { clock.Now += 100; return true; },
+            clock: clock));
+        Assert.Null(Capture([History[^2]], query: () => { clock.Now += 100; return Mark(1); },
+            clock: clock));
+        var truncated = Page(0, History[^2], History[^1])[..^1];
+        Assert.Null(InitialUnlinks.Capture(GitDir, null, Mark(2), new(new Clock()),
+            _ => truncated, (_, _, _) => true, () => Mark(2)));
+    }
+
+    [Theory]
+    [InlineData(4, true)]
+    [InlineData(5, false)]
+    public void InitialLookbackAlignsDownAndNeverAcceptsAPartialPrefix(int pages, bool accepted)
+    {
+        var start = Mark(0) with { First = Usn(-1), Next = Usn(1) + 128 * 1024 };
+        int reads = 0;
+        var initial = InitialUnlinks.Capture(GitDir, null, start, new(new Clock()), position =>
+        {
+            Assert.Equal(Usn(reads), position);
+            var page = Page(reads, reads == 0 ? History[^2] : new Entry(7, 8, 1));
+            if (++reads == pages) WriteInt64LittleEndian(page, start.Next);
+            return page;
+        }, (_, _, _) => true, () => start);
+        Assert.Equal(Math.Min(pages, 4), reads);
+        Assert.Equal(accepted, initial != null);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryCloseInTheSameMetadataDirectoryNeedsItsOwnProof(bool sameParent)
+    {
+        UInt128 other = Child + ((UInt128)1 << 64);
+        var second = Reopened[..^1].Select(e => e with
+            { Child = other, Parent = sameParent ? Parent : CommonDir.Id }).ToArray();
+        Entry[] births = [.. History[..^1], .. second];
+        Entry[] terminals = [History[^1], History[^1] with { Child = other }];
+        var all = Assert.IsType<InitialUnlinks>(Capture(births, common: CommonDir));
+        var first = Assert.IsType<InitialUnlinks>(Capture(births,
+            (id, _, _) => id == Child, CommonDir));
+        var end = Mark(16);
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(14)));
+        Assert.True(close.Add(other, Usn(15)));
+        var pending = Assert.IsType<DeferredDeletes>(Remember(births).CopyExcept());
+        Assert.True(pending.Continue(Page(14, terminals), Usn(14), end.Next, close));
+        Assert.True(close.Restore(pending, Usn(14), end, MaxHistory));
+        CheckParents();
+
+        close.Rewind();
+        Assert.False(close.PredatesLayout(GitDir, all, end));
+        long position = Usn(0);
+        Assert.True(close.Replay(Page(0, births), ref position, end.Next));
+        Assert.False(close.PredatesLayout(GitDir, all, end));
+        Assert.True(close.Replay(Page(14, terminals), ref position, end.Next));
+        CheckParents();
+
+        // The terminal USNs stay fixed, but the unlink USNs have swapped.
+        close.Rewind();
+        position = Usn(0);
+        var swapped = Page(0, [.. second, .. History[..^1], .. terminals]);
+        Assert.True(close.Replay(swapped, ref position, end.Next));
+        Assert.False(close.PredatesLayout(GitDir, all, end));
+
+        void CheckParents()
+        {
+            Assert.True(close.PredatesLayout(GitDir, all, end));
+            Assert.Equal(!sameParent, close.PredatesLayout(CommonDir, all, end));
+            Assert.Equal(!sameParent, close.PredatesLayout(GitDir, first, end));
+            Assert.False(close.PredatesLayout(CommonDir, first, end));
+        }
     }
 
     [Theory]

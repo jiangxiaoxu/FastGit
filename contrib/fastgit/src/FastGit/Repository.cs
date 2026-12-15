@@ -500,10 +500,11 @@ internal sealed partial class Repository(string root) : IDisposable
                 generation++;
         }
         if (watch != null) return;
+        bool useJournal = Environment.TickCount64 >= retryJournalAt;
+        var initial = useJournal ? JournalFence.FindInitialUnlinks(root) : null;
         layout = new RepositoryLayout(root, git);
         if (Git.InstallRoot == null) git.SurveyNames = CanVerifyNames;
-        watch = new Observation(layout,
-            Environment.TickCount64 >= retryJournalAt, git.IgnoreInputs);
+        watch = new Observation(layout, useJournal, git.IgnoreInputs, initial);
         baselineStarts++;
         generation++;
         if (saved != null) RestoreListings(saved);

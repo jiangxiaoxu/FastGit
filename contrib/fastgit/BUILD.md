@@ -448,6 +448,13 @@ copy checked against the expected SHA-256 before publication.
   `Monitoring/DeferredDeletes.cs` can verify 128 ReFS closes under at most
   64 distinct parents. It checks new unlink records against the entire
   prefix of up to four pages, then checks subsequent pages for conflicts.
+  Before the first layout query, `Monitoring/InitialUnlinks.cs` obtains
+  candidate Git directory IDs on ReFS. Limit the subsequent history
+  check to 128 KiB plus page alignment, four pages, 12 ms and up to
+  16 pending unlinks directly under those directories.
+  Require zero links, delete pending, matching file and parent IDs and
+  an exact USN on one handle. The final close still needs a full replay
+  and the directory identity confirmed by Git.
   With a continuous journal it checks for renewal after five minutes.
   Ordinary edits can renew with the same index identity, rule digests
   and HEAD. FSMonitor cookies under Git metadata are ignored.

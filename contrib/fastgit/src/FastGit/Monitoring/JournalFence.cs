@@ -27,6 +27,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private LfsSnapshots? snapshots;
     private DeferredDeletes? deferred;
     private DeferredDeletes? pendingDeletes;
+    private InitialUnlinks? initialUnlinks;
     private NtfsDeletes? pendingNtfs;
     private NtfsDeletes.Destination? ntfsDestination;
     private bool scanProbe;
@@ -319,7 +320,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         _layout = layout;
     }
 
-    public static JournalFence? TryOpen(string root, RepositoryLayout? layout = null)
+    public static JournalFence? TryOpen(string root, RepositoryLayout? layout = null,
+        InitialUnlinks? initial = null)
     {
         if (!OperatingSystem.IsWindows() || Path.GetPathRoot(root) is not { Length: 3 } drive ||
             GetDriveTypeW(drive) != DriveType.Fixed)
@@ -337,7 +339,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         var volume = CreateFileW(drive, 0, ShareAll, 0, FileMode.Open, BackupSemantics, 0);
         if (!volume.IsInvalid && Query(volume) is { } mark &&
             ReadPage(volume, mark.Journal, mark.Next, stackalloc byte[1024], out _))
-            return new JournalFence(volume, canonical, mark, layout);
+            return new JournalFence(volume, canonical, mark, layout) { initialUnlinks = initial };
         volume.Dispose();
         return null;
     }
@@ -394,7 +396,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
         if (!end.Covers(start)) return "USN journal discontinuity";
         if (end.Next == start.Next || !progress.NeedsCheck(end.Next)) return null;
-        using var probe = TryOpen(root, _layout);
+        using var probe = TryOpen(root, _layout, initialUnlinks);
         if (probe == null || probe._root != _root)
         {
             progress.Confirm(end.Next, null);

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
@@ -230,7 +231,6 @@ internal sealed unsafe partial class JournalFence
     // field is not valid. Use the reason from the volume journal only.
     private NtfsDeletes.FileState ConfirmNtfsFile(ulong volume, UInt128 parent, UInt128 child, long usn)
     {
-        const uint readFileUsn = 0x900eb;
         using var file = OpenById(child, true);
         if (file.IsInvalid)
         {
@@ -243,6 +243,13 @@ internal sealed unsafe partial class JournalFence
         Span<char> path = stackalloc char[512];
         if (!IsNtfsDeletePath(_root, path[..ReadPath(file, path)]))
             return NtfsDeletes.FileState.Invalid;
+        return HasFileUsn(file, child, parent, usn)
+            ? NtfsDeletes.FileState.Verified : NtfsDeletes.FileState.Invalid;
+    }
+
+    private static bool HasFileUsn(SafeFileHandle file, UInt128 child, UInt128 parent, long usn)
+    {
+        const uint readFileUsn = 0x900eb;
         Span<byte> request = stackalloc byte[4];
         WriteUInt16LittleEndian(request, 3);
         WriteUInt16LittleEndian(request[2..], 3);
@@ -254,8 +261,7 @@ internal sealed unsafe partial class JournalFence
                 ReadUInt32LittleEndian(data[4..]) == 3 &&
                 ReadUInt128LittleEndian(data[8..]) == child &&
                 ReadUInt128LittleEndian(data[24..]) == parent &&
-                ReadInt64LittleEndian(data[40..]) == usn
-                ? NtfsDeletes.FileState.Verified : NtfsDeletes.FileState.Invalid;
+                ReadInt64LittleEndian(data[40..]) == usn;
     }
 
     internal static bool IsNtfsDeletePath(string root, ReadOnlySpan<char> path)

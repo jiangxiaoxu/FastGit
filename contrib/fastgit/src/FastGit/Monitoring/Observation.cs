@@ -68,7 +68,8 @@ internal sealed class Observation : IDisposable
     // until Collect or Drain. Never use this preview to certify a reply.
     public ReadOnlySpan<PathChange> CollectedPaths => worktree.CollectedPaths;
 
-    public Observation(RepositoryLayout layout, bool useJournal, IgnoreInputs ignoreInputs)
+    public Observation(RepositoryLayout layout, bool useJournal, IgnoreInputs ignoreInputs,
+        InitialUnlinks? initial)
     {
         this.layout = layout;
         this.ignoreInputs = ignoreInputs;
@@ -90,7 +91,9 @@ internal sealed class Observation : IDisposable
             Signals[0] = worktree.Signal;
             if (repository != null) Signals[1] = repository.Signal;
             if (common != null) Signals[^1] = common.Signal;
-            if (useJournal) journal = JournalFence.TryOpen(layout.Root, layout);
+            if (useJournal)
+                journal = JournalFence.TryOpen(layout.Root, layout,
+                    initial?.Volume == RootIdentity.Volume ? initial : null);
             // On ReFS an open reader can hide a removal from both a
             // directory watch and the parent directory timestamps.
             CanRetainWorktree = HasJournal ||

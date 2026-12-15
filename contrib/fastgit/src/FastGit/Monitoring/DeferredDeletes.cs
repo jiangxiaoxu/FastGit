@@ -45,6 +45,7 @@ internal sealed class DeferredDeletes
     {
         internal long Terminal = terminal;
         internal readonly long From = from;
+        internal long Unlink;
         internal UInt128 Parent;
         internal int Step;
         internal bool Reopened;
@@ -58,6 +59,7 @@ internal sealed class DeferredDeletes
             var sequence = Reopened ? ReopenedSequence : Sequence;
             if (Step >= sequence.Length || reason != sequence[Step])
                 return false;
+            if (reason == (Link | Close)) Unlink = usn;
             return ++Step == sequence.Length
                 ? parent == 0 && usn == Terminal
                 : parent != 0 && parent == Parent && usn < Terminal;
@@ -94,6 +96,7 @@ internal sealed class DeferredDeletes
         {
             file.Step = 0;
             file.Reopened = false;
+            file.Unlink = 0;
         }
     }
 
@@ -217,6 +220,7 @@ internal sealed class DeferredDeletes
                 saved.Terminal != file.Terminal)
                 return false;
             file.Parent = saved.Parent;
+            file.Unlink = saved.Unlink;
             file.Step = saved.Step;
             file.Reopened = saved.Reopened;
             parents.Add(file.Parent);
@@ -232,7 +236,8 @@ internal sealed class DeferredDeletes
             if (closing?.files.ContainsKey(id) == true) continue;
             copy.First = Math.Min(copy.First, file.From);
             copy.files.Add(id, new History(file.Terminal, file.From)
-                { Parent = file.Parent, Step = file.Step, Reopened = file.Reopened });
+                { Parent = file.Parent, Step = file.Step, Reopened = file.Reopened,
+                    Unlink = file.Unlink });
             copy.parents.Add(file.Parent);
         }
         return copy.Count == 0 ? null : copy;
@@ -290,6 +295,21 @@ internal sealed class DeferredDeletes
     internal bool Confirm(Func<UInt128, bool> outside) =>
         files.Count != 0 && !ParentLimitExceeded &&
         files.Values.All(file => file.Step == Sequence.Length) && parents.All(outside);
+
+    internal bool PredatesLayout(FileIdentity parent, InitialUnlinks initial,
+        JournalFence.Watermark end)
+    {
+        bool found = false;
+        foreach (var (id, file) in files)
+        {
+            if (file.Parent != parent.Id) continue;
+            if (file.Step != Sequence.Length ||
+                !initial.Matches(parent, id, file.Unlink, file.Terminal, end))
+                return false;
+            found = true;
+        }
+        return found;
+    }
 }
 
 internal sealed unsafe partial class JournalFence
@@ -329,7 +349,7 @@ internal sealed unsafe partial class JournalFence
 
         bool Confirm(long first)
         {
-            if (!deletes.Confirm(id => InBudget() && OutsideWatch(id)))
+            if (!deletes.Confirm(ConfirmParent))
             {
                 if (deletes.ParentLimitExceeded) GapDetail = "delete parent limit";
                 return false;
@@ -352,6 +372,23 @@ internal sealed unsafe partial class JournalFence
             if (!InBudget()) return false;
             GapDetail = null;
             return true;
+        }
+
+        bool ConfirmParent(UInt128 id)
+        {
+            if (!InBudget()) return false;
+            if (initialUnlinks is { } initial && _layout != null)
+            {
+                // A direct Git directory needs a pre-layout witness for
+                // every closing file, including a sibling in this batch.
+                var parent = new FileIdentity(initial.Volume, id);
+                if (deletes.PredatesLayout(parent, initial, end) &&
+                    (FileIdentity.At(_layout.GitDir) == parent ||
+                     _layout.CommonDir != _layout.GitDir &&
+                     FileIdentity.At(_layout.CommonDir) == parent))
+                    return true;
+            }
+            return OutsideWatch(id);
         }
 
         bool InBudget()

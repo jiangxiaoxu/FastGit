@@ -290,10 +290,14 @@ If any file lacks that evidence, FastGit checks the whole batch on
 disk. It starts with 512 KiB and widens the search only if the creation
 record is missing. The final window is 8 MiB, or 16 MiB for a large
 foreground read with time remaining.
-The directory must resolve outside the worktree and Git metadata and
-contain no monitored Git inputs. The daemon still checks directory
-moves and link changes. Unknown changes or incomplete evidence leave
-a gap and require a fresh baseline.
+The directory must normally be outside the worktree and Git metadata
+and contain no monitored Git inputs. Git can replace its config or
+index before the daemon starts. For a file directly in the Git directory
+or the shared Git directory, FastGit can accept a late close only if
+an independent handle confirmed zero accessible links and a pending
+deletion before Git read the repository layout. The daemon still
+checks directory moves and link changes. Unknown changes or incomplete
+evidence require a fresh baseline.
 
 If a deleted directory cannot be resolved, the service checks its
 surviving parent. A parent outside the worktree or inside its Git
