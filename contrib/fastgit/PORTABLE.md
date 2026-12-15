@@ -142,8 +142,18 @@ version and `"daemonVersion": null`.
 
 `git fastgit start` starts an empty daemon. The first eligible query
 sets up monitoring and builds the requested data.
-Use `stop` to reclaim a worktree's memory. Idle daemons have no timeout.
-They check directory identity every two seconds and before serving requests.
+After 30 minutes without an active request the daemon releases its
+snapshot, index and directory watches. It keeps the process and its
+counters. The next query rebuilds the data it needs. Polling `stats`
+or `status` under `git fastgit` and receiving file notifications do not
+extend the timeout. A pending response can delay reclamation.
+Set `FASTGIT_IDLE_TIMEOUT_MS` before starting the daemon to change this
+interval in milliseconds. Zero disables eviction. Invalid values use
+the default. Use `git fastgit restart` to apply a new setting, or
+`git fastgit stop` to release the process immediately.
+
+Idle daemons check directory identity every two seconds and before
+serving requests.
 Moving, deleting or replacing a worktree retires the old process. The
 private executable lives under `%LOCALAPPDATA%\FastGit\runtime`. Cached
 worktree data stays in process memory.
@@ -286,6 +296,7 @@ Counters accumulate for the lifetime of the process.
 | `backgroundStats` | It checked ordinary files before the next query. |
 | `coalescedEvents` | Repeated notifications were combined. |
 | `baselineStarts` | Monitoring was initialized or reopened. |
+| `idleEvictions` | An idle snapshot was released. `idleTimeoutMs` shows the configured interval. |
 | `incrementalScans` | A set of changes was checked locally. |
 | `fullScans` | A baseline or an unrestricted Git query was needed. |
 | `untrackedScans` | Git was asked for an unrestricted untracked list. |

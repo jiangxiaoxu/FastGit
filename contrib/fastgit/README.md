@@ -52,7 +52,7 @@ fastgit self --help
 
 ### 文件变化如何变为可见
 
-- 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 服务空闲时等待 Named Pipe 连接, 不因空闲退出. 快照只保存在内存中, 长时间空闲后的首次查询可能需要重建基线.
+- 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 空闲 30 分钟后释放快照, 索引和目录监控, 保留服务进程. 下次查询按需重建缓存.
 - 大型索引的常用机器状态由 FastGit 直接扫描. Git 确认 HEAD 与暂存区一致后, FastGit 枚举所有含已跟踪文件的目录, 匹配索引 stat, 复核内容和缺失项. 对未跟踪子树, 交给 Git 应用忽略规则并列出文件, 保留 normal 折叠语义. `-uno` 使用已跟踪文件属性扫描.
 - 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. FastGit 的磁盘核验只对相应只读子进程关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`, 避免把旧有效位或目录结果当作干净状态. 首次扫描和失效后的重建可能慢于启用缓存的 Git. 直接透传的其它命令保留用户配置.
 - 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项保留对应的关闭缓存的 Git 输出. 热查询在可信状态下不再启动 Git.
@@ -106,7 +106,10 @@ Both commands accept `--full` for all available counters and `--json`
 for indented JSON in either view.
 
 `self stop` never starts a service. Explicit `self start` does not build
-a snapshot. The service keeps its snapshots until invalidated or stopped.
+a snapshot. Set `FASTGIT_IDLE_TIMEOUT_MS` before starting the daemon to
+change the idle interval in milliseconds. Zero keeps the cache resident.
+Passive statistics queries do not postpone eviction. See the
+[worktree cache guide](PORTABLE.md#worktree-cache) for details.
 Every two seconds while idle, it checks for a moved, deleted or replaced
 worktree and exits if the original directory is gone. Use `self stop` to
 free the memory earlier.

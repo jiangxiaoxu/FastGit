@@ -80,6 +80,92 @@ function Get-ActiveDaemon([string]$Path, [string]$Marker, $Result) {
 	$process
 }
 
+function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
+	$timer = [Diagnostics.Stopwatch]::new()
+	function Get-IdleReadStats([string[]]$Options, [int]$Evictions) {
+		$expected = Invoke-Program $direct $Options $Path $native
+		$stats = Get-HotReadStats {
+			$timer.Restart()
+			$actual = Invoke-Program $direct $Options $Path $isolated
+			Assert-ProgramEqual $actual $expected "idle test $Options"
+			Get-WorktreeStats $Path
+		}
+		if ($stats.pid -ne $DaemonId -or $stats.forwarded -or
+			$stats.idleTimeoutMs -ne $TimeoutMs -or
+			$stats.idleEvictions -ne $Evictions) {
+			throw "Unexpected daemon after $Options. $stats"
+		}
+		$stats
+	}
+
+	# Prime the listing as well as status. Only the first query supplied
+	# the timeout, so subsequent clients must keep the daemon setting.
+	$list = 'ls-files', '--stage', '-z'
+	$null = Get-IdleReadStats $list 0
+	$before = Get-IdleReadStats $query 0
+	if (!$before.observedAt) { throw "No status before idle. $before" }
+
+	# Neither notifications nor continuous passive stats should keep
+	# the snapshot alive. Poll across the service health check interval.
+	$peakBatch = $before.peakBatchBytes
+	$peakQueue = $before.peakQueueBytes
+	while ($true) {
+		[File]::AppendAllText("$Path/tracked.txt", '.')
+		$idle = Get-WorktreeStats $Path
+		if (!$idle.running -or $idle.pid -ne $DaemonId) {
+			throw "Lost the idle daemon. $idle"
+		}
+		if (!$idle.watching) { break }
+		$peakBatch = [Math]::Max($peakBatch, $idle.peakBatchBytes)
+		$peakQueue = [Math]::Max($peakQueue, $idle.peakQueueBytes)
+		if ($timer.ElapsedMilliseconds -gt $TimeoutMs + 6000) {
+			throw "Idle snapshot still active. $idle"
+		}
+		Start-Sleep -Milliseconds 75
+	}
+	if ($timer.ElapsedMilliseconds -lt $TimeoutMs - 50 -or
+		$idle.backgroundBatches -le $before.backgroundBatches -or
+		$idle.peakBatchBytes -lt $peakBatch -or
+		$idle.peakQueueBytes -lt $peakQueue -or
+		$idle.idleEvictions -ne 1 -or
+		$idle.lastInvalidation -cne 'idle timeout' -or
+		$idle.journal -or $idle.watchBufferBytes -or
+		$null -ne $idle.indexPath -or $null -ne $idle.observedAt) {
+		throw "Unexpected idle eviction. $idle"
+	}
+	foreach ($name in 'hits', 'misses', 'fullScans', 'incrementalScans',
+		'baselineStarts', 'generation', 'gitCalls', 'forwarded', 'indexWrites') {
+		if ($idle.$name -ne $before.$name) {
+			throw "Idle changed $name from $($before.$name) to $($idle.$name)"
+		}
+	}
+
+	# Change the index while no watch exists. The old cached listing
+	# and the old worktree status must both be discarded.
+	[File]::WriteAllText("$Path/after.txt", 'staged after eviction')
+	$null = Invoke-Program $direct @('add', 'after.txt') $Path $isolated
+	$written = Get-WorktreeStats $Path
+	if ($written.pid -ne $DaemonId -or $written.watching -or
+		$written.writerChecks -ne $idle.writerChecks -or
+		$written.baselineStarts -ne $idle.baselineStarts) {
+		throw "Writer revived an idle snapshot. $written"
+	}
+	$index = $before.indexPath
+	$bytes = [File]::ReadAllBytes($index)
+	$mtime = [File]::GetLastWriteTimeUtc($index)
+	$hot = Get-IdleReadStats $query 1
+	if (!$hot.observedAt -or $hot.indexPath -ne $index -or
+		$hot.baselineStarts -le $idle.baselineStarts -or
+		$hot.fullScans -le $idle.fullScans) {
+		throw "Missing status rebuild after idle. $hot"
+	}
+	$null = Get-IdleReadStats $list 1
+	if ($mtime -ne [File]::GetLastWriteTimeUtc($index) -or
+		![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
+		throw 'Read after idle changed the index'
+	}
+}
+
 $sandbox = New-TestSandbox
 $repo = Get-TestWorktree 'original repository'
 $linked = Get-TestWorktree 'linked worktree'
@@ -113,6 +199,7 @@ try {
 	$null = Invoke-Program $git @('fastgit', 'start') $repo $isolated
 	$idle = Get-WorktreeStats $repo
 	if (!$idle.running -or $idle.watching -or $idle.indexPath -or
+		$idle.idleTimeoutMs -ne 1800000 -or $idle.idleEvictions -ne 0 -or
 		$idle.gitCalls -or $idle.generation -or $idle.fullScans) {
 		$info = $idle | ConvertTo-Json -Compress
 		throw "Unexpected startup work. $info"
@@ -189,16 +276,19 @@ try {
 	}
 
 	# Bypass the cmd launcher so the real Git inherits our extra handle.
+	$timeout = 1500
+	$shortIdle = $isolated + @{ FASTGIT_IDLE_TIMEOUT_MS = "$timeout" }
 	$probe = Join-Path $sandbox 'inherited.bin'
 	$held = [File]::Open($probe, 'CreateNew', 'Write', 'Inheritable')
 	try {
-		$result = Invoke-Program $direct $query $linked $isolated
+		$result = Invoke-Program $direct $query $linked $shortIdle
 	} finally { $held.Dispose() }
 	[File]::Open($probe, 'Open', 'ReadWrite', 'None').Dispose()
 	$other = Get-ActiveDaemon $linked 'other' $result
 	if ($first.Id -eq $other.Id -or $first.HasExited) {
 		throw 'Linked worktrees must have independent daemons'
 	}
+	Test-IdleEviction $linked $other.Id $timeout
 	[Directory]::Delete($linked, $true)
 	if (!$other.WaitForExit(10000) -or $first.HasExited) {
 		throw 'Deleting a linked worktree must retire only its daemon'
@@ -219,7 +309,7 @@ try {
 		throw 'Daemon did not exit after deletion of the repository'
 	}
 	$finished = $true
-	Write-Host 'On-demand startup, isolation and retirement passed.'
+	Write-Host 'On-demand startup, isolation, idle eviction and retirement passed.'
 } finally {
 	foreach ($process in $processes) { $process.Dispose() }
 	if (!$finished) {

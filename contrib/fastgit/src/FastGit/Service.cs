@@ -429,6 +429,7 @@ internal static partial class Service
 
         // 快照发布后不再改变返回的字节数组. 大型 ls-files 的慢读方不阻塞后续状态查询.
         List<Task> transfers = [];
+        long idleAt = long.MaxValue;
         while (true)
         {
             if (stop.WaitOne(0)) break;
@@ -441,6 +442,7 @@ internal static partial class Service
             }
             var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 9, PipeTransmissionMode.Byte,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous, 4096, 128 * 1024);
+            bool active = false;
             try
             {
                 var connected = pipe.WaitForConnectionAsync();
@@ -452,6 +454,15 @@ internal static partial class Service
                 long checkAt = Environment.TickCount64 + HealthIntervalMs;
                 while (true)
                 {
+                    // No request is executing here. Check before accepting
+                    // the next one, even when stats are polled continuously.
+                    if (Environment.TickCount64 >= idleAt && !stop.WaitOne(0) &&
+                        transfers.TrueForAll(t => t.IsCompleted))
+                    {
+                        transfers.Clear();
+                        idleAt = long.MaxValue;
+                        repository.ReleaseIdleCache();
+                    }
                     var signals = repository.WatchSignals;
                     if (signals != subscribed)
                     {
@@ -515,8 +526,8 @@ internal static partial class Service
                     // Writer probes never reuse a read result or run
                     // Git. The same build, root and index suffice even
                     // with a command-specific identity or editor.
-                    Respond(pipe, sameBuild && Attached()
-                        ? repository.WriterHints() : null);
+                    active = sameBuild && Attached();
+                    Respond(pipe, active ? repository.WriterHints() : null);
                     continue;
                 }
                 if (!Attached() || (!route.Passive && !sameBuild))
@@ -542,6 +553,7 @@ internal static partial class Service
                 };
                 bool sameGit = fields[0].AsSpan(64, 64)
                     .SequenceEqual(expected.AsSpan(64, 64));
+                active = !route.Passive;
                 if (!self)
                     reply = repository.QueryWithActivity(route,
                         sameGit && route.Root == root,
@@ -571,7 +583,12 @@ internal static partial class Service
             {
                 // 调用方取消或提前关闭管道. 已经执行的请求不能重试.
             }
-            finally { pipe?.Dispose(); }
+            finally
+            {
+                pipe?.Dispose();
+                if (active && repository.IdleTimeoutMs > 0)
+                    idleAt = Environment.TickCount64 + repository.IdleTimeoutMs;
+            }
         }
 
         repository.Dispose();

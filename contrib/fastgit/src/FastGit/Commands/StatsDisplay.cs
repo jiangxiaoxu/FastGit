@@ -166,6 +166,9 @@ internal static class StatsDisplay
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");
             Line("Memory", $"private {MiB(s.PrivateBytes)}   allocated {MiB(s.AllocatedBytes)}");
+            if (s.IdleTimeoutMs is { } ms && s.IdleEvictions is { } evictions)
+                Line("Idle cache", ms == 0 ? "eviction disabled" :
+                    $"timeout {TimeSpan.FromMilliseconds(ms):c}   evictions {evictions:N0}");
             Line("CPU time", $"daemon {s.DaemonCpuSeconds:N2} s   Git {s.GitCpuSeconds:N2} s");
             Line("Elapsed", $"Git {s.GitElapsedSeconds:N2} s (calls {s.GitCalls:N0})" +
                 $"   ignore {s.IgnoreSeconds:N2} s   tree {s.TreeScanSeconds:N2} s");

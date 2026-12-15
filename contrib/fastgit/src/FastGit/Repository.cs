@@ -37,6 +37,10 @@ internal sealed partial class Repository(string root) : IDisposable
     private string? lastRenewalBlocker;
     private long retryJournalAt;
     private bool writing;
+    private long idleEvictions;
+
+    public int IdleTimeoutMs { get; } = DaemonProcess.IdleTimeout(
+        Environment.GetEnvironmentVariable("FASTGIT_IDLE_TIMEOUT_MS"));
 
     public bool IsAttached(FileIdentity rootId) => watch == null
         ? FileIdentity.At(root) == rootId
@@ -267,10 +271,15 @@ internal sealed partial class Repository(string root) : IDisposable
             records.Count != 0 && CanLimitUntracked ? Boundaries : null;
     }
 
+    private void RecordWatchPeaks(Observation current)
+    {
+        peakBatchBytes = Math.Max(peakBatchBytes, current.PeakBatchBytes);
+        peakQueueBytes = Math.Max(peakQueueBytes, current.PeakQueueBytes);
+    }
+
     private void RecordDrain(Changes changes)
     {
-        peakBatchBytes = Math.Max(peakBatchBytes, watch!.PeakBatchBytes);
-        peakQueueBytes = Math.Max(peakQueueBytes, watch.PeakQueueBytes);
+        RecordWatchPeaks(watch!);
         if (!changes.Lost) return;
         overflows++;
         lastGap = changes.Reason;
@@ -835,6 +844,8 @@ internal sealed partial class Repository(string root) : IDisposable
     {
         if (watch != null)
         {
+            // The idle collector can retire a watch before its next drain.
+            RecordWatchPeaks(watch);
             priorRecoveredDeletes += watch.RecoveredDeletes;
             lastInvalidation = reason ?? "cache cleared";
             lastRenewalBlocker = reason is "snapshot expired" or
@@ -864,6 +875,20 @@ internal sealed partial class Repository(string root) : IDisposable
         records.Clear();
         exact.Clear();
         observedAt = null;
+    }
+
+    // Keep the pipe and process alive. A client may already have seen
+    // the service mutex and be about to connect to this instance.
+    public void ReleaseIdleCache()
+    {
+        if (layout == null) return;
+        if (watch != null) idleEvictions++;
+        Reset("idle timeout");
+        layout = null!;
+        // With no further requests there may be no allocation pressure
+        // to return the index, listing and watch buffers to Windows.
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive,
+            blocking: true, compacting: true);
     }
 
     public void Dispose() => Reset();

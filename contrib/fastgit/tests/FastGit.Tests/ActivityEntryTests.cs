@@ -44,6 +44,7 @@ public sealed class ActivityEntryTests
 
     [Theory]
     [InlineData("untracked status changed")]
+    [InlineData("idle timeout")]
     [InlineData("USN missing parent")]
     [InlineData("background notification read failed")]
     [InlineData("unresolved worktree link")]

@@ -20,6 +20,8 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public string? ProcessorAffinity { get; init; }
     public bool? EfficiencyCoresOnly { get; init; }
     public long BaselineStarts { get; init; }
+    public int? IdleTimeoutMs { get; init; }
+    public long? IdleEvictions { get; init; }
     public long BackgroundBatches { get; init; }
     public long BackgroundStats { get; init; }
     public long CoalescedEvents { get; init; }
@@ -188,6 +190,8 @@ internal sealed partial class Repository
             ProcessorAffinity = affinity.Mask,
             EfficiencyCoresOnly = affinity.EfficiencyOnly,
             BaselineStarts = baselineStarts,
+            IdleTimeoutMs = this.IdleTimeoutMs,
+            IdleEvictions = idleEvictions,
             BackgroundBatches = backgroundBatches,
             BackgroundStats = backgroundStats,
             CoalescedEvents = coalescedEvents,

@@ -21,6 +21,20 @@ public sealed class StatsDisplayTests
         Assert.Equal(@"Z:\repo", summary.GetProperty("root").GetString());
         Assert.False(summary.TryGetProperty("processorAffinity", out _));
         Assert.Contains("daemon unknown (PID 42)", Display(old).Utf8);
+        Assert.DoesNotContain("Idle cache", Display(old, "--full").Utf8);
+    }
+
+    [Theory]
+    [InlineData(1800000, "timeout 00:30:00   evictions 1")]
+    [InlineData(0, "eviction disabled")]
+    public void IdleCacheDetailsStayOutOfTheSummary(int delay, string label)
+    {
+        string payload = $$"""
+            {"running":true,"pid":42,"idleTimeoutMs":{{delay}},"idleEvictions":1}
+            """;
+        Assert.Contains(label, Display(payload, "--full").Utf8);
+        Assert.DoesNotContain("Idle cache", Display(payload).Utf8);
+        Assert.DoesNotContain("idle", Display(payload, "--json").Utf8);
     }
 
     [Fact]

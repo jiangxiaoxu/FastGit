@@ -155,7 +155,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
             "watcher overflow" or "watcher byte limit" or
             "watcher batch limit" or "invalid notification" or
             "snapshot expired" or
-            "snapshot renewal unavailable" or "cache cleared" or
+            "snapshot renewal unavailable" or "cache cleared" or "idle timeout" or
             "background notification read failed" or "pending path budget" or
             "multiple worktree links" or "unresolved worktree link" or
             "worktree links changed" or
