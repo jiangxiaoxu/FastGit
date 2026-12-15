@@ -226,8 +226,10 @@ top-level directory by its original file ID. Incomplete or ambiguous
 evidence requires a fresh baseline.
 Busy volumes can report hundreds of unrelated directories between
 queries. FastGit checks a larger batch within a time budget. If a
-directory vanishes while being checked, the service can follow one
-additional journal range to confirm that exact deletion.
+directory vanishes while being checked, the service can follow up
+to two additional journal ranges within the same deadline. Each
+range must confirm the exact directory deletion. A deleted ID
+appearing again invalidates the check.
 
 For indexes with more than 4,096 entries, a foreground read can use
 a 40 ms budget to check a large journal batch. Writer probes keep

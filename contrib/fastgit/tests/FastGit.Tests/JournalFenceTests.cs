@@ -250,9 +250,12 @@ public sealed partial class JournalFenceTests
     }
 
     [Theory]
-    [InlineData(2)]
-    [InlineData(3)]
-    public void AFailedParentNeedsItsOwnDirectoryDelete(int format)
+    [InlineData(2, false, 12)]
+    [InlineData(3, false, 12)]
+    [InlineData(2, true, 40)]
+    [InlineData(3, true, 40)]
+    public void AFailedParentNeedsItsOwnDirectoryDelete(int format,
+        bool largeRead, int limit)
     {
         var batch = new ParentBatch(stackalloc ParentId[1]);
         try
@@ -260,40 +263,108 @@ public sealed partial class JournalFenceTests
             ushort version = (ushort)format;
             var missing = new ParentId(7, version == 3);
             var clock = new TestClock();
-            var budget = new ReadBudget(clock);
+            var budget = new ReadBudget(clock, largeRead);
             long position = 100;
             var first = ChildPage(100, version, 9, 7, 0x80000200, false);
             Assert.True(batch.Append(first, ref position, ref budget, out _));
-            clock.Milliseconds = 11;
+            if (largeRead) budget.Extend(busy: true);
+            clock.Milliseconds = limit - 1;
             Assert.True(batch.CanResolve);
             Assert.False(batch.TryFollowDeletion(new ParentId(7, version != 3),
                 ref budget));
             Assert.True(batch.TryFollowDeletion(missing, ref budget));
             Assert.False(batch.CanResolve);
             Assert.True(budget.Extended);
-            foreach (var other in new[]
-            {
-                DeletePage(200, version, 6, 8),
-                ChildPage(300, version, 7, 8, 0x80000200, false)
-            })
-            {
-                Assert.True(batch.Append(other, ref position, ref budget,
-                    out _));
-                Assert.False(batch.CanResolve);
-            }
-            Assert.True(batch.Append(DeletePage(400, version, 7, 8),
+            // The low 64 bits alone cannot identify a ReFS directory.
+            UInt128 other = version == 3 ? ((UInt128)1 << 96) + 7 : 6;
+            Assert.True(batch.Append(DeletePage(200, version, other, 8),
+                ref position, ref budget, out _));
+            Assert.False(batch.CanResolve);
+            Assert.False(batch.TryFollowDeletion(new ParentId(8, version == 3),
+                ref budget));
+            Assert.True(batch.Append(DeletePage(300, version, 7, 8),
                 ref position, ref budget, out _));
             Assert.True(batch.CanResolve);
             Assert.Equal(1, batch.Items.Length);
             Assert.Equal((UInt128)8, batch.Items[0].Value);
             Assert.True(batch.Items[0].DeletedSubtree);
+            Assert.Equal(3, batch.Items[0].Edits.Removed);
+            Assert.Equal(2, batch.Items[0].Edits.Direct);
+
+            Assert.True(batch.TryFollowDeletion(batch.Items[0], ref budget));
+            Assert.False(batch.CanResolve);
+            Assert.True(batch.Append(DeletePage(400, version, 8, 10),
+                ref position, ref budget, out _));
+            Assert.True(batch.CanResolve);
+            Assert.Equal(1, batch.Items.Length);
+            Assert.Equal((UInt128)10, batch.Items[0].Value);
+            Assert.True(batch.Items[0].DeletedSubtree);
             Assert.Equal(4, batch.Items[0].Edits.Removed);
+            Assert.Equal(1, batch.Items[0].Edits.Direct);
             Assert.False(batch.TryFollowDeletion(batch.Items[0],
                 ref budget));
+            Assert.False(budget.Expired);
             clock.Milliseconds++;
             Assert.False(budget.TryBeginPage());
         }
         finally { batch.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void ADirectoryDeleteCannotHideConflictingRecords(int format)
+    {
+        ushort version = (ushort)format;
+        Reject(ChildPage(200, version, 7, 8, 0x80000200, false));
+        Reject(ChildPage(200, version, 7, 8, 0x200, true));
+        Reject(ChildPage(200, version, 7, 8, 0x80000300, true));
+        foreach (uint id in new uint[] { 7, 8 })
+        {
+            var asParent = ChildPage(400, version, 11, id, 0x80000200, false);
+            var asChild = ChildPage(400, version, id, 10, 0x80000100, true);
+            Reject(asParent, afterDeletes: true);
+            Reject(asChild, afterDeletes: true);
+
+            // A delete later in the same page must not hide the reuse.
+            var retry = DeletePage(401, version, id, 10);
+            Reject([.. asParent, .. retry.AsSpan(8)], afterDeletes: true);
+            Reject([.. asChild, .. retry.AsSpan(8)], afterDeletes: true);
+        }
+
+        void Reject(byte[] conflict, bool afterDeletes = false)
+        {
+            var batch = new ParentBatch(stackalloc ParentId[2]);
+            try
+            {
+                var budget = new ReadBudget(new TestClock());
+                long position = 100;
+                var first = ChildPage(100, version, 9, 7, 0x80000200, false);
+                Assert.True(batch.Append(first, ref position, ref budget, out _));
+                Assert.True(batch.TryFollowDeletion(batch.Items[0], ref budget));
+                if (afterDeletes)
+                {
+                    Assert.True(batch.Append(DeletePage(200, version, 7, 8),
+                        ref position, ref budget, out _));
+                    Assert.True(batch.TryFollowDeletion(batch.Items[0],
+                        ref budget));
+                    Assert.True(batch.Append(DeletePage(300, version, 8, 10),
+                        ref position, ref budget, out _));
+                    Assert.True(batch.CanResolve);
+                }
+                else
+                {
+                    Assert.True(batch.Append(conflict, ref position, ref budget,
+                        out _));
+                    Assert.False(batch.CanResolve);
+                    conflict = DeletePage(position, version, 7, 8);
+                }
+                Assert.True(batch.Append(conflict, ref position, ref budget,
+                    out _));
+                Assert.False(batch.CanResolve);
+            }
+            finally { batch.Dispose(); }
+        }
     }
 
     [Fact]

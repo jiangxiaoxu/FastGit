@@ -166,6 +166,41 @@ internal sealed unsafe partial class JournalFence : IDisposable
             !parent.StartsWith(".git/", StringComparison.Ordinal);
     }
 
+    // A cleanup can remove a directory and then its parent between
+    // successive lookups. Follow at most two such races. Once an ID
+    // closes, seeing it again in either role invalidates the proof.
+    internal sealed class DeletionRace(ParentId id)
+    {
+        private (UInt128, bool) current = (id.Value, id.Extended);
+        private (UInt128, bool)? previous;
+        private bool closed, conflict;
+
+        internal bool Complete => closed && !conflict;
+
+        internal bool TryNext(ParentId next)
+        {
+            if (!Complete || previous != null) return false;
+            previous = current;
+            current = (next.Value, next.Extended);
+            closed = false;
+            return true;
+        }
+
+        internal void Observe(ParentId parent, ParentId child, bool directoryDeleted)
+        {
+            var parentId = (parent.Value, parent.Extended);
+            var childId = (child.Value, child.Extended);
+            if (previous == parentId || previous == childId ||
+                closed && (current == parentId || current == childId))
+                conflict = true;
+            else if (current == childId)
+            {
+                if (directoryDeleted) closed = true;
+                else conflict = true;
+            }
+        }
+    }
+
     // Keep one complete batch, including deletion chains spanning pages.
     // The shortest aligned V2 record is 64 bytes. Reserve for the whole
     // page before parsing so that no partial page has to be replayed.
@@ -176,19 +211,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
         private Span<ParentId> storage = initial;
         private ParentId[]? rented;
         private int count;
-        private ParentId? missing;
+        private DeletionRace? race;
 
         public readonly ReadOnlySpan<ParentId> Items => storage[..count];
 
         // Only an explicit directory deletion can remove the failed ID
         // from this batch. A later successful open is not sufficient.
-        public readonly bool CanResolve => missing is not { } id ||
-            FindId(Items, id) < 0;
+        public readonly bool CanResolve => race == null || race.Complete;
 
         public bool TryFollowDeletion(ParentId id, ref ReadBudget budget)
         {
-            if (missing != null || FindId(Items, id) < 0) return false;
-            missing = id;
+            if (FindId(Items, id) < 0) return false;
+            if (race == null) race = new(id);
+            else if (!race.TryNext(id)) return false;
             budget.Extend();
             return true;
         }
@@ -208,7 +243,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 storage = next.AsSpan(0, Math.Min(next.Length, Limit));
             }
             return ParsePage(page, ref position, storage, ref count,
-                ref budget, out error, source, observeFile);
+                ref budget, out error, source, observeFile, race);
         }
 
         private void ReleaseStorage()
@@ -223,7 +258,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             ReleaseStorage();
             count = 0;
-            missing = null;
+            race = null;
         }
     }
 
@@ -421,8 +456,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return null;
                 }
                 // ReFS can report ERROR_INVALID_PARAMETER for a parent
-                // deleted between the read and OpenFileById. Follow one
-                // continuous suffix, then resolve all parents again.
+                // deleted between the read and OpenFileById. Each
+                // continuous suffix requires a fresh parent map.
                 if (vanished is not { } id ||
                     !parents.TryFollowDeletion(id, ref budget))
                     return error;
@@ -556,7 +591,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,
         Span<ParentId> parents, ref int count, ref ReadBudget budget,
         out PageError error, JournalFence? source = null,
-        Action<UInt128>? observeFile = null)
+        Action<UInt128>? observeFile = null, DeletionRace? race = null)
     {
         error = PageError.Invalid;
         if (data.Length <= 8)
@@ -577,6 +612,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
             var attrs = (FileAttributes)ReadUInt32LittleEndian(
                 data[(offset + 12)..]);
             bool directory = (attrs & FileAttributes.Directory) != 0;
+            const uint closedDelete = 0x80000200;
+            const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
+            bool removed = reason == closedDelete && (attrs & special) == 0;
+            race?.Observe(id, child, directory && removed);
             const uint dataWrite = 0x7, basic = 0x8000, hardLink = 0x10000;
             // A link outside the worktree may share a tracked file.
             // Test before collapsing deleted parents or scoping paths.
@@ -640,10 +679,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             // sequence can be checked against an ignored directory and
             // exact watch events. Removing one of several names reports
             // HARD_LINK_CHANGE, not the final FILE_DELETE | CLOSE.
-            const uint closedDelete = 0x80000200;
-            const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
             bool pureWrite = current.IsDataWrite(first, child.Value, reason, attrs);
-            bool removed = reason == closedDelete && (attrs & special) == 0;
             current = current with
             {
                 Edits = current.Edits.Record(child.Value, reason, attrs),
