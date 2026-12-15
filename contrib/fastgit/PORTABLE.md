@@ -60,11 +60,13 @@ for comparison. Git LFS's own `git lfs checkout` support is unchanged.
 Content checks by the daemon can also clone a temporary LFS snapshot.
 For the default LFS store, FastGit can verify temporary files created
 by stock Git LFS or by another worktree's daemon. The checks can
-overlap. Both directory notifications and the USN journal must confirm
-each complete create, write and unlink sequence in one batch. FastGit
-tracks up to 4,096 temporary files and 4,096 distinct link changes
-by file ID per batch. Publishing an object, moving a file, losing
-journal coverage or exceeding these limits can still block renewal.
+overlap. A delayed timestamp on the LFS directory requires unchanged
+directory identities and no conflicting USN records. Both directory
+notifications and the USN journal must confirm each complete create,
+write and unlink sequence in one batch. FastGit tracks up to 4,096
+temporary files and 4,096 distinct link changes by file ID per batch.
+Publishing an object, moving a file, losing journal coverage or
+exceeding these limits can still block renewal.
 Switching `FASTGIT_LFS_COW` on a running service sends mismatched reads
 to Git. Restart the service to adopt the new setting.
 

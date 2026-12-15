@@ -182,12 +182,14 @@ internal sealed class Observation : IDisposable
     private LfsSnapshots? BeginLfsChecks()
     {
         if (!layout.StandardLfs || Git.InstallRoot == null) return null;
-        string path = Path.Combine(layout.CommonDir, "lfs", "tmp");
+        string store = Path.Combine(layout.CommonDir, "lfs");
+        string path = Path.Combine(store, "tmp");
         if (layout.ContainsGitInput(path) ||
             FileIdentity.At(path) is not { } id || id.Volume != RootIdentity.Volume ||
+            FileIdentity.At(store) is not { } storage || storage.Volume != id.Volume ||
             !Git.HasBundledTools || layout.HasInputIn(path, id))
             return null;
-        return new(path, id);
+        return new(path, id, storage);
     }
 
     internal LfsSnapshots? LfsChecks() => renewal.Eligible ? snapshots : null;

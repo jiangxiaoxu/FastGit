@@ -10,12 +10,16 @@ public sealed class LfsSnapshotsTests : IDisposable
     private const FileAttributes Archive = FileAttributes.Archive;
     private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("fastgit-lfs-");
     private readonly string directory;
-    private readonly FileIdentity identity;
+    private readonly FileIdentity identity, storage;
 
     public LfsSnapshotsTests()
     {
         directory = root.CreateSubdirectory("tmp").FullName;
-        if (OperatingSystem.IsWindows()) identity = FileIdentity.At(directory)!.Value;
+        if (OperatingSystem.IsWindows())
+        {
+            identity = FileIdentity.At(directory)!.Value;
+            storage = FileIdentity.At(root.FullName)!.Value;
+        }
     }
 
     public void Dispose() => root.Delete(recursive: true);
@@ -35,7 +39,7 @@ public sealed class LfsSnapshotsTests : IDisposable
 
     private LfsSnapshots Watched()
     {
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Notifications(snapshots, First);
         return snapshots;
     }
@@ -50,7 +54,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     public void ChecksNeedBothStreamsInTheSameBatch()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         snapshots.Observe(Other, 1, 0x102, Archive, 0);
         Assert.False(snapshots.Active);
         Journal(snapshots, 1, Ntfs);
@@ -86,7 +90,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     [InlineData("lfs/objects/1")]
     public void ChecksRequireDecimalTemporaryNames(string path)
     {
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Assert.NotNull(snapshots.ObservePath(path, Added));
     }
 
@@ -114,7 +118,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     public void TwoWorktreesCanInterleaveBothStreams()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Journal(snapshots, 1, ReFS[..2]);
         Journal(snapshots, Other, Ntfs[..1]);
         Journal(snapshots, 1, ReFS[2..^1]);
@@ -154,7 +158,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) return;
         const string file = "lfs/tmp/123";
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Journal(snapshots, 1, Ntfs);
         Assert.Null(snapshots.ObservePath(file, Added));
         Assert.Null(snapshots.ObservePath(file, Modified));
@@ -260,7 +264,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     public void LinkEvidenceIsBoundedAndExpiresWithTheBatch()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         for (uint i = 2; i <= LfsSnapshots.Limit + 1; i++)
             snapshots.Observe(Other, i, 0x80010000, Archive, 0);
         snapshots.Observe(Other, LfsSnapshots.Limit + 1u, 0x80010000, Archive, 0);
@@ -283,7 +287,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     public void ChecksAreBoundedPerBatch()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         for (uint i = 1; i <= LfsSnapshots.Limit; i++)
         {
             Journal(snapshots, i, Ntfs);
@@ -304,7 +308,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     public void MatchesEveryCompletedCheck(bool reFS, bool parent)
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Notifications(snapshots, First, reFS, parent);
         Notifications(snapshots, Second, reFS, parent);
         Journal(snapshots, 1, reFS ? ReFS : Ntfs);
@@ -317,14 +321,14 @@ public sealed class LfsSnapshotsTests : IDisposable
     public void ADelayedTimestampDoesNotExplainAChangedDirectory()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
         Assert.True(snapshots.Active);
         Assert.Null(snapshots.Check());
         snapshots.Observe(Other, identity.Id, 0x80008000, FileAttributes.Directory, 0);
         Assert.Equal("temporary directory", snapshots.Check());
 
-        snapshots = new LfsSnapshots(directory, identity);
+        snapshots = new LfsSnapshots(directory, identity, storage);
         Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
         Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
         Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
@@ -333,9 +337,76 @@ public sealed class LfsSnapshotsTests : IDisposable
     }
 
     [Fact]
+    public void AStorageTimestampRequiresAnUnchangedStoreAndTemporaryDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity, storage);
+        Assert.Null(snapshots.ObservePath("lfs", Modified));
+        Assert.True(snapshots.Active);
+        Assert.Null(snapshots.Check());
+        Assert.Equal("storage change", snapshots.ObservePath("lfs", Modified));
+
+        snapshots = snapshots.NextBatch();
+        Assert.False(snapshots.Active);
+        Assert.Null(snapshots.ObservePath("lfs", Modified));
+        Notifications(snapshots, First);
+        Journal(snapshots, 1, [.. Ntfs[..^1], 0x1000]);
+        snapshots.Observe(Other, 1, 0x2000, Archive, 0);
+        Assert.True(snapshots.IsUnlinkSource(identity.Id, Other));
+        snapshots.ConfirmUnlinks(Other);
+        Assert.Null(snapshots.Check());
+
+        foreach (var kind in new[] { Added, Removed, RenamedFrom, RenamedTo })
+            Assert.Equal("storage change", snapshots.ForProbe().ObservePath("lfs", kind));
+        Assert.Equal("storage change", snapshots.ForProbe().ObservePath("LFS", Modified));
+    }
+
+    [Fact]
+    public void AStorageTimestampCannotExplainJournalActivityAtTheRoot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity, storage);
+        Assert.Null(snapshots.ObservePath("lfs", Modified));
+        snapshots.Observe(Other, storage.Id, 0x80008000, FileAttributes.Directory, 0);
+        Assert.Equal("storage change", snapshots.Check());
+
+        var probe = snapshots.ForProbe();
+        probe.Observe(storage.Id, 1, 0x100, Archive, 0);
+        Assert.Equal("storage change", probe.Check());
+        Assert.Null(probe.ObservePath("lfs", Modified));
+        Assert.Equal("storage change", probe.Check());
+
+        Journal(probe, 2, [.. Ntfs[..^1], 0x1000]);
+        probe.Observe(Other, 2, 0x2000, Archive, 0);
+        Assert.True(probe.IsUnlinkSource(identity.Id, Other));
+        probe.ConfirmUnlinks(Other);
+        Assert.Equal("storage change", probe.Check());
+
+        snapshots = snapshots.NextBatch();
+        snapshots.Observe(storage.Id, identity.Id, 0x80008000, FileAttributes.Directory, 0);
+        Assert.Equal("temporary directory", snapshots.Check());
+    }
+
+    [Fact]
+    public void AReplacementStoreCannotReuseTheOriginalTemporaryDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(root.FullName, "lfs");
+        var tmp = Directory.CreateDirectory(Path.Combine(path, "tmp")).FullName;
+        var original = FileIdentity.At(tmp)!.Value;
+        var snapshots = new LfsSnapshots(tmp, original, FileIdentity.At(path)!.Value);
+        Directory.Move(path, path + "-old");
+        Directory.CreateDirectory(path);
+        Directory.Move(Path.Combine(path + "-old", "tmp"), tmp);
+        Assert.Equal(original, FileIdentity.At(tmp));
+        Assert.Null(snapshots.ObservePath("lfs", Modified));
+        Assert.Equal("storage change", snapshots.Check());
+    }
+
+    [Fact]
     public void ClassifiesStorageChangesWithoutIncludingThePath()
     {
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Assert.Equal("object store", snapshots.ObservePath("lfs/objects/ab/123", Added));
         Assert.Equal("storage change", snapshots.ObservePath("lfs/incomplete/123", Added));
         Assert.Equal("temporary name", snapshots.ObservePath(
@@ -362,7 +433,7 @@ public sealed class LfsSnapshotsTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) return;
         const string path = First;
-        var snapshots = new LfsSnapshots(directory, identity);
+        var snapshots = new LfsSnapshots(directory, identity, storage);
         Journal(snapshots, 1, Ntfs);
         Assert.NotNull(snapshots.Check());
         Assert.Null(snapshots.ObservePath(path, Added));
@@ -370,11 +441,11 @@ public sealed class LfsSnapshotsTests : IDisposable
         Assert.NotNull(snapshots.Check());
         Assert.NotNull(snapshots.ObservePath(path[..^1], Removed));
 
-        snapshots = new LfsSnapshots(directory, identity);
+        snapshots = new LfsSnapshots(directory, identity, storage);
         Assert.Null(snapshots.ObservePath(path, Added));
         Assert.NotNull(snapshots.ObservePath(path, Removed));
 
-        snapshots = new LfsSnapshots(directory, identity);
+        snapshots = new LfsSnapshots(directory, identity, storage);
         Assert.Null(snapshots.ObservePath(path, Added));
         Assert.Null(snapshots.ObservePath(path, Modified));
         Assert.Null(snapshots.ObservePath(path, Modified));

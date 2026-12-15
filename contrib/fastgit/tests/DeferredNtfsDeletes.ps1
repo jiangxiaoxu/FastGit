@@ -59,7 +59,8 @@ function Read-Status([string]$Context, $Before, [int]$Unlinks = -1, [string]$Cha
 		$after.ntfsUnlinks -ne $Before.ntfsUnlinks + $Unlinks)) {
 		$data = @($Before, $after) | Select-Object journal, hits, misses, overflows,
 			fullScans, statScans, incrementalScans, baselineStarts, lastGap,
-			lastInvalidation, ntfsUnlinks | ConvertTo-Json -Compress
+			lastGapDetail, lastInvalidation, renewalBlocker, renewalDetail,
+			ntfsUnlinks | ConvertTo-Json -Compress
 		throw "$Context expected a warm hit with $Unlinks new NTFS unlinks. $data"
 	}
 	$after
@@ -94,6 +95,9 @@ try {
 	$initial = [File]::ReadAllBytes($index)
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 	$before = Get-HotReadStats { Read-Status 'warmup' }
+	if ($before.renewalBlocker) {
+		throw "LFS warmup blocked: $($before.renewalBlocker) $($before.renewalDetail)"
+	}
 
 	[File]::WriteAllText("$outside/one", 'one')
 	Remove-HeldFile "$outside/one"

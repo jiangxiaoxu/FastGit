@@ -197,6 +197,9 @@ copy checked against the expected SHA-256 before publication.
   original temporary directory. A move to the NTFS deletion area
   requires independent confirmation by file ID. Other moves,
   interrupted checks and object publication still prevent renewal.
+  The first NTFS lookup of `lfs/tmp` can deliver a delayed timestamp
+  for `lfs`. Accept one such notification per batch only with the
+  original directory IDs and no journal change at the storage root.
   `Commands/StatusDisplay.cs` encodes a small set of display presets.
   The cache key includes the display preset and bounded column width.
   Scoped text can survive an untracked edit when its complete list of
