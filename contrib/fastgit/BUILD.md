@@ -401,6 +401,8 @@ copy checked against the expected SHA-256 before publication.
   `Commands/OtherListings.cs` can run just `ls-files --others` on a miss.
   For both status and listings, the bundled Git reports the identity,
   change time and path of each exclude file from its open handle.
+  Include SHA-256 of the original file bytes before Git appends a
+  newline, including the digest of an empty file.
   Each reader gets a private 128 KiB mapping. An incomplete or oversized
   reply cannot certify a view. Merge every `check-ignore` reader too.
   If all candidates are ignored, no later traversal reads those rules.
@@ -410,7 +412,9 @@ copy checked against the expected SHA-256 before publication.
   A write through an external alias may name the original parent in
   USN. Keep the index watch only if a single known rule explains the
   entire unmatched batch and both file and parent IDs still match.
-  Recheck file versions on disk when a journal does not cover them.
+  Outside journal coverage, check both identity and contents on disk.
+  ReFS can give successive writes the same change time. Limit each
+  additional rule survey to 4 MiB.
   A linked ignore file or an external gitdir can change without a
   notification. Check even invalid gitfiles and empty listings.
   Discard an unverified view before retrying a concurrent edit or

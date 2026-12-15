@@ -32,13 +32,17 @@ internal readonly partial record struct FileIdentity(ulong Volume, UInt128 Id)
 
     // An editor can preserve a rule file's length and both timestamps.
     // Check replacements by ID and in-place changes by FILE_BASIC_INFO.
-    internal static unsafe (FileIdentity Id, long ChangeTime)? VersionAt(string path,
-        bool requireSingleLink = false)
+    internal static (FileIdentity Id, long ChangeTime)? VersionAt(string path)
     {
-        const int readAttributes = 0x80, basicInfo = 0;
+        const int readAttributes = 0x80;
         const FileShare share = FileShare.ReadWrite | FileShare.Delete;
         using var file = CreateFileW(path, readAttributes, share, 0, FileMode.Open, 0, 0);
-        if (file.IsInvalid || requireSingleLink && Inspect(file) != Links.Single) return null;
+        return file.IsInvalid ? null : VersionOf(file);
+    }
+
+    internal static unsafe (FileIdentity Id, long ChangeTime)? VersionOf(SafeFileHandle file)
+    {
+        const int basicInfo = 0;
         Span<byte> data = stackalloc byte[40];
         fixed (byte* p = data)
             if (GetFileInformationByHandleEx(file, basicInfo, p, data.Length) == 0)

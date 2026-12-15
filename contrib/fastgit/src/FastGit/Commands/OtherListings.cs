@@ -67,9 +67,8 @@ internal sealed partial class Repository
     // directory reads, including ignored subtrees.
     private bool CanVerifyNames()
     {
-        bool Remember(string path) =>
-            FileIdentity.VersionAt(path, requireSingleLink: true) is { } version &&
-            git.IgnoreInputs.Add(path, version);
+        long remaining = IgnoreInputs.ReadLimit;
+        bool Remember(string path) => git.IgnoreInputs.Remember(path, ref remaining);
 
         long start = Stopwatch.GetTimestamp();
         int entries = 32768, directories = 1024;

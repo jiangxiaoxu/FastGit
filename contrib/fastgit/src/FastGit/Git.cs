@@ -209,7 +209,7 @@ internal sealed class Git(string root)
         if (checkNames && InstallRoot == null) CheckStockInputs();
         string? id = checkNames && InstallRoot != null ? Guid.NewGuid().ToString("N") : null;
         using var inputs = id == null ? null : MemoryMappedFile.CreateNew(
-            @"Local\FastGit.others.v2." + id, IgnoreInputs.Capacity);
+            @"Local\FastGit.others.v3." + id, IgnoreInputs.Capacity);
         if (id != null) start.Environment["FASTGIT_OTHERS_MAP"] = id;
         // These bulk queries close stdin and read stdout to EOF. Do
         // not force a separate pipe flush for every input path.

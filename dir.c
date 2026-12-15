@@ -1234,11 +1234,15 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 		if (r != 1)
 			return r;
 	} else {
-#ifdef WITH_FASTGIT
-		if (fastgit_check_others)
-			fastgit_check_excludes(fd, fname);
-#endif
 		size = xsize_t(st.st_size);
+#ifdef WITH_FASTGIT
+		if (fastgit_check_others) {
+			if (size >= PATTERN_MAX_FILE_SIZE)
+				fastgit_check_others = 0;
+			else
+				fastgit_begin_exclude(fd, fname, size);
+		}
+#endif
 		if (size == 0) {
 			if (oid_stat) {
 				fill_stat_data(&oid_stat->stat, &st);
@@ -1250,10 +1254,17 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 		}
 		buf = xmallocz(size);
 		if (read_in_full(fd, buf, size) != size) {
+#ifdef WITH_FASTGIT
+			fastgit_check_others = 0;
+#endif
 			free(buf);
 			close(fd);
 			return -1;
 		}
+#ifdef WITH_FASTGIT
+		if (fastgit_check_others)
+			fastgit_finish_exclude(fname, buf, size);
+#endif
 		buf[size++] = '\n';
 		close(fd);
 		if (oid_stat) {

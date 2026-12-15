@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.IO.MemoryMappedFiles;
+using System.Security.Cryptography;
 using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
 
@@ -10,9 +12,10 @@ internal sealed class IgnoreInputs
 {
     internal const int Capacity = 128 * 1024;
     private const int Limit = 4096;
+    internal const long ReadLimit = 4 * 1024 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
-    private readonly Dictionary<string, (FileIdentity Id, long ChangeTime)> files =
-        new(StringComparer.Ordinal);
+    private readonly record struct Rule(FileIdentity Id, long ChangeTime, UInt128 Low, UInt128 High);
+    private readonly Dictionary<string, Rule> files = new(StringComparer.Ordinal);
     private readonly HashSet<UInt128> ids = [];
     private HashSet<UInt128>? touched;
     private ulong volume;
@@ -26,7 +29,44 @@ internal sealed class IgnoreInputs
         conflicting = false;
     }
 
-    internal bool Add(string path, (FileIdentity Id, long ChangeTime) version)
+    // Two edits in the same clock tick can leave even ChangeTime
+    // unchanged. Hash the exact bytes read through the same handle.
+    private static Rule? ReadFile(string path, ref long remaining)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
+            long size = file.Length;
+            if (size > remaining ||
+                FileIdentity.Inspect(file.SafeFileHandle) != FileIdentity.Links.Single ||
+                FileIdentity.VersionOf(file.SafeFileHandle) is not { } version)
+                return null;
+            remaining -= size;
+            // A concurrent append must not extend the read budget.
+            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)size);
+            try
+            {
+                Span<byte> data = buffer.AsSpan(0, (int)size);
+                file.ReadExactly(data);
+                if (file.Length != size) return null;
+                Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+                SHA256.HashData(data, digest);
+                return new(version.Id, version.ChangeTime, ReadUInt128LittleEndian(digest),
+                    ReadUInt128LittleEndian(digest[16..]));
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    internal bool Remember(string path, ref long remaining) =>
+        ReadFile(path, ref remaining) is { } rule && Add(path, rule);
+
+    private bool Add(string path, Rule version)
     {
         if (version.Id.Id == 0 || version.ChangeTime <= 0) return false;
         // A scoped read cannot replace the version used to produce the
@@ -65,21 +105,23 @@ internal sealed class IgnoreInputs
             Read(bytes, root);
     }
 
-    // fastgit_check_excludes writes FILE_ID_INFO, ChangeTime and the
-    // NUL-terminated UTF-8 path. Entries need not be aligned.
+    // fastgit_begin_exclude and fastgit_finish_exclude write FILE_ID_INFO,
+    // ChangeTime, SHA-256 and the NUL-terminated UTF-8 path, unaligned.
     internal bool Read(ReadOnlySpan<byte> bytes, string root)
     {
         while (!bytes.IsEmpty)
         {
-            if (bytes.Length < 34) return false;
+            if (bytes.Length < 66) return false;
             var id = new FileIdentity(ReadUInt64LittleEndian(bytes),
                 ReadUInt128LittleEndian(bytes[8..]));
             long changed = ReadInt64LittleEndian(bytes[24..]);
-            bytes = bytes[32..];
+            var rule = new Rule(id, changed, ReadUInt128LittleEndian(bytes[32..]),
+                ReadUInt128LittleEndian(bytes[48..]));
+            bytes = bytes[64..];
             int end = bytes.IndexOf((byte)0);
             if (end <= 0) return false;
             string path = Path.GetFullPath(Utf8.GetString(bytes[..end]), root);
-            if (!Add(path, (id, changed))) return false;
+            if (!Add(path, rule)) return false;
             bytes = bytes[(end + 1)..];
         }
         return true;
@@ -114,13 +156,14 @@ internal sealed class IgnoreInputs
                 files.Remove(Path.GetFullPath(item.Path, root));
         if (seen == null && volume != 0 && journalVolume == volume)
             return false;
+        long remaining = ReadLimit;
         foreach (var (path, version) in files)
         {
             if (journalVolume == version.Id.Volume)
             {
                 if (seen?.Contains(version.Id.Id) != true) continue;
             }
-            else if (FileIdentity.VersionAt(path, requireSingleLink: true) == version)
+            else if (ReadFile(path, ref remaining) == version)
                 continue;
 
             // A local edit already makes Git relist the affected scope.

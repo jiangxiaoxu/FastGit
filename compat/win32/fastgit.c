@@ -1,4 +1,5 @@
 #include "../../git-compat-util.h"
+#include "../../hash.h"
 #include "../../lockfile.h"
 #include "../../read-cache-ll.h"
 #include "../../repository.h"
@@ -34,7 +35,7 @@ void fastgit_begin_others(void)
 	fastgit_check_others = !!others_map[0];
 }
 
-void fastgit_check_excludes(int fd, const char *path)
+void fastgit_begin_exclude(int fd, const char *path, size_t size)
 {
 	HANDLE file = (HANDLE)_get_osfhandle(fd);
 	FILE_STANDARD_INFO info;
@@ -43,20 +44,35 @@ void fastgit_check_excludes(int fd, const char *path)
 	size_t len = strlen(path) + 1;
 
 	/* mingw_fstat reports one link even for a file with other names. */
-	if (len + sizeof(id) + sizeof(basic.ChangeTime) + sizeof(uint32_t) >
-	    EXCLUDE_MAP_SIZE - exclude_files.len ||
+	if (sizeof(uint32_t) + sizeof(id) + sizeof(basic.ChangeTime) +
+	    GIT_SHA256_RAWSZ + len > EXCLUDE_MAP_SIZE - exclude_files.len ||
 	    !GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) ||
 	    info.NumberOfLinks != 1 || info.DeletePending || info.Directory ||
+	    (uint64_t)info.EndOfFile.QuadPart != size ||
 	    !GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) ||
 	    !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
 		fastgit_check_others = 0;
 		return;
 	}
 
-	/* Record the input before reading it, including an empty file. */
+	/* Capture the version before Git reads the file. */
 	strbuf_add(&exclude_files, &id, sizeof(id));
 	strbuf_add(&exclude_files, &basic.ChangeTime, sizeof(basic.ChangeTime));
-	strbuf_add(&exclude_files, path, len);
+	if (!size)
+		fastgit_finish_exclude(path, "", 0);
+}
+
+void fastgit_finish_exclude(const char *path, const char *buf, size_t size)
+{
+	struct git_hash_ctx ctx;
+	unsigned char digest[GIT_SHA256_RAWSZ];
+
+	/* Hash the raw bytes before Git appends LF or skips a BOM. */
+	git_hash_init(&ctx, &hash_algos[GIT_HASH_SHA256]);
+	git_hash_update(&ctx, buf, size);
+	git_hash_final(digest, &ctx);
+	strbuf_add(&exclude_files, digest, sizeof(digest));
+	strbuf_add(&exclude_files, path, strlen(path) + 1);
 }
 
 /* IgnoreInputs.cs reads the byte count, including itself, after exit. */
@@ -169,7 +185,7 @@ void fastgit_initialize(void)
 	if (others && bypass && !strcmp(bypass, "client")) {
 		if (strlen(others) == 32 && strspn(others, "0123456789abcdef") == 32)
 			xsnprintf(others_map, sizeof(others_map),
-				  "Local\\FastGit.others.v2.%s", others);
+				  "Local\\FastGit.others.v3.%s", others);
 		unsetenv("FASTGIT_OTHERS_MAP");
 	}
 

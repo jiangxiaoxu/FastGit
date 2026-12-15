@@ -1,5 +1,6 @@
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
 
@@ -11,13 +12,15 @@ public sealed partial class IgnoreInputsTests
     private static readonly FileIdentity Second = new(7, 9);
     private const string Name = "docs/示例/.gitignore";
 
-    private static byte[] Record(FileIdentity id, string path)
+    private static byte[] Record(FileIdentity id, string path, long changeTime = 123,
+        string contents = "")
     {
-        var bytes = new byte[33 + Encoding.UTF8.GetByteCount(path)];
+        var bytes = new byte[65 + Encoding.UTF8.GetByteCount(path)];
         WriteUInt64LittleEndian(bytes, id.Volume);
         WriteUInt128LittleEndian(bytes.AsSpan(8), id.Id);
-        WriteInt64LittleEndian(bytes.AsSpan(24), 123);
-        Encoding.UTF8.GetBytes(path, bytes.AsSpan(32));
+        WriteInt64LittleEndian(bytes.AsSpan(24), changeTime);
+        SHA256.HashData(Encoding.UTF8.GetBytes(contents), bytes.AsSpan(32, 32));
+        Encoding.UTF8.GetBytes(path, bytes.AsSpan(64));
         return bytes;
     }
 
@@ -41,7 +44,7 @@ public sealed partial class IgnoreInputsTests
     {
         var bytes = Record(First, Name);
         var next = Record(Second, ".gitignore");
-        foreach (int length in new[] { 1, 31, 32, next.Length - 1 })
+        foreach (int length in new[] { 1, 31, 32, 63, 64, next.Length - 1 })
         {
             byte[] truncated = [.. bytes, .. next[..length]];
             Assert.False(new IgnoreInputs().Read(truncated, Path.GetTempPath()));
@@ -136,7 +139,8 @@ public sealed partial class IgnoreInputsTests
             bool Matches(JournalFence.FileWrite candidate) =>
                 inputs.Matches(root.FullName, version.Id.Volume, candidate);
             Assert.False(Matches(write));
-            Assert.True(inputs.Add(path, version));
+            long remaining = IgnoreInputs.ReadLimit;
+            Assert.True(inputs.Remember(path, ref remaining));
             Assert.True(Matches(write));
             Assert.False(inputs.Matches(root.FullName, version.Id.Volume ^ 1, write));
             Assert.False(Matches(write with { ParentId = write.ParentId ^ 1 }));
@@ -161,10 +165,11 @@ public sealed partial class IgnoreInputsTests
             string alias = Path.Combine(dir.FullName, "alias");
             File.WriteAllText(path, "foo");
             var stamp = File.GetLastWriteTimeUtc(path);
-            var version = FileIdentity.VersionAt(path, requireSingleLink: true)!.Value;
+            var version = FileIdentity.VersionAt(path)!.Value;
             ulong? volume = otherVolume ? version.Id.Volume ^ 1 : null;
             var inputs = new IgnoreInputs();
-            Assert.True(inputs.Add(path, version));
+            long remaining = IgnoreInputs.ReadLimit;
+            Assert.True(inputs.Remember(path, ref remaining));
             Assert.False(inputs.Changed(dir.FullName, volume, []));
             Assert.True(CreateHardLinkW(alias, path, 0));
             Assert.True(inputs.Changed(dir.FullName, volume, []));
@@ -174,6 +179,31 @@ public sealed partial class IgnoreInputsTests
             Assert.Equal(stamp, File.GetLastWriteTimeUtc(path));
             Assert.Equal(version.Id, FileIdentity.At(path));
             Assert.True(inputs.Changed(dir.FullName, volume, []));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("foo", "bar")]
+    [InlineData("foo\r\n", "foo\n")]
+    public void ComparesRuleBytesWhenTheIdAndChangeTimeAreIdentical(string before, string after)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("fastgit-exclude-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, ".gitignore");
+            File.WriteAllText(path, after);
+            var version = FileIdentity.VersionAt(path)!.Value;
+            var inputs = new IgnoreInputs();
+            Assert.True(inputs.Read(Record(version.Id, path, version.ChangeTime, before), dir.FullName));
+            Assert.Equal(before != after, inputs.Changed(dir.FullName, null, []));
+            long remaining = Encoding.UTF8.GetByteCount(after);
+            Assert.Equal(before == after, inputs.Remember(path, ref remaining));
+            Assert.Equal(0, remaining);
+            if (after.Length != 0)
+                Assert.False(new IgnoreInputs().Remember(path, ref remaining));
         }
         finally { dir.Delete(recursive: true); }
     }
