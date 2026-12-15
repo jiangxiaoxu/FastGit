@@ -254,7 +254,16 @@ function Test-LfsRenewal([string]$Tree, [string]$Index, [string]$Common,
 $passed = $false
 try {
 	[void][IO.Directory]::CreateDirectory($repo)
-	$version = (Invoke-PortableGit @('lfs', 'version')).Trim()
+	$trace = "$sandbox/lfs-version.jsonl"
+	$traced = $isolated + @{ GIT_TRACE2_EVENT = $trace }
+	$result = Invoke-Program $git @('lfs', 'version') $repo $traced
+	$starts = @(Get-Content -LiteralPath $trace | ConvertFrom-Json |
+		Where-Object event -eq start)
+	if ($starts.Count -ne 1 -or $starts[0].argv.Count -ne 3 -or
+		$starts[0].argv[1] -cne 'lfs' -or $starts[0].argv[2] -cne 'version') {
+		throw "Expected only the outer Git process for lfs version. $($starts | ConvertTo-Json -Compress)"
+	}
+	$version = [Text.Encoding]::UTF8.GetString($result.Stdout).Trim()
 	$tag = (& "$PSScriptRoot/../scripts/Get-PackageNames.ps1").Tag
 	if (!$version.StartsWith("git-lfs/3.8.1 (FastGit/$tag; ")) {
 		throw "Unexpected Git LFS version: $version"

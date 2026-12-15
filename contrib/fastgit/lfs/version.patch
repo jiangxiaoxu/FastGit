@@ -1,0 +1,54 @@
+diff --git a/commands/run.go b/commands/run.go
+index cb1073e39b13..af1edcc1ba8a 100644
+--- a/commands/run.go
++++ b/commands/run.go
+@@ -60,7 +60,16 @@ func Run() int {
+ 	log.SetOutput(ErrorWriter)
+ 	tr.InitializeLocale()
+ 
++	// Registering install and uninstall would probe the Git version.
++	if len(os.Args) == 2 {
++		switch os.Args[1] {
++		case "version", "--version", "-v":
++			versionCommand(nil, nil)
++			return 0
++		}
++	}
++
+ 	root := NewCommand("git-lfs", gitlfsCommand)
+ 	root.PreRun = nil
+ 
+ 	completionCmd := &cobra.Command{
+diff --git a/lfsapi/auth.go b/lfsapi/auth.go
+index f02e984a0a40..c9984ee43f97 100644
+--- a/lfsapi/auth.go
++++ b/lfsapi/auth.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/url"
+ 	"os"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/git-lfs/git-lfs/v3/creds"
+ 	"github.com/git-lfs/git-lfs/v3/errors"
+@@ -16,7 +17,10 @@ import (
+ )
+ 
+ var (
+-	defaultEndpointFinder  = NewEndpointFinder(nil)
++	// Avoid probing the Git directory and remotes during package initialization.
++	defaultEndpointFinder = sync.OnceValue(func() EndpointFinder {
++		return NewEndpointFinder(nil)
++	})
+ 	defaultMaxAuthAttempts = 3
+ )
+ 
+@@ -165,7 +169,7 @@ func (c *Client) doWithCreds(req *http.Request, credWrapper creds.CredentialHelp
+ func (c *Client) getCreds(remote string, access creds.Access, req *http.Request) (creds.CredentialHelperWrapper, error) {
+ 	ef := c.Endpoints
+ 	if ef == nil {
+-		ef = defaultEndpointFinder
++		ef = defaultEndpointFinder()
+ 	}
+ 
+ 	operation := getReqOperation(req)
