@@ -44,6 +44,8 @@ public sealed class GitIndexTests
         {
             var data = Create(2, [Entry("sample")], skipHash: true);
             File.WriteAllBytes(file, data);
+            Assert.True(GitIndex.WithinEntryLimit(file, 1));
+            Assert.False(GitIndex.WithinEntryLimit(file, 0));
             var index = GitIndex.Read(file);
             Assert.False(index.ChecksumPresent);
             Assert.Equal("sample", Assert.Single(index.Entries).Path);
@@ -69,6 +71,26 @@ public sealed class GitIndexTests
         Assert.False(CanScope(Entry("link", 3, mode: 0xa000, extra: 0x2000)));
         Assert.False(CanScope(Entry("sub", 3, mode: 0xe000)));
         Assert.True(CanScope(Entry("ordinary", 3, stage: 2)));
+    }
+
+    [Fact]
+    public void ChecksTheEntryLimitFromTheHeaderOnly()
+    {
+        string file = Path.GetTempFileName();
+        try
+        {
+            Assert.False(GitIndex.WithinEntryLimit(file, 4096));
+            byte[] header = "DIRC\0\0\0\x04\0\0\x10\0"u8.ToArray();
+            File.WriteAllBytes(file, header);
+            Assert.True(GitIndex.WithinEntryLimit(file, 4096));
+            header[11]++;
+            File.WriteAllBytes(file, header);
+            Assert.False(GitIndex.WithinEntryLimit(file, 4096));
+            header[0] = 0;
+            File.WriteAllBytes(file, header);
+            Assert.False(GitIndex.WithinEntryLimit(file, 4097));
+        }
+        finally { File.Delete(file); }
     }
 
     [Fact]

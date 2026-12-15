@@ -17,6 +17,24 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         return new Walker(root, index, trustCTime, indexSeconds, stop).Read();
     }
 
+    // Git supplies the status for small indexes, but a write through
+    // an external link can have both its watch event and USN parent
+    // outside the tree. Read just the IDs from tracked directories.
+    internal static TrackedFileIds Track(string root, GitIndex index)
+    {
+        try { return new Walker(root, index, false, 0, default).Track(); }
+        catch (Exception e) when (e is IOException or NotSupportedException)
+        {
+            // A wide directory or an unusual index can make enumeration
+            // more expensive than looking up the tracked names directly.
+            var ids = new UInt128[index.Entries.Length];
+            for (int i = 0; i < ids.Length; i++)
+                if (index.Entries[i].Mode is 0x81a4 or 0x81ed)
+                    ids[i] = FileIdentity.At(Path.Combine(root, index.Entries[i].Path))?.Id ?? 0;
+            return new(index, ids);
+        }
+    }
+
     // Parallel.For can combine an interrupted reader with a sibling
     // that failed to open a directory removed during the same scan.
     internal static bool CanDiscard(AggregateException error, CancellationToken stop) =>
@@ -57,14 +75,23 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         public int GetHashCode(ReadOnlySpan<char> path) => string.GetHashCode(path, StringComparison.OrdinalIgnoreCase);
         public int Create(ReadOnlySpan<char> path) => throw new NotSupportedException("Index lookup is read-only.");
 
-        public TreeScan Read()
+        private int identityPages;
+
+        public TrackedFileIds Track()
+        {
+            Walk(idsOnly: true);
+            return new(index, ids);
+        }
+
+        private void Walk(bool idsOnly)
         {
             // 同一目录的全部条目在 Git 的字节序中连续, 只需检查相邻路径未共享的部分.
             ReadOnlySpan<char> previous = default;
             for (int i = 0; i < index.Entries.Length; i++)
             {
                 ref readonly var entry = ref index.Entries[i];
-                if (entry.Stage != 0 || entry.Mode == 0xe000 || entry.SkipWorktree || entry.IntentToAdd || entry.AssumeValid)
+                if (!idsOnly && (entry.Stage != 0 || entry.Mode == 0xe000 ||
+                    entry.SkipWorktree || entry.IntentToAdd || entry.AssumeValid))
                     throw new NotSupportedException("Unsupported index entry in tree scan.");
                 var path = entry.Path.AsSpan();
                 int start = previous.CommonPrefixLength(path);
@@ -106,7 +133,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     }, (i, _, buffer) =>
                     {
                         Visit(queue[i], buffer.AsSpan(0, 32768),
-                            buffer.AsSpan(32768, 32768), prefix.Length);
+                            buffer.AsSpan(32768, 32768), prefix.Length, idsOnly);
                         return buffer;
                     }, buffer => ArrayPool<char>.Shared.Return(buffer));
                     start = end;
@@ -117,7 +144,11 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                 stop.ThrowIfCancellationRequested();
                 throw new NotSupportedException(error.InnerExceptions[0].Message, error);
             }
+        }
 
+        public TreeScan Read()
+        {
+            Walk(idsOnly: false);
             // 先限制候选量, 批量删除无需为每项单独打开父目录后才回退.
             Span<int> selected = stackalloc int[256];
             int count = 0;
@@ -164,7 +195,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         }
 
         private void Visit(int directory, Span<char> buffer,
-            Span<char> namesBuffer, int rootLength)
+            Span<char> namesBuffer, int rootLength, bool idsOnly)
         {
             var parent = Name(~directory);
             var disk = buffer[rootLength..];
@@ -197,7 +228,12 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                 int cursor = 0;
                 while (cursor != 0 || ReadDirectory(handle, page))
                 {
-                    if (cursor == 0) stop.ThrowIfCancellationRequested();
+                    if (cursor == 0)
+                    {
+                        stop.ThrowIfCancellationRequested();
+                        if (idsOnly && Interlocked.Increment(ref identityPages) > 1024)
+                            throw new NotSupportedException("File ID scan limit.");
+                    }
                     var name = ReadName(page[cursor..], out int step,
                         out var flags, out var fileId);
                     cursor = step == 0 ? 0 : cursor + step;
@@ -209,6 +245,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     var relative = path[..(offset + name.Length)];
                     if (!lookup.TryGetValue(relative, out int id))
                     {
+                        if (idsOnly) continue;
                         Interlocked.Increment(ref otherCount);
                         if (!budget.Include(relative)) continue;
                         string other = relative.ToString();
@@ -230,6 +267,12 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                             throw new NotSupportedException("Ambiguous tracked directory.");
                         visited[~id] = true;
                         queue[Interlocked.Increment(ref queued) - 1] = ~id;
+                        continue;
+                    }
+                    if (idsOnly)
+                    {
+                        if (!folder && !link && index.Entries[id].Mode is 0x81a4 or 0x81ed)
+                            ids[id] = fileId;
                         continue;
                     }
                     if (state[id] != 0 || (folder && !link))

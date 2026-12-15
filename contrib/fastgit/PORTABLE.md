@@ -241,10 +241,13 @@ verified file identities, Git can relist the affected untracked scope.
 
 Edits through a hard link outside the worktree may not produce a
 local notification. A native tree scan can match tracked file IDs
-against a continuous USN journal. For a stable set of links within
+against a continuous USN journal. For indexes of up to 4,096 entries,
+FastGit also records file IDs when Git reads the tracked worktree.
+Independent listings skip this pass. For a stable set of links within
 one worktree, status can check all the names, even if the write used
-an ignored name. A Git-built baseline, an initial `-uno` stat scan or
-a watch without journal access can miss those external writes. If another
+an ignored name. For larger indexes, a Git-built baseline or an initial
+`-uno` stat scan can miss external writes. The same applies to a watch
+without journal access. If another
 tool edits such a link, use `git fastgit cache invalidate` before
 the next status or run the disk check under [Diagnostics](#diagnostics).
 

@@ -68,6 +68,18 @@ internal sealed class GitIndex
     public static GitIndex Read(string indexPath, int hashLength = 20) =>
         Read(indexPath, hashLength, null, null, out _);
 
+    // A cached Git diff may not need the parsed index at all. Use the
+    // header only to decide whether to attempt the small-file ID pass.
+    internal static bool WithinEntryLimit(string path, int limit)
+    {
+        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete);
+        Span<byte> header = stackalloc byte[HeaderLength];
+        return RandomAccess.Read(file, header, 0) == header.Length &&
+            header[..4].SequenceEqual("DIRC"u8) &&
+            ReadUInt32BigEndian(header[8..]) <= limit;
+    }
+
     // A null set requires a full refresh. A rename includes both paths.
     // Passing a retired snapshot transfers its storage even on failure.
     // No other reader may use it. The current snapshot stays immutable,

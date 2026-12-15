@@ -38,15 +38,15 @@ function Get-IndexState {
 
 function Assert-Query(
 	[string]$Action, [string[]]$Command, [string]$Pattern, $Before,
-	[switch]$AfterStatus
+	[switch]$AfterStatus, [string]$State
 ) {
 	if ($AfterStatus) { $prior = Get-Stats }
-	$state = Get-IndexState
+	if (!$State) { $State = Get-IndexState }
 	$read = @('--no-optional-locks') + $Command
 	$actual = Invoke-Program $client $read -ExpectedExit -1
 	$expected = Invoke-Native ($scan + $read)
 	Assert-ProgramEqual $actual $expected "$Action ($Command)"
-	if ((Get-IndexState) -cne $state) {
+	if ((Get-IndexState) -cne $State) {
 		throw "$Action changed the index during a read-only query"
 	}
 	$text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
@@ -73,6 +73,89 @@ function Assert-Query(
 		$stats = @($Before, $after) | ConvertTo-Json -Compress
 		throw "Missing incremental transition for $Action. $stats"
 	}
+}
+
+function Test-ReplacedAliases {
+	$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($sandbox))
+	if ($drive.DriveFormat -notin 'NTFS', 'ReFS') { return }
+	# Keep late closes from repository setup outside the watched trees.
+	$repo = $seed = "$sandbox/alias-seed"
+	[void][IO.Directory]::CreateDirectory("$sandbox/outside")
+	foreach ($dir in 'A', 'B') {
+		[void][IO.Directory]::CreateDirectory("$seed/$dir")
+		[IO.File]::WriteAllText("$seed/$dir/anchor", 'base')
+	}
+	[IO.File]::WriteAllText("$seed/A/file", 'base')
+	$null = Invoke-Native @('init', '-q', '-b', 'main')
+	$null = Invoke-Native @('add', '--', 'A', 'B')
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
+
+	foreach ($action in 'delete', 'move-existing', 'move-new', 'external') {
+		$changed = '^1 \.M [^\0]+ A/anchor\x00' + '1 \.M [^\0]+ A/file\0'
+		$repo = "$sandbox/alias-$action"
+		Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
+		$index = "$repo/.git/index"
+		$state = Get-IndexState
+		$alias = if ($action -eq 'external') { "$sandbox/outside/external" } else { "$repo/B/alias" }
+		$target = "$repo/A/file"
+		$initial = '\A\z'
+		# Moving a pre-existing alias can leave no link change in
+		# the journal between the warm read and the replacement.
+		if ($action -ne 'move-new') {
+			$null = New-Item -ItemType HardLink -Path $alias -Target $target
+			if ($action -ne 'external') { $initial = '^\? B/alias\0$' }
+		}
+		$before = Get-HotReadStats {
+			Assert-Query "before alias $action" $all $initial -State $state
+			Get-Stats
+		}
+
+		# The sibling edit can be the only notification under A.
+		# Do not probe either name before the first FastGit read.
+		if ($action -eq 'move-new') {
+			$null = New-Item -ItemType HardLink -Path $alias -Target $target
+		}
+		[IO.File]::AppendAllText($alias, ' written via alias')
+		if ($action -ne 'external') {
+			if ($action -eq 'delete') { [IO.File]::Delete($alias) }
+			else { [IO.File]::Move($alias, "$sandbox/outside/$action") }
+			[IO.File]::WriteAllText($alias, 'base')
+			$changed += '\? B/alias\0'
+		}
+		[IO.File]::AppendAllText("$repo/A/anchor", ' edit')
+		Assert-Query "alias $action" $all ($changed + '$') -State $state
+		$after = Get-Stats
+		if (!$before.observedAt -or !$after.running -or !$after.watching -or
+			$after.pid -ne $before.pid -or $after.forwarded -ne $before.forwarded -or
+			$after.hits + $after.misses -le $before.hits + $before.misses) {
+			throw "Alias $action bypassed or restarted PID $($before.pid)"
+		}
+		Assert-Query "listing after alias $action" $stage ' 0\tA/file\0' -State $state
+	}
+
+	# A diff alone can have an ID table but no parsed status records.
+	# A subsequent add must register the newly tracked alias as well.
+	$external = "$sandbox/outside/late"
+	[IO.File]::WriteAllText($external, 'base')
+	$repo = "$sandbox/alias-late"
+	Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
+	$index = "$repo/.git/index"
+	$null = New-Item -ItemType HardLink -Path "$repo/A/late" -Target $external
+	# diff-files reports stale stat entries in a copied index even
+	# when the bytes are identical. Start from the copied files' stats.
+	$null = Invoke-Native @('update-index', '--refresh')
+	$names = 'diff-files', '--name-only', '-z', '--'
+	foreach ($phase in 'before', 'after') {
+		if ($phase -eq 'after') { $null = Invoke-Native @('add', '--', 'A/late') }
+		$state = Get-IndexState
+		$null = Get-HotReadStats {
+			Assert-Query "$phase adding the alias" $names '^$' -State $state
+			Get-Stats
+		}
+	}
+	[IO.File]::AppendAllText($external, ' edit')
+	Assert-Query 'edit after adding the alias' $names '^A/late\0$' -State $state
 }
 
 function Test-GitAlias(
@@ -437,7 +520,10 @@ try {
 	$null = Invoke-Native @('worktree', 'add', '-q', '--detach', $linked,
 		'detached-tip')
 	Test-LinkedInputs $linked "$repo/.git"
+	Test-ReplacedAliases
 	Write-Host 'Index change tests passed.'
 } finally {
-	Remove-TestSandbox @("$repo/sub", $repo, $linked)
+	Remove-TestSandbox @("$repo/sub", $repo, $linked,
+		"$sandbox/alias-delete", "$sandbox/alias-move-existing",
+		"$sandbox/alias-move-new", "$sandbox/alias-external", "$sandbox/alias-late")
 }

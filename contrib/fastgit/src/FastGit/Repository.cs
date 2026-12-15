@@ -241,6 +241,9 @@ internal sealed partial class Repository(string root) : IDisposable
         // Only the immediate foreground read may use this batch's
         // speculative stat information. Writers and retries drop it.
         ClearPreviews();
+        // Build this only for replies that depend on tracked files,
+        // before matching the writes that raced the first read.
+        if (records.Count != 0 || refresh != null) TrackSmallIndex();
         // The first read-only retry also reconciles before any reply.
         // Build a cold lookup only if the journal found a deletion.
         var known = ignoreWrites && ignored != null && pending == null &&
@@ -522,6 +525,16 @@ internal sealed partial class Repository(string root) : IDisposable
     }
 
     private GitIndex Index => index ??= GitIndex.Read(layout.IndexPath, layout.HashLength);
+
+    private void TrackSmallIndex()
+    {
+        const int limit = 4096;
+        if (watch is { HasJournal: true, Tracked: null } && watch.IndexStamp != default &&
+            (index != null || GitIndex.WithinEntryLimit(layout.IndexPath, limit)) &&
+            Index.Entries.Length is > 0 and <= limit)
+            watch.Tracked = TreeScan.Track(root, Index);
+    }
+
     private WorktreeFiles Files => files ??= new(layout, Index, git, watch!);
     private UntrackedPaths Boundaries =>
         (untracked ??= new UntrackedPaths(Index)).Prepare(Index);
@@ -853,6 +866,9 @@ internal sealed partial class Repository(string root) : IDisposable
                     untrackedKey = view.UntrackedKey;
             }
         }
+        if (status != null || !command.TakeWhile(arg => arg != "--")
+            .Any(arg => arg is "--cached" or "--staged"))
+            TrackSmallIndex();
         // The final disk-validation options also disable stale FSMonitor
         // bits for clients which explicitly enabled the built-in monitor.
         var result = git.Query(null, route.Display,
@@ -994,6 +1010,8 @@ internal sealed partial class Repository(string root) : IDisposable
     private void DropWorktreeResults()
     {
         git.ClearNames();
+        if (watch != null && index is { Entries.Length: <= 4096 })
+            watch.Tracked = null;
         ignored = null;
         files = null;
         scopedStatus = false;

@@ -342,6 +342,13 @@ copy checked against the expected SHA-256 before publication.
   Directory metadata alone can be stale after hard-link edits.
   `Monitoring/TrackedFileIds.cs` uses journal child IDs to add checks
   even when a write was reported through another name or parent.
+  For up to 4096 entries, Git computes status and a separate pass
+  collects only tracked IDs from directory records. It does not stat
+  file contents or descend into untracked trees. After 1024 directory
+  pages or an enumeration error, look up the tracked names directly.
+  Neither index listings nor independent untracked listings need this
+  pass. On each drain, account for in-tree writes and old rename IDs
+  against the opened files before coalescing the notifications.
   If a notification preceded a journal write, a lone, unambiguous
   data write can still enter normal reconciliation. Require a single
   tracked name and verify both file and parent IDs on disk.

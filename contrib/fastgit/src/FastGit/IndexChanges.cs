@@ -27,6 +27,9 @@ internal sealed partial class Repository
         // Keep the table current without starting a status or filter.
         if (records.Count == 0)
         {
+            // A formatted diff can already have populated the ID table.
+            if (changes.Index || changes.Paths.Count != 0)
+                watch!.Tracked = null;
             if (changes.Index)
             {
                 spare = index;
@@ -179,7 +182,11 @@ internal sealed partial class Repository
             spare = index;
             index = next;
         }
-        if (watch!.Tracked is { } known)
+        // A directory-only notification can replace IDs throughout a
+        // subtree. Recollect the small table before the final drain.
+        if (next.Entries.Length <= 4096 && scopes.Count != 0)
+            watch!.Tracked = null;
+        else if (watch!.Tracked is { } known)
         {
             foreach (string path in delta)
                 if (current.TryFind(path, out _)) known.Update(root, path);

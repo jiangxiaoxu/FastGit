@@ -142,6 +142,25 @@ public sealed class TreeScanTests : IDisposable
     }
 
     [Fact]
+    public void SmallIndexReadsFileIdsWithoutRequiringCleanEntries()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var index = GitIndex.Parse(Create(2, [
+            Tracked("Code/first"), Entry("Code/missing"), Tracked("second"),
+            Entry("sub", mode: 0xe000)
+        ]));
+        Directory.CreateDirectory(Full("sub"));
+        Write("Code/first", "changed");
+        Write("untracked");
+        var tracked = TreeScan.Track(root.FullName, index);
+        foreach (string path in new[] { "Code/first", "second", "untracked", "sub" })
+            tracked.Observe(FileIdentity.At(Full(path))!.Value.Id);
+        List<PathChange> paths = [];
+        tracked.AppendTo(paths);
+        Assert.Equal(new[] { "Code/first", "second" }, paths.Select(p => p.Path).Order());
+    }
+
+    [Fact]
     public void FileIdsOnlyAddMissingInvalidations()
     {
         var index = GitIndex.Parse(Create(2,
