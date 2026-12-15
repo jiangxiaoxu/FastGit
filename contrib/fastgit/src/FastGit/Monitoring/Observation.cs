@@ -36,6 +36,9 @@ internal sealed class Observation : IDisposable
     public bool HasJournal => journal != null;
     internal long RecoveredDeletes => journal?.RecoveredDeletes ?? 0;
     internal long RecoveredDeletesFromMemory => journal?.RecoveredDeletesFromMemory ?? 0;
+    internal int CachedOutsideParents => journal?.CachedOutsideParents ?? 0;
+    internal long OutsideParentHits => journal?.OutsideParentHits ?? 0;
+    internal long TransientDirectories => journal?.TransientDirectories ?? 0;
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public string? RenewalBlocker => renewal.Blocker;

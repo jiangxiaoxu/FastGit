@@ -170,6 +170,10 @@ internal static class StatsDisplay
                     (s.RecoveredDeletesFromMemory is { } saved
                         ? $"   from retained history {saved:N0}"
                         : " (verified against journal history)"));
+            if (s.CachedOutsideParents is { } parents && s.OutsideParentHits is { } hits &&
+                s.TransientDirectories is { } transient)
+                Line("USN scope", $"cached outside parents {parents:N0}   cache hits {hits:N0}" +
+                    $"   verified transient directories {transient:N0}");
             Line("Watch buffer", $"{MiB(s.WatchBufferBytes)}   peak batch {s.PeakBatchBytes:N0} B" +
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");

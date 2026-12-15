@@ -252,12 +252,20 @@ siblings. For an ignored directory it can also verify a closed write
 followed by removal of the file and its parent, or match a deleted
 top-level directory by its original file ID. Incomplete or ambiguous
 evidence requires a fresh baseline.
-Busy volumes can report hundreds of unrelated directories between
-queries. FastGit checks a larger batch within a time budget. If a
-directory vanishes while being checked, the service can follow up
-to two additional journal ranges within the same deadline. Each
-range must confirm the exact directory deletion. A deleted ID
-appearing again invalidates the check.
+
+FastGit reads new USN records for the entire volume. It remembers up
+to 8,192 parent directory IDs verified outside the worktree. A hit
+saves a directory lookup. FastGit still checks file IDs and hard link
+changes. Directory moves and gaps in journal coverage clear this cache.
+
+If a directory vanishes during a lookup, the service can check up to
+two more journal ranges within its time budget. Each must confirm
+the exact directory deletion. A deleted ID appearing again invalidates
+the check. On ReFS a short-lived directory can end with a link change
+and close instead of a deletion record. FastGit can accept this rare
+sequence only if it verifies the directory's creation outside the
+monitored paths and the creation, write and deletion of its sole file.
+Unresolved changes still require a fresh baseline.
 
 For indexes with more than 4,096 entries, a foreground read can use
 a 40 ms budget to check a large journal batch. Writer probes keep
@@ -310,7 +318,7 @@ for the current directory or explicit `-C` root. They do not follow
 `GIT_DIR` to another worktree or start a new daemon.
 
 Compare two `git fastgit stats --full --json` reports with the same `pid`.
-Counters accumulate for the lifetime of the process.
+Unless marked as current, counts accumulate for the life of the process.
 
 | Counter | What changed |
 | --- | --- |
@@ -321,6 +329,9 @@ Counters accumulate for the lifetime of the process.
 | `abortedScans` | The daemon stopped a status scan after the baseline became invalid. |
 | `ignoredWrites` | Confirmed writes did not affect ordinary status. |
 | `journalWrites` | The journal alone identified an ignored write. |
+| `cachedOutsideParents` | Current number of cached directory IDs outside the worktree. |
+| `outsideParentHits` | FastGit reused a directory ID to skip a parent lookup. |
+| `transientDirectories` | FastGit verified a short-lived ReFS directory without a directory deletion record. |
 | `recoveredDeletes` | The daemon verified a late ReFS delete record against the USN journal. |
 | `recoveredDeletesFromMemory` | The subset verified with continuous history retained across requests. |
 | `importedTrees` | A directory import qualified for a scoped relist. |
@@ -344,6 +355,11 @@ Compare `peakBatchBytes` and `peakQueueBytes` with `watchBufferBytes`
 and the queue budget. Peaks cover the lifetime of this daemon and
 include only measured sizes. A lost Windows batch can report zero
 bytes. A journal gap can also invalidate a small batch.
+
+`outsideParentHits` and `transientDirectories` increase only after
+the entire journal batch passes verification. Check `hits` and
+`fullScans` separately. A verified batch can still contain a change
+that requires a new scan.
 
 Git can lengthen abbreviated object names as more objects arrive.
 Repositories with `objects/info/alternates` can also receive objects

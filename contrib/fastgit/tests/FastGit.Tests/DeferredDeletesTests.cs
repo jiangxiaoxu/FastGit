@@ -162,6 +162,18 @@ public sealed class DeferredDeletesTests
     }
 
     [Fact]
+    public void ADirectoryUnlinkIsNotASecondPendingFile()
+    {
+        var directory = new Entry(9, 8, 0x80010000,
+            Attributes: (uint)FileAttributes.Directory);
+        var pending = Remember([.. History[..^1], directory]);
+        Assert.Equal(1, pending.Count);
+        // The same directory event still vetoes proof if it is our parent.
+        var page = Page(0, [.. History[..^1], directory with { Child = Parent }]);
+        Assert.Null(DeferredDeletes.Remember(page, Usn(0), Usn(8), null));
+    }
+
+    [Fact]
     public void IncompleteOrConflictingFirstPageDoesNotSeedLaterDeletes()
     {
         foreach (var birth in new Entry[][]

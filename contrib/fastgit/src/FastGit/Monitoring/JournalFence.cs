@@ -25,11 +25,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private LfsSnapshots? snapshots;
     private DeferredDeletes? deferred;
     private DeferredDeletes? pendingDeletes;
+    private readonly OutsideDirectories outside = new();
     private (UInt128 Id, bool Extended)? deniedParent;
 
     public bool RetryLater { get; private set; }
     internal long RecoveredDeletes { get; private set; }
     internal long RecoveredDeletesFromMemory { get; private set; }
+    internal int CachedOutsideParents => outside.Count;
+    internal long OutsideParentHits { get; private set; }
+    internal long TransientDirectories { get; private set; }
     public bool LinksChanged { get; private set; }
     public string? GapDetail { get; private set; }
     internal long Batch { get; private set; }
@@ -390,7 +394,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
         _cursor = Query(_volume);
         if (previous is not { } start || _cursor is not { } end ||
             !end.Covers(start))
+        {
+            outside.Clear();
             return "USN journal discontinuity";
+        }
         if (pending != null && pending.First < end.First) pending = null;
         if (start.Next == end.Next)
         {
@@ -400,6 +407,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
         var parents = new ParentBatch(stackalloc ParentId[InlineParents]);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
+        bool complete = false, checkedTransient = false;
         try
         {
             capture = imports;
@@ -450,8 +458,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 if (!parents.CanResolve)
                     return "USN parent open failed: 87";
 
-                var error = Resolve(parents.Items, buffer, budget, changed,
+                var error = Resolve(parents.Items, buffer, ref budget, changed,
                     LinksChanged ? null : ignored, gitChanges,
+                    start, consumed, ref checkedTransient, out int outsideHits,
+                    out bool transient,
                     out var uncertain, out var candidate, out var vanished,
                     out var write);
                 if (error == null)
@@ -472,6 +482,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         writes = [single];
                     directories.UnionWith(changed);
                     capture?.Complete(this);
+                    OutsideParentHits += outsideHits;
+                    if (transient) TransientDirectories++;
+                    complete = true;
                     return null;
                 }
                 // ReFS can report ERROR_INVALID_PARAMETER for a parent
@@ -482,6 +495,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return error;
                 // Never retain a partial parent map across a retry.
                 capture = null;
+                outside.Clear();
                 gitChanges?.ResetParents();
                 if (budget.Expired) return TimeLimit();
                 if (Query(_volume) is not { } latest ||
@@ -494,6 +508,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
         finally
         {
+            if (!complete) outside.Clear();
             capture = null;
             indexObserver = null;
             snapshots = null;
@@ -504,12 +519,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
     }
 
     private string? Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
-        ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
+        ref ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
         GitMetadataBatch? gitChanges,
+        Watermark start, Watermark end, ref bool checkedTransient,
+        out int outsideHits, out bool transient,
         out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
         out FileWrite? write)
     {
+        outsideHits = 0;
+        transient = false;
         ambiguous = false;
         candidate = null;
         vanished = null;
@@ -518,11 +537,31 @@ internal sealed unsafe partial class JournalFence : IDisposable
         foreach (ParentId id in parents)
         {
             if (budget.Expired) return TimeLimit();
+            if (outside.Contains(id))
+            {
+                capture?.Locate(id, null);
+                outsideHits++;
+                continue;
+            }
             using var directory = OpenById(id.Value, id.Extended);
             if (directory.IsInvalid)
             {
                 const int accessDenied = 5, invalidParameter = 87;
                 int error = Marshal.GetLastPInvokeError();
+                if (error == invalidParameter && !checkedTransient &&
+                    id.Extended && !id.DeletedSubtree &&
+                    id.Edits is { Unsafe: false, Created: 1, Removed: 1 } &&
+                    id.Edits.Pending == 0)
+                {
+                    checkedTransient = true;
+                    budget.Extend();
+                    if (ConfirmTransientDirectory(id, start, end, buffer, budget))
+                    {
+                        transient = true;
+                        capture = null;
+                        continue;
+                    }
+                }
                 RetryLater = error == accessDenied;
                 if (error == accessDenied) deniedParent = (id.Value, id.Extended);
                 if (error == invalidParameter) vanished = id;
@@ -548,6 +587,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (changed.Count != before && gitChanges != null &&
                 changed[^1].StartsWith(".git/", StringComparison.Ordinal))
                 gitChanges.Locate(changed[^1], id);
+            if (changed.Count == before &&
+                path[..length].StartsWith(_root.AsSpan(0, 6), StringComparison.OrdinalIgnoreCase))
+                outside.Remember(id);
             // A deletion needs stronger proof from the watch below.
             // Keep unrelated ambiguity separate from that decision.
             if (changed.Count == before || id.DeletedSubtree) continue;
@@ -636,6 +678,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             var attrs = (FileAttributes)ReadUInt32LittleEndian(
                 data[(offset + 12)..]);
             bool directory = (attrs & FileAttributes.Directory) != 0;
+            if (directory) source?.outside.Observe(child, reason);
             const uint closedDelete = 0x80000200;
             const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
             bool removed = reason == closedDelete && (attrs & special) == 0;

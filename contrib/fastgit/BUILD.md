@@ -289,6 +289,10 @@ copy checked against the expected SHA-256 before publication.
   read must relist the entire affected untracked scope. A tracked or
   unresolved parent can require a new baseline. Writer hints stay
   conservative.
+  `Monitoring/OutsideDirectories.cs` remembers parent IDs outside
+  the worktree across continuous reads. Process directory moves
+  before parent lookups, even for writes earlier in the batch.
+  Keep child ID and hard link checks on every read.
 - `Monitoring/IgnoredDirectories.cs` remembers directories excluded
   by Git before any leaf pruning. Ordinary status can discount a
   confirmed data write when the root, rules and index still match.
@@ -344,9 +348,13 @@ copy checked against the expected SHA-256 before publication.
   `Monitoring/Observation.cs` bounds watcher-only snapshots to 30 seconds.
   `Monitoring/JournalFence.cs` keeps 128 parent IDs inline. More parents,
   more than four journal pages or a retry after ReFS error 87 share a
-  12 ms budget from the start of the drain. The retry must find a
-  directory deletion for the missing ID in a continuous suffix. The
-  service resolves the complete batch before publishing any paths.
+  12 ms budget from the start of the drain. A retry must find a
+  directory deletion for the missing ID in a continuous suffix.
+  Before retrying, `Monitoring/TransientDirectory.cs` can verify
+  one ReFS directory ending in `HARD_LINK_CHANGE | CLOSE`. It replays
+  a bounded sequence and checks the surviving parent against Git
+  inputs, including missing config includes. The service resolves
+  the complete batch before publishing any paths.
   With a continuous journal it checks for renewal after five minutes.
   Ordinary edits can renew with the same index identity, rule digests
   and HEAD. FSMonitor cookies under Git metadata are ignored.

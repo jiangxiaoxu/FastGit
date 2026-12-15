@@ -23,6 +23,7 @@ public sealed class StatsDisplayTests
         Assert.Contains("daemon unknown (PID 42)", Display(old).Utf8);
         Assert.DoesNotContain("Idle cache", Display(old, "--full").Utf8);
         Assert.DoesNotContain("Reply cache", Display(old, "--full").Utf8);
+        Assert.DoesNotContain("USN scope", Display(old, "--full").Utf8);
     }
 
     [Fact]
@@ -35,6 +36,24 @@ public sealed class StatsDisplayTests
         Assert.Contains("late final deletes 8   from retained history 4",
             Display(payload, "--full").Utf8);
         Assert.DoesNotContain("recoveredDeletes", Display(payload, "--json").Utf8);
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(0)]
+    public void JournalScopeCountersOnlyAppearInFullStats(int parents)
+    {
+        string payload = $$"""
+            {"running":true,"pid":42,"cachedOutsideParents":{{parents}},
+             "outsideParentHits":19,"transientDirectories":3}
+            """;
+        Assert.Contains($"cached outside parents {parents}   cache hits 19   " +
+            "verified transient directories 3", Display(payload, "--full").Utf8);
+        Assert.DoesNotContain("USN scope", Display(payload).Utf8);
+        using var doc = JsonDocument.Parse(Display(payload, "--json").Output);
+        Assert.False(doc.RootElement.TryGetProperty("cachedOutsideParents", out _));
+        Assert.False(doc.RootElement.TryGetProperty("outsideParentHits", out _));
+        Assert.False(doc.RootElement.TryGetProperty("transientDirectories", out _));
     }
 
     [Theory]

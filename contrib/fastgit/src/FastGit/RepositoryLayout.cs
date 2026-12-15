@@ -85,6 +85,27 @@ internal sealed class RepositoryLayout
         return false;
     }
 
+    // A transient child has no surviving name. For a missing configured
+    // input, check its nearest existing ancestor before excluding a birth
+    // directly beneath that ancestor. Missing includes are inputs too.
+    internal bool CouldContainNewInput(FileIdentity directory)
+    {
+        foreach (string path in inputs.Keys)
+        {
+            string? parent = Path.GetDirectoryName(path);
+            while (parent != null)
+            {
+                if (FileIdentity.At(parent) is { } id)
+                {
+                    if (id == directory) return true;
+                    break;
+                }
+                parent = Path.GetDirectoryName(parent);
+            }
+        }
+        return false;
+    }
+
     // Even an ignored directory can contain a configured rules file,
     // an included config or a linked worktree's Git directory.
     public bool ContainsGitInput(string directory)

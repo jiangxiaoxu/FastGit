@@ -83,7 +83,9 @@ internal sealed class DeferredDeletes
             int size = JournalFence.RecordSize(data, position, end,
                 out _, out bool extended);
             if (size == 0 || !extended) return pending;
-            if (ReadUInt32LittleEndian(data[56..]) == (Link | Close))
+            if (ReadUInt32LittleEndian(data[56..]) == (Link | Close) &&
+                ReadUInt32LittleEndian(data[60..]) == 0 &&
+                ReadUInt32LittleEndian(data[68..]) == (uint)FileAttributes.Archive)
             {
                 var child = ReadUInt128LittleEndian(data[8..]);
                 if (child == 0 || pending?.files.ContainsKey(child) == true ||
@@ -303,7 +305,7 @@ internal sealed unsafe partial class JournalFence
         }
     }
 
-    private bool OutsideWatch(UInt128 parent)
+    private bool OutsideWatch(UInt128 parent, bool excludeNewChildInputs = false)
     {
         using var directory = OpenById(parent, true);
         Span<char> buffer = stackalloc char[4096];
@@ -324,7 +326,8 @@ internal sealed unsafe partial class JournalFence
         if (!OutsideMetadata(_layout!.GitDir) ||
             _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir))
             return false;
-        if (Inside(location, _root) || _layout.HasInputIn(location[4..], identity))
+        if (Inside(location, _root) || _layout.HasInputIn(location[4..], identity) ||
+            excludeNewChildInputs && _layout.CouldContainNewInput(identity))
         {
             GapDetail = "delete parent in scope";
             return false;
