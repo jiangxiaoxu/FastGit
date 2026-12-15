@@ -110,6 +110,7 @@ internal sealed class Observation : IDisposable
             {
                 expectedIndex = FileIdentity.At(layout.IndexPath);
                 snapshots = BeginLfsChecks();
+                if (snapshots != null) journal!.CheckInitialLfsUnlink(snapshots);
             }
             head = Stamp.Read(headPath);
             packed = Stamp.Read(packedPath);

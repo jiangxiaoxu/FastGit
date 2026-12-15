@@ -73,7 +73,8 @@ public sealed class NtfsDeletesTests
     {
         if (NtfsDeletes.Verify(target ?? Deleted, Volume, Mark(start) with { First = Usn(startFirst) },
             Mark(end ?? records.Length) with { First = Usn(first) },
-            new ReadBudget(clock ?? new Clock()), prior, known, probe, read ?? Reader(records, perPage),
+            new ReadBudget(clock ?? new Clock()), prior, known, probe, closedBeforeWatch: null,
+            read ?? Reader(records, perPage),
             confirm ?? ((_, _) => FileState.Gone), outside ?? ((_, _) => true),
             query ?? (() => Mark(records.Length)), out var recovery))
             return recovery;
@@ -96,6 +97,177 @@ public sealed class NtfsDeletesTests
         Assert.Equal(0, recovery.FromHistory);
         if (probe || moves == 0) Assert.Null(recovery.Verified);
         return true;
+    }
+
+    private sealed class LfsHistory : IDisposable
+    {
+        private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("fastgit-lfs-");
+        private readonly FileIdentity temp;
+        internal string DirectoryPath { get; }
+        internal LfsSnapshots Snapshots { get; }
+
+        internal LfsHistory()
+        {
+            DirectoryPath = root.CreateSubdirectory("tmp").FullName;
+            temp = Assert.NotNull(FileIdentity.At(DirectoryPath));
+            Snapshots = new(DirectoryPath, temp, Assert.NotNull(FileIdentity.At(root.FullName)));
+        }
+
+        public void Dispose() => root.Delete(recursive: true);
+
+        internal Entry[] Unlink(UInt128 id) =>
+            [new(id, temp.Id, 0x100), new(id, temp.Id, 0x102), new(id, temp.Id, 0x80000102),
+                new(id, temp.Id, 0x1000), New(id)];
+
+        internal NtfsDeletes? Capture(Entry[] records, int perPage = 128,
+            Func<UInt128, UInt128, long, FileState>? confirm = null,
+            Func<Watermark?>? query = null, Clock? clock = null,
+            Func<long, ReadOnlyMemory<byte>>? read = null) =>
+            CaptureLfs(Snapshots, Mark(records.Length), new(clock ?? new Clock()),
+                read ?? Reader(records, perPage), confirm ?? ((_, _, _) => FileState.Verified),
+                query ?? (() => Mark(records.Length)));
+    }
+
+    [Fact]
+    public void OnlyTheLiveLfsMoveAtStartupCanSupplyTheLaterClose()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var lfs = new LfsHistory();
+        lfs.Snapshots.BeginCheck();
+        Entry[] history = [.. lfs.Unlink(A), Close(A), .. lfs.Unlink(B)];
+        int checks = 0;
+        // Split the second OLD/NEW pair across two reads of the same buffer.
+        var prior = lfs.Capture(history, perPage: 5, confirm: (target, child, usn) =>
+        {
+            Assert.Equal((Deleted, B, Usn(10)), (target, child, usn));
+            checks++;
+            return FileState.Verified;
+        });
+        Assert.NotNull(prior);
+        Assert.Equal(Usn(10), prior.First);
+        Assert.Equal(1, checks);
+        Assert.Equal("unfinished check", lfs.Snapshots.Check());
+        lfs.Snapshots.EndCheck();
+        Assert.False(lfs.Snapshots.Active);
+        Assert.Null(lfs.Snapshots.Check());
+
+        Recovery? Drain(Entry close, UInt128? target = null) =>
+            Replay([.. history, close], null, start: history.Length, prior: prior, target: target);
+        Assert.Null(Drain(Close(A)));
+        Assert.Null(Drain(Close(B) with { Parent = C }, C));
+        Assert.Equal(new Recovery(null, null, 0, 0), Drain(Close(B)));
+        Assert.Null(Replay([.. history, Close(B), Close(B)], null,
+            start: history.Length, prior: prior));
+    }
+
+    [Fact]
+    public void StartupChecksEveryPendingLfsUnlinkAtTheSameDestination()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var lfs = new LfsHistory();
+        Entry[] history = [.. lfs.Unlink(A), .. lfs.Unlink(B)];
+        HashSet<(UInt128, long)> expected = [(A, Usn(4)), (B, Usn(9))];
+        var prior = lfs.Capture(history, perPage: 4, confirm: (target, child, usn) =>
+            target == Deleted && expected.Remove((child, usn)) ? FileState.Verified : FileState.Invalid);
+        Assert.NotNull(prior);
+        Assert.Empty(expected);
+        Assert.Equal(new Recovery(null, null, 0, 0),
+            Replay([.. history, Close(B), Close(A)], null, start: history.Length, prior: prior));
+        Assert.Null(lfs.Capture(history, confirm: (_, id, _) =>
+            id == A ? FileState.Verified : FileState.Gone));
+        Assert.Null(lfs.Capture([.. history[..^1], New(B) with { Parent = C }]));
+        Assert.Null(lfs.Capture(history[1..]));
+
+        var limit = Enumerable.Range(0, InitialUnlinks.Limit)
+            .SelectMany(i => lfs.Unlink(A + (uint)i)).ToArray();
+        Assert.NotNull(lfs.Capture(limit));
+        Assert.Null(lfs.Capture([.. limit, .. lfs.Unlink(B)]));
+    }
+
+    [Fact]
+    public void OnlyCompleteSiblingUnlinksBeforeStartupAreOutsideTheWatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var lfs = new LfsHistory();
+        // A moved before B, C after B. Both closed before the watch.
+        Entry[] history = [.. lfs.Unlink(A), .. lfs.Unlink(B), .. lfs.Unlink(C), Close(A), Close(C)];
+        var prior = lfs.Capture(history, confirm: (target, child, usn) =>
+            (target, child, usn) == (Deleted, B, Usn(9)) ? FileState.Verified : FileState.Invalid);
+        Assert.NotNull(prior);
+        Assert.Equal(Usn(9), prior.First);
+        Assert.Equal(new Recovery(null, null, 0, 0),
+            Replay([.. history, Close(B)], null, start: history.Length, prior: prior));
+        Assert.Null(Replay([.. history, Close(A)], null, start: history.Length, prior: prior));
+        Assert.Null(lfs.Capture([.. lfs.Unlink(B), Close(A)]));
+        Assert.Null(lfs.Capture([.. lfs.Unlink(B), .. Move, Close(A)]));
+        Assert.Null(lfs.Capture(history, read: Reader([.. history, Close(C)]),
+            query: () => Mark(history.Length + 1)));
+    }
+
+    [Fact]
+    public void StartupRequiresACompleteLfsChainAndALiveFile()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var lfs = new LfsHistory();
+        var chain = lfs.Unlink(B);
+        for (int i = 0; i < chain.Length; i++)
+            Assert.Null(lfs.Capture([.. chain[..i], .. chain[(i + 1)..]]));
+        Assert.Null(lfs.Capture([.. chain[..3], Old(B), New(B)]));
+        Assert.Null(lfs.Capture([.. chain[..4], new(C, Source, 1), New(B)]));
+        Assert.Null(lfs.Capture([.. chain, Close(B)]));
+        Assert.Null(lfs.Capture([.. chain, new(B, Source, 1)]));
+        Assert.Null(lfs.Capture([.. chain, new(C, B, 1)]));
+        Assert.Null(lfs.Capture(chain, confirm: (_, _, _) => FileState.Invalid));
+        Assert.Null(lfs.Capture(chain, confirm: (_, _, _) => FileState.Gone));
+        Assert.Null(lfs.Capture(chain, confirm: (_, _, _) => FileState.Unavailable));
+
+        // The final replay must still identify the very same move.
+        NtfsDeletes? ReplayMove(byte[] move) => lfs.Capture(chain,
+            read: p => p == Usn(3) ? move : Page(0, chain));
+        Assert.Null(ReplayMove(Page(3, lfs.Unlink(A)[3..])));
+        var shifted = Page(3, chain[3..]);
+        WriteInt64LittleEndian(shifted.AsSpan(8 + Size + 40), Usn(4) + 8);
+        Assert.Null(ReplayMove(shifted));
+
+        Directory.Move(lfs.DirectoryPath, lfs.DirectoryPath + "-old");
+        Directory.CreateDirectory(lfs.DirectoryPath);
+        Assert.Null(lfs.Capture(chain));
+    }
+
+    [Fact]
+    public void StartupValidatesButDoesNotConsumeAConcurrentLfsClose()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var lfs = new LfsHistory();
+        var chain = lfs.Unlink(B);
+        Entry[] records = [.. chain, Close(B)];
+        var prior = lfs.Capture(chain, read: Reader(records), query: () => Mark(6));
+        Assert.NotNull(prior);
+        Assert.Equal(new Recovery(null, null, 0, 0), Replay(records, null, start: 5, prior: prior));
+        int queries = 0;
+        Assert.Null(lfs.Capture(chain, read: Reader(records),
+            query: () => ++queries == 1 ? Mark(6) : Mark(6) with { First = Usn(1) }));
+        Assert.Null(lfs.Capture(chain, read: Reader([.. chain, new(B, Deleted, 2)]),
+            query: () => Mark(6)));
+    }
+
+    [Fact]
+    public void StartupLfsHistoryMustStayCoveredWithinTheOriginalBudget()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var lfs = new LfsHistory();
+        var chain = lfs.Unlink(B);
+        Assert.NotNull(lfs.Capture(chain, perPage: 2));
+        Assert.Null(lfs.Capture(chain, perPage: 1));
+        Assert.Null(lfs.Capture(chain, query: () => null));
+        Assert.Null(lfs.Capture(chain, query: () => Mark(4)));
+        Assert.Null(lfs.Capture(chain, query: () => Mark(5) with { Journal = 6 }));
+        Assert.Null(lfs.Capture(chain, query: () => Mark(5) with { First = Usn(1) }));
+        var clock = new Clock();
+        var read = Reader(chain);
+        Assert.Null(lfs.Capture(chain, clock: clock,
+            read: p => { if (p == Usn(0)) clock.Now = 8; return read(p); },
+            confirm: (_, _, _) => { clock.Now = 12; return FileState.Verified; }));
     }
 
     [Fact]

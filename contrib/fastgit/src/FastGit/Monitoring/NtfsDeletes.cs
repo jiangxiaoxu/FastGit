@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -16,7 +17,7 @@ internal sealed class NtfsDeletes(UInt128 parentId)
     private readonly Dictionary<UInt128, long> files = [];
     private readonly UInt128 parent = parentId;
 
-    internal enum FileState { Invalid, Verified, Gone }
+    internal enum FileState { Invalid, Verified, Gone, Unavailable }
     internal readonly record struct Recovery(NtfsDeletes? Pending,
         Destination? Verified, int Unlinks, int FromHistory);
 
@@ -49,9 +50,89 @@ internal sealed class NtfsDeletes(UInt128 parentId)
         files.TryGetValue(child, out long seen) && usn > seen &&
         (directory != parent || reason != FinalDelete);
 
+    // An earlier refresh and status can both leave files in the NTFS
+    // deletion area. Their names are gone before we start watching,
+    // yet their final closes can arrive after the first cold read.
+    internal static NtfsDeletes? CaptureLfs(LfsSnapshots snapshots,
+        JournalFence.Watermark start, JournalFence.ReadBudget budget,
+        Func<long, ReadOnlyMemory<byte>> read,
+        Func<UInt128, UInt128, long, FileState> confirm,
+        Func<JournalFence.Watermark?> query)
+    {
+        var tmp = snapshots.TemporaryDirectory;
+        if (tmp.Id == 0 || start.First < 0 || start.Next <= start.First) return null;
+        budget.Extend();
+        long first = Math.Max(start.First, (start.Next - JournalFence.PageSize) & ~4095L);
+        long position = first, oldUsn = 0;
+        UInt128 oldFile = 0;
+        Dictionary<UInt128, (long From, long Moved, UInt128 Target)>? moves = null;
+        Dictionary<UInt128, (long Moved, long Closed, UInt128 Target)>? finished = null;
+        if (!new JournalFence.HistoryReader(budget, read).Replay(ref position, start.Next, Find) ||
+            moves is not { Count: > 0 } || budget.Expired)
+            return null;
+
+        // Check the full history of each candidate without importing
+        // earlier temporary files into the current notification batch.
+        var proof = snapshots.ForProbe();
+        var target = moves.Values.First().Target;
+        position = first;
+        if (!new JournalFence.HistoryReader(budget, read).Replay(ref position, start.Next,
+            (usn, child, parent, reason, source, attributes) =>
+            {
+                if (moves.ContainsKey(child)) proof.Observe(parent, child, reason, attributes, source);
+                return !moves.ContainsKey(parent);
+            }) || budget.Expired || proof.PendingUnlinks != moves.Count ||
+            !proof.IsUnlinkSource(tmp.Id, target))
+            return null;
+
+        // Reopen every file by ID and verify the original moves and any
+        // concurrent suffix. Only retain proof for these exact closes.
+        long from = moves.Values.Min(move => move.From);
+        return Verify(target, tmp.Volume, start with { Next = from }, start, budget,
+            prior: null, known: null, probe: true, closedBeforeWatch: Finished, read,
+            (child, usn) => moves.TryGetValue(child, out var move) &&
+                move.Target == target && usn == move.Moved
+                ? confirm(target, child, usn) : FileState.Invalid,
+            (source, allowLfs) => allowLfs && proof.IsUnlinkSource(source, target),
+            () => query() is { } mark && mark.First <= first ? mark : null,
+            out var result) && result.Unlinks == moves.Count ? result.Pending : null;
+
+        // A can close between B's move and startup. Its original move
+        // may precede the replay for B. Match only the exact records
+        // already seen for A, and never supply a pending close for it.
+        bool Finished(UInt128 id, long usn, uint reason) =>
+            finished != null && finished.TryGetValue(id, out var past) &&
+            past.Target == target && (reason == NewName && usn == past.Moved ||
+                reason == FinalDelete && usn == past.Closed);
+
+        bool Find(long usn, UInt128 child, UInt128 parent, uint reason,
+            uint source, FileAttributes attributes)
+        {
+            // Keep only adjacent OLD/NEW pairs with no later event for
+            // that child. The directory ID alone cannot prove an unlink.
+            bool file = source == 0 && attributes == FileAttributes.Archive && child != 0;
+            if (moves != null && moves.Remove(child, out var move) && file &&
+                reason == FinalDelete && parent == move.Target)
+            {
+                if (moves.Count == 0) finished = null;
+                else (finished ??= [])[child] = (move.Moved, usn, parent);
+            }
+            if (child == oldFile && file && reason == NewName &&
+                parent != 0 && parent != tmp.Id && parent != child)
+            {
+                if (moves?.Count == InitialUnlinks.Limit) return false;
+                (moves ??= []).Add(child, (oldUsn, usn, parent));
+            }
+            oldFile = file && parent == tmp.Id && reason == OldName ? child : 0;
+            oldUsn = usn;
+            return true;
+        }
+    }
+
     internal static bool Verify(UInt128 target, ulong volume, JournalFence.Watermark start,
         JournalFence.Watermark end, JournalFence.ReadBudget budget,
         NtfsDeletes? prior, Destination? known, bool probe,
+        Func<UInt128, long, uint, bool>? closedBeforeWatch,
         Func<long, ReadOnlyMemory<byte>> read, Func<UInt128, long, FileState> confirm,
         Func<UInt128, bool, bool> outside, Func<JournalFence.Watermark?> query,
         out Recovery recovery)
@@ -160,6 +241,10 @@ internal sealed class NtfsDeletes(UInt128 parentId)
             if (!file) return false;
             bool paired = oldName == child;
             oldName = 0;
+            // Only the startup lookback can contain an already finished
+            // sibling. The live range, including the suffix, stays strict.
+            if (usn < end.Next && closedBeforeWatch?.Invoke(child, usn, reason) == true)
+                return true;
             if (reason == FinalDelete)
                 return result.files.TryGetValue(child, out long move) &&
                     move < usn && closed.TryAdd(child, usn);
@@ -194,6 +279,31 @@ internal sealed class NtfsDeletes(UInt128 parentId)
 
 internal sealed unsafe partial class JournalFence
 {
+    internal void CheckInitialLfsUnlink(LfsSnapshots snapshots)
+    {
+        if (_cursor is not { } start || VolumeFormat != "NTFS") return;
+        try
+        {
+            var volume = FileIdentity.Read(_volume).Volume;
+            if (volume != snapshots.TemporaryDirectory.Volume) return;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
+            try
+            {
+                pendingNtfs = NtfsDeletes.CaptureLfs(snapshots, start, new(TimeProvider.System),
+                    position => ReadPage(_volume, start.Journal, position,
+                        buffer.AsSpan(0, PageSize), out int size)
+                        ? buffer.AsMemory(0, size) : default,
+                    (target, child, usn) => ConfirmNtfsFile(volume, target, child, usn),
+                    () => Query(_volume));
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            // Optional proof only. A later unknown close must still invalidate.
+        }
+    }
+
     private bool ConfirmNtfsDeletes(UInt128 parent, Watermark start, Watermark end,
         byte[] buffer, ReadBudget budget, out NtfsDeletes.Recovery recovery)
     {
@@ -202,22 +312,22 @@ internal sealed unsafe partial class JournalFence
         {
             if (budget.Expired || VolumeFormat != "NTFS") return false;
             var volume = FileIdentity.Read(_volume).Volume;
-            bool gone = false;
+            bool unavailable = false;
             bool success = NtfsDeletes.Verify(parent, volume, start, end, budget,
-                pendingNtfs, ntfsDestination, scanProbe,
+                pendingNtfs, ntfsDestination, scanProbe, closedBeforeWatch: null,
                 position => ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)
                     ? buffer.AsMemory(0, size) : default,
                 (id, usn) =>
                 {
                     var state = ConfirmNtfsFile(volume, parent, id, usn);
-                    gone |= state == NtfsDeletes.FileState.Gone;
+                    unavailable |= state is NtfsDeletes.FileState.Gone or NtfsDeletes.FileState.Unavailable;
                     return state;
                 },
                 (source, allowLfs) => allowLfs && snapshots?.IsUnlinkSource(source, parent) == true ||
                     OutsideWatch(source),
                 () => Query(_volume), out recovery);
-            if (!success && gone) GapDetail ??= "NTFS unlink unavailable";
+            if (!success && unavailable) GapDetail ??= "NTFS unlink unavailable";
             return success;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)
@@ -233,11 +343,8 @@ internal sealed unsafe partial class JournalFence
     {
         using var file = OpenById(child, true);
         if (file.IsInvalid)
-        {
-            if (Marshal.GetLastPInvokeError() == 87) return NtfsDeletes.FileState.Gone;
-            GapDetail = "NTFS unlink unavailable";
-            return NtfsDeletes.FileState.Invalid;
-        }
+            return Marshal.GetLastPInvokeError() == 87
+                ? NtfsDeletes.FileState.Gone : NtfsDeletes.FileState.Unavailable;
         if (FileIdentity.Read(file) != new FileIdentity(volume, child) ||
             !FileIdentity.IsUnlinkedFile(file)) return NtfsDeletes.FileState.Invalid;
         Span<char> path = stackalloc char[512];

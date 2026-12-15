@@ -35,6 +35,8 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity, File
     // The scan worker may still be updating this batch. Only share
     // the original path and directory identities with a journal preview.
     internal LfsSnapshots ForProbe() => new(directory, identity, storage);
+    internal FileIdentity TemporaryDirectory => identity;
+    internal int PendingUnlinks => unlinks;
 
     internal LfsSnapshots NextBatch()
     {

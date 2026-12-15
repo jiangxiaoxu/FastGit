@@ -271,6 +271,12 @@ locations. A closed LFS temporary file cannot use this shortcut. A new
 daemon, a journal gap or a conflicting directory change requires fresh
 evidence from an open file.
 
+An earlier LFS clean can remove temporary files before FastGit starts.
+When the journal still covers these moves and each file can be
+verified through a live handle, FastGit can recognize their final
+closes without scanning again. This startup check covers up to 16
+files in the default LFS temporary directory.
+
 On ReFS, a file can stay open after its name has been removed. Windows
 may report only a link change in the journal. On both NTFS and ReFS
 an edit through a removed link can affect another directory. A file

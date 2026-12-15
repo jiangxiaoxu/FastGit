@@ -205,6 +205,12 @@ copy checked against the expected SHA-256 before publication.
   original temporary directory. A move to the NTFS deletion area
   requires independent confirmation by file ID. Other moves,
   interrupted checks and object publication still prevent renewal.
+  At startup, look back 64 KiB plus page alignment for up to 16
+  pending moves out of the verified temporary directory on NTFS.
+  Replay the file histories separately and require a live handle
+  confirming each move. Match already completed moves by their exact
+  records only before the watch starts. Keep only the pending closes,
+  leaving the journal cursor and the reusable destination unchanged.
   The first NTFS lookup of `lfs/tmp` can deliver a delayed timestamp
   for `lfs`. Accept one such notification per batch only with the
   original directory IDs and no journal change at the storage root.
@@ -545,9 +551,9 @@ racy timestamps, large edit batches, deleted directories, hard links and
 interrupted scans. `IndexRenewal.ps1` checks publication evidence in main
 and linked worktrees.
 
-`DeferredNtfsDeletes.ps1` covers pending and closed unlinks, LFS
-temporary files, worktree changes and a same-timestamp external exclude
-replacement. `DeferredDeletes.ps1` checks ReFS late closes across
+`DeferredNtfsDeletes.ps1` covers pending and closed unlinks, LFS files
+held across startup, worktree changes and a same-timestamp external
+exclude replacement. `DeferredDeletes.ps1` checks ReFS late closes across
 multiple pages and the file limit. It also holds an enumeration open
 during removal of several sibling directories. Run the portable tests
 with a temporary directory on each file system.

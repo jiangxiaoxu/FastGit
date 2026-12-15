@@ -95,6 +95,24 @@ try {
 	$initial = [File]::ReadAllBytes($index)
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 
+	# The first and last files close before startup. The two moves in
+	# between must still be verified before their handles close.
+	foreach ($name in 12341..12344) {
+		$tmp = "$repo/.git/lfs/tmp/$name"
+		[File]::WriteAllBytes($tmp, [byte[]](1, 2, 3))
+		Remove-HeldFile $tmp
+	}
+	$held[0].Dispose()
+	$held[3].Dispose()
+	$before = Read-Status 'LFS startup'
+	foreach ($handle in $held) { $handle.Dispose() }
+	$held.Clear()
+	$before = Read-Status 'LFS close after startup' $before -Unlinks 0
+	if ($before.renewalBlocker -or $before.ntfsUnlinksFromHistory) {
+		throw 'A pre-existing LFS unlink affected the current batch'
+	}
+	Write-Output 'NTFS LFS close after startup passed.'
+
 	# A completed unlink alone cannot identify the protected destination.
 	$before = Get-HotReadStats { Read-Status 'unverified warmup' }
 	[File]::WriteAllText("$outside/unverified", 'unverified')
