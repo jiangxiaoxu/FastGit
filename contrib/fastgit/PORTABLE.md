@@ -211,9 +211,9 @@ index need not prevent renewal. Configured inputs take precedence,
 including files named by `include.path`, `core.excludesFile`,
 `core.attributesFile` and `diff.orderFile`. Linked worktrees check
 these inputs in both their private and common Git directories.
-For files outside the watched directories, FastGit checks file identity
-and Windows change time as well. This catches edits and replacements
-that preserve file size, creation time and last write time.
+FastGit also checks file identity and Windows change time for existing
+configuration and rule files. This catches edits through another hard
+link that preserve file size, creation time and last write time.
 
 Each fixed local worktree requests a 16 MiB notification buffer and
 has a 32 MiB queue budget, independent of the index size. The watch

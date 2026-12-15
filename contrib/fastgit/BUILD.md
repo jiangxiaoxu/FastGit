@@ -431,8 +431,8 @@ copy checked against the expected SHA-256 before publication.
   A prefetch ref update still requests a new comparison against HEAD.
   Unexplained USN parents can still prevent renewal.
   `RepositoryLayout` also checks the file ID and `FILE_BASIC_INFO.ChangeTime`
-  of existing external inputs when checking for changes. No watch covers
-  these files and they can be on a different volume.
+  of existing configuration and rule files. A write through a hard link
+  can report only the alias, even for inputs in a watched Git directory.
   A renewal reads up to 4 MiB of rule files in total. Unknown filters,
   larger inputs or an unconfirmed HEAD require a new baseline.
   Uncertain or unsupported operations fall back to Git. A request that

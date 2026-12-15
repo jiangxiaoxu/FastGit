@@ -15,7 +15,7 @@ internal sealed class RepositoryLayout
 {
     private readonly Dictionary<string, string> config = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, (FileIdentity Id, long ChangeTime)> externalInputs =
+    private readonly Dictionary<string, (FileIdentity Id, long ChangeTime)> inputVersions =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> worktreeInputs =
         new(StringComparer.OrdinalIgnoreCase);
@@ -62,7 +62,7 @@ internal sealed class RepositoryLayout
         config.ContainsKey("lfs.storage") || HasAttributeTree;
     public bool MonitorConfigured { get; }
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value) ||
-        externalInputs.Any(x => FileIdentity.VersionAt(x.Key) != x.Value);
+        inputVersions.Any(x => FileIdentity.VersionAt(x.Key) != x.Value);
 
     // A new watch cannot explain changes to the old inputs. Require the
     // same resolved layout, rules (including their paths) and options.
@@ -73,7 +73,7 @@ internal sealed class RepositoryLayout
         head == previous.head && rules != null && previous.rules != null &&
         rules.AsSpan().SequenceEqual(previous.rules) &&
         inputs.SequenceEqual(previous.inputs) &&
-        externalInputs.SequenceEqual(previous.externalInputs) &&
+        inputVersions.SequenceEqual(previous.inputVersions) &&
         config.SequenceEqual(previous.config) && !HasChanged &&
         RuleSignature() is { } current && rules.AsSpan().SequenceEqual(current);
 
@@ -301,12 +301,11 @@ internal sealed class RepositoryLayout
         if (!inputs.TryAdd(full, stamp)) return;
         if (WorktreeInput(Root, full) is { } relative)
             worktreeInputs.Add(relative);
-        // A file outside all three watches can change even during an
-        // otherwise quiet batch, or live on a different journal volume.
-        else if (stamp != default && WorktreeInput(GitDir, full) == null &&
-            WorktreeInput(CommonDir, full) == null)
-            externalInputs.Add(full, FileIdentity.VersionAt(full) ??
-                throw new NotSupportedException("cannot identify external Git input"));
+        // Even inside a watched Git directory, a write through a hard
+        // link can report only the other name and preserve the stamp.
+        if (stamp != default)
+            inputVersions.Add(full, FileIdentity.VersionAt(full) ??
+                throw new NotSupportedException("cannot identify Git input"));
     }
 
     internal static string? WorktreeInput(string root, string full)
