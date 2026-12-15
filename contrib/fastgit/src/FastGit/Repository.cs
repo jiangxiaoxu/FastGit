@@ -233,7 +233,8 @@ internal sealed partial class Repository(string root) : IDisposable
         var changes = watch!.Drain(
             cachedOutput: cachedOutput,
             relist: canRelist && pending == null ? RelistPaths : null,
-            ignored: known, ownIndexLock: ownIndexLock, checkLinks: checkLinks,
+            ignored: known, ownIndexLock: ownIndexLock,
+            trackedFiles: checkLinks ? Files : null,
             largeRead: foregroundRead && index is { Entries.Length: > 4096 },
             gitlinks: index?.HasGitlinks ?? cachedOutput);
         RecordDrain(changes);

@@ -386,7 +386,7 @@ internal sealed class Observation : IDisposable
     public Changes Drain(bool publishing = false, bool cachedOutput = false,
         Func<UntrackedPaths?>? relist = null,
         IgnoredDirectories? ignored = null, bool ownIndexLock = false,
-        bool checkLinks = false, bool largeRead = false, bool gitlinks = false)
+        WorktreeFiles? trackedFiles = null, bool largeRead = false, bool gitlinks = false)
     {
         string? invalidation = !StillWatchingOriginalPaths()
             ? "directory identity changed"
@@ -616,8 +616,7 @@ internal sealed class Observation : IDisposable
                 snapshots = lfs.NextBatch();
             }
         }
-        // ID matches supplement the worktree events but cannot explain
-        // a missing directory notification or a gap in monitoring.
+        // An ID match alone cannot explain a missing notification.
         int notified = paths.Count;
         Tracked?.AppendTo(paths);
         metadata |= refs && layout.RefDependentConfig ||
@@ -643,19 +642,13 @@ internal sealed class Observation : IDisposable
                 paths.Add(new(file, ChangeKind.Modified));
                 journalWrite = true;
             }
-            else if (checkLinks && !lost && !metadata && !refs && !objects &&
-                !changedIndex && !ambiguous && deleted == null &&
+            else if (trackedFiles != null && !publishing && !lost && !metadata &&
+                !refs && !objects && !changedIndex && !ambiguous && deleted == null &&
                 !journal!.LinksChanged && parents.Count == 1 &&
                 writes is [var data] && parents.Contains(data.Parent) &&
-                notified > 0 && paths.Count <= 64 &&
-                paths.TrueForAll(p => p.Kind == ChangeKind.Modified) &&
-                WorktreeLinks.Resolve(layout.Root, paths[0].Path, data) is { } names &&
-                paths.TrueForAll(p => names.Contains(p.Path)))
+                MatchTrackedWrite(data, trackedFiles, paths, notified, out linkedWrite))
             {
-                // The USN record can name the original parent while
-                // the watch names another link. Require the original
-                // notification and recheck every alias in CheckWrites.
-                linkedWrite = names;
+                // Keep the path for the ordinary link and content checks.
                 parents.Remove(data.Parent);
             }
             else if (imports != null && !lost && !metadata && !refs &&
@@ -729,6 +722,32 @@ internal sealed class Observation : IDisposable
                 changes = changes with { UntrackedRemoval = true };
         }
         return changes;
+    }
+
+    private bool MatchTrackedWrite(JournalFence.FileWrite write, WorktreeFiles files,
+        List<PathChange> paths, int notified, out string[]? linkedWrite)
+    {
+        linkedWrite = null;
+        if (notified != 0)
+        {
+            // The journal and the watch can name different hard links.
+            if (paths.Count > 64 || paths.Exists(p => p.Kind != ChangeKind.Modified) ||
+                WorktreeLinks.Resolve(layout.Root, paths[0].Path, write) is not { } names ||
+                !paths.TrueForAll(p => names.Contains(p.Path))) return false;
+            linkedWrite = names;
+            return true;
+        }
+
+        // The preceding watch drain can consume a notification just
+        // after the journal read. Accept only a single data write whose
+        // current name, original file ID and tracked entry all agree.
+        return paths is [{ Kind: ChangeKind.Modified } item] &&
+            Tracked?.MatchesWrite(write.Child, item.Path) == true &&
+            files.TryFind(item.Path, out var entry) && files.IsRegular(entry) &&
+            !layout.IsGitInput(item.Path) &&
+            !layout.HasInputIn(Path.Combine(layout.Root, write.Parent.Replace('/', '\\')),
+                new FileIdentity(RootIdentity.Volume, write.ParentId)) &&
+            journal!.ResolveWrite(write) == item.Path;
     }
 
     // Only a foreground query can perform the periodic Git check.

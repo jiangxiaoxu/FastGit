@@ -126,6 +126,22 @@ public sealed class TreeScanTests : IDisposable
     }
 
     [Fact]
+    public void ATrackedWriteRequiresOneExactOrdinaryName()
+    {
+        var index = GitIndex.Parse(Create(2, [
+            Entry("Code/.gitignore"), Entry("Code/a"), Entry("Code/b"), Entry("Code/c")
+        ]));
+        UInt128 id = (UInt128)1 << 84;
+        var files = new TrackedFileIds(index, [id, id + 1, id + 2, id + 2]);
+        Assert.True(files.MatchesWrite(id + 1, "Code/a"));
+        Assert.False(files.MatchesWrite(id + 1, "code/a"));
+        Assert.False(files.MatchesWrite(id, "Code/.gitignore"));
+        Assert.False(files.MatchesWrite(id + 2, "Code/b"));
+        Assert.False(files.MatchesWrite(id + 2, "Code/c"));
+        Assert.False(files.MatchesWrite(id + 3, "Code/a"));
+    }
+
+    [Fact]
     public void FileIdsOnlyAddMissingInvalidations()
     {
         var index = GitIndex.Parse(Create(2,

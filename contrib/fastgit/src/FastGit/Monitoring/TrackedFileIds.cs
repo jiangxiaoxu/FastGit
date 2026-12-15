@@ -48,6 +48,12 @@ internal sealed class TrackedFileIds
             touched.UnionWith(others);
     }
 
+    // Old IDs stay in the table. The caller must also verify the current
+    // index entry and the actual child through its parent and file IDs.
+    internal bool MatchesWrite(UInt128 child, string path) =>
+        names.TryGetValue(child, out var known) && known == path &&
+        aliases?.ContainsKey(child) != true && IgnoredDirectories.ValidPath(path);
+
     public void AppendTo(List<PathChange> paths)
     {
         if (touched == null) return;
