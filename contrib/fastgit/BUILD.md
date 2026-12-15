@@ -396,8 +396,9 @@ copy checked against the expected SHA-256 before publication.
   the worktree, repository layout, configuration, rule signatures and
   complete index bytes, even for `index.skipHash`. Never carry a worktree
   view or refresh plan across the gap. A listing can also defer ordinary
-  tracked edits until the next content query. A concurrent change still
-  requires a retry.
+  tracked edits until the next content query. A late edit during an
+  index-only listing can also wait for that query. A gap or change
+  to the index or layout still requires a retry.
   `Commands/OtherListings.cs` can run just `ls-files --others` on a miss.
   For both status and listings, the bundled Git reports the identity,
   change time and path of each exclude file from its open handle.

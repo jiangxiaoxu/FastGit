@@ -125,8 +125,13 @@ internal sealed partial class Repository(string root) : IDisposable
                     concurrent = DrainChanges(ignoreWrites: ordinary,
                         foregroundRead: true);
                 }
-                if (!concurrent.Any)
+                if (!concurrent.Any ||
+                    route.Operation == Operation.Files && CanReconcile(concurrent))
                 {
+                    // A pure index listing has already checked the index
+                    // and layout. Keep late worktree edits for the next
+                    // reader or writer without rendering this reply twice.
+                    if (concurrent.Any) pending = concurrent;
                     // Git may have printed a transient name even when
                     // both surrounding snapshots list the same files.
                     // Only publish text after a quiet final check.
@@ -279,7 +284,8 @@ internal sealed partial class Repository(string root) : IDisposable
             prefetched = null;
         }
         // A listing can leave tracked content checks for the next status.
-        // A concurrent change still forces the normal merge and retry.
+        // Merge any concurrent changes before the caller decides
+        // whether the current reply can still be used.
         if (pending == null || keepPending && !changes.Any)
         {
             Coalesce(changes.Paths);
