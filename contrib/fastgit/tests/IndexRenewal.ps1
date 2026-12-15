@@ -72,6 +72,10 @@ function Test-Refresh([string]$Index) {
     [void][IO.Directory]::CreateDirectory($editor)
     [IO.File]::WriteAllText("$editor/state", 'initial')
     [IO.File]::WriteAllText("$main/.git/COMMIT_EDITMSG", 'draft')
+    # A peer's atomic index replacement touches both the old and new
+    # file IDs under the same directory as its private references.
+    $null = Invoke-Native @('-C', "$sandbox/peer", 'update-index',
+        '--force-remove', '--', 'file')
     $prior = $before
     $before = Read-Status $expected
     if ($before.pid -ne $prior.pid -or $before.hits -ne $prior.hits + 1 -or
@@ -135,6 +139,8 @@ function Test-Repository([bool]$Linked) {
         $null = Invoke-Native @('add', '--', 'file')
         $null = Invoke-Native @('-c', 'user.name=Test', '-c',
             'user.email=test@example.invalid', 'commit', '-qm', 'initial')
+        $null = Invoke-Native @('worktree', 'add', '-q', '--detach',
+            "$sandbox/peer", 'HEAD')
         if ($Linked) {
             $null = Invoke-Native @('worktree', 'add', '-q', '--detach',
                 "$sandbox/linked", 'HEAD')

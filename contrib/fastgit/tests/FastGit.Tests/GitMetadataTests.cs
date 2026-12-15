@@ -101,10 +101,12 @@ public sealed class GitMetadataTests
     [Fact]
     public void UnrelatedChildrenCannotExplainAChangeToASensitiveSibling()
     {
-        foreach (string path in new[] { "logs", "logs/refs", "worktrees", "worktrees/peer" })
-            Assert.True(GitMetadata.HasSensitiveChildren(path));
+        foreach (string path in new[] { "logs", "logs/refs" })
+            Assert.Equal(GitChange.Refs, GitMetadata.ChildImpact(path));
+        foreach (string path in new[] { "worktrees", "worktrees/peer" })
+            Assert.Equal(GitChange.Header, GitMetadata.ChildImpact(path));
         foreach (string path in new[] { "tools", "logs/other", "worktrees/peer/tools" })
-            Assert.False(GitMetadata.HasSensitiveChildren(path));
+            Assert.Equal(GitChange.None, GitMetadata.ChildImpact(path));
         var changes = new GitMetadataBatch(new(1, 4));
         var parent = new JournalFence.ParentId(6, true) { FirstChild = 9 };
         Assert.True(changes.MatchesChild(parent, new(1, 9)));

@@ -475,8 +475,11 @@ internal sealed class Observation : IDisposable
                 {
                     string parent = worktreePath[..worktreePath.LastIndexOf('/')];
                     if (parents.Contains(parent) &&
-                        gitChanges?.Matches(parent, full, layout) == true)
+                        gitChanges?.Reconcile(parent, full, layout) is { } impact)
+                    {
+                        if (impact == GitChange.Header && cachedOutput) objects = true;
                         parents.Remove(parent);
+                    }
                 }
                 return;
             }

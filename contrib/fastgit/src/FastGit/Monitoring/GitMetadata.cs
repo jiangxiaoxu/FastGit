@@ -76,13 +76,18 @@ internal static class GitMetadata
             name.Equals("NOTES_MERGE_PARTIAL", cmp) || name.Equals("NOTES_MERGE_REF", cmp);
     }
 
-    internal static bool HasSensitiveChildren(ReadOnlySpan<char> parent)
+    // Only used for ordinary worktrees. Gitlinks and attribute sources
+    // already require a fresh view in Classify.
+    internal static GitChange ChildImpact(ReadOnlySpan<char> parent)
     {
         const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
         const string peers = "worktrees/";
-        return parent.Equals("logs", cmp) || parent.Equals("logs/refs", cmp) ||
-            parent.Equals("worktrees", cmp) ||
-            parent.StartsWith(peers, cmp) && !parent[peers.Length..].Contains('/');
+        if (parent.Equals("logs", cmp) || parent.Equals("logs/refs", cmp))
+            return GitChange.Refs;
+        if (parent.Equals("worktrees", cmp) ||
+            parent.StartsWith(peers, cmp) && !parent[peers.Length..].Contains('/'))
+            return GitChange.Header;
+        return GitChange.None;
     }
 }
 
@@ -118,18 +123,21 @@ internal sealed class GitMetadataBatch(FileIdentity directory)
     internal void Locate(string parent, JournalFence.ParentId id) =>
         (subdirectories ??= new(StringComparer.OrdinalIgnoreCase))[parent] = id;
 
-    internal bool Matches(string parent, string path, RepositoryLayout layout)
+    internal GitChange? Reconcile(string parent, string path, RepositoryLayout layout)
     {
         if (parent == ".git")
-            return NeedsNames && Match(FileIdentity.At(path));
+            return NeedsNames && Match(FileIdentity.At(path)) ? GitChange.None : null;
         if (subdirectories == null || !subdirectories.TryGetValue(parent, out var id))
-            return false;
-        // A name in a private tool directory covers only unrelated
-        // activity. A mixed directory needs an unambiguous journal ID.
-        if (!GitMetadata.HasSensitiveChildren(parent.AsSpan(5)) &&
-            !layout.ContainsMetadataInput(Path.GetFullPath(parent, layout.Root),
-                new(directory.Volume, id.Value))) return true;
-        return MatchesChild(id, FileIdentity.At(path));
+            return null;
+        var impact = layout.ContainsMetadataInput(Path.GetFullPath(parent, layout.Root),
+            new(directory.Volume, id.Value)) ? GitChange.Layout :
+            GitMetadata.ChildImpact(parent.AsSpan(5));
+        if (impact == GitChange.None || MatchesChild(id, FileIdentity.At(path)))
+            return GitChange.None;
+        // Replacing a peer index involves multiple IDs. Account for a
+        // possible peer ref update by dropping the rendered headers.
+        // A missing event next to a config or reflog still blocks renewal.
+        return impact == GitChange.Header ? GitChange.Header : null;
     }
 
     internal bool MatchesChild(JournalFence.ParentId id, FileIdentity? child) =>
