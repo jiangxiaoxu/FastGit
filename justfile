@@ -125,3 +125,10 @@ benchmark-writes $files="20000" $iterations="3":
 # Compare the real Git entry points without writing the target index.
 benchmark $repository iterations="30":
     pwsh -NoProfile -File {{backend}}/benchmarks/Measure.ps1 -Repository $env:repository -Exe {{portable}}/cmd/git.exe -ReferenceGit {{base}}/cmd/git.exe -Iterations {{iterations}} -DiskReference; exit $LASTEXITCODE
+
+# Sample a working repository with a dedicated portable and periodic disk checks.
+observe $repository $iterations="10" $interval="60" $check_every="5":
+    pwsh -NoProfile -File {{backend}}/benchmarks/Observe.ps1 \
+        -Repository $env:repository -Exe {{portable}}/cmd/git.exe \
+        -ReferenceGit {{base}}/cmd/git.exe -Iterations $env:iterations \
+        -IntervalSeconds $env:interval -CheckEvery $env:check_every; exit $LASTEXITCODE

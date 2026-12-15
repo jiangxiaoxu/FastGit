@@ -399,9 +399,25 @@ try {
 	if (!$stats.running -or $stats.pid -ne $started.pid) {
 		throw 'Daemon restarted during portable checks'
 	}
+	# Observation must never claim a daemon already used by a client.
+	$report = "$sandbox/observe.json"
+	$observe = '-NoProfile', '-File', "$PSScriptRoot/../benchmarks/Observe.ps1",
+		'-Repository', $repo, '-Exe', $portable, '-ReferenceGit', $Git,
+		'-Iterations', '2', '-IntervalSeconds', '0', '-CheckEvery', '2',
+		'-Output', $report
+	$null = Invoke-Program "$PSHOME/pwsh.exe" $observe -ExpectedExit 1
+	if ([IO.File]::Exists($report) -or (Get-PortableStats).pid -ne $started.pid) {
+		throw 'Observation took over an existing daemon'
+	}
 	$null = Invoke-Program $portable @('fastgit', 'stop')
 	if ((Get-PortableStats status).running -or (Get-Stats).running) {
 		throw 'git fastgit stop did not stop the daemon'
+	}
+	$null = Invoke-Program "$PSHOME/pwsh.exe" $observe
+	$observed = [IO.File]::ReadAllText($report) | ConvertFrom-Json
+	if (!$observed.ok -or !$observed.stopped -or (Get-PortableStats).running -or
+		$observed.counts.matched -ne 1 -or $observed.counts.observed -ne 1) {
+		throw 'Expected one unpaired sample and one verified status'
 	}
 	Write-Host "Portable passed. $comparisons checks, $($stats.hits) hits."
 } finally {

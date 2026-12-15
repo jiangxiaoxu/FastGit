@@ -495,6 +495,24 @@ stdout, stderr and exit codes, and compares status to a second reference
 with Git's filesystem caches disabled. Stop that worktree's service when
 finished if you no longer need it.
 
+For a longer comparison on a working repository, reserve the build's
+portable copy for the run. From the fork root, for example, run
+`just observe D:\Repos\LargeWorktree 10 60 5`. This samples read-only
+`status` ten times, waits 60 seconds between rounds and compares every
+fifth round and the last round with uncached stock Git. A full check
+can run LFS filters and take as long as a disk scan. Both clients
+disable optional index writes.
+
+`benchmarks/Observe.ps1` brackets the stock result with two FastGit
+queries. It records exit codes and output digests, flags native fallbacks
+and changing results as inconclusive and rechecks a stable difference
+before reporting a mismatch. The run fails on an error, a confirmed
+mismatch or no comparable samples. It refuses to reuse a daemon for
+this portable and worktree, and stops its own daemon on exit. The JSON
+report goes under `contrib/fastgit/artifacts` by default. Use the
+script's `-Output` option to select a new path outside the measured
+worktree.
+
 `just benchmark-writes` creates a temporary repository for `add`, `commit`,
 `checkout`, a fast-forward and a two-parent merge. It times each write
 and the next two read-only status requests separately, checking outputs
