@@ -37,14 +37,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.10)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.11)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.10`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.11`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -61,7 +61,7 @@ Content checks by the daemon can also clone a temporary LFS snapshot.
 For the default LFS store, FastGit can verify temporary files created
 by stock Git LFS or by another worktree's daemon. The checks can
 overlap. Both directory notifications and the USN journal must confirm
-each complete create, write and delete sequence in one batch. FastGit
+each complete create, write and unlink sequence in one batch. FastGit
 tracks up to 4,096 temporary files and 4,096 distinct link changes
 by file ID per batch. Publishing an object, moving a file, losing
 journal coverage or exceeding these limits can still block renewal.
@@ -189,6 +189,9 @@ index need not prevent renewal. Configured inputs take precedence,
 including files named by `include.path`, `core.excludesFile`,
 `core.attributesFile` and `diff.orderFile`. Linked worktrees check
 these inputs in both their private and common Git directories.
+For files outside the watched directories, FastGit checks file identity
+and Windows change time as well. This catches edits and replacements
+that preserve file size, creation time and last write time.
 
 Each fixed local worktree requests a 16 MiB notification buffer and
 has a 32 MiB queue budget, independent of the index size. The watch
@@ -222,6 +225,14 @@ an ignored name. A Git-built baseline, an initial `-uno` stat scan or
 a watch without journal access can miss those external writes. If another
 tool edits such a link, use `git fastgit cache invalidate` before
 the next status or run the disk check under [Diagnostics](#diagnostics).
+
+On NTFS, deleting a file with a live handle can move it to a protected
+system directory. Opening that parent by ID can return error 5. FastGit
+can verify the move through the still-open file and remember up to 128
+such files per worktree until their final close. The original directory
+must be outside the worktree, Git metadata and configured inputs, or be
+the verified default LFS temporary directory. A rename record alone
+cannot establish that a file was deleted.
 
 On ReFS, a file can stay open after its name has been removed. When
 the last handle closes, the USN journal can record the deletion with
@@ -261,10 +272,12 @@ changes. Directory moves and gaps in journal coverage clear this cache.
 If a directory vanishes during a lookup, the service can check up to
 two more journal ranges within its time budget. Each must confirm
 the exact directory deletion. A deleted ID appearing again invalidates
-the check. On ReFS a short-lived directory can end with a link change
-and close instead of a deletion record. FastGit can accept this rare
-sequence only if it verifies the directory's creation outside the
-monitored paths and the creation, write and deletion of its sole file.
+the check. On ReFS an open enumeration can leave a link change and
+close as the last directory record. A lookup after the handle closes
+can then return error 87. FastGit can check up to 64 such directories
+together, including ones created before the current batch. It verifies
+each creation outside the monitored paths and the creation, write
+and deletion of the directory's sole file.
 Unresolved changes still require a fresh baseline.
 
 For indexes with more than 4,096 entries, a foreground read can use
@@ -272,9 +285,9 @@ a 40 ms budget to check a large journal batch. Writer probes keep
 the shorter budget. During a long scan, two successive checks that
 cannot open the same parent due to access denial can end the scan
 early and hand the request back to Git.
-If the journal exceeds its read budget or a parent denies access, the
-service discards the snapshot and uses directory notifications for up
-to 30 seconds. The next baseline retries the journal.
+If the journal exceeds its read budget or a denied parent remains
+unresolved, the service discards the snapshot and uses directory
+notifications for up to 30 seconds. The next baseline retries the journal.
 
 With a continuous journal, the first query after five minutes can
 reuse a snapshot across ordinary file edits. The service verifies the
@@ -332,6 +345,7 @@ Unless marked as current, counts accumulate for the life of the process.
 | `cachedOutsideParents` | Current number of cached directory IDs outside the worktree. |
 | `outsideParentHits` | FastGit reused a directory ID to skip a parent lookup. |
 | `transientDirectories` | FastGit verified a short-lived ReFS directory without a directory deletion record. |
+| `ntfsUnlinks` | FastGit verified a file's move into the NTFS deletion area. Its final close is not counted twice. |
 | `recoveredDeletes` | The daemon verified a late ReFS delete record against the USN journal. |
 | `recoveredDeletesFromMemory` | The subset verified with continuous history retained across requests. |
 | `importedTrees` | A directory import qualified for a scoped relist. |
@@ -356,7 +370,7 @@ and the queue budget. Peaks cover the lifetime of this daemon and
 include only measured sizes. A lost Windows batch can report zero
 bytes. A journal gap can also invalidate a small batch.
 
-`outsideParentHits` and `transientDirectories` increase only after
+`outsideParentHits`, `transientDirectories` and `ntfsUnlinks` increase only after
 the entire journal batch passes verification. Check `hits` and
 `fullScans` separately. A verified batch can still contain a change
 that requires a new scan.
@@ -498,7 +512,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.10 can update registered copies of FastGit 0.5.6 through 0.5.9
+FastGit 0.5.11 can update registered copies of FastGit 0.5.6 through 0.5.10
 on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
 confirm the installation path, or choose **Hot update** when the full
 installer offers it. Both use the same offline updater. It keeps your
@@ -517,7 +531,7 @@ git --no-optional-locks status --short -uall
 git fastgit stats
 ```
 
-If the first report shows `FastGit 0.5.10   daemon 0.5.9 (PID 1234)`,
+If the first report shows `FastGit 0.5.11   daemon 0.5.10 (PID 1234)`,
 the old daemon is still running. The read-only status query triggers the
 switch. The second report should show matching versions and a new PID.
 Use `git fastgit restart` to switch immediately without a scan.
@@ -527,7 +541,7 @@ elevated terminal to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.10-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.11-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
