@@ -1,24 +1,214 @@
+diff --git a/commands/fastgit_version_other.go b/commands/fastgit_version_other.go
+new file mode 100644
+index 000000000000..19ba5d7fd416
+--- /dev/null
++++ b/commands/fastgit_version_other.go
+@@ -0,0 +1,5 @@
++//go:build !windows
++
++package commands
++
++func (*VersionQuery) Record() {}
+diff --git a/commands/fastgit_version_windows.go b/commands/fastgit_version_windows.go
+new file mode 100644
+index 000000000000..1eaf07925d1c
+--- /dev/null
++++ b/commands/fastgit_version_windows.go
+@@ -0,0 +1,67 @@
++package commands
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"time"
++
++	"golang.org/x/sys/windows"
++)
++
++func (q *VersionQuery) Record() {
++	end := time.Now()
++	var created, exited, kernel, user windows.Filetime
++	if windows.GetProcessTimes(windows.CurrentProcess(), &created, &exited, &kernel, &user) == nil {
++		q.record(time.Unix(0, created.Nanoseconds()), end)
++	}
++}
++
++func (q *VersionQuery) record(created, end time.Time) {
++	// Only the first interval needs wall time. It includes the Windows
++	// loader, scheduling, the Go runtime and package initialization.
++	beforeMain := q.main.Sub(created)
++	elapsed := beforeMain + end.Sub(q.main)
++	if beforeMain < 0 || elapsed < 500*time.Millisecond {
++		return
++	}
++
++	// No repository lookup. Keep just the latest complete slow event
++	// on a local drive. Never record arguments, output or paths.
++	root := os.Getenv("LOCALAPPDATA")
++	if !filepath.IsAbs(root) || len(filepath.VolumeName(root)) != 2 {
++		return
++	}
++	drive, err := windows.UTF16PtrFromString(filepath.VolumeName(root) + "\\")
++	if err != nil {
++		return
++	}
++	switch windows.GetDriveType(drive) {
++	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_RAMDISK:
++	default:
++		return
++	}
++
++	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
++	data, err := json.Marshal(map[string]any{
++		"timeUtc":      end.UTC(),
++		"pid":          os.Getpid(),
++		"elapsedMs":    ms(elapsed),
++		"beforeMainMs": ms(beforeMain),
++		"setupMs":      ms(q.start.Sub(q.main)),
++		"versionMs":    ms(q.printed.Sub(q.start)),
++		"cleanupMs":    ms(end.Sub(q.printed)),
++	})
++	dir := filepath.Join(root, "FastGit", "Logs")
++	if err != nil || os.MkdirAll(dir, 0700) != nil {
++		return
++	}
++	f, err := os.CreateTemp(dir, ".lfs-version-*")
++	if err != nil {
++		return
++	}
++	_, writeErr := f.Write(data)
++	if f.Close() != nil || writeErr != nil || os.Rename(f.Name(), filepath.Join(dir, "lfs-version.json")) != nil {
++		os.Remove(f.Name())
++	}
++}
+diff --git a/commands/fastgit_version_windows_test.go b/commands/fastgit_version_windows_test.go
+new file mode 100644
+index 000000000000..a14b0a4c5fd1
+--- /dev/null
++++ b/commands/fastgit_version_windows_test.go
+@@ -0,0 +1,54 @@
++package commands
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitVersionTiming(t *testing.T) {
++	root := t.TempDir()
++	t.Setenv("LOCALAPPDATA", root)
++	dir := filepath.Join(root, "FastGit", "Logs")
++	path := filepath.Join(dir, "lfs-version.json")
++	created := time.Unix(0, 0)
++	at := func(ms int) time.Time { return created.Add(time.Duration(ms) * time.Millisecond) }
++	q := VersionQuery{main: at(380), start: at(450), printed: at(490)}
++	q.record(created, at(500).Add(-time.Nanosecond))
++	q.record(at(381), at(1100)) // Wall clock moved backwards before main.
++	require.NoDirExists(t, dir)
++
++	check := func(ms int) {
++		files, err := os.ReadDir(dir)
++		require.NoError(t, err)
++		require.Len(t, files, 1)
++		data, err := os.ReadFile(path)
++		require.NoError(t, err)
++		var event map[string]any
++		require.NoError(t, json.Unmarshal(data, &event))
++		require.Equal(t, map[string]any{
++			"timeUtc":      at(ms).UTC().Format(time.RFC3339Nano),
++			"pid":          float64(os.Getpid()),
++			"elapsedMs":    float64(ms),
++			"beforeMainMs": 380.0,
++			"setupMs":      70.0,
++			"versionMs":    40.0,
++			"cleanupMs":    float64(ms - 490),
++		}, event)
++	}
++	q.record(created, at(500))
++	check(500)
++
++	// An open reader denies replacement. Drop this event cleanly.
++	f, err := os.Open(path)
++	require.NoError(t, err)
++	q.record(created, at(900))
++	require.NoError(t, f.Close())
++	check(500)
++	q.record(created, at(1000))
++	check(1000)
++}
 diff --git a/commands/run.go b/commands/run.go
-index cb1073e39b13..af1edcc1ba8a 100644
+index cb1073e39b13..ae7f6b3e16e8 100644
 --- a/commands/run.go
 +++ b/commands/run.go
-@@ -60,7 +60,16 @@ func Run() int {
+@@ -52,14 +52,37 @@ func RegisterCommand(name string, runFn func(cmd *cobra.Command, args []string),
+ 	commandMu.Unlock()
+ }
+ 
++// VersionQuery measures only the argument forms that bypass command registration.
++type VersionQuery struct {
++	main, start, printed time.Time
++}
++
++func StartVersionQuery() *VersionQuery {
++	if len(os.Args) == 2 {
++		switch os.Args[1] {
++		case "version", "--version", "-v":
++			return &VersionQuery{main: time.Now()}
++		}
++	}
++	return nil
++}
++
+ // Run initializes the 'git-lfs' command and runs it with the given stdin and
+ // command line args.
+ //
+ // It returns an exit code.
+-func Run() int {
++func Run(version *VersionQuery) int {
  	log.SetOutput(ErrorWriter)
  	tr.InitializeLocale()
  
 +	// Registering install and uninstall would probe the Git version.
-+	if len(os.Args) == 2 {
-+		switch os.Args[1] {
-+		case "version", "--version", "-v":
-+			versionCommand(nil, nil)
-+			return 0
-+		}
++	if version != nil {
++		version.start = time.Now()
++		versionCommand(nil, nil)
++		version.printed = time.Now()
++		return 0
 +	}
 +
  	root := NewCommand("git-lfs", gitlfsCommand)
  	root.PreRun = nil
  
- 	completionCmd := &cobra.Command{
+diff --git a/git-lfs.go b/git-lfs.go
+index 3649c021d5ba..d632d50c661a 100644
+--- a/git-lfs.go
++++ b/git-lfs.go
+@@ -11,6 +11,7 @@ import (
+ )
+ 
+ func main() {
++	version := commands.StartVersionQuery()
+ 	c := make(chan os.Signal)
+ 	signal.Notify(c, os.Interrupt, os.Kill)
+ 
+@@ -28,7 +29,10 @@ func main() {
+ 		}
+ 	}()
+ 
+-	code := commands.Run()
++	code := commands.Run(version)
+ 	commands.Cleanup()
++	if version != nil {
++		version.Record()
++	}
+ 	os.Exit(code)
+ }
 diff --git a/lfsapi/auth.go b/lfsapi/auth.go
 index f02e984a0a40..c9984ee43f97 100644
 --- a/lfsapi/auth.go

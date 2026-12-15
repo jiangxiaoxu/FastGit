@@ -257,8 +257,8 @@ try {
 	$trace = "$sandbox/lfs-version.jsonl"
 	$traced = $isolated + @{ GIT_TRACE2_EVENT = $trace }
 	$result = Invoke-Program $git @('lfs', 'version') $repo $traced
-	$starts = @(Get-Content -LiteralPath $trace | ConvertFrom-Json |
-		Where-Object event -eq start)
+	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+	$starts = @($events | Where-Object event -eq start)
 	if ($starts.Count -ne 1 -or $starts[0].argv.Count -ne 3 -or
 		$starts[0].argv[1] -cne 'lfs' -or $starts[0].argv[2] -cne 'version') {
 		throw "Expected only the outer Git process for lfs version. $($starts | ConvertTo-Json -Compress)"
@@ -267,6 +267,34 @@ try {
 	$tag = (& "$PSScriptRoot/../scripts/Get-PackageNames.ps1").Tag
 	if (!$version.StartsWith("git-lfs/3.8.1 (FastGit/$tag; ")) {
 		throw "Unexpected Git LFS version: $version"
+	}
+	$child = @($events | Where-Object event -eq child_exit)
+	if ($result.Stderr.Length -or $child.Count -ne 1 -or $child[0].code) {
+		throw 'Expected one successful LFS version child and no diagnostics'
+	}
+	$log = "$sandbox/FastGit/Logs/lfs-version.json"
+	# Allow for clock granularity near the 500 ms boundary.
+	if ($child[0].t_rel -lt 0.45 -and [IO.File]::Exists($log)) {
+		throw 'A fast LFS version query produced a slow event'
+	}
+	foreach ($arg in 'version', '--version', '-v') {
+		$direct = Invoke-Program "$Root/ucrt64/bin/git-lfs.exe" @($arg) $repo $isolated
+		Assert-ProgramEqual $direct $result "direct git-lfs $arg"
+	}
+
+	$probe = '-NoProfile', '-File', "$PSScriptRoot/../scripts/Measure-LfsVersion.ps1",
+		'-Git', $git, '-ThresholdMs'
+	$quiet = Invoke-Program "$PSHOME/pwsh.exe" ($probe + '60000') $repo $isolated
+	if ($quiet.Stdout.Length -or $quiet.Stderr.Length) { throw 'Unexpected fast probe output' }
+	$sample = Invoke-Program "$PSHOME/pwsh.exe" ($probe + '0') $repo $isolated
+	$row = [Text.Encoding]::UTF8.GetString($sample.Stdout) | ConvertFrom-Json -AsHashtable
+	$sum = ($row.parts.Values | Measure-Object -Sum).Sum
+	if ($sample.Stderr.Length -or $row.exitCode -or $row.elapsedMs -le 0 -or
+		!$row.parts.Contains('outsideTraceMs') -or !$row.parts.Contains('gitSetupMs') -or
+		!$row.parts.Contains('gitOtherMs') -or
+		!($row.parts.Contains('lfsChildMs') -or $row.parts.Contains('lfsLaunchAndExitMs')) -or
+		[Math]::Abs($row.elapsedMs - $sum) -gt 0.001) {
+		throw 'Missing or overlapping LFS version timings'
 	}
 	$null = Invoke-PortableGit @('init', '-q', '-b', 'main')
 	$null = Invoke-PortableGit @('config', 'user.name', 'FastGit Test')
