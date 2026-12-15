@@ -81,6 +81,7 @@ internal sealed class Observation : IDisposable
                 expectedIndex = FileIdentity.At(layout.IndexPath);
                 gitDirectory = repository?.Identity ??
                     FileIdentity.At(layout.GitDir);
+                snapshots = BeginLfsChecks();
             }
             head = Stamp.Read(headPath);
             packed = Stamp.Read(packedPath);
@@ -169,18 +170,20 @@ internal sealed class Observation : IDisposable
         return new(directory, previous, linked);
     }
 
-    // Only the bundled filter understands the per-request marker. The
-    // worktree journal must also cover the shared LFS storage directory.
-    internal LfsSnapshots? LfsChecks()
+    // Stock Git can run between requests. Identify the default storage
+    // when starting the watch, before the first temporary file appears.
+    private LfsSnapshots? BeginLfsChecks()
     {
-        if (!renewal.Eligible || Git.InstallRoot == null) return null;
-        if (snapshots != null) return snapshots;
+        if (!layout.StandardLfs || Git.InstallRoot == null) return null;
         string path = Path.Combine(layout.CommonDir, "lfs", "tmp");
         if (layout.ContainsGitInput(path) ||
-            FileIdentity.At(path) is not { } id || id.Volume != RootIdentity.Volume)
+            FileIdentity.At(path) is not { } id || id.Volume != RootIdentity.Volume ||
+            !Git.HasBundledTools || layout.HasInputIn(path, id))
             return null;
-        return snapshots = new(path, id);
+        return new(path, id);
     }
+
+    internal LfsSnapshots? LfsChecks() => renewal.Eligible ? snapshots : null;
 
     // Git's own FSMonitor touches a cookie for each synchronization.
     // A linked worktree can report it through both metadata watches.
@@ -530,10 +533,13 @@ internal sealed class Observation : IDisposable
         }
         if (lfs != null && renewal.Eligible)
         {
-            if (lost || journal!.LinksChanged || !lfs.Confirmed())
+            if (lfs.Active && (lost || !lfs.Confirmed()))
                 renewal.Block("lfs");
-            else if (repository == null)
-                parents.Remove(".git/lfs/tmp");
+            else
+            {
+                if (lfs.Active && repository == null) parents.Remove(".git/lfs/tmp");
+                snapshots = lfs.NextBatch();
+            }
         }
         // ID matches supplement the worktree events but cannot explain
         // a missing directory notification or a gap in monitoring.

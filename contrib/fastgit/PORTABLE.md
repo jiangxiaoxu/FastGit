@@ -58,10 +58,11 @@ optimization. Existing objects and worktrees are not rewritten on
 upgrade. Use `FASTGIT_LFS_COW=0` to disable the extra FastGit paths
 for comparison. Git LFS's own `git lfs checkout` support is unchanged.
 Content checks by the daemon can also clone a temporary LFS snapshot.
-For the default LFS store, a complete create, write and delete sequence
-from the daemon's own check can keep the worktree snapshot renewable.
-Publishing a new object, moving the file elsewhere or losing journal
-coverage can still require another scan.
+For the default LFS store, FastGit can verify temporary files created
+by the daemon or by stock Git LFS between queries. Both directory
+notifications and the USN journal must confirm a complete create, write
+and delete sequence in one batch. Publishing a new object, moving the
+file elsewhere or losing journal coverage can still block renewal.
 Switching `FASTGIT_LFS_COW` on a running service sends mismatched reads
 to Git. Restart the service to adopt the new setting.
 

@@ -9,6 +9,7 @@ $git = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
 $sandbox = New-TestSandbox
 $repo = "$sandbox/source with spaces"
 $clone = "$sandbox/fresh clone"
+$seed = "$sandbox/linked source"
 $linked = "$sandbox/linked"
 $bare = Join-Path $sandbox 'remote.git'
 $isolated = @{
@@ -46,7 +47,7 @@ function Get-PortableStats([string]$Directory) {
 	$stats
 }
 
-function Test-LfsRenewal([string]$Tree, [string]$Index) {
+function Test-LfsRenewal([string]$Tree, [string]$Index, [string]$Common) {
 	$native = $isolated + @{ FASTGIT_BYPASS = '1' }
 	$ntfs = $drive.DriveFormat -eq 'NTFS'
 	$sample = "$Tree/sample.bin"
@@ -108,21 +109,26 @@ function Test-LfsRenewal([string]$Tree, [string]$Index) {
 		$stats
 	}
 
-	$tmp = "$repo/.git/lfs/tmp"
-	$watch = [IO.FileSystemWatcher]::new($tmp)
-	$id = [guid]::NewGuid().ToString()
-	try {
-		Register-ObjectEvent $watch Created -SourceIdentifier $id
-		$watch.EnableRaisingEvents = $true
-		$cold = Read-LfsStatus
-		$created = Wait-Event -SourceIdentifier $id -Timeout 2
-		if (!$created) { throw "No LFS content check in $Tree" }
-		$name = $created.SourceEventArgs.Name
-	} finally {
-		$watch.Dispose()
-		Unregister-Event -SourceIdentifier $id
-		Remove-Event -SourceIdentifier $id -ErrorAction SilentlyContinue
+	$tmp = "$Common/lfs/tmp"
+	function Read-LfsSnapshot([scriptblock]$Check) {
+		$watch = [IO.FileSystemWatcher]::new($tmp)
+		$id = [guid]::NewGuid().ToString()
+		try {
+			Register-ObjectEvent $watch Created -SourceIdentifier $id
+			$watch.EnableRaisingEvents = $true
+			$result = & $Check
+			$created = Wait-Event -SourceIdentifier $id -Timeout 2
+			if (!$created) { throw "No LFS content check in $Tree" }
+			[pscustomobject]@{ Name = $created.SourceEventArgs.Name; Result = $result }
+		} finally {
+			$watch.Dispose()
+			Unregister-Event -SourceIdentifier $id
+			Remove-Event -SourceIdentifier $id -ErrorAction SilentlyContinue
+		}
 	}
+	$marked = Read-LfsSnapshot { Read-LfsStatus }
+	$cold = $marked.Result
+	$name = $marked.Name
 	$hot = Read-LfsStatus $cold
 	if ($hot.renewalBlocker -cne $cold.renewalBlocker) {
 		throw "LFS renewal eligibility changed on a cache hit in $Tree"
@@ -144,6 +150,27 @@ function Test-LfsRenewal([string]$Tree, [string]$Index) {
 	}
 	if ($null -ne $cold.renewalBlocker) {
 		throw "LFS renewal blocked in $Tree. $($cold | ConvertTo-Json -Compress)"
+	}
+	# Interleave an ordinary, unmarked clean filter with daemon cache
+	# hits. NTFS can move the file to an inaccessible parent on unlink.
+	if ($drive.DriveFormat -eq 'ReFS') {
+		$plain = Read-LfsSnapshot { Invoke-Program $git ($disk + $read) $Tree $native }
+		Assert-ProgramEqual $plain.Result $expected "Unmarked LFS status in $Tree"
+		if ($plain.Name -cnotmatch '^[0-9]+$' -or [IO.File]::Exists("$tmp/$($plain.Name)")) {
+			throw "Expected a disposable unmarked LFS snapshot in $Tree"
+		}
+		# An unrelated link on the same volume cannot change the
+		# verified temporary file. Keep both names until cleanup.
+		$other = "$sandbox/$($plain.Name)-$([IO.Path]::GetFileName($Tree))"
+		[IO.File]::WriteAllText($other, 'unrelated')
+		$null = New-Item -ItemType HardLink -Path "$other-link" -Target $other
+		$hot = Read-LfsStatus $hot
+		if ((Get-FileHash -LiteralPath "$Common/lfs/objects/$prefix/$oid").Hash -cne $hash.Hash) {
+			throw "Unmarked LFS status changed the object in $Tree"
+		}
+		if ($null -ne $hot.renewalBlocker) {
+			throw "Unmarked LFS status blocked renewal in $Tree. $($hot.renewalBlocker)"
+		}
 	}
 	# Replay the expired name only on an eligible baseline. On NTFS,
 	# defer deletion so its own move cannot obscure the replay result.
@@ -237,16 +264,20 @@ try {
 	}
 	$null = Invoke-PortableGit @('add', '--', 'ordinary')
 	$null = Invoke-PortableGit @('commit', '-qm', 'Exercise native status')
-	$null = Invoke-PortableGit @('worktree', 'add', '-q', '--detach', $linked)
-	Test-LfsRenewal $repo "$repo/.git/index"
-	Test-LfsRenewal $linked "$repo/.git/worktrees/linked/index"
+	# A delayed close of the first test's replayed marker must not
+	# invalidate the second test's shared Git directory.
+	[void][IO.Directory]::CreateDirectory($seed)
+	Copy-Item -LiteralPath "$repo/.git" -Destination "$seed/.git" -Recurse -Force
+	$null = Invoke-PortableGit @('worktree', 'add', '-q', '--detach', $linked) $seed
+	Test-LfsRenewal $repo "$repo/.git/index" "$repo/.git"
+	Test-LfsRenewal $linked "$seed/.git/worktrees/linked/index" "$seed/.git"
 	if ([IO.FileInfo]::new("$sandbox/empty.config").Length) {
 		throw 'Local LFS installation changed the global config'
 	}
 	Write-Host "Portable LFS passed. $version"
 } finally {
 	# Use the same isolated PATH for shutdown as for status.
-	foreach ($dir in $clone, $repo, $linked) {
+	foreach ($dir in $clone, $repo, $linked, $seed) {
 		if (!(Test-Path -LiteralPath "$dir/.git")) { continue }
 		try {
 			$null = Invoke-PortableGit @('fastgit', 'stop') $dir

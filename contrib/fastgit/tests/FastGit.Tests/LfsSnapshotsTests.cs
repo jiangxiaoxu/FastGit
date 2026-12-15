@@ -58,6 +58,148 @@ public sealed class LfsSnapshotsTests : IDisposable
             snapshots.Observe(identity.Id, file, reason, Archive);
     }
 
+    [Fact]
+    public void StockChecksNeedBothStreamsInTheSameBatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity);
+        snapshots.Observe(Other, 1, 0x102, Archive);
+        Assert.False(snapshots.Active);
+        Journal(snapshots, 1, Ntfs);
+        Assert.True(snapshots.Active);
+        Assert.False(snapshots.Confirmed());
+        Notifications(snapshots, "lfs/tmp/0", true, true);
+        Assert.True(snapshots.Confirmed());
+        Notifications(snapshots, "lfs/tmp/4294967295");
+        Assert.False(snapshots.Confirmed());
+        Journal(snapshots, Other, ReFS);
+        Assert.True(snapshots.Confirmed());
+
+        snapshots = snapshots.NextBatch();
+        Assert.False(snapshots.Active);
+        Notifications(snapshots, "lfs/tmp/1");
+        Assert.True(snapshots.Active);
+        Assert.False(snapshots.Confirmed());
+        Assert.False(snapshots.Accept("lfs/tmp/1", Added));
+    }
+
+    [Theory]
+    [InlineData("lfs/tmp/")]
+    [InlineData("lfs/tmp/01")]
+    [InlineData("lfs/tmp/4294967296")]
+    [InlineData("lfs/tmp/+1")]
+    [InlineData("lfs/tmp/1a")]
+    [InlineData("lfs/tmp/1/2")]
+    [InlineData("lfs/TMP/1")]
+    [InlineData("lfs/objects/1")]
+    public void StockChecksRequireDecimalTemporaryNames(string path)
+    {
+        var snapshots = new LfsSnapshots(directory, identity);
+        Assert.False(snapshots.Accept(path, Added));
+    }
+
+    [Fact]
+    public void StockChecksCannotReplaceOrReplayMarkers()
+    {
+        var snapshots = Start(out var marked);
+        Assert.False(snapshots.Accept("lfs/tmp/123", Added));
+        snapshots = snapshots.NextBatch();
+        Assert.False(snapshots.Accept(marked, Added));
+        Assert.NotNull(snapshots.NextToken());
+        Assert.True(snapshots.Active);
+        Assert.False(snapshots.Accept("lfs/tmp/123", Added));
+        Assert.False(snapshots.Confirmed());
+    }
+
+    [Fact]
+    public void StockChecksRejectIncompleteDeletesAndPublication()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string file = "lfs/tmp/123";
+        var snapshots = new LfsSnapshots(directory, identity);
+        Journal(snapshots, 1, Ntfs);
+        Assert.True(snapshots.Accept(file, Added));
+        Assert.True(snapshots.Accept(file, Modified));
+        Assert.False(snapshots.Confirmed());
+        Assert.False(snapshots.Accept(file, RenamedFrom));
+
+        snapshots = snapshots.NextBatch();
+        Notifications(snapshots, file);
+        Journal(snapshots, 1, [.. ReFS[..^1], 0x1000]);
+        snapshots.Observe(Other, 1, 0x2000, Archive);
+        snapshots.Observe(Other, 1, 0x80002000, Archive);
+        Assert.False(snapshots.Confirmed());
+
+        snapshots = snapshots.NextBatch();
+        Notifications(snapshots, file);
+        Journal(snapshots, 1, Ntfs);
+        snapshots.Observe(identity.Id, Other, 0x102, Archive);
+        Assert.False(snapshots.Confirmed());
+    }
+
+    [Fact]
+    public void OnlyUnrelatedVolumeLinksCanCoexistWithATemporaryFile()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const uint link = 0x80010000;
+        var snapshots = Watched();
+        // Matching low 64 bits do not make these the same ReFS file.
+        snapshots.Observe(9, Other, link, Archive);
+        Journal(snapshots, 1, Ntfs[..2]);
+        snapshots.Observe(9, 2, link, Archive);
+        Journal(snapshots, 1, Ntfs[2..]);
+        Assert.True(snapshots.Confirmed());
+        snapshots.Observe(9, 1, link, Archive);
+        Assert.False(snapshots.Confirmed());
+
+        foreach (uint earlier in new uint[] { 0, 1 })
+        {
+            snapshots = Watched();
+            snapshots.Observe(9, earlier, link, Archive);
+            Journal(snapshots, 1, Ntfs);
+            Assert.False(snapshots.Confirmed());
+        }
+    }
+
+    [Fact]
+    public void LinkEvidenceIsBoundedAndExpiresWithTheBatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity);
+        for (uint i = 2; i <= 65; i++)
+            snapshots.Observe(Other, i, 0x80010000, Archive);
+        snapshots.Observe(Other, 65, 0x80010000, Archive);
+        Notifications(snapshots, "lfs/tmp/123");
+        Journal(snapshots, 1, Ntfs);
+        Assert.True(snapshots.Confirmed());
+        snapshots.Observe(Other, 66, 0x80010000, Archive);
+        Assert.False(snapshots.Confirmed());
+
+        snapshots = snapshots.NextBatch();
+        snapshots.Observe(Other, 1, 0x80010000, Archive);
+        Assert.False(snapshots.Active);
+        snapshots = snapshots.NextBatch();
+        Notifications(snapshots, "lfs/tmp/123");
+        Journal(snapshots, 1, Ntfs);
+        Assert.True(snapshots.Confirmed());
+    }
+
+    [Fact]
+    public void StockChecksAreBoundedPerBatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity);
+        for (uint i = 1; i <= 64; i++)
+        {
+            Journal(snapshots, i, Ntfs);
+            Notifications(snapshots, $"lfs/tmp/{i}");
+        }
+        Assert.True(snapshots.Confirmed());
+        Assert.False(snapshots.Accept("lfs/tmp/65", Added));
+        Journal(snapshots, 65, Ntfs);
+        Assert.False(snapshots.Confirmed());
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
