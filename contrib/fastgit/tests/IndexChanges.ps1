@@ -164,6 +164,21 @@ try {
 	$null = Invoke-Native @('update-ref', 'HEAD', 'main')
 	Assert-Query 'restore HEAD' $all '^$' $before
 
+	# Reflog expiry can change the detached HEAD description without
+	# changing the ref, index or any working tree file.
+	$null = Invoke-Native @('tag', 'detached-tip')
+	$null = Invoke-Native @('switch', '-q', '--detach', 'detached-tip')
+	$plain = 'status', '--long', '-uall'
+	Assert-Query 'detached records' $all '^$'
+	$before = Get-HotReadStats {
+		Assert-Query 'detached status' $plain '^HEAD detached at detached-tip'
+		Get-Stats
+	}
+	$null = Invoke-Native @('reflog', 'expire', '--expire=all', 'HEAD')
+	Assert-Query 'expired HEAD log' $plain '^Not currently on any branch' $before
+	$null = Invoke-Native @('switch', '-q', 'old')
+	Assert-Query 'back on branch' $all '^$'
+
 	# Target text, mode and directory replacements must all follow Git.
 	[IO.File]::WriteAllText($link, 'absent')
 	[IO.File]::SetLastWriteTimeUtc($link, [DateTime]::UnixEpoch.AddYears(49))

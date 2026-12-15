@@ -452,7 +452,8 @@ internal sealed class Observation : IDisposable
                     break;
                 // Force a new HEAD comparison and fresh operation
                 // headers, retaining the continuous worktree watch.
-                case "head" or "packed-refs" or "refs" or "merge_head" or
+                case "head" or "orig_head" or "bisect_start" or
+                    "packed-refs" or "refs" or "merge_head" or
                     "merge_msg" or "merge_mode" or "squash_msg" or
                     "cherry_pick_head" or "revert_head" or "rebase_head" or
                     "rebase-merge" or "rebase-apply" or "sequencer":
@@ -464,7 +465,13 @@ internal sealed class Observation : IDisposable
                     metadata = true;
                     invalidation ??= "Git metadata: " + top;
                     break;
-                case "logs" when path.Equals("logs/refs/stash", cmp):
+                // Detached HEAD and --show-stash read reflogs even
+                // when no ref moved. A directory rename can be the
+                // only notification for every log underneath it.
+                case "logs" when path.Equals("logs/HEAD", cmp) ||
+                    path.Equals("logs/refs/stash", cmp) ||
+                    kind != ChangeKind.Modified &&
+                    (slash < 0 || path.Equals("logs/refs", cmp)):
                     refs = true;
                     break;
             }
