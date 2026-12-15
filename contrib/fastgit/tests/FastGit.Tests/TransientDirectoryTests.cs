@@ -31,7 +31,18 @@ public sealed class TransientDirectoryTests
     }
 
     private static long Usn(int i) => (1L << 36) + i * Size;
-    private static Watermark Mark(int i) => new(5, 0, Usn(i));
+    private static Watermark Mark(int i) => new(5, Usn(0), Usn(i));
+
+    private static ParentId Pair(int i)
+    {
+        UInt128 offset = (UInt128)(uint)i << 64;
+        return new(Folder + offset, true) { FirstChild = Leaf + offset };
+    }
+
+    private static Entry[] Sequence(ParentId id, UInt128 outer) =>
+        Batch.Select(item => item.Child == Folder
+            ? item with { Child = id.Value, Parent = outer }
+            : item with { Child = id.FirstChild, Parent = id.Value }).ToArray();
 
     private static byte[] Page(int first, ReadOnlySpan<Entry> records)
     {
@@ -55,20 +66,26 @@ public sealed class TransientDirectoryTests
 
     private static bool Accepts(Entry[] records, int? end = null,
         int perPage = 100, Func<Watermark?>? query = null,
-        Func<UInt128, bool>? outside = null, Clock? clock = null)
+        Func<UInt128, bool>? outside = null, Clock? clock = null,
+        int start = 0, int first = 0, ParentId[]? candidates = null,
+        HashSet<UInt128>? anchors = null, Action<ParentId>? failure = null)
     {
-        return VerifyTransientDirectory(Candidate, Mark(0),
-            Mark(end ?? records.Length), new ReadBudget(clock ?? new Clock()),
+        bool result = VerifyTransientDirectories(candidates ?? [Candidate], Mark(start),
+            Mark(end ?? records.Length) with { First = Usn(first) },
+            new ReadBudget(clock ?? new Clock()), anchors ?? [],
             position =>
             {
                 int i = (int)((position - Usn(0)) / Size);
                 Assert.Equal(Usn(i), position);
                 return Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)));
-            }, outside ?? (id => id == Outer), query ?? (() => Mark(records.Length)));
+            }, outside ?? (id => id == Outer), query ?? (() => Mark(records.Length)),
+            out var failed);
+        if (!result) failure?.Invoke(failed);
+        return result;
     }
 
     [Fact]
-    public void OnlyTheOriginalRangeCanProveAnExteriorDirectory()
+    public void OnlyACompleteLifetimeCanProveAnExteriorDirectory()
     {
         Assert.True(Accepts(Batch, perPage: 2));
         Assert.True(Accepts([new(9, Outer, 1), .. Batch[..3],
@@ -90,6 +107,93 @@ public sealed class TransientDirectoryTests
     }
 
     [Fact]
+    public void APreviousDrainMayContainTheBirthButNeverTheTwoTerminalEvents()
+    {
+        for (int start = 1; start <= 5; start++)
+        {
+            Assert.True(Accepts(Batch, start: start, perPage: 2));
+            Assert.False(Accepts(Batch, start: start, first: 1));
+            Assert.False(Accepts(Batch, start: start, end: 6));
+        }
+        Assert.False(Accepts(Batch, start: 6));
+        Assert.False(Accepts([new(Leaf, 9, 1), .. Batch], start: 6));
+        Assert.True(Accepts([new(9, 8, 0x2000, 0x10), .. Batch], start: 6));
+        Assert.False(Accepts([.. Batch[..3], new(8, Folder, 1), .. Batch[3..]], start: 6));
+        Assert.False(Accepts([.. Batch[..3], new(9, 8, 0x2000, 0x10), .. Batch[3..]], start: 6));
+
+        // Both watermark checks must cover the prefix, not just this drain.
+        Assert.False(Accepts(Batch, start: 5,
+            query: () => Mark(7) with { First = Usn(1) }));
+        int queries = 0;
+        Assert.False(Accepts([.. Batch, new(8, 9, 1)], start: 5, end: 7,
+            query: () => ++queries == 1 ? Mark(8) : Mark(8) with { First = Usn(1) }));
+        Assert.Equal(2, queries);
+    }
+
+    [Fact]
+    public void AnEarlierTailAndElevenSiblingsShareOneOuterLookup()
+    {
+        var candidates = Enumerable.Range(0, 12).Select(Pair).ToArray();
+        var batches = candidates.SelectMany(id => Sequence(id, Outer));
+        // Two empty directories overlap. A third sibling stays alive.
+        Entry[] records = [.. batches, new(10, Outer, 0x100, 0x10),
+            new(11, Outer, 0x100, 0x10), new(10, Outer, 0x80000100, 0x10),
+            new(11, Outer, 0x80000100, 0x10), new(11, Outer, 0x80010000, 0x10),
+            new(10, Outer, 0x80010000, 0x10), new(12, Outer, 0x100, 0x10),
+            new(12, Outer, 0x80000100, 0x10), new(13, 0, 0x80000200)];
+        int lookups = 0;
+        Assert.True(Accepts(records, perPage: 24, start: 5, candidates: candidates,
+            outside: id => id == Outer && ++lookups == 1));
+        Assert.Equal(1, lookups);
+        Assert.False(Accepts(records, start: 5, first: 1, candidates: candidates));
+        Assert.False(Accepts([.. records, new(14, candidates[8].Value, 1)],
+            start: 5, end: records.Length, candidates: candidates));
+    }
+
+    [Fact]
+    public void InterleavedGroupsIdentifyTheFailedDirectory()
+    {
+        var second = Pair(1);
+        ParentId[] pair = [Candidate, second];
+        var other = Sequence(second, 9);
+        var records = Batch.Zip(other).SelectMany(p => new[] { p.First, p.Second }).ToArray();
+        HashSet<UInt128> expected = [Outer, 9];
+        Assert.True(Accepts(records, candidates: pair, outside: expected.Remove));
+        Assert.Empty(expected);
+        ParentId failed = default;
+        Assert.False(Accepts(records, candidates: pair, failure: id => failed = id));
+        Assert.Equal(second, failed);
+        failed = default;
+        Assert.False(Accepts(records, end: records.Length - 1, candidates: pair,
+            outside: _ => true, failure: id => failed = id));
+        Assert.Equal(second, failed);
+        Assert.False(Accepts([.. Batch, .. Sequence(second, Folder)],
+            candidates: pair, outside: _ => true));
+        Assert.False(Accepts([.. Batch, .. Sequence(second, Leaf)],
+            candidates: pair, outside: _ => true));
+    }
+
+    [Fact]
+    public void IdsAreExclusiveAcrossTheBoundedGroup()
+    {
+        foreach (var bad in new ParentId[]
+        {
+            Candidate, Candidate with { Extended = false }, Candidate with { Value = 0 },
+            Candidate with { FirstChild = 0 }, Candidate with { FirstChild = Folder },
+            Pair(1) with { FirstChild = Leaf }, Pair(1) with { Value = Leaf },
+            Pair(1) with { FirstChild = Folder }
+        })
+            Assert.False(Accepts(Batch, candidates: [Candidate, bad]));
+
+        var candidates = Enumerable.Range(0, TransientLimit).Select(Pair).ToArray();
+        var records = candidates.SelectMany(id => Sequence(id, Outer)).ToArray();
+        Assert.True(Accepts(records, perPage: 128, candidates: candidates));
+        var extra = Pair(TransientLimit);
+        Assert.False(Accepts([.. records, .. Sequence(extra, Outer)],
+            perPage: 128, candidates: [.. candidates, extra]));
+    }
+
+    [Fact]
     public void ConflictsVetoTheProofEvenDuringTheExteriorLookup()
     {
         foreach (var conflict in new Entry[]
@@ -103,7 +207,7 @@ public sealed class TransientDirectoryTests
             Assert.False(Accepts([conflict, .. Batch]));
             Assert.False(Accepts([.. Batch, conflict], end: Batch.Length));
         }
-        foreach (uint change in new uint[] { 0x100, 0x200, 0x10000 })
+        foreach (uint change in new uint[] { 0x100, 0x200, 0x800, 0x10000 })
             Assert.False(Accepts([.. Batch, new(Outer, 8, change, 0x10)],
                 end: Batch.Length));
     }
@@ -112,8 +216,16 @@ public sealed class TransientDirectoryTests
     public void ANewSiblingCanHideAConfiguredInputDirectory()
     {
         var sibling = new Entry(Outer * 4, Outer, 0x100, 0x10);
-        Assert.False(Accepts([.. Batch[..1], sibling, .. Batch[1..]]));
-        Assert.False(Accepts([.. Batch, sibling]));
+        var nested = new Entry(Outer * 5, sibling.Child, 0x100, 0x10);
+        Assert.True(Accepts([.. Batch[..1], sibling, .. Batch[1..]], anchors: [8]));
+        Assert.True(Accepts([.. Batch, sibling, nested], anchors: [8]));
+        Assert.False(Accepts([.. Batch, sibling], anchors: [sibling.Child]));
+        Assert.False(Accepts([.. Batch, sibling, nested], anchors: [nested.Child]));
+        foreach (var anchor in new[] { Outer, Folder, Leaf })
+            Assert.False(Accepts(Batch, anchors: [anchor]));
+        foreach (uint reason in new uint[] { 0x100, 0x200, 0x800, 0x10000 })
+            Assert.False(Accepts([.. Batch, nested with { Reason = reason }],
+                end: Batch.Length, anchors: [nested.Child]));
         Assert.False(Accepts([.. Batch, sibling with { Reason = 0x80000100 }],
             end: Batch.Length));
         Assert.True(Accepts([.. Batch, sibling with { Parent = 7 },
@@ -140,8 +252,9 @@ public sealed class TransientDirectoryTests
     [Fact]
     public void ReplayRequiresStrictV3PagesAndSharesOneBudget()
     {
-        bool Verify(byte[] page) => VerifyTransientDirectory(Candidate, Mark(0),
-            Mark(7), new ReadBudget(new Clock()), _ => page, _ => true, () => Mark(7));
+        bool Verify(byte[] page) => VerifyTransientDirectories([Candidate], Mark(0),
+            Mark(7), new ReadBudget(new Clock()), [], _ => page, _ => true,
+            () => Mark(7), out _);
         Assert.False(Verify([]));
         Assert.False(Verify(Page(0, Batch)[..^1]));
         foreach (int offset in new[] { 4, 6 })
@@ -159,5 +272,44 @@ public sealed class TransientDirectoryTests
         var clock = new Clock();
         Assert.False(Accepts(Batch, outside: _ => { clock.Now = 100; return true; },
             clock: clock));
+    }
+
+    [Fact]
+    public void ALookbackStillCountsTheFirstAttemptAndTheLookupSuffix()
+    {
+        Entry[] history = [.. Batch[..5], .. Enumerable.Repeat(new Entry(8, 9, 1), 8),
+            .. Batch[5..]];
+        Assert.True(Accepts(history, start: 13, perPage: 1));
+        Assert.False(Accepts([.. history, new(8, 9, 1)], start: 13,
+            end: history.Length, perPage: 1));
+        var clock = new Clock();
+        Assert.False(Accepts(history, start: 13, perPage: 1, clock: clock,
+            outside: _ => { clock.Now = 12; return true; }));
+    }
+
+    [Theory]
+    [InlineData(4088, true)]
+    [InlineData(4096, false)]
+    public void ALookbackIsLimitedToAnAlignedHalfMebibyte(int padding, bool covered)
+    {
+        long cut = Usn(0) + 512 * 1024 + padding;
+        var start = Mark(0) with { Next = cut };
+        var end = start with { Next = cut + 2 * Size };
+        var prefix = Page(0, Batch[..5]);
+        WriteInt64LittleEndian(prefix, cut);
+        var tail = Page(5, Batch[5..]);
+        WriteInt64LittleEndian(tail, end.Next);
+        WriteInt64LittleEndian(tail.AsSpan(8 + 40), cut);
+        WriteInt64LittleEndian(tail.AsSpan(8 + Size + 40), cut + Size);
+        long earliest = cut;
+        bool result = VerifyTransientDirectories([Candidate], start, end,
+            new ReadBudget(new Clock()), [], position =>
+            {
+                earliest = Math.Min(earliest, position);
+                if (position == cut) return tail;
+                return position == Usn(0) ? prefix : default;
+            }, _ => true, () => end, out _);
+        Assert.Equal(Usn(0) + (padding & ~4095L), earliest);
+        Assert.Equal(covered, result);
     }
 }

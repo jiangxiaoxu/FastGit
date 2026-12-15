@@ -1,118 +1,169 @@
-using static System.Buffers.Binary.BinaryPrimitives;
-
 namespace FastGit;
 
 internal sealed unsafe partial class JournalFence
 {
+    internal const int TransientLimit = 64;
+
     // ReFS can stop opening a directory after LINK | CLOSE without
     // reporting a directory delete. Prove where its children lived.
-    // The main reader has already delivered every event to its observers.
-    private bool ConfirmTransientDirectory(ParentId id, Watermark start,
-        Watermark end, byte[] buffer, ReadBudget budget)
+    // Never deliver replayed events to the active observers.
+    private bool ConfirmTransientDirectories(IReadOnlyList<ParentId> candidates,
+        Watermark start, Watermark end, byte[] buffer, ReadBudget budget,
+        out ParentId failed)
     {
-        if (_layout == null || !IsReFS()) return false;
+        failed = candidates[0];
+        if (_layout == null || !IsReFS() || budget.Expired ||
+            FileIdentity.At(_root) is not { } root ||
+            _layout.InputAnchors(root.Volume) is not { } anchors) return false;
         string? detail = GapDetail;
         try
         {
-            return VerifyTransientDirectory(id, start, end, budget,
+            return VerifyTransientDirectories(candidates, start, end, budget, anchors,
                 position => ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)
                     ? buffer.AsMemory(0, size) : default,
-                parent => OutsideWatch(parent, true), () => Query(_volume));
+                OutsideWatch, () => Query(_volume), out failed);
         }
         finally { GapDetail = detail; }
     }
 
-    internal static bool VerifyTransientDirectory(ParentId id, Watermark start,
-        Watermark end, ReadBudget budget, Func<long, ReadOnlyMemory<byte>> read,
-        Func<UInt128, bool> outside, Func<Watermark?> query)
+    private sealed class TransientHistory(ParentId id)
     {
-        UInt128 directory = id.Value, file = id.FirstChild, outer = 0;
-        if (!id.Extended || directory == 0 || file == 0 || directory == file ||
-            start.Next < 0 || !end.Covers(start)) return false;
+        internal readonly ParentId Id = id;
+        internal UInt128 Outer;
+        internal int Step;
 
-        // Keep only three IDs and reread at most one small batch, including
-        // the suffix that protects the lookup against ancestor moves.
-        budget.Extend();
-        int pages = 0, step = 0;
-        long position = start.Next;
-        if (!Replay(end.Next) || step != 7 || budget.Expired || !outside(outer) ||
-            budget.Expired || query() is not { } mark || !mark.Covers(end) ||
-            mark.First > start.Next) return false;
-        if (mark.Next > end.Next && (!Replay(mark.Next) ||
-            query() is not { } latest || !latest.Covers(mark) ||
-            latest.First > start.Next)) return false;
-        return !budget.Expired;
-
-        bool Replay(long through)
-        {
-            while (position < through)
-            {
-                if (++pages > BasePages || budget.Expired) return false;
-                var page = read(position).Span;
-                if (page.Length is <= 8 or > PageSize) return false;
-                long next = ReadInt64LittleEndian(page);
-                long minimum = position;
-                for (var data = page[8..]; !data.IsEmpty;)
-                {
-                    int size = RecordSize(data, minimum, next,
-                        out long usn, out bool extended);
-                    if (size == 0 || !extended ||
-                        ReadUInt16LittleEndian(data[6..]) != 0) return false;
-                    if (usn >= through) break;
-                    if (!Record(ReadUInt128LittleEndian(data[8..]),
-                        ReadUInt128LittleEndian(data[24..]),
-                        ReadUInt32LittleEndian(data[56..]),
-                        ReadUInt32LittleEndian(data[60..]),
-                        (FileAttributes)ReadUInt32LittleEndian(data[68..])))
-                        return false;
-                    minimum = usn + 1;
-                    data = data[size..];
-                }
-                position = Math.Min(next, through);
-            }
-            return true;
-        }
-
-        bool Record(UInt128 child, UInt128 parent, uint reason, uint source,
-            FileAttributes attributes)
+        internal bool Record(UInt128 child, UInt128 parent, uint reason,
+            FileAttributes attributes, bool current)
         {
             const uint create = 0x100, extend = 2, delete = 0x200;
-            const uint rename = 0x3000, link = 0x10000, reparse = 0x100000;
-            const uint close = 0x80000000;
-            if (child != directory && child != file &&
-                parent != directory && parent != file)
-            {
-                bool folder = (attributes & FileAttributes.Directory) != 0;
-                if (folder && (reason & (rename | reparse)) != 0) return false;
-                // The journal omits names. A new sibling could replace
-                // the directory of a configured input before we check it.
-                if (outer != 0 && parent == outer && folder &&
-                    (reason & create) != 0) return false;
-                return outer == 0 || child != outer ||
-                    folder && (reason & (create | delete | link)) == 0;
-            }
-
-            // Reject any other use of either ID before, during or after
-            // these events, including in the verification-only suffix.
-            if (source != 0) return false;
-            if (step == 0) outer = parent;
-            bool directoryEvent = child == directory && parent == outer &&
-                outer != 0 && outer != directory && outer != file &&
+            const uint link = 0x10000, close = 0x80000000;
+            bool directory = child == Id.Value && parent == Outer &&
                 attributes == FileAttributes.Directory;
-            bool fileEvent = child == file && parent == directory &&
+            bool file = child == Id.FirstChild && parent == Id.Value &&
                 attributes == FileAttributes.Archive;
-            return step++ switch
+            return Step++ switch
             {
-                0 => directoryEvent && reason == create,
-                1 => directoryEvent && reason == (create | close),
-                2 => fileEvent && reason == create,
-                3 => fileEvent && reason == (create | extend),
-                4 => fileEvent && reason == (create | extend | close),
-                5 => fileEvent && reason == (delete | close),
-                6 => directoryEvent && reason == (link | close),
+                0 => directory && reason == create,
+                1 => directory && reason == (create | close),
+                2 => file && reason == create,
+                3 => file && reason == (create | extend),
+                4 => file && reason == (create | extend | close),
+                5 => current && file && reason == (delete | close),
+                6 => current && directory && reason == (link | close),
                 _ => false
             };
+        }
+    }
+
+    internal static bool VerifyTransientDirectories(IReadOnlyList<ParentId> candidates,
+        Watermark start, Watermark end, ReadBudget budget, HashSet<UInt128> anchors,
+        Func<long, ReadOnlyMemory<byte>> read, Func<UInt128, bool> outside,
+        Func<Watermark?> query, out ParentId failed)
+    {
+        failed = default;
+        if (candidates.Count is 0 or > TransientLimit || start.Next < 0 ||
+            !end.Covers(start)) return false;
+        var members = new Dictionary<UInt128, TransientHistory>();
+        var outers = new Dictionary<UInt128, ParentId>();
+        foreach (var id in candidates)
+        {
+            failed = id;
+            var history = new TransientHistory(id);
+            if (!id.Extended || id.Value == 0 || id.FirstChild == 0 ||
+                anchors.Contains(id.Value) || anchors.Contains(id.FirstChild) ||
+                !members.TryAdd(id.Value, history) ||
+                !members.TryAdd(id.FirstChild, history)) return false;
+        }
+
+        // All candidates share one replay. Only a missing birth can widen
+        // it, once, without extending the deadline or skipping a conflict.
+        budget.Extend();
+        var historyReader = new HistoryReader(budget, read);
+        int limit = BasePages;
+        ParentId problem = candidates[0];
+        bool missingBirth = false;
+        long first = start.Next, position = first;
+        if (!Replay(end.Next, out failed))
+        {
+            if (!missingBirth || first <= end.First || budget.Expired) return false;
+            first = position = Math.Max(end.First, (first - 512 * 1024) & ~4095L);
+            limit = 16;
+            outers.Clear();
+            foreach (var id in candidates) members[id.Value].Step = 0;
+            if (!Replay(end.Next, out failed)) return false;
+        }
+        // A suffix can disprove a lifetime, never complete it. Return the
+        // actual unresolved ID for an ordinary directory deletion race.
+        foreach (var id in candidates)
+            if (members[id.Value].Step != 7)
+            {
+                failed = id;
+                return false;
+            }
+        foreach (var (outer, id) in outers)
+            if (budget.Expired || !outside(outer))
+            {
+                failed = id;
+                return false;
+            }
+        if (budget.Expired || query() is not { } mark || !mark.Covers(end) ||
+            mark.First > first) return false;
+        if (mark.Next > end.Next && (!Replay(mark.Next, out failed) ||
+            query() is not { } latest || !latest.Covers(mark) ||
+            latest.First > first)) return false;
+        return !budget.Expired;
+
+        bool Replay(long through, out ParentId unresolved)
+        {
+            problem = candidates[0];
+            bool ok = historyReader.Replay(ref position, through, Record, limit);
+            unresolved = problem;
+            return ok;
+        }
+
+        bool Record(long usn, UInt128 child, UInt128 parent, uint reason,
+            uint source, FileAttributes attributes)
+        {
+            const uint create = 0x100, delete = 0x200, security = 0x800;
+            const uint rename = 0x3000, link = 0x10000, reparse = 0x100000;
+            if (members.TryGetValue(child, out var history))
+            {
+                problem = history.Id;
+                if (source != 0) return false;
+                if (history.Step == 0)
+                {
+                    if (child != history.Id.Value || reason != create)
+                    {
+                        missingBirth = true;
+                        return false;
+                    }
+                    if (parent == 0 || members.ContainsKey(parent) ||
+                        anchors.Contains(parent)) return false;
+                    history.Outer = parent;
+                    outers.TryAdd(parent, history.Id);
+                }
+                return history.Record(child, parent, reason, attributes,
+                    usn >= start.Next && usn < end.Next);
+            }
+            if (members.TryGetValue(parent, out history))
+            {
+                problem = history.Id;
+                return false;
+            }
+            bool folder = (attributes & FileAttributes.Directory) != 0;
+            // An older, unrelated move before the first birth cannot
+            // move any member. Keep the veto for the entire active read.
+            if (folder && (reason & (rename | reparse)) != 0 &&
+                (usn >= start.Next || outers.Count != 0)) return false;
+            // A replacement of a missing input directory would leave a
+            // newly created anchor, even if it also created descendants.
+            // During the lookup itself reject any new sibling as well.
+            if (usn >= end.Next && folder && (reason & create) != 0 &&
+                outers.ContainsKey(parent)) return false;
+            if (outers.TryGetValue(child, out var owner)) problem = owner;
+            else if (usn < start.Next || !anchors.Contains(child)) return true;
+            return folder && (reason & (create | delete | security | link)) == 0;
         }
     }
 }

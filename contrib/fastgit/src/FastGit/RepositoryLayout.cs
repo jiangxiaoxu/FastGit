@@ -88,25 +88,30 @@ internal sealed class RepositoryLayout
         return false;
     }
 
-    // A transient child has no surviving name. For a missing configured
-    // input, check its nearest existing ancestor before excluding a birth
-    // directly beneath that ancestor. Missing includes are inputs too.
-    internal bool CouldContainNewInput(FileIdentity directory)
+    // An input may be missing or use a different drive letter. Its nearest
+    // existing directory must stay in place throughout the journal check.
+    internal HashSet<UInt128>? InputAnchors(ulong volume) =>
+        InputAnchors(inputs.Keys, volume);
+
+    internal static HashSet<UInt128>? InputAnchors(IEnumerable<string> paths,
+        ulong volume)
     {
-        foreach (string path in inputs.Keys)
+        var anchors = new HashSet<UInt128>();
+        foreach (string path in paths)
         {
             string? parent = Path.GetDirectoryName(path);
-            while (parent != null)
+            while (true)
             {
+                if (parent == null) return null;
                 if (FileIdentity.At(parent) is { } id)
                 {
-                    if (id == directory) return true;
+                    if (id.Volume == volume) anchors.Add(id.Id);
                     break;
                 }
                 parent = Path.GetDirectoryName(parent);
             }
         }
-        return false;
+        return anchors;
     }
 
     // Even an ignored directory can contain a configured rules file,

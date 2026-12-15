@@ -47,7 +47,7 @@ function Read-Status([string]$Context, $Before, [switch]$Hit, [switch]$Modified)
 		$after.fullScans -ne $Before.fullScans -or $after.statScans -ne $Before.statScans)) {
 		$data = @($Before, $after) | Select-Object hits, misses, overflows,
 			fullScans, statScans, baselineStarts, lastGap, lastInvalidation,
-			recoveredDeletes | ConvertTo-Json -Compress
+			recoveredDeletes, transientDirectories | ConvertTo-Json -Compress
 		throw "$Context lost the warm snapshot. $data"
 	}
 	$after
@@ -113,6 +113,36 @@ try {
 			$before = Read-Status "restore after $case" $before
 		}
 		Write-Output "ReFS deferred deletes ($case) passed."
+	}
+
+	# Some ReFS versions report a normal directory delete even with an
+	# enumeration open. Use a single directory to check which path ran.
+	$transient = $false
+	foreach ($count in 1, 3) {
+		foreach ($i in 1..$count) {
+			$dir = "$outside/dir-$count-$i"
+			[void][Directory]::CreateDirectory($dir)
+			[File]::WriteAllBytes("$dir/file", [byte[]](1, 2, 3))
+			if ($count -gt 1 -and $i -eq 1) {
+				# Only the first sibling spans two journal drains.
+				$before = Read-Status 'before directory unlink' $before -Hit
+				[File]::WriteAllText($tracked, 'mixed edit')
+			}
+			$entries = [Directory]::EnumerateFileSystemEntries($dir).GetEnumerator()
+			try {
+				if (!$entries.MoveNext()) { throw "Empty directory $dir" }
+				[File]::Delete("$dir/file")
+				[Directory]::Delete($dir)
+			} finally { $entries.Dispose() }
+		}
+		$after = Read-Status "$count held directories" $before -Hit -Modified:($count -gt 1)
+		$delta = $after.transientDirectories - $before.transientDirectories
+		if ($count -eq 1) { $transient = $delta -gt 0 }
+		if (($transient -or $delta) -and $delta -lt $count) {
+			throw "Recovered only $delta of $count transient directories"
+		}
+		Write-Output "ReFS held directories ($count) passed. Recovered $delta."
+		$before = $after
 	}
 } finally {
 	Remove-TestSandbox @($repo)

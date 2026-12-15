@@ -407,7 +407,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
         var parents = new ParentBatch(stackalloc ParentId[InlineParents]);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
-        bool complete = false, checkedTransient = false;
+        bool complete = false;
         try
         {
             capture = imports;
@@ -460,8 +460,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
                 var error = Resolve(parents.Items, buffer, ref budget, changed,
                     LinksChanged ? null : ignored, gitChanges,
-                    start, consumed, ref checkedTransient, out int outsideHits,
-                    out bool transient,
+                    start, consumed, out int outsideHits, out int transient,
                     out var uncertain, out var candidate, out var vanished,
                     out var write);
                 if (error == null)
@@ -483,7 +482,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     directories.UnionWith(changed);
                     capture?.Complete(this);
                     OutsideParentHits += outsideHits;
-                    if (transient) TransientDirectories++;
+                    TransientDirectories += transient;
                     complete = true;
                     return null;
                 }
@@ -521,14 +520,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private string? Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
         ref ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
         GitMetadataBatch? gitChanges,
-        Watermark start, Watermark end, ref bool checkedTransient,
-        out int outsideHits, out bool transient,
+        Watermark start, Watermark end, out int outsideHits, out int transient,
         out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
         out FileWrite? write)
     {
         outsideHits = 0;
-        transient = false;
+        transient = 0;
+        List<ParentId>? missing = null;
         ambiguous = false;
         candidate = null;
         vanished = null;
@@ -548,19 +547,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 const int accessDenied = 5, invalidParameter = 87;
                 int error = Marshal.GetLastPInvokeError();
-                if (error == invalidParameter && !checkedTransient &&
-                    id.Extended && !id.DeletedSubtree &&
-                    id.Edits is { Unsafe: false, Created: 1, Removed: 1 } &&
-                    id.Edits.Pending == 0)
+                if (error == invalidParameter && id.Extended &&
+                    !id.DeletedSubtree && !id.Ambiguous &&
+                    id.Edits is { Unsafe: false, Created: 0 or 1, Removed: 1 } &&
+                    id.Edits.Pending == 0 && (missing?.Count ?? 0) < TransientLimit)
                 {
-                    checkedTransient = true;
+                    // The file may have been created before this read.
+                    // Recheck all vanished directories in one replay.
                     budget.Extend();
-                    if (ConfirmTransientDirectory(id, start, end, buffer, budget))
-                    {
-                        transient = true;
-                        capture = null;
-                        continue;
-                    }
+                    (missing ??= []).Add(id);
+                    continue;
                 }
                 RetryLater = error == accessDenied;
                 if (error == accessDenied) deniedParent = (id.Value, id.Extended);
@@ -600,6 +596,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 parent.Length != 0 && !parent.Equals(".git", cmp) &&
                 !parent.StartsWith(".git/", cmp))
                 write = new(parent, id.FirstChild, id.Value, id.Extended);
+        }
+        if (missing != null)
+        {
+            if (!ConfirmTransientDirectories(missing, start, end, buffer, budget,
+                out var failed))
+            {
+                vanished = failed;
+                return "USN parent open failed: 87";
+            }
+            transient = missing.Count;
+            capture = null;
         }
         return budget.Expired ? TimeLimit() : null;
     }
@@ -652,6 +659,48 @@ internal sealed unsafe partial class JournalFence : IDisposable
             (size & 7) != 0 || size > data.Length) return 0;
         usn = ReadInt64LittleEndian(data[(extended ? 40 : 24)..]);
         return usn >= minimum && usn < next ? size : 0;
+    }
+
+    // Re-read a bounded range without consuming notifications or advancing
+    // the active cursor. Directory and file proofs both require V3.0 IDs
+    // and strictly increasing USNs, including the verification suffix.
+    internal sealed class HistoryReader(ReadBudget budget,
+        Func<long, ReadOnlyMemory<byte>> read)
+    {
+        internal delegate bool Accept(long usn, UInt128 child, UInt128 parent,
+            uint reason, uint source, FileAttributes attributes);
+
+        private int pages;
+
+        internal bool Replay(ref long position, long through, Accept accept,
+            int limit = BasePages)
+        {
+            while (position < through)
+            {
+                if (++pages > limit || budget.Expired) return false;
+                var page = read(position).Span;
+                if (page.Length is <= 8 or > PageSize) return false;
+                long next = ReadInt64LittleEndian(page);
+                long minimum = position;
+                for (var data = page[8..]; !data.IsEmpty;)
+                {
+                    int size = RecordSize(data, minimum, next,
+                        out long usn, out bool extended);
+                    if (size == 0 || !extended ||
+                        ReadUInt16LittleEndian(data[6..]) != 0) return false;
+                    if (usn >= through) break;
+                    if (!accept(usn, ReadUInt128LittleEndian(data[8..]),
+                        ReadUInt128LittleEndian(data[24..]),
+                        ReadUInt32LittleEndian(data[56..]),
+                        ReadUInt32LittleEndian(data[60..]),
+                        (FileAttributes)ReadUInt32LittleEndian(data[68..]))) return false;
+                    minimum = usn + 1;
+                    data = data[size..];
+                }
+                position = Math.Min(next, through);
+            }
+            return true;
+        }
     }
 
     internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,

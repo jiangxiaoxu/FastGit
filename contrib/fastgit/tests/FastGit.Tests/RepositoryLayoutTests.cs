@@ -26,6 +26,24 @@ public sealed class RepositoryLayoutTests : IDisposable
     }
 
     [Fact]
+    public void InputAnchorsFollowTheNearestExistingPhysicalDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string local = Path.Combine(root.FullName, "tools", "local");
+        string file = Path.Combine(local, "options");
+        string[] paths = [file, @"\\?\" + file, Path.Combine(local, "other")];
+        var outer = FileIdentity.At(root.FullName)!.Value;
+        Assert.Equal(outer.Id, Assert.Single(RepositoryLayout.InputAnchors(
+            paths, outer.Volume)!));
+        Directory.CreateDirectory(local);
+        var inner = FileIdentity.At(local)!.Value;
+        Assert.Equal(inner.Id, Assert.Single(RepositoryLayout.InputAnchors(
+            paths, outer.Volume)!));
+        Assert.Empty(RepositoryLayout.InputAnchors(paths, outer.Volume ^ 1)!);
+        Assert.Null(RepositoryLayout.InputAnchors([Path.GetPathRoot(file)!], outer.Volume));
+    }
+
+    [Fact]
     public void AnAliasMatchesOnlyBelowTheSamePhysicalParent()
     {
         if (!OperatingSystem.IsWindows()) return;

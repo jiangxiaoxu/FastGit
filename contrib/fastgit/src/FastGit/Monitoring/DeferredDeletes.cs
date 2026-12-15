@@ -322,7 +322,7 @@ internal sealed unsafe partial class JournalFence
         }
     }
 
-    private bool OutsideWatch(UInt128 parent, bool excludeNewChildInputs = false)
+    private bool OutsideWatch(UInt128 parent)
     {
         using var directory = OpenById(parent, true);
         Span<char> buffer = stackalloc char[4096];
@@ -343,8 +343,7 @@ internal sealed unsafe partial class JournalFence
         if (!OutsideMetadata(_layout!.GitDir) ||
             _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir))
             return false;
-        if (Inside(location, _root) || _layout.HasInputIn(location[4..], identity) ||
-            excludeNewChildInputs && _layout.CouldContainNewInput(identity))
+        if (Inside(location, _root) || _layout.HasInputIn(location[4..], identity))
         {
             GapDetail = "delete parent in scope";
             return false;
