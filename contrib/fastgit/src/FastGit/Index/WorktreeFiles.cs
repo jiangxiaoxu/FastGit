@@ -159,17 +159,19 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         {
             // CRLF 和 clean 转换可依赖当前索引. hash-object 并不保证加载相同基线.
             var snapshots = conversion == Conversion.Lfs ? watch.LfsChecks() : null;
-            string? token = snapshots?.NextToken();
+            // A failed native scan can fall back to Git on the same watch.
+            // Leave the check outstanding if Git's answer was ambiguous.
+            snapshots?.BeginCheck();
             var status = git.Query(null, null, [.. Git.DiskOptions,
                 "--literal-pathspecs", "status", "--porcelain=v2", "-z", "--no-renames",
-                "--no-show-stash", "--untracked-files=no", "--", entry.Path], token);
+                "--no-show-stash", "--untracked-files=no", "--", entry.Path]);
             if (status.Code != 0 || status.Error.Length != 0)
                 throw new NotSupportedException("Git clean filter could not confirm content");
             if (status.Output.Length != 0 && (status.Output.Length <= 4 ||
                 status.Output[0] != '1' ||
                 status.Output.AsSpan().IndexOf((byte)0) != status.Output.Length - 1))
                 throw new NotSupportedException("ambiguous clean filter status");
-            if (token != null) snapshots!.Completed(token);
+            snapshots?.EndCheck();
             return status.Output.Length == 0 || status.Output[3] == '.';
         }
 

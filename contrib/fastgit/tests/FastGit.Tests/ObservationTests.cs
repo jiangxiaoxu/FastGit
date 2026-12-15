@@ -294,6 +294,23 @@ public sealed class ObservationTests
     }
 
     [Fact]
+    public void DetailsBelongToTheFirstRenewalBlocker()
+    {
+        var renewal = new Renewal(true);
+        renewal.Block("lfs", "object store");
+        renewal.Block("lfs", "temporary name");
+        renewal.Block("index");
+        Assert.Equal("lfs", renewal.Blocker);
+        Assert.Equal("object store", renewal.Detail);
+        Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
+
+        renewal = new Renewal(true);
+        renewal.Block("refs");
+        renewal.Block("lfs", "temporary name");
+        Assert.Null(renewal.Detail);
+    }
+
+    [Fact]
     public void RenewalReportsOnlyKnownCategories()
     {
         Assert.True(IsRenewalBlocker("watch-only"));

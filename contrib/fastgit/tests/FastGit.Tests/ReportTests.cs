@@ -27,7 +27,10 @@ public sealed class ReportTests
 			{"command":"status","context":"shared","kind":"fallback",
 			 "treeMs":1,"abortedScans":2,"reason":"baseline changed during scan"}
 			""",
-			"""{"command":"status","context":"shared","treeMs":2.1}""",
+			"""
+			{"command":"status","context":"shared","treeMs":2.1,
+			 "invalidation":"snapshot expired","renewalBlocker":"lfs","renewalDetail":"temporary name"}
+			""",
 			"""{"command":"status","context":"shared","treeMs":0,"fullScans":1,"forwarded":1}""",
 			"""{"command":"ls-files","context":"original","treeMs":300}""",
 			"""{"command":"status","kind":"client","elapsedMs":2000}""",
@@ -53,8 +56,10 @@ public sealed class ReportTests
 		Check("gap", JournalFence.DeletedDirectory, 2, 1);
 		Check("gapDetail", "mixed deletion", 1, 1);
 		Check("invalidation", JournalFence.DeletedDirectory, 1, 0);
-		Check("invalidation", "snapshot expired", 1, 1);
+		Check("invalidation", "snapshot expired", 2, 1);
 		Check("renewalBlocker", "index", 1, 1);
+		Check("renewalBlocker", "lfs", 1, 0);
+		Check("renewalDetail", "temporary name", 1, 0);
 		Check("scanFallback", "special index entries", 1, 1);
 		Check("reason", "worktree changed during query", 1, 1);
 
@@ -83,13 +88,18 @@ public sealed class ReportTests
 			{"command":"status","context":"shared","treeMs":1.23,
 			 "forwarded":1,"reason":"private-path","gap":"\u001b[31mprivate",
 			 "invalidation":"Git metadata: private","gapDetail":"private",
-			 "renewalBlocker":"private","scanFallback":{}}
+			 "renewalBlocker":"private","renewalDetail":"temporary name","scanFallback":{}}
+			""",
+			"""
+			{"command":"status","context":"shared","treeMs":1,
+			 "renewalBlocker":"lfs","renewalDetail":"temporary name: private"}
 			"""
 		];
 		foreach (bool json in new[] { false, true })
 		{
 			var text = ActivityReport.Format(lines, 1000, json).Utf8;
 			Assert.DoesNotContain("private", text);
+			Assert.DoesNotContain("temporary name", text);
 			Assert.DoesNotContain('\u001b', text);
 			Assert.Contains("Git metadata changed", text);
 			Assert.Contains("other", text);

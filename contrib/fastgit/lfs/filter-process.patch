@@ -456,10 +456,10 @@ index 0021cc67dc17..db690bfcd3fb 100644
  // Request represents a single command sent to LFS from the parent Git process.
 diff --git a/lfs/fastgit_test.go b/lfs/fastgit_test.go
 new file mode 100644
-index 000000000000..e43b299488ae
+index 000000000000..40960cd44309
 --- /dev/null
 +++ b/lfs/fastgit_test.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,67 @@
 +package lfs
 +
 +import (
@@ -504,6 +504,7 @@ index 000000000000..e43b299488ae
 +	require.Equal(t, want, progress)
 +	require.Equal(t, want, size)
 +	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(data)), oid)
++	require.Regexp(t, "^(0|[1-9][0-9]{0,9})$", filepath.Base(tmp.Name()))
 +	content, err := os.ReadFile(tmp.Name())
 +	require.NoError(t, err)
 +	require.True(t, bytes.Equal(data, content))
@@ -526,34 +527,8 @@ index 000000000000..e43b299488ae
 +	_, err = os.Stat(tmp.Name())
 +	require.ErrorIs(t, err, os.ErrNotExist)
 +}
-+
-+func TestFastGitCleanTempName(t *testing.T) {
-+	cfg := config.NewIn(t.TempDir(), "")
-+	cfg.Git = config.NewFrom(config.Values{}).Git
-+	gf := NewGitFilter(cfg)
-+	const token = "0123456789abcdef0123456789abcdef"
-+	for _, tc := range []struct{ bypass, snapshot, prefix string }{
-+		{"client", token, "fastgit-" + token + "-"},
-+		{"", token, ""},
-+		{"1", token, ""},
-+		{"client", "", ""},
-+		{"client", token[:31], ""},
-+		{"client", token + "0", ""},
-+		{"client", "A" + token[1:], ""},
-+		{"client", token[:31] + "g", ""},
-+		{"client", token[:31] + "/", ""},
-+		{"client", token[:30] + "\xc3\xa9", ""},
-+	} {
-+		t.Setenv("FASTGIT_BYPASS", tc.bypass)
-+		t.Setenv("FASTGIT_LFS_SNAPSHOT", tc.snapshot)
-+		_, _, tmp, err := gf.copyToTemp(bytes.NewBufferString("asset"), -1, nil)
-+		require.NoError(t, err)
-+		require.Regexp(t, "^"+tc.prefix+"[0-9]+$", filepath.Base(tmp.Name()), "%+v", tc)
-+		require.NoError(t, os.Remove(tmp.Name()))
-+	}
-+}
 diff --git a/lfs/gitfilter_clean.go b/lfs/gitfilter_clean.go
-index 46888cc533b9..ab81bdb519ee 100644
+index 46888cc533b9..9fedf68c6c24 100644
 --- a/lfs/gitfilter_clean.go
 +++ b/lfs/gitfilter_clean.go
 @@ -9,8 +9,56 @@ import (
@@ -613,28 +588,7 @@ index 46888cc533b9..ab81bdb519ee 100644
  type cleanedAsset struct {
  	Filename string
  	*Pointer
-@@ -59,12 +107,38 @@ func (f *GitFilter) Clean(reader io.Reader, fileName string, fileSize int64, cb
- 	return &cleanedAsset{tmp.Name(), pointer}, err
- }
- 
-+// Let the daemon recognize clean snapshots from its single-path status query.
-+func fastGitCleanTempPrefix() string {
-+	token := os.Getenv("FASTGIT_LFS_SNAPSHOT")
-+	if len(token) != 32 || os.Getenv("FASTGIT_BYPASS") != "client" {
-+		return ""
-+	}
-+	for _, c := range token {
-+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-+			return ""
-+		}
-+	}
-+	return "fastgit-" + token + "-"
-+}
-+
- func (f *GitFilter) copyToTemp(reader io.Reader, fileSize int64, cb tools.CopyCallback) (oid string, size int64, tmp *os.File, err error) {
--	tmp, err = TempFile(f.cfg, "")
-+	tmp, err = TempFile(f.cfg, fastGitCleanTempPrefix())
- 	if err != nil {
+@@ -65,6 +113,18 @@ func (f *GitFilter) copyToTemp(reader io.Reader, fileSize int64, cb tools.CopyCa
  		return
  	}
  

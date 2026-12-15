@@ -88,7 +88,8 @@ internal static class StatsDisplay
                 if (full)
                 {
                     foreach (var field in root.EnumerateObject())
-                        if (field.Name is not ("running" or "clientVersion" or "daemonVersion"))
+                        if (field.Name is not ("running" or "clientVersion" or "daemonVersion") &&
+                            ActivityEntry.IsSafeRenewalField(root, field))
                             field.WriteTo(writer);
                 }
                 else
@@ -143,7 +144,11 @@ internal static class StatsDisplay
             Line("Invalidation", s.LastInvalidation);
             Line("Gap detail", s.LastGapDetail);
             Line("Renewal block", s.RenewalBlocker);
+            Line("Renewal detail", ActivityEntry.SafeRenewalDetail(
+                s.RenewalBlocker, s.RenewalDetail));
             Line("Last expiry", s.LastRenewalBlocker);
+            Line("Expiry detail", ActivityEntry.SafeRenewalDetail(
+                s.LastRenewalBlocker, s.LastRenewalDetail));
             Line("Scan fallback", s.ScanFallback);
             lines.Add("");
             Line("Snapshots", $"generation {s.Generation:N0}   baselines {s.BaselineStarts:N0}" +

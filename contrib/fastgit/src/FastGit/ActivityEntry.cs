@@ -22,6 +22,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
     public string? Gap { get; init; }
     public string? GapDetail { get; init; }
     public string? RenewalBlocker { get; init; }
+    public string? RenewalDetail { get; init; }
     public string? Invalidation { get; init; }
     public string? ScanFallback { get; init; }
     public double? CpuMs { get; init; }
@@ -114,6 +115,23 @@ internal sealed record ActivityEntry(string Kind, string Command,
         _ when DeferredDeletes.IsDetail(detail) => detail,
         _ => null
     };
+
+    internal static string? SafeRenewalDetail(string? blocker, string? detail) =>
+        blocker == "lfs" && LfsSnapshots.IsDetail(detail) ? detail : null;
+
+    // Full stats and logs copy fields from other versions verbatim.
+    internal static bool IsSafeRenewalField(JsonElement entry, JsonProperty field)
+    {
+        string key;
+        if (field.NameEquals("renewalDetail")) key = "renewalBlocker";
+        else if (field.NameEquals("lastRenewalDetail")) key = "lastRenewalBlocker";
+        else return true;
+        return field.Value.ValueKind == JsonValueKind.Null ||
+            field.Value.ValueKind == JsonValueKind.String &&
+            entry.TryGetProperty(key, out var blocker) &&
+            blocker.ValueKind == JsonValueKind.String &&
+            SafeRenewalDetail(blocker.GetString(), field.Value.GetString()) != null;
+    }
 
     internal static string? SafeReason(string? reason)
     {

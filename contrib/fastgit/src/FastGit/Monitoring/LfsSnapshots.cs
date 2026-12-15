@@ -2,28 +2,30 @@ using System.Globalization;
 
 namespace FastGit;
 
-// Both stock Git and our per-path checks can create disposable LFS
-// snapshots. Match one complete batch, never mixing the two kinds of
-// names. Object publication or a partial deletion still blocks renewal.
+// The default LFS store is shared by linked worktrees. A read by another
+// daemon leaves the same evidence as stock Git. Verify each temporary
+// name and each journal ID independently, even if the filters overlap.
 internal sealed class LfsSnapshots(string directory, FileIdentity identity)
 {
-    private const int Limit = 64;
+    internal const int Limit = 4096;
     private const string Prefix = "lfs/tmp/";
     private const uint Create = 0x100, Extend = Create | 0x2,
         Overwrite = Extend | 0x1, Close = 0x80000000, Deleted = Close | 0x200;
-    private readonly List<string> expected = [];
-    private readonly HashSet<UInt128> files = [];
+    private readonly Dictionary<uint, int> names = [];
+    private readonly Dictionary<UInt128, uint> files = [];
     private HashSet<UInt128>? links;
-    private HashSet<uint>? names;
-    private string? current;
-    private int requested, removed, writes, timestamps;
-    private UInt128 child;
-    private uint last;
-    private bool invalid;
+    private int checking, removed, deleted, timestamps;
+    private string? journalIssue;
 
-    private int FileLimit => requested == 0 ? Limit : expected.Count;
-    internal bool Active => requested != 0 || files.Count != 0 ||
-        current != null || removed != 0 || invalid;
+    internal static bool IsDetail(string? value) => value is
+        "storage location" or "unverified storage" or "object store" or
+        "storage change" or "temporary directory" or "temporary name" or
+        "temporary file limit" or "temporary notifications" or
+        "temporary journal" or "temporary link" or "link evidence limit" or
+        "incomplete temporary file" or "unfinished check" or "lost notifications";
+
+    internal bool Active => checking != 0 || names.Count != 0 || files.Count != 0 ||
+        timestamps != 0 || journalIssue != null;
 
     internal LfsSnapshots NextBatch()
     {
@@ -32,82 +34,115 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity)
         return this;
     }
 
-    internal string? NextToken()
-    {
-        if (requested == Limit) return null;
-        requested++;
-        return Guid.NewGuid().ToString("N");
-    }
+    // Git can decide that a path needs no filter at all. A successful
+    // status need not create a file. An interrupted check cannot renew.
+    internal void BeginCheck() => checking++;
+    internal void EndCheck() => checking--;
 
-    internal void Completed(string token) => expected.Add(token);
-
-    // Status runs the filters serially. Stock Git LFS uses Go's decimal
-    // CreateTemp name. Never treat an unfinished marked check as stock.
-    internal bool Accept(string path, ChangeKind kind)
+    internal string? ObservePath(string path, ChangeKind kind)
     {
         if (path == "lfs/tmp")
-            return kind == ChangeKind.Modified &&
-                ++timestamps <= 2 * (removed + (current == null ? 0 : 1));
+        {
+            if (kind != ChangeKind.Modified) return "temporary directory";
+            timestamps++;
+            return null;
+        }
+        if (!path.StartsWith(Prefix, StringComparison.Ordinal))
+            return path == "lfs/objects" || path.StartsWith("lfs/objects/", StringComparison.Ordinal)
+                ? "object store" : "storage change";
+
+        // Go's CreateTemp appends a canonical decimal uint32. Parse
+        // every event so two spellings cannot stand for the same name.
+        var suffix = path.AsSpan(Prefix.Length);
+        if (suffix is ['0', _, ..] || suffix.ContainsAnyExceptInRange('0', '9') ||
+            !uint.TryParse(suffix, NumberStyles.None,
+                CultureInfo.InvariantCulture, out uint name))
+            return "temporary name";
         if (kind == ChangeKind.Added)
         {
-            if (current != null || removed >= FileLimit) return false;
-            string prefix = requested == 0 ? Prefix :
-                Prefix + "fastgit-" + expected[removed] + "-";
-            if (!path.StartsWith(prefix, StringComparison.Ordinal)) return false;
-            var suffix = path.AsSpan(prefix.Length);
-            if (suffix is ['0', _, ..] || suffix.ContainsAnyExceptInRange('0', '9') ||
-                !uint.TryParse(suffix, NumberStyles.None,
-                    CultureInfo.InvariantCulture, out uint name) ||
-                requested == 0 && !(names ??= []).Add(name))
-                return false;
-            current = path;
-            writes = 0;
-            return true;
+            if (names.Count == Limit) return "temporary file limit";
+            return names.TryAdd(name, 0) ? null : "temporary notifications";
         }
-        if (current != path) return false;
-        if (kind == ChangeKind.Modified) return ++writes <= 2;
-        if (kind != ChangeKind.Removed || writes == 0) return false;
-        removed++;
-        current = null;
-        return true;
+        if (!names.TryGetValue(name, out int writes) || writes < 0)
+            return "temporary notifications";
+        if (kind == ChangeKind.Modified && writes < 2)
+            names[name] = writes + 1;
+        else if (kind == ChangeKind.Removed && writes > 0)
+        {
+            names[name] = -1;
+            removed++;
+        }
+        else return "temporary notifications";
+        return null;
     }
 
     // USN omits names. Each new file must close, then disappear by its
     // original ID. ReFS can log an overwrite after extending the clone.
-    internal void Observe(UInt128 parent, UInt128 file, uint reason, FileAttributes attributes)
+    internal void Observe(UInt128 parent, UInt128 file, uint reason,
+        FileAttributes attributes, uint source)
     {
-        if (invalid) return;
+        if (journalIssue != null) return;
+        const uint link = 0x10000;
         if (parent != identity.Id)
         {
-            if (file == identity.Id || files.Contains(file)) invalid = true;
-            // A link change elsewhere on the volume can precede the
-            // first record in tmp. Keep one extra ID to detect overflow.
-            else if ((reason & 0x10000) != 0 && links is not { Count: > Limit })
+            if (file == identity.Id) journalIssue = "temporary directory";
+            else if (files.ContainsKey(file))
+                journalIssue = (reason & link) != 0 ? "temporary link" : "temporary journal";
+            // An unrelated link can precede the first event in tmp.
+            // Keep one extra ID to detect overflow, even on a busy volume.
+            else if ((reason & link) != 0 && links is not { Count: > Limit })
                 (links ??= []).Add(file);
             return;
         }
-        if (file == 0 || file == identity.Id || attributes != FileAttributes.Archive)
+        if (file == 0 || file == identity.Id || attributes != FileAttributes.Archive ||
+            source != 0)
         {
-            invalid = true;
+            journalIssue = "temporary journal";
             return;
         }
-        if (last == 0) child = file;
-        if (file != child || !((last, reason) switch
+        if ((reason & link) != 0 || links?.Contains(file) == true)
         {
-            (0, Create) => files.Count < FileLimit && files.Add(file),
-            (Create, Extend) or (Extend, Overwrite) => true,
+            journalIssue = "temporary link";
+            return;
+        }
+        if (reason == Create && files.Count == Limit)
+        {
+            journalIssue = "temporary file limit";
+            return;
+        }
+        files.TryGetValue(file, out uint last);
+        if (!((last, reason) switch
+        {
+            (0, Create) or (Create, Extend) or (Extend, Overwrite) => true,
             (Extend or Overwrite, _) when reason == (last | Close) => true,
             (_, Deleted) => last == (Extend | Close) || last == (Overwrite | Close),
             _ => false
-        })) invalid = true;
-        last = reason == Deleted ? 0 : reason;
+        }))
+        {
+            journalIssue = "temporary journal";
+            return;
+        }
+        files[file] = reason;
+        if (reason == Deleted) deleted++;
     }
 
-    internal bool Confirmed() =>
-        !invalid && last == 0 && current == null && removed != 0 &&
-        files.Count == removed && requested == expected.Count &&
-        (requested == 0 || removed == requested) &&
-        (links == null || links.Count <= Limit && !links.Contains(0) &&
-            !links.Overlaps(files)) &&
-        FileIdentity.At(directory) == identity;
+    internal string? Check()
+    {
+        if (journalIssue != null) return journalIssue;
+        if (checking != 0) return "unfinished check";
+        if (names.Count != removed || files.Count != deleted || removed != deleted)
+            return "incomplete temporary file";
+        if (removed != 0)
+        {
+            if (links is { Count: > Limit }) return "link evidence limit";
+            if (links?.Contains(0) == true) return "temporary link";
+        }
+        // ReFS can report a final directory timestamp after the last
+        // child was already verified. The journal must show no change
+        // to the directory itself, and its physical identity must match.
+        if (timestamps > 2 * Math.Max(1, removed) ||
+            FileIdentity.At(directory) != identity)
+            return "temporary directory";
+        return null;
+    }
 }

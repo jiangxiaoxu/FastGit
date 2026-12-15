@@ -20,67 +20,55 @@ public sealed class LfsSnapshotsTests : IDisposable
 
     public void Dispose() => root.Delete(recursive: true);
 
-    private static string Complete(LfsSnapshots snapshots)
-    {
-        string token = snapshots.NextToken()!;
-        Assert.Matches("^[0-9a-f]{32}$", token);
-        snapshots.Completed(token);
-        return $"lfs/tmp/fastgit-{token}-1234567890";
-    }
+    private const string First = "lfs/tmp/123";
+    private const string Second = "lfs/tmp/456";
 
     private static void Notifications(LfsSnapshots snapshots, string path,
         bool reFS = false, bool parent = false)
     {
-        Assert.True(snapshots.Accept(path, Added));
-        Assert.True(snapshots.Accept(path, Modified));
-        if (reFS) Assert.True(snapshots.Accept(path, Modified));
-        Assert.True(snapshots.Accept(path, Removed));
-        if (parent) Assert.True(snapshots.Accept("lfs/tmp", Modified));
-    }
-
-    private LfsSnapshots Start(out string path)
-    {
-        var snapshots = new LfsSnapshots(directory, identity);
-        path = Complete(snapshots);
-        return snapshots;
+        Assert.Null(snapshots.ObservePath(path, Added));
+        Assert.Null(snapshots.ObservePath(path, Modified));
+        if (reFS) Assert.Null(snapshots.ObservePath(path, Modified));
+        Assert.Null(snapshots.ObservePath(path, Removed));
+        if (parent) Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
     }
 
     private LfsSnapshots Watched()
     {
-        var snapshots = Start(out var path);
-        Notifications(snapshots, path);
+        var snapshots = new LfsSnapshots(directory, identity);
+        Notifications(snapshots, First);
         return snapshots;
     }
 
     private void Journal(LfsSnapshots snapshots, UInt128 file, uint[] reasons)
     {
         foreach (uint reason in reasons)
-            snapshots.Observe(identity.Id, file, reason, Archive);
+            snapshots.Observe(identity.Id, file, reason, Archive, 0);
     }
 
     [Fact]
-    public void StockChecksNeedBothStreamsInTheSameBatch()
+    public void ChecksNeedBothStreamsInTheSameBatch()
     {
         if (!OperatingSystem.IsWindows()) return;
         var snapshots = new LfsSnapshots(directory, identity);
-        snapshots.Observe(Other, 1, 0x102, Archive);
+        snapshots.Observe(Other, 1, 0x102, Archive, 0);
         Assert.False(snapshots.Active);
         Journal(snapshots, 1, Ntfs);
         Assert.True(snapshots.Active);
-        Assert.False(snapshots.Confirmed());
+        Assert.NotNull(snapshots.Check());
         Notifications(snapshots, "lfs/tmp/0", true, true);
-        Assert.True(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
         Notifications(snapshots, "lfs/tmp/4294967295");
-        Assert.False(snapshots.Confirmed());
+        Assert.NotNull(snapshots.Check());
         Journal(snapshots, Other, ReFS);
-        Assert.True(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
 
         snapshots = snapshots.NextBatch();
         Assert.False(snapshots.Active);
         Notifications(snapshots, "lfs/tmp/1");
         Assert.True(snapshots.Active);
-        Assert.False(snapshots.Confirmed());
-        Assert.False(snapshots.Accept("lfs/tmp/1", Added));
+        Assert.NotNull(snapshots.Check());
+        Assert.NotNull(snapshots.ObservePath("lfs/tmp/1", Added));
     }
 
     [Theory]
@@ -89,52 +77,102 @@ public sealed class LfsSnapshotsTests : IDisposable
     [InlineData("lfs/tmp/4294967296")]
     [InlineData("lfs/tmp/+1")]
     [InlineData("lfs/tmp/1a")]
+    [InlineData("lfs/tmp/1\0")]
+    [InlineData("lfs/tmp/00000000000")]
+    [InlineData("lfs/tmp/1 ")]
+    [InlineData("lfs/tmp/fastgit-0123456789abcdef0123456789abcdef-1")]
     [InlineData("lfs/tmp/1/2")]
     [InlineData("lfs/TMP/1")]
     [InlineData("lfs/objects/1")]
-    public void StockChecksRequireDecimalTemporaryNames(string path)
+    public void ChecksRequireDecimalTemporaryNames(string path)
     {
         var snapshots = new LfsSnapshots(directory, identity);
-        Assert.False(snapshots.Accept(path, Added));
+        Assert.NotNull(snapshots.ObservePath(path, Added));
     }
 
     [Fact]
-    public void StockChecksCannotReplaceOrReplayMarkers()
+    public void FailedLocalChecksCannotBeCoveredByOtherWorktrees()
     {
-        var snapshots = Start(out var marked);
-        Assert.False(snapshots.Accept("lfs/tmp/123", Added));
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = Watched();
+        snapshots.BeginCheck();
+        Journal(snapshots, 1, Ntfs);
+        snapshots.BeginCheck();
+        snapshots.EndCheck();
+        Assert.Equal("unfinished check", snapshots.Check());
+        snapshots.EndCheck();
+        Assert.Null(snapshots.Check());
+
+        // A stat match can avoid invoking the filter altogether.
         snapshots = snapshots.NextBatch();
-        Assert.False(snapshots.Accept(marked, Added));
-        Assert.NotNull(snapshots.NextToken());
-        Assert.True(snapshots.Active);
-        Assert.False(snapshots.Accept("lfs/tmp/123", Added));
-        Assert.False(snapshots.Confirmed());
+        snapshots.BeginCheck();
+        snapshots.EndCheck();
+        Assert.False(snapshots.Active);
     }
 
     [Fact]
-    public void StockChecksRejectIncompleteDeletesAndPublication()
+    public void TwoWorktreesCanInterleaveBothStreams()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity);
+        Journal(snapshots, 1, ReFS[..2]);
+        Journal(snapshots, Other, Ntfs[..1]);
+        Journal(snapshots, 1, ReFS[2..^1]);
+        Journal(snapshots, Other, Ntfs[1..]);
+        Journal(snapshots, 1, ReFS[^1..]);
+        Assert.Null(snapshots.ObservePath(First, Added));
+        Assert.Null(snapshots.ObservePath(Second, Added));
+        Assert.Null(snapshots.ObservePath(First, Modified));
+        Assert.Null(snapshots.ObservePath(Second, Modified));
+        Assert.Null(snapshots.ObservePath(Second, Removed));
+        Assert.Equal("incomplete temporary file", snapshots.Check());
+        Assert.Null(snapshots.ObservePath(First, Removed));
+        Assert.Null(snapshots.Check());
+        Assert.Equal("temporary notifications", snapshots.ObservePath(Second, Added));
+    }
+
+    [Fact]
+    public void InterleavingCannotHideAMissingStepOrReuseAnId()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = Watched();
+        Notifications(snapshots, Second);
+        Journal(snapshots, 1, Ntfs[..2]);
+        Journal(snapshots, Other, Ntfs);
+        Journal(snapshots, 1, Ntfs[^1..]);
+        Assert.Equal("temporary journal", snapshots.Check());
+
+        snapshots = Watched();
+        Notifications(snapshots, Second);
+        Journal(snapshots, 1, Ntfs);
+        Journal(snapshots, 1, ReFS);
+        Assert.Equal("temporary journal", snapshots.Check());
+    }
+
+    [Fact]
+    public void ChecksRejectIncompleteDeletesAndPublication()
     {
         if (!OperatingSystem.IsWindows()) return;
         const string file = "lfs/tmp/123";
         var snapshots = new LfsSnapshots(directory, identity);
         Journal(snapshots, 1, Ntfs);
-        Assert.True(snapshots.Accept(file, Added));
-        Assert.True(snapshots.Accept(file, Modified));
-        Assert.False(snapshots.Confirmed());
-        Assert.False(snapshots.Accept(file, RenamedFrom));
+        Assert.Null(snapshots.ObservePath(file, Added));
+        Assert.Null(snapshots.ObservePath(file, Modified));
+        Assert.NotNull(snapshots.Check());
+        Assert.NotNull(snapshots.ObservePath(file, RenamedFrom));
 
         snapshots = snapshots.NextBatch();
         Notifications(snapshots, file);
         Journal(snapshots, 1, [.. ReFS[..^1], 0x1000]);
-        snapshots.Observe(Other, 1, 0x2000, Archive);
-        snapshots.Observe(Other, 1, 0x80002000, Archive);
-        Assert.False(snapshots.Confirmed());
+        snapshots.Observe(Other, 1, 0x2000, Archive, 0);
+        snapshots.Observe(Other, 1, 0x80002000, Archive, 0);
+        Assert.NotNull(snapshots.Check());
 
         snapshots = snapshots.NextBatch();
         Notifications(snapshots, file);
         Journal(snapshots, 1, Ntfs);
-        snapshots.Observe(identity.Id, Other, 0x102, Archive);
-        Assert.False(snapshots.Confirmed());
+        snapshots.Observe(identity.Id, Other, 0x102, Archive, 0);
+        Assert.NotNull(snapshots.Check());
     }
 
     [Fact]
@@ -144,20 +182,20 @@ public sealed class LfsSnapshotsTests : IDisposable
         const uint link = 0x80010000;
         var snapshots = Watched();
         // Matching low 64 bits do not make these the same ReFS file.
-        snapshots.Observe(9, Other, link, Archive);
+        snapshots.Observe(9, Other, link, Archive, 0);
         Journal(snapshots, 1, Ntfs[..2]);
-        snapshots.Observe(9, 2, link, Archive);
+        snapshots.Observe(9, 2, link, Archive, 0);
         Journal(snapshots, 1, Ntfs[2..]);
-        Assert.True(snapshots.Confirmed());
-        snapshots.Observe(9, 1, link, Archive);
-        Assert.False(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
+        snapshots.Observe(9, 1, link, Archive, 0);
+        Assert.NotNull(snapshots.Check());
 
         foreach (uint earlier in new uint[] { 0, 1 })
         {
             snapshots = Watched();
-            snapshots.Observe(9, earlier, link, Archive);
+            snapshots.Observe(9, earlier, link, Archive, 0);
             Journal(snapshots, 1, Ntfs);
-            Assert.False(snapshots.Confirmed());
+            Assert.NotNull(snapshots.Check());
         }
     }
 
@@ -166,38 +204,39 @@ public sealed class LfsSnapshotsTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) return;
         var snapshots = new LfsSnapshots(directory, identity);
-        for (uint i = 2; i <= 65; i++)
-            snapshots.Observe(Other, i, 0x80010000, Archive);
-        snapshots.Observe(Other, 65, 0x80010000, Archive);
+        for (uint i = 2; i <= LfsSnapshots.Limit + 1; i++)
+            snapshots.Observe(Other, i, 0x80010000, Archive, 0);
+        snapshots.Observe(Other, LfsSnapshots.Limit + 1u, 0x80010000, Archive, 0);
         Notifications(snapshots, "lfs/tmp/123");
         Journal(snapshots, 1, Ntfs);
-        Assert.True(snapshots.Confirmed());
-        snapshots.Observe(Other, 66, 0x80010000, Archive);
-        Assert.False(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
+        snapshots.Observe(Other, LfsSnapshots.Limit + 2u, 0x80010000, Archive, 0);
+        Assert.Equal("link evidence limit", snapshots.Check());
 
         snapshots = snapshots.NextBatch();
-        snapshots.Observe(Other, 1, 0x80010000, Archive);
+        snapshots.Observe(Other, 1, 0x80010000, Archive, 0);
         Assert.False(snapshots.Active);
         snapshots = snapshots.NextBatch();
         Notifications(snapshots, "lfs/tmp/123");
         Journal(snapshots, 1, Ntfs);
-        Assert.True(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
     }
 
     [Fact]
-    public void StockChecksAreBoundedPerBatch()
+    public void ChecksAreBoundedPerBatch()
     {
         if (!OperatingSystem.IsWindows()) return;
         var snapshots = new LfsSnapshots(directory, identity);
-        for (uint i = 1; i <= 64; i++)
+        for (uint i = 1; i <= LfsSnapshots.Limit; i++)
         {
             Journal(snapshots, i, Ntfs);
             Notifications(snapshots, $"lfs/tmp/{i}");
         }
-        Assert.True(snapshots.Confirmed());
-        Assert.False(snapshots.Accept("lfs/tmp/65", Added));
-        Journal(snapshots, 65, Ntfs);
-        Assert.False(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
+        Assert.Equal("temporary file limit",
+            snapshots.ObservePath($"lfs/tmp/{LfsSnapshots.Limit + 1}", Added));
+        Journal(snapshots, LfsSnapshots.Limit + 1u, Ntfs);
+        Assert.Equal("temporary file limit", snapshots.Check());
     }
 
     [Theory]
@@ -205,75 +244,84 @@ public sealed class LfsSnapshotsTests : IDisposable
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void MatchesEveryCompletedCheckInOrder(bool reFS, bool parent)
+    public void MatchesEveryCompletedCheck(bool reFS, bool parent)
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = Start(out var first);
-        string second = Complete(snapshots);
-        Assert.NotEqual(first, second);
-        Notifications(snapshots, first, reFS, parent);
-        Notifications(snapshots, second, reFS, parent);
-        Journal(snapshots, 1, reFS ? ReFS : Ntfs);
-        Assert.False(snapshots.Confirmed());
-        Journal(snapshots, Other, reFS ? ReFS : Ntfs);
-        Assert.True(snapshots.Confirmed());
-    }
-
-    [Theory]
-    [InlineData("lfs/tmp/123")]
-    [InlineData("lfs/TMP/fastgit-TOKEN-1")]
-    [InlineData("lfs/objects/fastgit-TOKEN-1")]
-    [InlineData("lfs/tmp/fastgit-TOKEN-")]
-    [InlineData("lfs/tmp/fastgit-TOKEN-00")]
-    [InlineData("lfs/tmp/fastgit-TOKEN-4294967296")]
-    [InlineData("lfs/tmp/fastgit-TOKEN-12345678901")]
-    [InlineData("lfs/tmp/fastgit-TOKEN-1a")]
-    [InlineData("lfs/tmp/fastgit-TOKEN-1/2")]
-    public void RequiresAnExactTemporaryName(string path)
-    {
         var snapshots = new LfsSnapshots(directory, identity);
-        string token = snapshots.NextToken()!;
-        snapshots.Completed(token);
-        Assert.False(snapshots.Accept(path.Replace("TOKEN", token), Added));
+        Notifications(snapshots, First, reFS, parent);
+        Notifications(snapshots, Second, reFS, parent);
+        Journal(snapshots, 1, reFS ? ReFS : Ntfs);
+        Assert.NotNull(snapshots.Check());
+        Journal(snapshots, Other, reFS ? ReFS : Ntfs);
+        Assert.Null(snapshots.Check());
     }
 
     [Fact]
-    public void UnfinishedReplayedAndOutOfOrderTokensAreRejected()
+    public void ADelayedTimestampDoesNotExplainAChangedDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var snapshots = new LfsSnapshots(directory, identity);
+        Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
+        Assert.True(snapshots.Active);
+        Assert.Null(snapshots.Check());
+        snapshots.Observe(Other, identity.Id, 0x80008000, FileAttributes.Directory, 0);
+        Assert.Equal("temporary directory", snapshots.Check());
+
+        snapshots = new LfsSnapshots(directory, identity);
+        Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
+        Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
+        Assert.Null(snapshots.ObservePath("lfs/tmp", Modified));
+        Assert.Equal("temporary directory", snapshots.Check());
+        Assert.Equal("temporary directory", snapshots.ObservePath("lfs/tmp", Removed));
+    }
+
+    [Fact]
+    public void ClassifiesStorageChangesWithoutIncludingThePath()
     {
         var snapshots = new LfsSnapshots(directory, identity);
-        string unfinished = $"lfs/tmp/fastgit-{snapshots.NextToken()}-7";
-        Assert.False(snapshots.Accept(unfinished, Added));
-        snapshots = Start(out var path);
-        Notifications(snapshots, path);
-        Assert.False(snapshots.Accept(path, Added));
-        Assert.False(Start(out _).Accept(path, Added));
-        snapshots = Start(out _);
-        string second = Complete(snapshots);
-        Assert.False(snapshots.Accept(second, Added));
-        Assert.False(Start(out _).Accept("lfs/tmp", Modified));
+        Assert.Equal("object store", snapshots.ObservePath("lfs/objects/ab/123", Added));
+        Assert.Equal("storage change", snapshots.ObservePath("lfs/incomplete/123", Added));
+        Assert.Equal("temporary name", snapshots.ObservePath(
+            $"lfs/tmp/fastgit-{Guid.NewGuid():N}-1", Added));
+        Assert.True(LfsSnapshots.IsDetail("temporary name"));
+        Assert.False(LfsSnapshots.IsDetail("lfs/tmp/123"));
+    }
+
+    [Fact]
+    public void NonzeroSourceAndUnusualAttributesRejectTheJournal()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var sample in new[] { (Archive, 1u), (Archive | FileAttributes.Hidden, 0u) })
+        {
+            var snapshots = Watched();
+            snapshots.Observe(identity.Id, 1, 0x100, sample.Item1, sample.Item2);
+            Journal(snapshots, 1, Ntfs[1..]);
+            Assert.Equal("temporary journal", snapshots.Check());
+        }
     }
 
     [Fact]
     public void NotificationsRequireOneOrTwoWritesAndRemovalOfTheSameName()
     {
         if (!OperatingSystem.IsWindows()) return;
-        var snapshots = Start(out var path);
+        const string path = First;
+        var snapshots = new LfsSnapshots(directory, identity);
         Journal(snapshots, 1, Ntfs);
-        Assert.False(snapshots.Confirmed());
-        Assert.True(snapshots.Accept(path, Added));
-        Assert.True(snapshots.Accept(path, Modified));
-        Assert.False(snapshots.Confirmed());
-        Assert.False(snapshots.Accept(path[..^1], Removed));
+        Assert.NotNull(snapshots.Check());
+        Assert.Null(snapshots.ObservePath(path, Added));
+        Assert.Null(snapshots.ObservePath(path, Modified));
+        Assert.NotNull(snapshots.Check());
+        Assert.NotNull(snapshots.ObservePath(path[..^1], Removed));
 
-        snapshots = Start(out path);
-        Assert.True(snapshots.Accept(path, Added));
-        Assert.False(snapshots.Accept(path, Removed));
+        snapshots = new LfsSnapshots(directory, identity);
+        Assert.Null(snapshots.ObservePath(path, Added));
+        Assert.NotNull(snapshots.ObservePath(path, Removed));
 
-        snapshots = Start(out path);
-        Assert.True(snapshots.Accept(path, Added));
-        Assert.True(snapshots.Accept(path, Modified));
-        Assert.True(snapshots.Accept(path, Modified));
-        Assert.False(snapshots.Accept(path, Modified));
+        snapshots = new LfsSnapshots(directory, identity);
+        Assert.Null(snapshots.ObservePath(path, Added));
+        Assert.Null(snapshots.ObservePath(path, Modified));
+        Assert.Null(snapshots.ObservePath(path, Modified));
+        Assert.NotNull(snapshots.ObservePath(path, Modified));
     }
 
     [Fact]
@@ -284,19 +332,19 @@ public sealed class LfsSnapshotsTests : IDisposable
         {
             var missing = Watched();
             Journal(missing, 1, [.. Ntfs[..i], .. Ntfs[(i + 1)..]]);
-            Assert.False(missing.Confirmed());
+            Assert.NotNull(missing.Check());
         }
 
         var snapshots = Watched();
         Journal(snapshots, 1, Ntfs);
-        Assert.True(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
         Journal(snapshots, Other, Ntfs);
-        Assert.False(snapshots.Confirmed());
+        Assert.NotNull(snapshots.Check());
 
         snapshots = Watched();
         Journal(snapshots, 1, [0x100, 0x102, 0x80000102, 0x1000]);
-        snapshots.Observe(Other, 1, 0x2000, Archive);
-        Assert.False(snapshots.Confirmed());
+        snapshots.Observe(Other, 1, 0x2000, Archive, 0);
+        Assert.NotNull(snapshots.Check());
     }
 
     [Fact]
@@ -305,23 +353,23 @@ public sealed class LfsSnapshotsTests : IDisposable
         if (!OperatingSystem.IsWindows()) return;
         var snapshots = Watched();
         Journal(snapshots, 1, Ntfs[..^1]);
-        snapshots.Observe(identity.Id, Other, Ntfs[^1], Archive);
-        Assert.False(snapshots.Confirmed());
+        snapshots.Observe(identity.Id, Other, Ntfs[^1], Archive, 0);
+        Assert.NotNull(snapshots.Check());
 
         snapshots = Watched();
-        Notifications(snapshots, Complete(snapshots));
+        Notifications(snapshots, Second);
         Journal(snapshots, 1, Ntfs);
         Journal(snapshots, 1, Ntfs);
-        Assert.False(snapshots.Confirmed());
+        Assert.NotNull(snapshots.Check());
 
         snapshots = Watched();
         Journal(snapshots, 1, Ntfs);
-        snapshots.Observe(Other, 1, 0x102, Archive);
-        Assert.False(snapshots.Confirmed());
+        snapshots.Observe(Other, 1, 0x102, Archive, 0);
+        Assert.NotNull(snapshots.Check());
 
         snapshots = Watched();
         Journal(snapshots, 1, [0x100, 0x102, 0x10000, 0x80000102, 0x80000200]);
-        Assert.False(snapshots.Confirmed());
+        Assert.NotNull(snapshots.Check());
     }
 
     [Fact]
@@ -330,9 +378,9 @@ public sealed class LfsSnapshotsTests : IDisposable
         if (!OperatingSystem.IsWindows()) return;
         var snapshots = Watched();
         Journal(snapshots, 1, Ntfs);
-        Assert.True(snapshots.Confirmed());
+        Assert.Null(snapshots.Check());
         Directory.Move(directory, Path.Combine(root.FullName, "old"));
         Directory.CreateDirectory(directory);
-        Assert.False(snapshots.Confirmed());
+        Assert.NotNull(snapshots.Check());
     }
 }

@@ -160,6 +160,34 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
+	public void OnlyKnownLfsDetailsAccompanyExpiryLogs()
+	{
+		var expiry = new ActivityEntry("baseline", "status", 250, "snapshot expired")
+		{
+			Invalidation = "snapshot expired", RenewalBlocker = "lfs",
+			RenewalDetail = "temporary name"
+		};
+		string[] lines =
+		[
+			JsonSerializer.Serialize(expiry, ActivityJson.Default.ActivityEntry),
+			"""{"reason":"snapshot expired","renewalBlocker":"lfs"}""",
+			"""{"renewalBlocker":"lfs","renewalDetail":".git/lfs/tmp/private"}""",
+			"""{"renewalBlocker":"index","renewalDetail":"temporary name"}""",
+			"""{"renewalDetail":"temporary name"}""",
+			"""{"renewalBlocker":"lfs","renewalDetail":12345678901234}"""
+		];
+		var text = LogCommand.Format(lines, false).Utf8;
+		Assert.Contains("snapshot expired  renewalBlocker=lfs (temporary name)", text);
+		Assert.DoesNotContain("private", text);
+		Assert.DoesNotContain("12345678901234", text);
+		using var doc = JsonDocument.Parse(LogCommand.Format(lines, true).Output);
+		Assert.Equal(lines.Length, doc.RootElement.GetArrayLength());
+		var row = Assert.Single(doc.RootElement.EnumerateArray(),
+			r => r.TryGetProperty("renewalDetail", out _));
+		Assert.Equal("temporary name", row.GetProperty("renewalDetail").GetString());
+	}
+
+	[Fact]
 	public void HumanOutputBoundsFieldsAndToleratesSchemaChanges()
 	{
 		string longText = new('Q', 1024);

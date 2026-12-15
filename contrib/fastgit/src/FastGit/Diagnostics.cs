@@ -37,7 +37,9 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long? AbortedScans { get; init; }
     public string? LastGapDetail { get; init; }
     public string? RenewalBlocker { get; init; }
+    public string? RenewalDetail { get; init; }
     public string? LastRenewalBlocker { get; init; }
+    public string? LastRenewalDetail { get; init; }
     public int WatchBufferBytes { get; init; }
     public int PeakBatchBytes { get; init; }
     public int PeakQueueBytes { get; init; }
@@ -212,7 +214,10 @@ internal sealed partial class Repository
             AbortedScans = abortedScans,
             LastGapDetail = lastGapDetail,
             RenewalBlocker = watch?.RenewalBlocker,
+            RenewalDetail = ActivityEntry.SafeRenewalDetail(
+                watch?.RenewalBlocker, watch?.RenewalDetail),
             LastRenewalBlocker = lastRenewalBlocker,
+            LastRenewalDetail = lastRenewalDetail,
             WatchBufferBytes = watch?.BufferBytes ?? 0,
             PeakBatchBytes = Math.Max(peakBatchBytes,
                 watch?.PeakBatchBytes ?? 0),

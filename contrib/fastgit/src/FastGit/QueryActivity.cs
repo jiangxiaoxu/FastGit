@@ -52,6 +52,9 @@ internal sealed partial class Repository
             string? invalidation = baselineStarts == first ||
                 baselineStarts == 1 ? null :
                 ActivityEntry.SafeReason(lastInvalidation);
+            string? blocker = invalidation != null &&
+                Observation.IsRenewalBlocker(lastRenewalBlocker)
+                ? lastRenewalBlocker : null;
             string? fallback = forwarded != declined ?
                 ActivityEntry.SafeReason(lastFallback) :
                 reply == null ? "native route" : null;
@@ -101,9 +104,8 @@ internal sealed partial class Repository
                 Journal = watch?.HasJournal,
                 Gap = gap,
                 GapDetail = gap == null ? null : ActivityEntry.SafeGapDetail(lastGapDetail),
-                RenewalBlocker = invalidation != null &&
-                    Observation.IsRenewalBlocker(lastRenewalBlocker)
-                    ? lastRenewalBlocker : null,
+                RenewalBlocker = blocker,
+                RenewalDetail = ActivityEntry.SafeRenewalDetail(blocker, lastRenewalDetail),
                 Invalidation = invalidation,
                 ScanFallback = scan
             }.Save(root);

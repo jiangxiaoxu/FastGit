@@ -37,6 +37,35 @@ public sealed class StatsDisplayTests
         Assert.DoesNotContain("recoveredDeletes", Display(payload, "--json").Utf8);
     }
 
+    [Theory]
+    [InlineData("renewalBlocker", "renewalDetail", "Renewal detail", "Expiry detail")]
+    [InlineData("lastRenewalBlocker", "lastRenewalDetail", "Expiry detail", "Renewal detail")]
+    public void RenewalDetailsOnlyAppearInFullStats(string blocker, string detail,
+        string label, string other)
+    {
+        string payload = $$"""
+            {"running":true,"pid":42,"{{blocker}}":"lfs","{{detail}}":"temporary name"}
+            """;
+        string full = Display(payload, "--full").Utf8;
+        Assert.Matches($@"{label} +temporary name\n", full);
+        Assert.DoesNotContain(other, full);
+        using var doc = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        Assert.Equal("temporary name", doc.RootElement.GetProperty(detail).GetString());
+        Assert.DoesNotContain("temporary name", Display(payload).Utf8);
+        Assert.DoesNotContain("temporary name", Display(payload, "--json").Utf8);
+    }
+
+    [Fact]
+    public void RenewalDetailsMustMatchTheCorrespondingBlocker()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"renewalBlocker":"index","renewalDetail":"temporary name",
+             "lastRenewalBlocker":"lfs","lastRenewalDetail":"temporary name: private"}
+            """;
+        Assert.DoesNotContain("temporary name", Display(payload, "--full").Utf8);
+        Assert.DoesNotContain("temporary name", Display(payload, "--full", "--json").Utf8);
+    }
+
     [Fact]
     public void ReplyCapacityIsReportedOnlyInFullStats()
     {

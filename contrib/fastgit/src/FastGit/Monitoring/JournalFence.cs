@@ -661,7 +661,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return false;
                 }
                 observeFile?.Invoke(child.Value);
-                source.snapshots?.Observe(0, child.Value, reason, attrs);
+                source.snapshots?.Observe(0, child.Value, reason, attrs, 0);
                 source.indexObserver?.Invoke(0, child.Value, reason);
                 data = data[size..];
                 continue;
@@ -692,7 +692,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const uint reparse = 0x100000;
             source?.capture?.Record(id, child.Value, reason, attrs);
             source?.indexObserver?.Invoke(id.Value, child.Value, reason);
-            source?.snapshots?.Observe(id.Value, child.Value, reason, attrs);
+            source?.snapshots?.Observe(id.Value, child.Value, reason, attrs,
+                ReadUInt32LittleEndian(data[(offset + 4)..]));
             ref var current = ref parents[parent];
             // Keep the general mixed-delete veto. A separate, narrower
             // sequence can be checked against an ignored directory and

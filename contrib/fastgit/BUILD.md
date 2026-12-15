@@ -183,13 +183,13 @@ copy checked against the expected SHA-256 before publication.
   queries bypass the IPC client to prevent re-entry. Packaged readers
   use `FASTGIT_BYPASS=client` so LFS clean can still clone a private
   snapshot when status or an index refresh checks file contents.
-  For the standard LFS filter and storage, `WorktreeFiles.cs` supplies
-  a fresh `FASTGIT_LFS_SNAPSHOT` token for one path. The bundled filter
-  includes it in the temporary name. `Monitoring/LfsSnapshots.cs` matches
-  each successful check against both the notifications and the complete
-  USN sequence under the same temporary directory ID. Only renewal can
-  benefit. A move, a new LFS object or incomplete evidence still vetoes
-  renewal.
+  Linked worktrees share the default LFS store. The bundled filter
+  uses the same decimal temporary names as stock Git LFS. For renewal,
+  `Monitoring/LfsSnapshots.cs` tracks each name in directory notifications
+  and each file ID in the USN journal independently. A batch must have
+  the same number of complete lifecycles in both streams under the
+  original temporary directory. Interrupted checks, moves and object
+  publication still prevent renewal.
   `Commands/StatusDisplay.cs` encodes a small set of display presets.
   The cache key includes the display preset and bounded column width.
   Scoped text can survive an untracked edit when its complete list of

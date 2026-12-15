@@ -38,6 +38,7 @@ internal sealed class Observation : IDisposable
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public string? RenewalBlocker => renewal.Blocker;
+    public string? RenewalDetail => renewal.Detail;
     public Stamp IndexStamp => index;
     public FileIdentity RootIdentity => worktree.Identity;
     public int BufferBytes => worktree.BufferBytes;
@@ -171,8 +172,8 @@ internal sealed class Observation : IDisposable
         return new(directory, previous, linked);
     }
 
-    // Stock Git can run between requests. Identify the default storage
-    // when starting the watch, before the first temporary file appears.
+    // Stock Git and other worktrees can share this store. Capture its
+    // physical identity before the first temporary file appears.
     private LfsSnapshots? BeginLfsChecks()
     {
         if (!layout.StandardLfs || Git.InstallRoot == null) return null;
@@ -225,7 +226,14 @@ internal sealed class Observation : IDisposable
             hasJournal ? null : "watch-only";
         public bool Eligible => Blocker == null;
 
-        public void Block(string reason = "metadata") => Blocker ??= reason;
+        public string? Detail { get; private set; }
+
+        public void Block(string reason = "metadata", string? detail = null)
+        {
+            if (!Eligible) return;
+            Blocker = reason;
+            Detail = detail;
+        }
 
         // A rule or nested repository can affect more than this name.
         public void ObservePath(ReadOnlySpan<char> path)
@@ -390,7 +398,7 @@ internal sealed class Observation : IDisposable
             renewal.Block("index-lock");
         }
         PrefetchBatch? prefetch = null;
-        // Consume the marker list once, after any scan worker has joined.
+        // Read the completed checks only after any scan worker has joined.
         var lfs = snapshots;
         snapshots = null;
         var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -410,9 +418,12 @@ internal sealed class Observation : IDisposable
             {
                 if (gitDir != layout.CommonDir ||
                     worktreePath != null && (repository != null ||
-                        !worktreePath.StartsWith(".git/", StringComparison.Ordinal)) ||
-                    lfs?.Accept(path, kind) != true)
-                    renewal.Block("lfs");
+                        !worktreePath.StartsWith(".git/", StringComparison.Ordinal)))
+                    renewal.Block("lfs", "storage location");
+                else if (lfs == null)
+                    renewal.Block("lfs", "unverified storage");
+                else if (lfs.ObservePath(path, kind) is { } issue)
+                    renewal.Block("lfs", issue);
             }
             else if (renewal.Eligible)
             {
@@ -541,8 +552,8 @@ internal sealed class Observation : IDisposable
         }
         if (lfs != null && renewal.Eligible)
         {
-            if (lfs.Active && (lost || !lfs.Confirmed()))
-                renewal.Block("lfs");
+            if (lfs.Active && (lost ? "lost notifications" : lfs.Check()) is { } issue)
+                renewal.Block("lfs", issue);
             else
             {
                 if (lfs.Active && repository == null) parents.Remove(".git/lfs/tmp");

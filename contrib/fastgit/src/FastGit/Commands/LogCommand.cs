@@ -103,7 +103,13 @@ internal static class LogCommand
 	{
 		var bytes = new ArrayBufferWriter<byte>();
 		using (var writer = new Utf8JsonWriter(bytes))
-			entry.WriteTo(writer);
+		{
+			writer.WriteStartObject();
+			foreach (var field in entry.EnumerateObject())
+				if (ActivityEntry.IsSafeRenewalField(entry, field))
+					field.WriteTo(writer);
+			writer.WriteEndObject();
+		}
 		return Encoding.UTF8.GetString(bytes.WrittenSpan);
 	}
 
@@ -121,6 +127,8 @@ internal static class LogCommand
 
 		string reason = Field("reason", "");
 		string? detail = ActivityEntry.SafeGapDetail(Field("gapDetail"));
+		string? renewal = ActivityEntry.SafeRenewalDetail(
+			Field("renewalBlocker"), Field("renewalDetail"));
 		if (detail != null && ActivityEntry.SafeReason(Field("gap")) is { } gap &&
 			gap != "other" && gap != reason)
 			reason += $"  {gap}";
@@ -129,6 +137,7 @@ internal static class LogCommand
 			$"{Field("kind")} {Field("command")}" +
 			(reason.Length == 0 ? "" : $"  {reason}") +
 			(detail == null ? "" : $" ({detail})") +
+			(renewal == null ? "" : $"  renewalBlocker=lfs ({renewal})") +
 			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
 	}
 

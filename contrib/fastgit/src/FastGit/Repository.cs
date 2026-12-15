@@ -35,6 +35,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private string? lastGapDetail;
     private string? lastInvalidation;
     private string? lastRenewalBlocker;
+    private string? lastRenewalDetail;
     private long retryJournalAt;
     private bool writing;
     private long idleEvictions;
@@ -853,6 +854,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 "snapshot renewal unavailable" or
                 "working tree changed during query: snapshot expired"
                 ? watch.RenewalBlocker : null;
+            lastRenewalDetail = ActivityEntry.SafeRenewalDetail(
+                lastRenewalBlocker, watch.RenewalDetail);
         }
         // A busy volume or a protected parent can break every attempt
         // to cross-check USN. Discard this baseline first. Rebuild from

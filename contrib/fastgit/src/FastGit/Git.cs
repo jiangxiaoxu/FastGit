@@ -150,8 +150,7 @@ internal sealed class Git(string root)
     public Result Query(byte[]? input, params string[] args) =>
         Query(input, null, args);
 
-    public Result Query(byte[]? input, StatusDisplay? display, string[] args,
-        string? lfsSnapshot = null)
+    public Result Query(byte[]? input, StatusDisplay? display, string[] args)
     {
         var start = new ProcessStartInfo(Reader)
         {
@@ -168,10 +167,6 @@ internal sealed class Git(string root)
         // still clone LFS snapshots during status and index refreshes.
         start.Environment["FASTGIT_BYPASS"] = InstallRoot == null
             ? "1" : "client";
-        // Only the individual status check that requested a snapshot
-        // may pass a fresh marker. Never reuse a caller's value.
-        if (lfsSnapshot == null) start.Environment.Remove("FASTGIT_LFS_SNAPSHOT");
-        else start.Environment["FASTGIT_LFS_SNAPSHOT"] = lfsSnapshot;
         // These bulk queries close stdin and read stdout to EOF. Do
         // not force a separate pipe flush for every input path.
         if (input != null && args is ["check-ignore" or "check-attr", ..])

@@ -76,6 +76,7 @@ internal sealed class ActivityReport(int limit)
 		string? scan = Text("scanFallback");
 		string? detail = ActivityEntry.SafeGapDetail(Text("gapDetail"));
 		string? blocker = Text("renewalBlocker");
+		string? renewal = ActivityEntry.SafeRenewalDetail(blocker, Text("renewalDetail"));
 
 		StatusScans++;
 		if (aborted) AbortedScans++;
@@ -97,6 +98,7 @@ internal sealed class ActivityReport(int limit)
 		Count("scanFallback", ActivityEntry.SafeReason(scan));
 		if (Observation.IsRenewalBlocker(blocker))
 			Count("renewalBlocker", blocker);
+		Count("renewalDetail", renewal);
 
 		void Count(string field, string? reason)
 		{

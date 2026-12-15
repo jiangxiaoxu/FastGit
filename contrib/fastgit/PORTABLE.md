@@ -59,10 +59,12 @@ upgrade. Use `FASTGIT_LFS_COW=0` to disable the extra FastGit paths
 for comparison. Git LFS's own `git lfs checkout` support is unchanged.
 Content checks by the daemon can also clone a temporary LFS snapshot.
 For the default LFS store, FastGit can verify temporary files created
-by the daemon or by stock Git LFS between queries. Both directory
-notifications and the USN journal must confirm a complete create, write
-and delete sequence in one batch. Publishing a new object, moving the
-file elsewhere or losing journal coverage can still block renewal.
+by stock Git LFS or by another worktree's daemon. The checks can
+overlap. Both directory notifications and the USN journal must confirm
+each complete create, write and delete sequence in one batch. FastGit
+tracks up to 4,096 temporary files and 4,096 distinct link changes
+by file ID per batch. Publishing an object, moving a file, losing
+journal coverage or exceeding these limits can still block renewal.
 Switching `FASTGIT_LFS_COW` on a running service sends mismatched reads
 to Git. Restart the service to adopt the new setting.
 
@@ -593,7 +595,11 @@ before PowerShell filters them. Each row includes the event type
   `delete history window exhausted` means older records are available
   but the creation record was missing from the bounded search.
   `renewalBlocker` records the first reason a snapshot could not be
-  renewed. A background watch failure appears as `command=watch`.
+  renewed. For `lfs`, `renewalDetail` distinguishes changes to the object
+  store from incomplete temporary files, unexpected names and other
+  failed checks. Full stats show the current reason and detail, and
+  `lastRenewalBlocker` and `lastRenewalDetail` after an expiry.
+  A background watch failure appears as `command=watch`.
 - `recoveredDeletes` counts late delete records verified during this
   request, even on a fast cache hit. A short request logged only for
   this reason has `kind=recovery`.
