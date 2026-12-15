@@ -17,6 +17,7 @@ internal sealed class RepositoryLayout
     private readonly Dictionary<string, Stamp> inputs = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (FileIdentity Id, long ChangeTime)> inputVersions =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<FileIdentity> inputIds = [];
     private readonly HashSet<string> worktreeInputs =
         new(StringComparer.OrdinalIgnoreCase);
     internal List<string> ExcludePaths { get; } = [];
@@ -63,6 +64,8 @@ internal sealed class RepositoryLayout
     public bool MonitorConfigured { get; }
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value) ||
         inputVersions.Any(x => FileIdentity.VersionAt(x.Key) != x.Value);
+
+    internal bool IsInput(FileIdentity id) => inputIds.Contains(id);
 
     // A new watch cannot explain changes to the old inputs. Require the
     // same resolved layout, rules (including their paths) and options.
@@ -177,6 +180,12 @@ internal sealed class RepositoryLayout
         Observe(Path.Combine(CommonDir, "info", "attributes"));
         ObserveExclude(Path.Combine(CommonDir, "info", "exclude"));
         string home = HomeDirectory();
+        string xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") ?? Path.Combine(home, ".config");
+        Observe(Path.Combine(home, ".gitconfig"));
+        Observe(Path.Combine(xdg, "git", "config"));
+        Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL"));
+        Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_SYSTEM"));
+        Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitconfig"));
         ReadConfig(git, home);
         if (Flag("core.sparsecheckout", false) || config.ContainsKey("extensions.refstorage") &&
             Get("extensions.refstorage", "files") != "files")
@@ -192,12 +201,6 @@ internal sealed class RepositoryLayout
             !config.Keys.Any(k => k.StartsWith("hook.", StringComparison.OrdinalIgnoreCase)) &&
             !Flag("core.splitindex", false) && !config.ContainsKey("core.sharedrepository");
 
-        string xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") ?? Path.Combine(home, ".config");
-        Observe(Path.Combine(home, ".gitconfig"));
-        Observe(Path.Combine(xdg, "git", "config"));
-        Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL"));
-        Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_SYSTEM"));
-        Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitconfig"));
         ObserveRules("core.excludesfile", "ignore");
         ObserveRules("core.attributesfile", "attributes");
         ObserveRules("diff.orderfile", null);
@@ -303,9 +306,11 @@ internal sealed class RepositoryLayout
             worktreeInputs.Add(relative);
         // Even inside a watched Git directory, a write through a hard
         // link can report only the other name and preserve the stamp.
-        if (stamp != default)
-            inputVersions.Add(full, FileIdentity.VersionAt(full) ??
-                throw new NotSupportedException("cannot identify Git input"));
+        if (stamp == default) return;
+        var version = FileIdentity.VersionAt(full) ??
+            throw new NotSupportedException("cannot identify Git input");
+        inputVersions.Add(full, version);
+        inputIds.Add(version.Id);
     }
 
     internal static string? WorktreeInput(string root, string full)
@@ -337,7 +342,7 @@ internal sealed class RepositoryLayout
     private void ReadConfig(Git git, string home)
     {
         // 只读取会影响本工具行为的配置, 不收集其他配置的值.
-        var result = git.Read("config", "--null", "--show-origin", "--get-regexp",
+        Result Read() => git.Read("config", "--null", "--show-origin", "--get-regexp",
             @"^(attr\.tree$|diff\.orderfile$|" +
             @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|" +
             @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
@@ -347,6 +352,8 @@ internal sealed class RepositoryLayout
             @"status\.|extensions\.|hook\.|" +
             @"remote\..*\.(promisor|partialclonefilter)$|" +
             @"include(if)?\.|pager\.(status|ls-files))");
+        int known = inputs.Count;
+        var result = Read();
         if (result.Code is not (0 or 1) || result.Error.Length > 0)
             throw new NotSupportedException("cannot resolve Git configuration");
         string[] fields = result.Utf8.Split('\0');
@@ -389,6 +396,16 @@ internal sealed class RepositoryLayout
                 NeedsExactEnvironment = true;
             if (key == "attr.tree") RefDependentConfig = true;
             config[key] = value;
+        }
+
+        // The first read can discover an include only after parsing it.
+        // Do not pair stale options with a newer version of that file.
+        if (inputs.Count != known)
+        {
+            var check = Read();
+            if (check.Code != result.Code || check.Error.Length != 0 ||
+                !check.Output.AsSpan().SequenceEqual(result.Output))
+                throw new NotSupportedException("configuration changed during discovery");
         }
     }
 }

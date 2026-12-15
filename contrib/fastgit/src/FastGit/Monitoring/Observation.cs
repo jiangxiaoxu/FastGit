@@ -434,6 +434,13 @@ internal sealed class Observation : IDisposable
         {
             Tracked?.Observe(id);
             ignoreInputs.Observe(id);
+            // An alias write can leave even ChangeTime unchanged.
+            if (!metadata && layout.IsInput(new(RootIdentity.Volume, id)))
+            {
+                metadata = true;
+                invalidation = "configuration or rule changed";
+                renewal.Block("rule");
+            }
             // The write can name another link to our index, even under
             // an unrelated journal parent. Publication writes a new ID.
             if (expectedIndex is { } expected && expected.Id == id &&
