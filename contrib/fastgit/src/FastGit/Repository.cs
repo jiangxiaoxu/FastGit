@@ -16,7 +16,9 @@ internal sealed partial class Repository(string root) : IDisposable
     private IgnoredDirectories? ignored;
     private long ignoredWrites, journalWrites, importedTrees;
     private long priorRecoveredDeletes, priorMemoryRecoveries;
-    private long priorOutsideParentHits, priorTransientDirectories, priorNtfsUnlinks;
+    private long priorOutsideParentHits, priorTransientDirectories;
+    private long priorNtfsUnlinks, priorNtfsUnlinksFromHistory;
+    private long priorJournalPagesPrefetched, priorJournalPagesReused;
     private int peakBatchBytes, peakQueueBytes;
     private RefreshPlan? refresh;
     private readonly Dictionary<string, StatusRecords> records = new();
@@ -855,6 +857,9 @@ internal sealed partial class Repository(string root) : IDisposable
             priorOutsideParentHits += watch.OutsideParentHits;
             priorTransientDirectories += watch.TransientDirectories;
             priorNtfsUnlinks += watch.NtfsUnlinks;
+            priorNtfsUnlinksFromHistory += watch.NtfsUnlinksFromHistory;
+            priorJournalPagesPrefetched += watch.JournalPagesPrefetched;
+            priorJournalPagesReused += watch.JournalPagesReused;
             lastInvalidation = reason ?? "cache cleared";
             lastRenewalBlocker = reason is "snapshot expired" or
                 "snapshot renewal unavailable" or

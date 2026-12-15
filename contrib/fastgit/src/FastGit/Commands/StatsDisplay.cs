@@ -175,7 +175,12 @@ internal static class StatsDisplay
                 Line("USN scope", $"cached outside parents {parents:N0}   cache hits {hits:N0}" +
                     $"   verified transient directories {transient:N0}");
             if (s.NtfsUnlinks is { } unlinks)
-                Line("NTFS unlinks", $"verified {unlinks:N0}");
+                Line("NTFS unlinks", $"verified {unlinks:N0}" +
+                    (s.NtfsUnlinksFromHistory is { } history
+                        ? $"   from history {history:N0}" : ""));
+            if (s.JournalPagesPrefetched is { } prefetched &&
+                s.JournalPagesReused is { } reused)
+                Line("USN pages", $"prefetched {prefetched:N0}   reused {reused:N0}");
             Line("Watch buffer", $"{MiB(s.WatchBufferBytes)}   peak batch {s.PeakBatchBytes:N0} B" +
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");

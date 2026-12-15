@@ -68,12 +68,47 @@ public sealed class StatsDisplayTests
         string payload = $$"""
             {"running":true,"pid":42,"ntfsUnlinks":{{unlinks}}}
             """;
-        Assert.Matches($@"NTFS unlinks +verified {unlinks:N0}\n", Display(payload, "--full").Utf8);
+        string text = Display(payload, "--full").Utf8;
+        Assert.Matches($@"NTFS unlinks +verified {unlinks:N0}\n", text);
+        Assert.DoesNotContain("USN pages", text);
         Assert.DoesNotContain("NTFS unlinks", Display(payload).Utf8);
         using var full = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
         Assert.Equal(unlinks, full.RootElement.GetProperty("ntfsUnlinks").GetInt64());
+        Assert.False(full.RootElement.TryGetProperty("ntfsUnlinksFromHistory", out _));
+        Assert.False(full.RootElement.TryGetProperty("journalPagesPrefetched", out _));
+        Assert.False(full.RootElement.TryGetProperty("journalPagesReused", out _));
         using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
         Assert.False(summary.RootElement.TryGetProperty("ntfsUnlinks", out _));
+    }
+
+    [Theory]
+    [InlineData(11L, 3L, 7L, 4L)]
+    [InlineData(0L, 0L, 0L, 0L)]
+    [InlineData(long.MinValue, long.MinValue, long.MinValue, long.MinValue)]
+    [InlineData(long.MaxValue, long.MaxValue, long.MaxValue, long.MaxValue)]
+    public void JournalHistoryAndPageCountersOnlyAppearInFullStats(
+        long unlinks, long history, long prefetched, long reused)
+    {
+        string payload = FormattableString.Invariant($$"""
+            {"running":true,"pid":42,"ntfsUnlinks":{{unlinks}},
+             "ntfsUnlinksFromHistory":{{history}},"journalPagesPrefetched":{{prefetched}},
+             "journalPagesReused":{{reused}}}
+            """);
+        string text = Display(payload, "--full").Utf8;
+        Assert.Contains($"verified {unlinks:N0}   from history {history:N0}", text);
+        Assert.Contains($"prefetched {prefetched:N0}   reused {reused:N0}", text);
+        string brief = Display(payload).Utf8;
+        Assert.DoesNotContain("NTFS unlinks", brief);
+        Assert.DoesNotContain("USN pages", brief);
+        using var full = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        Assert.Equal(unlinks, full.RootElement.GetProperty("ntfsUnlinks").GetInt64());
+        Assert.Equal(history, full.RootElement.GetProperty("ntfsUnlinksFromHistory").GetInt64());
+        Assert.Equal(prefetched, full.RootElement.GetProperty("journalPagesPrefetched").GetInt64());
+        Assert.Equal(reused, full.RootElement.GetProperty("journalPagesReused").GetInt64());
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        Assert.False(summary.RootElement.TryGetProperty("ntfsUnlinksFromHistory", out _));
+        Assert.False(summary.RootElement.TryGetProperty("journalPagesPrefetched", out _));
+        Assert.False(summary.RootElement.TryGetProperty("journalPagesReused", out _));
     }
 
     [Theory]

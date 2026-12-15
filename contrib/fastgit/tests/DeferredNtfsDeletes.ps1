@@ -60,7 +60,7 @@ function Read-Status([string]$Context, $Before, [int]$Unlinks = -1, [string]$Cha
 		$data = @($Before, $after) | Select-Object journal, hits, misses, overflows,
 			fullScans, statScans, incrementalScans, baselineStarts, lastGap,
 			lastGapDetail, lastInvalidation, renewalBlocker, renewalDetail,
-			ntfsUnlinks | ConvertTo-Json -Compress
+			ntfsUnlinks, ntfsUnlinksFromHistory | ConvertTo-Json -Compress
 		throw "$Context expected a warm hit with $Unlinks new NTFS unlinks. $data"
 	}
 	$after
@@ -94,6 +94,24 @@ try {
 		'user.email=test@example.invalid', 'commit', '-qm', 'base')
 	$initial = [File]::ReadAllBytes($index)
 	$stamp = [File]::GetLastWriteTimeUtc($index)
+
+	# A completed unlink alone cannot identify the protected destination.
+	$before = Get-HotReadStats { Read-Status 'unverified warmup' }
+	[File]::WriteAllText("$outside/unverified", 'unverified')
+	Remove-HeldFile "$outside/unverified"
+	$held[-1].Dispose()
+	$after = Read-Status 'unverified closed unlink' $before
+	if ($before.ntfsUnlinks -or $after.ntfsUnlinks -or
+		$after.lastGap -cne 'USN parent open failed: 5' -or
+		!(Test-ReadReset $before $after) -or $after.misses -ne $before.misses + 1 -or
+		$after.baselineStarts -ne $before.baselineStarts + 1 -or
+		$after.fullScans -ne $before.fullScans + 1) {
+		throw "Expected a rebuild without prior evidence. $($after | ConvertTo-Json -Compress)"
+	}
+	Write-Output 'NTFS unverified closed unlink rebuilt safely.'
+	$held.Clear()
+	$null = Invoke-Program $Exe @('self', 'stop')
+
 	$before = Get-HotReadStats { Read-Status 'warmup' }
 	if ($before.renewalBlocker) {
 		throw "LFS warmup blocked: $($before.renewalBlocker) $($before.renewalDetail)"
@@ -106,13 +124,28 @@ try {
 	$before = Read-Status 'after last close' $before -Unlinks 0
 	Write-Output 'NTFS deferred delete across reads passed.'
 
+	# A different file is already gone at first observation. The previous
+	# file established the destination, and its close was consumed above.
+	[File]::WriteAllText("$outside/closed", 'closed')
+	Remove-HeldFile "$outside/closed"
+	$held[-1].Dispose()
+	$closed = Read-Status 'verified closed unlink' $before -Unlinks 1
+	$after = Read-Status 'after verified closed unlink' $closed -Unlinks 0
+	if ($before.ntfsUnlinksFromHistory -ne 0 -or $closed.ntfsUnlinksFromHistory -ne 1 -or
+		$after.ntfsUnlinksFromHistory -ne 1) {
+		$counts = @($before, $closed, $after).ntfsUnlinksFromHistory
+		throw "Expected one historical unlink. Counts: $counts. Another handle may still be open."
+	}
+	$before = $after
+	Write-Output 'NTFS closed unlink after a verified destination passed.'
+
 	foreach ($i in 1..3) {
 		[File]::WriteAllText("$outside/$i", 'batch')
 		Remove-HeldFile "$outside/$i"
 	}
 	$before = Read-Status 'multiple unlinks' $before -Unlinks 3
 	# Interleave closing one file and unlinking a new file of the same name.
-	$held[2].Dispose()
+	$held[-2].Dispose()
 	[File]::WriteAllText("$outside/2", 'replacement')
 	Remove-HeldFile "$outside/2"
 	$before = Read-Status 'interleaved close and unlink' $before -Unlinks 1
@@ -132,6 +165,24 @@ try {
 		throw "LFS renewal blocked: $($before.renewalBlocker) $($before.renewalDetail)"
 	}
 	Write-Output 'NTFS deferred LFS renewal passed.'
+
+	# Even an established destination cannot replace a live check for
+	# a file from Git metadata. The LFS exception is per file.
+	$tmp = "$repo/.git/lfs/tmp/12346"
+	[File]::WriteAllBytes($tmp, [byte[]](4, 5, 6))
+	Remove-HeldFile $tmp
+	$held[-1].Dispose()
+	$after = Read-Status 'closed LFS unlink' $before
+	if (!(Test-ReadReset $before $after) -or $after.lastGap -cne 'USN parent open failed: 5' -or
+		$after.lastGapDetail -cne 'delete in Git metadata' -or
+		$after.ntfsUnlinks -ne $before.ntfsUnlinks -or
+		$after.ntfsUnlinksFromHistory -ne $before.ntfsUnlinksFromHistory -or
+		$after.fullScans -ne $before.fullScans + 1) {
+		throw "Expected a rebuild for a closed LFS file. $($after | ConvertTo-Json -Compress)"
+	}
+	Write-Output 'NTFS closed LFS unlink rebuilt safely.'
+	$null = Invoke-Program $Exe @('self', 'stop')
+	$before = Get-HotReadStats { Read-Status 'worktree warmup' }
 
 	# A real worktree change must still appear, even if it requires a scan.
 	[File]::WriteAllText("$outside/mixed", 'mixed')

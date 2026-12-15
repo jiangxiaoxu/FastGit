@@ -1,11 +1,13 @@
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.JournalFence;
+using static FastGit.NtfsDeletes;
 
 namespace FastGit;
 
 public sealed class NtfsDeletesTests
 {
     private const int Size = 80;
+    private const ulong Volume = (1UL << 48) + 9;
     private static readonly UInt128 Source = (UInt128)1 << 96, Deleted = Source * 2;
     private static readonly UInt128 A = Source * 3, B = Source * 4, C = Source * 5;
     private readonly record struct Entry(UInt128 Child, UInt128 Parent,
@@ -15,6 +17,9 @@ public sealed class NtfsDeletesTests
     private static Entry New(UInt128 id) => new(id, Deleted, 0x2000);
     private static Entry Close(UInt128 id) => new(id, Deleted, 0x80002200);
     private static readonly Entry[] Move = [Old(A), New(A)];
+    private static readonly Entry[] Closed = [.. Move, Close(A), Old(B), New(B), Close(B)];
+    private static readonly Destination Seed = new(Volume, 5, Deleted, A, Usn(1));
+    private static readonly Recovery Inferred = new(null, null, 1, 1);
     private static long Usn(int i) => (1L << 36) + i * Size;
     private static Watermark Mark(int i) => new(5, Usn(0), Usn(i));
 
@@ -45,24 +50,52 @@ public sealed class NtfsDeletesTests
         return page;
     }
 
+    // Production reads overwrite the same buffer, including a read of the
+    // prefix used to verify an earlier destination.
+    private static Func<long, ReadOnlyMemory<byte>> Reader(Entry[] records, int perPage = 128)
+    {
+        var buffer = new byte[8 + Size * Math.Min(perPage, records.Length)];
+        return position =>
+        {
+            int i = (int)((position - Usn(0)) / Size);
+            Assert.Equal(Usn(i), position);
+            var page = Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)));
+            page.CopyTo(buffer, 0);
+            return buffer.AsMemory(0, page.Length);
+        };
+    }
+
+    private static Recovery? Replay(Entry[] records, Destination? known, int start = 3,
+        int? end = null, bool probe = false, int perPage = 128,
+        Func<UInt128, long, FileState>? confirm = null, Func<UInt128, bool, bool>? outside = null,
+        Func<Watermark?>? query = null, Clock? clock = null, int first = 0, int startFirst = 0,
+        NtfsDeletes? prior = null, UInt128? target = null, Func<long, ReadOnlyMemory<byte>>? read = null)
+    {
+        if (NtfsDeletes.Verify(target ?? Deleted, Volume, Mark(start) with { First = Usn(startFirst) },
+            Mark(end ?? records.Length) with { First = Usn(first) },
+            new ReadBudget(clock ?? new Clock()), prior, known, probe, read ?? Reader(records, perPage),
+            confirm ?? ((_, _) => FileState.Gone), outside ?? ((_, _) => true),
+            query ?? (() => Mark(records.Length)), out var recovery))
+            return recovery;
+        Assert.Equal(default, recovery);
+        return null;
+    }
+
     private static bool Accepts(Entry[] records, out NtfsDeletes? pending,
         NtfsDeletes? prior = null, int start = 0, int? end = null, int moves = 1,
         bool probe = false, int perPage = 128, Func<UInt128, long, bool>? confirm = null,
         Func<UInt128, bool>? outside = null, Func<Watermark?>? query = null,
         Clock? clock = null, int first = 0, UInt128? target = null)
     {
-        bool ok = NtfsDeletes.Verify(target ?? Deleted, Mark(start),
-            Mark(end ?? records.Length) with { First = Usn(first) },
-            new ReadBudget(clock ?? new Clock()), prior, probe, position =>
-            {
-                int i = (int)((position - Usn(0)) / Size);
-                Assert.Equal(Usn(i), position);
-                return Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)));
-            }, confirm ?? ((_, _) => true), outside ?? (_ => true),
-            query ?? (() => Mark(records.Length)), out pending, out int unlinks);
-        Assert.Equal(ok ? moves : 0, unlinks);
-        if (!ok) Assert.Null(pending);
-        return ok;
+        var result = Replay(records, null, start, end, probe, perPage,
+            (id, usn) => confirm?.Invoke(id, usn) == false ? FileState.Invalid : FileState.Verified,
+            (id, _) => outside?.Invoke(id) != false, query, clock, first, prior: prior, target: target);
+        pending = result?.Pending;
+        if (result is not { } recovery) return false;
+        Assert.Equal(moves, recovery.Unlinks);
+        Assert.Equal(0, recovery.FromHistory);
+        if (probe || moves == 0) Assert.Null(recovery.Verified);
+        return true;
     }
 
     [Fact]
@@ -102,6 +135,132 @@ public sealed class NtfsDeletesTests
         Assert.True(Accepts(records, out var last, next, confirm: Confirm));
         Assert.Null(last);
         Assert.Equal(1, checks);
+    }
+
+    [Fact]
+    public void OnlyADirectLiveCheckCanEstablishTheNextDestination()
+    {
+        var live = Assert.NotNull(Replay(Move, null, start: 0,
+            confirm: (_, _) => FileState.Verified, outside: (_, allowLfs) => allowLfs));
+        Assert.Equal(Seed, live.Verified);
+        Assert.NotNull(live.Pending);
+        Assert.Equal(new Recovery(null, null, 0, 0),
+            Replay(Closed[..3], live.Verified, start: 2, prior: live.Pending));
+        Assert.Equal(Inferred, Replay(Closed, live.Verified));
+        Assert.Equal(new Recovery(null, null, 2, 2),
+            Replay([.. Closed, Old(C), New(C), Close(C)], live.Verified));
+        Assert.Null(Replay([.. Closed, Old(C), New(C)], live.Verified));
+
+        // Neither a preview nor replaying one of its exact moves renews the destination.
+        Assert.True(Accepts(Move, out var prior, probe: true));
+        Assert.Equal(new Recovery(null, null, 1, 0), Replay(Closed[..3], null,
+            start: 0, prior: prior, confirm: (_, _) => FileState.Invalid));
+        var preview = Assert.NotNull(Replay(Closed, Seed, probe: true));
+        Assert.Equal(Inferred, preview);
+        Assert.Null(Replay(Closed, Seed, first: 2, prior: preview.Pending));
+        Assert.Null(Replay(Closed, Seed, confirm: (_, _) => FileState.Invalid));
+        Assert.Null(Replay(Closed, null));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ANewLiveFileCannotProveItsClosedSiblingOrRelaxItsSource(bool liveFirst)
+    {
+        Entry[] records = liveFirst
+            ? [.. Closed[..3], Old(C), New(C), .. Closed[3..]]
+            : [.. Closed, Old(C), New(C)];
+        static FileState Confirm(UInt128 id, long _) => id == C ? FileState.Verified : FileState.Gone;
+        Assert.Null(Replay(records, null, confirm: Confirm));
+        Assert.Null(Replay(records, Seed, confirm: Confirm, outside: (_, allowLfs) => allowLfs));
+        Assert.Null(Replay(records, Seed, confirm: Confirm,
+            query: () => Mark(records.Length) with { First = Usn(2) }));
+        var mixed = Assert.NotNull(Replay(records, Seed, confirm: Confirm,
+            outside: (id, allowLfs) => id == Source && !allowLfs));
+        long stamp = Usn(liveFirst ? 4 : 7);
+        Assert.Equal(Seed with { File = C, Usn = stamp }, mixed.Verified);
+        Assert.Equal(2, mixed.Unlinks);
+        Assert.Equal(1, mixed.FromHistory);
+        Assert.NotNull(mixed.Pending);
+        Assert.Equal(stamp, mixed.Pending.First);
+    }
+
+    [Fact]
+    public void TheExactDestinationMustSurviveEveryWatermark()
+    {
+        Assert.Equal(Inferred, Replay(Closed, Seed, startFirst: 1, first: 1,
+            query: () => Mark(6) with { First = Usn(1) }));
+        foreach (var bad in new[]
+        {
+            Seed with { Volume = 9 }, Seed with { Journal = 6 }, Seed with { Parent = C },
+            Seed with { File = C }, Seed with { Usn = Usn(2) }, Seed with { Usn = Usn(3) }
+        })
+            Assert.Null(Replay(Closed, bad));
+        foreach (var bad in new[]
+        {
+            New(C), New(A) with { Parent = C }, New(A) with { Reason = 0x80002000 },
+            New(A) with { Attributes = 0x420 }, New(A) with { Source = 1 }
+        })
+            Assert.Null(Replay([Old(A), bad, .. Closed[2..]], Seed));
+        var read = Reader(Closed);
+        Assert.Null(Replay(Closed, Seed, read: p => read(p == Seed.Usn ? Usn(3) : p)));
+        Assert.Null(Replay(Closed, Seed, startFirst: 2));
+        Assert.Null(Replay(Closed, Seed, first: 2));
+        Assert.Null(Replay(Closed, Seed, query: () => Mark(6) with { First = Usn(2) }));
+        int queries = 0;
+        Assert.Null(Replay([.. Closed, new(C, Source, 1)], Seed, end: 6,
+            query: () => ++queries == 1 ? Mark(7) : Mark(7) with { First = Usn(2) }));
+        Assert.Equal(2, queries);
+    }
+
+    [Fact]
+    public void HistoryCannotSupplyAMissingCloseOrHideAnIdentityChange()
+    {
+        Assert.Null(Replay(Closed, Seed, start: 4));
+        Assert.Null(Replay(Closed[..5], Seed));
+        Assert.Null(Replay(Closed, Seed, end: 5));
+        Assert.Null(Replay([.. Closed[..3], .. Move, Close(A)], Seed));
+        foreach (var bad in new Entry[] { Close(B), new(C, B, 1), new(B, Source, 1) })
+            Assert.Null(Replay([.. Closed, bad], Seed, end: 6));
+
+        foreach (var change in new Entry[]
+        {
+            new(Deleted, Source, 1), new(A, Source, 1), new(C, A, 1), Close(A),
+            new(C, Source, 0x1000, 0x10), new(C, Source, 0x2000, 0x10),
+            new(C, Source, 0x100000, 0x410), new(C, Source, 0x800, 0x10),
+            new(C, Source, 0x10000, 0x10)
+        })
+        {
+            Entry[] changed = [.. Closed[..3], change, .. Closed[3..]];
+            Assert.Null(Replay(changed, Seed, start: 4));
+            Assert.Null(Replay(changed, Seed));
+            Assert.Null(Replay([.. Closed, change], Seed, end: 6));
+        }
+    }
+
+    [Fact]
+    public void HistoryHasItsOwnFourPagesButSharesTheBufferAndDeadline()
+    {
+        var other = new Entry(C, Source, 1);
+        Entry[] records = [.. Closed[..3], other, other, .. Closed[3..], other];
+        Assert.Equal(Inferred, Replay(records, Seed, start: 5, end: 8, perPage: 1));
+        // Reading the prefix inside NEW would overwrite the still unread CLOSE.
+        Assert.Equal(Inferred, Replay(records, Seed, start: 5, end: 8, perPage: 3));
+        Assert.Null(Replay([.. records[..5], other, .. records[5..]], Seed,
+            start: 6, end: 9, perPage: 1));
+        Assert.Null(Replay([.. records, other], Seed, start: 5, end: 8, perPage: 1));
+
+        var clock = new Clock();
+        var read = Reader(Closed, 1);
+        int prefixReads = 0;
+        Assert.Null(Replay(Closed, Seed, clock: clock,
+            confirm: (_, _) => { clock.Now = 8; return FileState.Gone; },
+            read: p =>
+            {
+                if (p < Usn(3)) { prefixReads++; clock.Now = 12; }
+                return read(p);
+            }));
+        Assert.Equal(1, prefixReads);
     }
 
     [Fact]
@@ -192,9 +351,8 @@ public sealed class NtfsDeletesTests
     [Fact]
     public void ReplayRequiresCompleteV3PagesAndContinuousCoverageWithinBudget()
     {
-        bool Verify(byte[] page) => NtfsDeletes.Verify(Deleted, Mark(0), Mark(2),
-            new ReadBudget(new Clock()), null, false, _ => page, (_, _) => true,
-            _ => true, () => Mark(2), out _, out _);
+        bool Verify(byte[] page) => Replay(Move, null, start: 0, read: _ => page,
+            confirm: (_, _) => FileState.Verified) != null;
         Assert.False(Verify([]));
         Assert.False(Verify(Page(0, Move)[..^1]));
         foreach (int offset in new[] { 4, 6 })

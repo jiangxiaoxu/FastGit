@@ -40,6 +40,9 @@ internal sealed class Observation : IDisposable
     internal long OutsideParentHits => journal?.OutsideParentHits ?? 0;
     internal long TransientDirectories => journal?.TransientDirectories ?? 0;
     internal long NtfsUnlinks => journal?.NtfsUnlinks ?? 0;
+    internal long NtfsUnlinksFromHistory => journal?.NtfsUnlinksFromHistory ?? 0;
+    internal long JournalPagesPrefetched => journal?.JournalPagesPrefetched ?? 0;
+    internal long JournalPagesReused => journal?.JournalPagesReused ?? 0;
     public bool MayHaveLinkChanges => journal?.LinksChanged != false;
     public bool JournalBlocked => journal?.RetryLater == true;
     public string? RenewalBlocker => renewal.Blocker;

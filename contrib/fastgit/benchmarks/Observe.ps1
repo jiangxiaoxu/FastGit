@@ -110,6 +110,7 @@ function Get-Counters {
     foreach ($key in 'hits', 'misses', 'forwarded', 'generation', 'indexWrites', 'fullScans', 'nativeScans',
             'incrementalScans', 'abortedScans', 'baselineStarts', 'overflows', 'recoveredDeletes',
             'cachedOutsideParents', 'outsideParentHits', 'transientDirectories', 'ntfsUnlinks',
+            'ntfsUnlinksFromHistory', 'journalPagesPrefetched', 'journalPagesReused',
             'watching', 'journal', 'renewalBlocker', 'renewalDetail', 'lastRenewalBlocker',
             'lastRenewalDetail', 'idleEvictions', 'privateBytes') {
         $counters[$key] = $s[$key]

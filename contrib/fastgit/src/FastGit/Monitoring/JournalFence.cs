@@ -27,6 +27,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private DeferredDeletes? deferred;
     private DeferredDeletes? pendingDeletes;
     private NtfsDeletes? pendingNtfs;
+    private NtfsDeletes.Destination? ntfsDestination;
     private bool scanProbe;
     private readonly OutsideDirectories outside = new();
     private (UInt128 Id, bool Extended)? deniedParent;
@@ -38,6 +39,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal long OutsideParentHits { get; private set; }
     internal long TransientDirectories { get; private set; }
     internal long NtfsUnlinks { get; private set; }
+    internal long NtfsUnlinksFromHistory { get; private set; }
     public bool LinksChanged { get; private set; }
     public string? GapDetail { get; private set; }
     internal long Batch { get; private set; }
@@ -366,6 +368,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         probe._cursor = start;
         probe.pendingDeletes = pendingDeletes?.CopyExcept();
         probe.pendingNtfs = pendingNtfs;
+        probe.ntfsDestination = ntfsDestination;
         probe.scanProbe = true;
         var issue = probe.Drain([], out _, out _, out _, lfs: lfs?.ForProbe());
         // The last handle may close before the real drain. Preserve only
@@ -424,10 +427,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             outside.Clear();
             pendingNtfs = null;
+            ntfsDestination = null;
             return "USN journal discontinuity";
         }
         if (pending != null && pending.First < end.First) pending = null;
         if (pendingNtfs?.First < end.First) pendingNtfs = null;
+        if (ntfsDestination is { } seed && (!seed.CoveredBy(start) || !seed.CoveredBy(end)))
+            ntfsDestination = null;
         if (start.Next == end.Next)
         {
             pendingDeletes = pending;
@@ -503,7 +509,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 var error = Resolve(parents.Items, buffer, ref budget, changed,
                     LinksChanged ? null : ignored, gitChanges,
                     start, consumed, out int outsideHits, out int transient,
-                    out int unlinks,
+                    out var ntfs,
                     out var uncertain, out var candidate, out var vanished,
                     out var write);
                 if (error == null)
@@ -526,7 +532,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     capture?.Complete(this);
                     OutsideParentHits += outsideHits;
                     TransientDirectories += transient;
-                    NtfsUnlinks += unlinks;
+                    ntfsDestination = ntfs.Verified ?? ntfsDestination;
+                    NtfsUnlinks += ntfs.Unlinks;
+                    NtfsUnlinksFromHistory += ntfs.FromHistory;
                     complete = true;
                     return null;
                 }
@@ -556,6 +564,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 outside.Clear();
                 pendingNtfs = null;
+                ntfsDestination = null;
             }
             capture = null;
             indexObserver = null;
@@ -571,16 +580,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ref ReadBudget budget, List<string> changed, IgnoredDirectories? ignored,
         GitMetadataBatch? gitChanges,
         Watermark start, Watermark end, out int outsideHits, out int transient,
-        out int unlinks,
+        out NtfsDeletes.Recovery ntfs,
         out bool ambiguous,
         out List<DeletedTree>? candidate, out ParentId? vanished,
         out FileWrite? write)
     {
         outsideHits = 0;
         transient = 0;
-        unlinks = 0;
+        ntfs = default;
         List<ParentId>? missing = null;
-        NtfsDeletes? verified = null;
         UInt128 unlinkTarget = 0;
         ambiguous = false;
         candidate = null;
@@ -607,8 +615,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     // Keep the first access error if a later parent
                     // includes the same unlink in a deleted subtree.
                     budget.Extend();
-                    if (ConfirmNtfsDeletes(id.Value, start, end, buffer, budget,
-                        out verified, out unlinks))
+                    if (ConfirmNtfsDeletes(id.Value, start, end, buffer, budget, out ntfs))
                     {
                         unlinkTarget = id.Value;
                         capture = null;
@@ -680,7 +687,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (budget.Expired) return TimeLimit();
         if (unlinkTarget != 0)
         {
-            pendingNtfs = verified;
+            pendingNtfs = ntfs.Pending;
             snapshots?.ConfirmUnlinks(unlinkTarget);
         }
         return null;
@@ -816,6 +823,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (source?.pendingNtfs is { } saved &&
                 saved.Conflicts(id.Value, child.Value, usn, reason))
                 source.pendingNtfs = null;
+            if (source?.ntfsDestination is { } seed &&
+                (!extended || !seed.Allows(id.Value, child.Value, reason,
+                    ReadUInt32LittleEndian(data[(offset + 4)..]), attrs)))
+                source.ntfsDestination = null;
             if (directory) source?.outside.Observe(child, reason);
             const uint closedDelete = 0x80000200;
             const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
