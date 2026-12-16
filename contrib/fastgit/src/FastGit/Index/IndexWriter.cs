@@ -26,7 +26,7 @@ internal static class IndexWriter
 
     // 调用方负责核实内容和 racy 条目. validate 还须检查旧 index mtime 和工作区基线.
     public static WriteResult Commit(string indexPath, GitIndex index, out PublishedIndex? published,
-        IReadOnlyList<StatUpdate> updates, Func<bool> validate)
+        IReadOnlyList<StatUpdate> updates, Func<bool> validate, DateTime? untrackedBaseline = null)
     {
         published = null;
         if (updates.Count == 0)
@@ -41,13 +41,14 @@ internal static class IndexWriter
         bool committed = false;
         try
         {
-            if (!Matches(indexPath, index.Data) || !validate())
+            if (!Matches(indexPath, index.Data, out _, expectedMtime: untrackedBaseline) || !validate())
                 return WriteResult.Changed;
 
-            byte[] data = Serialize(index, updates);
+            byte[] data = Serialize(index, updates, untrackedBaseline);
             RandomAccess.Write(output, data, fileOffset: 0);
             RandomAccess.FlushToDisk(output);
-            if (!validate() || !Matches(indexPath, index.Data, out var previous))
+            if (!validate() || !Matches(indexPath, index.Data, out var previous,
+                expectedMtime: untrackedBaseline))
                 return WriteResult.Changed;
 
             var result = new PublishedIndex(data, previous, Identify(output));
@@ -77,14 +78,15 @@ internal static class IndexWriter
 
     // index.skipHash 可让校验尾部全零. 比较全部原始字节, 无需再分配一份大型索引.
     internal static bool Matches(string path, ReadOnlySpan<byte> baseline,
-        out FileIdentity? identity, FileShare share = FileShare.Read)
+        out FileIdentity? identity, FileShare share = FileShare.Read, DateTime? expectedMtime = null)
     {
         identity = null;
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, share,
                 bufferSize: 1, FileOptions.SequentialScan);
-            if (file.Length != baseline.Length)
+            if (file.Length != baseline.Length || expectedMtime.HasValue &&
+                File.GetLastWriteTimeUtc(file.SafeFileHandle) != expectedMtime.Value)
                 return false;
 
             var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
@@ -111,12 +113,13 @@ internal static class IndexWriter
         }
     }
 
-    public static byte[] Serialize(GitIndex index, IReadOnlyList<StatUpdate> updates)
+    public static byte[] Serialize(GitIndex index, IReadOnlyList<StatUpdate> updates,
+        DateTime? untrackedBaseline = null)
     {
         if (updates.Count == 0)
             return index.Data.ToArray();
 
-        byte[] data = CopyForRefresh(index);
+        byte[] data = CopyForRefresh(index, untrackedBaseline);
         foreach (var update in updates)
         {
             var entry = update.Entry;
@@ -149,10 +152,10 @@ internal static class IndexWriter
         return data;
     }
 
-    private static byte[] CopyForRefresh(GitIndex index)
+    private static byte[] CopyForRefresh(GitIndex index, DateTime? untrackedBaseline)
     {
         int length = index.Data.Length;
-        ReadOnlySpan<byte> untracked = default;
+        byte[]? untracked = null;
         foreach (var extension in index.Extensions)
         {
             switch (extension.Signature)
@@ -160,10 +163,11 @@ internal static class IndexWriter
                 case "TREE" or "REUC" or "IEOT" or "EOIE":
                     break;
                 case "UNTR":
-                    untracked = EmptyUntrackedCache(
-                        index.Data.Slice(extension.Offset + 8,
-                            extension.Length), index.HashLength);
-                    length -= extension.Length - untracked.Length;
+                    untracked = UntrackedCache.Replacement(
+                        index.Data.Slice(extension.Offset + 8, extension.Length), index.HashLength,
+                        Array.Exists(index.Extensions, e => e.Signature == "FSMN") ? null : untrackedBaseline);
+                    if (untracked != null)
+                        length -= extension.Length - untracked.Length;
                     break;
                 case "FSMN":
                     // 不继承 Git 的有效位图或伪造 token. 下次由 Git 自行建立监视基线.
@@ -174,7 +178,7 @@ internal static class IndexWriter
             }
         }
 
-        if (length == index.Data.Length && untracked.IsEmpty)
+        if (length == index.Data.Length && untracked == null)
             return index.Data.ToArray();
 
         byte[] data = new byte[length];
@@ -186,7 +190,7 @@ internal static class IndexWriter
             if (extension.Signature == "FSMN")
                 continue;
 
-            ReadOnlySpan<byte> payload = extension.Signature == "UNTR" ? untracked :
+            ReadOnlySpan<byte> payload = extension.Signature == "UNTR" && untracked != null ? untracked :
                 index.Data.Slice(extension.Offset + 8, extension.Length);
             var target = data.AsSpan(cursor, 8 + payload.Length);
             index.Data.Slice(extension.Offset, 4).CopyTo(target);
@@ -200,29 +204,5 @@ internal static class IndexWriter
             cursor += target.Length;
         }
         return data;
-    }
-
-    private static byte[] EmptyUntrackedCache(ReadOnlySpan<byte> payload, int hashLength)
-    {
-        // index mtime 前移后, 旧缓存中与旧 index 同秒的目录和忽略规则可能被误判为有效.
-        // 按 Git dir.c 的无 root 格式重置, 保留 ident/dir_flags/exclude_per_dir.
-        // 直接删除 UNTR 会永久关闭由 update-index --untracked-cache 启用的缓存.
-        const int StatBytes = 2 * 9 * sizeof(uint);
-        int cursor = 0;
-        int identLength = GitIndex.ReadVariableInt(payload, ref cursor, payload.Length);
-        int fixedBytes = StatBytes + sizeof(uint) + 2 * hashLength;
-        if (identLength > payload.Length - cursor - fixedBytes - 2 || payload[^1] != 0)
-            throw new InvalidDataException("Invalid Git index UNTR header.");
-        int stats = cursor + identLength;
-        int exclude = stats + fixedBytes;
-        int nameLength = payload[exclude..^1].IndexOf((byte)0);
-        if (nameLength < 0)
-            throw new InvalidDataException("Invalid Git index UNTR exclude name.");
-
-        byte[] empty = payload[..(exclude + nameLength + 2)].ToArray();
-        empty.AsSpan(stats, StatBytes).Clear();
-        empty.AsSpan(stats + StatBytes + sizeof(uint), 2 * hashLength).Clear();
-        empty[^1] = 0;
-        return empty;
     }
 }

@@ -967,7 +967,8 @@ internal sealed partial class Repository(string root) : IDisposable
         writing = true;
         var outcome = IndexWriter.Commit(layout.IndexPath, Index,
             out var published, updates,
-            () => !DrainChanges(ownIndexLock: true).Any && refresh.StillValid(root));
+            () => !DrainChanges(ownIndexLock: true).Any && refresh.StillValid(root),
+            untrackedBaseline: layout.CanRetainUntrackedCache ? watch!.IndexStamp.Modified : null);
         if (outcome == WriteResult.Written)
         {
             indexWrites++;

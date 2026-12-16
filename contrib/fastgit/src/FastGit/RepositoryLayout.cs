@@ -37,7 +37,9 @@ internal sealed class RepositoryLayout
     public bool RawText => Get("core.autocrlf", "false") != "input" &&
         !Flag("core.autocrlf", false);
     public bool SimpleStat { get; }
-    public string Untracked => Get("status.showuntrackedfiles", "normal") switch
+    private string UntrackedSetting => Get("status.showuntrackedfiles", "normal");
+    public bool CanRetainUntrackedCache => !MonitorConfigured && UntrackedSetting == "all";
+    public string Untracked => UntrackedSetting switch
     {
         "normal" or "true" => "normal",
         "no" or "false" => "no",

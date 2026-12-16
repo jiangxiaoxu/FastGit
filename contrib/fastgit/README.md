@@ -78,7 +78,9 @@ fastgit self --help
 
 ### 写入与锁
 
-索引支持 V2/V3/V4, SHA-1/SHA-256 和跳过尾部校验的格式. 自主刷新只在已确认的普通条目上修改 stat. 取得独占的 `index.lock` 后复核原始索引, 时间和工作树变化, 写入候选, 刷盘并用同一文件句柄原子发布或回滚. 保留对象 ID, mode, stage 和路径. 保留 TREE, REUC, IEOT, 重算 EOIE 和必要的校验和. 写入时清空旧 UNTR 树并移除 FSMN, 下次原生 Git 重建缓存可能变慢. 对 racy 条目, 特殊 hook, split/sparse index 和未支持的扩展等使用原生 Git.
+索引支持 V2/V3/V4, SHA-1/SHA-256 和跳过尾部校验的格式. 自主刷新只在已确认的普通条目上修改 stat. 取得独占的 `index.lock` 后复核原始索引, 时间和工作树变化, 写入候选, 刷盘并用同一文件句柄原子发布或回滚. 保留对象 ID, mode, stage 和路径. 保留 TREE, REUC, IEOT, 按需重算 EOIE 和校验和. 对 racy 条目, 特殊 hook, split/sparse index 和未支持的扩展等使用原生 Git.
+
+当 `status.showUntrackedFiles=all` 且未启用 FSMonitor 时, 自主刷新可为后续原生 Git 保留完整的 UNTR 目录缓存. FastGit 校验缓存结构, 要求有效目录和全局忽略规则的缓存 mtime 严格早于旧 index 所在秒. 时间有风险或缓存模式不支持时清空目录树, 保留缓存设置. 写回仍移除 FSMN, 不复用附带 FSMN 的目录树.
 
 Ordinary status, explicit refreshes and supported writers wait for a
 busy index. Read-only clients can still query the published index.

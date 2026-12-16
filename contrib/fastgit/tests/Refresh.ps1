@@ -80,10 +80,20 @@ function Assert-Extensions([switch]$WithMonitor) {
     }
 }
 
+function Get-UntrackedCache {
+    # Latin1 让每个字节对应一个字符, 用 ordinal 比较包含 NUL 的完整扩展.
+    $raw = [IO.File]::ReadAllBytes($index)
+    $bytes = [Text.Encoding]::Latin1.GetString($raw)
+    $offset = $bytes.IndexOf('UNTR', [StringComparison]::Ordinal)
+    if ($offset -lt 0) { throw 'Missing index extension UNTR' }
+    $length = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($raw, $offset + 4))
+    $bytes.Substring($offset + 8, $length)
+}
+
 $sandbox = New-TestSandbox
 $directories = @()
 try {
-    foreach ($variant in 'plain', 'extensions', 'lfs') {
+    foreach ($variant in 'plain', 'extensions', 'untracked', 'lfs') {
         $repo = "$sandbox/$variant"
         $index = "$repo/.git/index"
         $directories += $repo
@@ -104,6 +114,13 @@ try {
             $config['index.recordEndOfIndexEntries'] = 'true'
             $config['core.untrackedCache'] = 'true'
             $config['core.fsmonitor'] = 'true'
+        } elseif ($variant -eq 'untracked') {
+            $config['core.untrackedCache'] = 'true'
+            $config['status.showUntrackedFiles'] = 'all'
+            [void][IO.Directory]::CreateDirectory("$repo/.git/info")
+            [void][IO.Directory]::CreateDirectory("$repo/sub")
+            Write-FixtureFile .git/info/exclude '*.ignored'
+            Write-FixtureFile sub/.gitignore '*.tmp'
         }
         foreach ($item in $config.GetEnumerator()) {
             $null = Invoke-Program $git @('config', $item.Key, $item.Value)
@@ -193,6 +210,33 @@ try {
             $expected = Invoke-Program $git ($uncached + $normal)
             Assert-ProgramEqual (Invoke-Program $git $normal) $expected 'Git rebuilding UNTR and FSMN'
             Assert-Extensions -WithMonitor
+        } elseif ($variant -eq 'untracked') {
+            $subTime = $baseTime.AddMinutes(5)
+            Write-FixtureFile sub/cached.txt new 2
+            [IO.Directory]::SetLastWriteTimeUtc("$repo/sub", $subTime)
+            [IO.Directory]::SetLastWriteTimeUtc($repo, $baseTime)
+            $null = Invoke-Program $git $status
+            $cache = Get-UntrackedCache
+            if (!$cache.Contains("cached.txt`0")) { throw 'Git did not populate the UNTR subtree' }
+            [IO.File]::SetLastWriteTimeUtc($index, $subTime.AddSeconds(1))
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(3))
+            Assert-Refresh $status -RequireWriter
+            if (!$cache.Equals((Get-UntrackedCache))) { throw 'Safe UNTR changed during refresh' }
+
+            # 仅子目录与旧 index 同秒. 新文件不改变缓存的目录时间, 推进 index 后仍须可见.
+            [IO.File]::SetLastWriteTimeUtc($index, $subTime)
+            Write-FixtureFile sub/added.txt new 4
+            [IO.Directory]::SetLastWriteTimeUtc("$repo/sub", $subTime)
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(4))
+            Assert-Refresh $status -RequireWriter
+            if (!(Get-UntrackedCache).EndsWith(".gitignore`0`0", [StringComparison]::Ordinal)) {
+                throw 'Expected an empty UNTR tree after a racy directory refresh'
+            }
+
+            # 显式刷新不应依赖 status 的显示选项解析.
+            $null = Invoke-Program $git @('config', 'status.showUntrackedFiles', 'yes')
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(6))
+            Assert-Refresh $refresh -ExitCode 1 -RequireWriter
         } else {
             $blob = Invoke-Program $git @('cat-file', 'blob', ':map.asset')
             if (![Text.Encoding]::UTF8.GetString($blob.Stdout).StartsWith('version https://git-lfs.github.com/spec/v1')) {
