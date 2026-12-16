@@ -34,7 +34,8 @@ internal static partial class Service
 
     private static InputKind Inputs(Route route)
     {
-        if (route.Operation is Operation.Files or Operation.Others)
+        if (route.Operation is Operation.Files or Operation.Others ||
+            route.Diff is { Nul: true, Cached: false, Revision: not null })
             return InputKind.Records;
         if (route.Operation == Operation.Self &&
             route.Args is ["verify", ..] or ["index", "verify"])
@@ -250,7 +251,7 @@ internal static partial class Service
             string[] args = stats ? [route.Args[0], "--json"] : route.Args;
             return Encoding.UTF8.GetBytes(string.Join('\0',
                 [context, output, route.OptionalLocks ? "1" : "0",
-                 .. route.Config, route.Command, .. args]));
+                 .. route.GlobalOptions, route.Command, .. args]));
         }
         byte[] request = Request(display);
         if (request.Length > RequestLimit) return null;

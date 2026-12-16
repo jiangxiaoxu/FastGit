@@ -238,6 +238,16 @@ static void refresh_index_quietly(void)
 {
 	struct lock_file lock_file = LOCK_INIT;
 	int fd;
+#ifdef WITH_FASTGIT
+	const char *bypass = getenv("FASTGIT_BYPASS");
+
+	/*
+	 * FastGit readers need diffcore's stat-only filtering, but must
+	 * never refresh the index with their private config overrides.
+	 */
+	if (bypass && !strcmp(bypass, "client"))
+		return;
+#endif
 
 	fd = repo_hold_locked_index(the_repository, &lock_file, 0);
 	if (fd < 0)

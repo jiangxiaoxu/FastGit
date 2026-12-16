@@ -2,6 +2,39 @@ using System.Diagnostics;
 
 namespace FastGit;
 
+internal static class OtherListings
+{
+    internal enum Scope { All, Root, PossiblePrefix }
+
+    public static Scope? Parse(string[] args)
+    {
+        bool others = false, exclude = false, pathsOnly = false;
+        Scope scope = Scope.All;
+        foreach (string arg in args)
+        {
+            if (!pathsOnly && arg.StartsWith('-'))
+            {
+                switch (arg)
+                {
+                    case "--": pathsOnly = true; break;
+                    case "-o" or "--others": others = true; break;
+                    case "--exclude-standard": exclude = true; break;
+                    case "-z" or "--full-name": break;
+                    default: return null;
+                }
+                continue;
+            }
+
+            if (!GitPath.IsSimplePathspec(arg)) return null;
+            // A positive pathspec without a slash forces Git's common
+            // directory prefix to be empty for the entire request.
+            if (!arg.Contains('/')) scope = Scope.Root;
+            else if (scope == Scope.All) scope = Scope.PossiblePrefix;
+        }
+        return others && exclude ? scope : null;
+    }
+}
+
 internal sealed partial class Repository
 {
     // Both kinds of listing are independent of a tracked file's contents.
@@ -17,12 +50,15 @@ internal sealed partial class Repository
         out (string Request, string? Names)? cacheKey)
     {
         cacheKey = null;
-        if (records.TryGetValue("all", out var all))
+        // Git can preserve the spelling of the caller's directory prefix
+        // or prune the index before traversal. Never filter a full view.
+        bool full = route.OtherScope == OtherListings.Scope.All;
+        if (full && records.TryGetValue("all", out var all))
         {
             hits++;
             return Render(all);
         }
-        string key = ExactKey(route, [route.Command, .. route.Args]);
+        string key = ExactKey(route);
         if (exact.TryGetValue((key, null), out var cached))
         {
             hits++;
@@ -33,9 +69,13 @@ internal sealed partial class Repository
         // can itself touch sharedindex.* and trigger another lookup.
         if (watch!.IndexStamp == default) return null;
         var current = Index;
+        // A common prefix below a gitlink can prune the gitlink itself.
+        // CanVerifyNames skips its subtree, including any local rules.
+        if (route.OtherScope == OtherListings.Scope.PossiblePrefix && current.HasGitlinks)
+            return null;
         // Only expand an existing tracked view. Without it TryNative
         // could start tracked discovery, including content filters.
-        if (records.ContainsKey("normal") && !current.HasGitlinks &&
+        if (full && records.ContainsKey("normal") && !current.HasGitlinks &&
             TryNative("all", interruptible: true, allowFullListing: false)
                 is { } expanded)
             return Render(expanded);

@@ -83,9 +83,13 @@ internal sealed partial class Repository(string root) : IDisposable
             if (route.Operation == Operation.Self)
                 return Self(route.Args, sameEnvironment);
             if (route.Operation == Operation.Forward) return null;
+            // Reconciliation can itself invoke filters. Decline before
+            // processing a pending edit, then recheck any rebuilt layout.
+            if (watch != null && NeedsOriginalConfiguration(route) && !layout.HasChanged)
+                return Fallback("query requires original Git configuration");
             bool status = route.Operation == Operation.Status;
             bool listing = route.Operation is Operation.Files or Operation.Others;
-            bool ordinary = status && OrdinaryStatus(route);
+            bool ordinary = route.Status is { Ordinary: true };
             bool foregroundRead = route.Operation != Operation.Refresh;
             long started = Stopwatch.GetTimestamp();
             long before = fullScans;
@@ -106,7 +110,13 @@ internal sealed partial class Repository(string root) : IDisposable
                     route.Operation == Operation.Status &&
                     StatusRequest.MayUseColumns(route.Args))
                     return Fallback("terminal column layout");
-                var links = sameEnvironment && ordinary
+                if (NeedsOriginalConfiguration(route))
+                    return Fallback("query requires original Git configuration");
+                bool gitlinks = route.InspectsSubmodules &&
+                    watch!.IndexStamp != default && Index.HasGitlinks;
+                if (gitlinks && HasSubmoduleRepository())
+                    return Fallback("initialized submodule");
+                var links = gitlinks && sameEnvironment && ordinary
                     ? ObserveGitlinks(route) : null;
                 var result = Query(route, out var cacheKey);
                 if (result == null) return Fallback("unsupported output or arguments");
@@ -139,12 +149,17 @@ internal sealed partial class Repository(string root) : IDisposable
                     // Only defer events that cannot change this listing.
                     // A later status, diff or writer still needs the edit.
                     if (defer) pending = concurrent;
+                    if (gitlinks && HasSubmoduleRepository())
+                    {
+                        DropWorktreeResults();
+                        return Fallback("submodule changed during query");
+                    }
                     if (cacheKey is { } key) exact.Add(key, result);
                     if (links != null && links.StillEmpty() &&
                         CachedStatus(route, out _) is { } snapshot)
                         emptyGitlinks.AddOrUpdate(snapshot, links);
                     if (!sameEnvironment && route.Operation is
-                        Operation.Files or Operation.Others or Operation.Status)
+                        Operation.Files or Operation.Others or Operation.Status or Operation.Diff)
                         sharedReads++;
                     if (route.Operation == Operation.Status && route.OptionalLocks && !route.Args.Contains("--") ||
                         route.Operation == Operation.Refresh)
@@ -215,9 +230,9 @@ internal sealed partial class Repository(string root) : IDisposable
         !changes.Metadata && !changes.Lost && !changes.Index &&
         !layout.NeedsExactEnvironment;
 
-    private static bool OrdinaryStatus(Route route) =>
-        !route.Args.Any(x => x == "--" ||
-            x.StartsWith("--ignored", StringComparison.Ordinal));
+    private bool NeedsOriginalConfiguration(Route route) =>
+        (layout.NeedsExactEnvironment || layout.HasPromisor) &&
+        (route.Status is { ExplicitPolicy: true } || route.Diff is { Cached: false });
 
     private bool CanLimitUntracked => index is { CanScopeStatus: true } &&
         !layout.NeedsExactEnvironment && !layout.HasPromisor &&
@@ -225,14 +240,13 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private bool ConfirmUntracked(Route route, Result result, Changes changes)
     {
-        var request = StatusRequest.Parse(route.Args, layout.Untracked,
-            route.Terminal);
-        if (!records.TryGetValue(request.Mode, out var view) ||
+        var request = route.Status!;
+        if (!records.TryGetValue(request.Mode ?? layout.Untracked, out var view) ||
             view.UntrackedKey is not { } names ||
             changes.Paths.Count > 128 ||
             changes.Paths.Sum(x => x.Path.Length + 3) > 16000)
             return false;
-        bool rendered = route.Config.Length == 0 &&
+        bool rendered = route.GlobalOptions.Length == 0 &&
             request.Format != null && layout.CanRender;
         // Never reuse --ignored, an arbitrary pathspec or unkeyed text.
         if (!rendered && !exact.Entries.Any(pair => pair.Key.Names == names &&
@@ -568,7 +582,9 @@ internal sealed partial class Repository(string root) : IDisposable
     private bool Incremental(List<PathChange> changes,
         Dictionary<string, WorktreeFiles.Probe>? previews)
     {
-        if (index == null || (records.Count == 0 && refresh == null))
+        // An external clean filter can see the literal pathspec and
+        // private configuration used for a single-file content check.
+        if (index == null || layout.NeedsExactEnvironment || !MayReconcileWorktree)
             return false;
         var entries = new Dictionary<string, IndexEntry>(StringComparer.Ordinal);
         var scopes = new HashSet<string>(StringComparer.Ordinal);
@@ -677,7 +693,7 @@ internal sealed partial class Repository(string root) : IDisposable
             case Operation.Refresh:
                 return Result.Ok([]);
             case Operation.Diff:
-                return Exact(route, [route.Command, .. args], out cacheKey);
+                return Exact(route, out cacheKey);
             case Operation.Files:
             {
                 string key = string.Join('\0', args);
@@ -697,13 +713,12 @@ internal sealed partial class Repository(string root) : IDisposable
                 return ListOthers(route, out cacheKey);
             case Operation.Status:
             {
-                var request = StatusRequest.Parse(args, layout.Untracked, route.Terminal);
+                var request = route.Status!;
                 // Keep rendering and the output cache specific to the options.
-                if (route.Config.Length == 0 && request.Format is { } format && layout.CanRender)
-                    return Result.Ok(Records(request.Mode, interruptible: true)
+                if (route.GlobalOptions.Length == 0 && request.Format is { } format && layout.CanRender)
+                    return Result.Ok(Records(request.Mode ?? layout.Untracked, interruptible: true)
                         .Render(format, request.Nul, layout.QuotePath));
-                return Exact(route, ["status", .. args], out cacheKey,
-                    request);
+                return Exact(route, out cacheKey);
             }
             default: return null;
         }
@@ -806,7 +821,10 @@ internal sealed partial class Repository(string root) : IDisposable
         if (Index.Entries.Any(e => e.Stage != 0 || e.AssumeValid || e.IntentToAdd ||
             e.SkipWorktree || e.Mode == 0xe000 || Files.IsRacy(e.MTimeSeconds)))
             throw new NotSupportedException("special index entries");
-        var head = git.Read("diff-index", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--");
+        // A removed gitlink is absent from the index. Repository settings
+        // can hide its staged deletion from diff-index, but not from status.
+        var head = git.Read("diff-index", "--cached", "--quiet", "--no-ext-diff",
+            "--no-textconv", "--ignore-submodules=none", "HEAD", "--");
         if (head.Code != 0 || head.Error.Length != 0)
             throw new NotSupportedException("index differs from HEAD or HEAD unavailable");
 
@@ -849,19 +867,19 @@ internal sealed partial class Repository(string root) : IDisposable
         return snapshot;
     }
 
-    private static string ExactKey(Route route, string[] command) =>
+    private static string ExactKey(Route route) =>
         (route.Terminal ? "tty" : "pipe") + "\0" +
         route.Display?.Key + "\0" +
-        string.Join('\0', route.Config) + "\0" + string.Join('\0', command);
+        string.Join('\0', route.GlobalOptions) + "\0" +
+        route.Command + "\0" + string.Join('\0', route.Args);
 
-    private Result? Exact(Route route, string[] command,
-        out (string Request, string? Names)? cacheKey,
-        StatusRequest? status = null)
+    private Result? Exact(Route route, out (string Request, string? Names)? cacheKey)
     {
         cacheKey = null;
-        string key = ExactKey(route, command);
+        string key = ExactKey(route);
+        string? mode = route.Status is { } request ? request.Mode ?? layout.Untracked : null;
         if (exact.TryGetValue((key, null), out var output) ||
-            status != null && records.TryGetValue(status.Mode, out var prior)
+            mode != null && records.TryGetValue(mode, out var prior)
             && prior.UntrackedKey is { } names &&
             exact.TryGetValue((key, names), out output))
         {
@@ -869,54 +887,14 @@ internal sealed partial class Repository(string root) : IDisposable
             return output;
         }
         misses++;
-        // 传输管道会改变 isatty. 自动配色取决于调用者的终端, 显式配置由 Git 解释.
-        bool dumb = route.Display?.Dumb ??
-            Environment.GetEnvironmentVariable("TERM") == "dumb";
-        string[] color = route.Terminal && layout.AutoColor && !dumb
-            ? ["-c", "color.status=always"] : [];
+        if (route.InspectsSubmodules) TrackSmallIndex();
         bool narrowed = false;
         string? untrackedKey = null;
-        // A directory listing can miss a write through another hard link.
-        // Never narrow a different -c policy using Git's tracked records,
-        // or seed the shared views with a command-line override. A
-        // custom filter can even observe the spelling of a boolean.
-        var fsCache = Array.FindLast(route.Config, static arg =>
-            arg.StartsWith("core.fscache=", StringComparison.OrdinalIgnoreCase));
-        bool samePolicy = fsCache == null || layout.FsCache ==
-            fsCache.Equals("core.fscache=true", StringComparison.OrdinalIgnoreCase);
-        if (status != null && OrdinaryStatus(route)
-            && (fsCache == null || !layout.NeedsExactEnvironment)
-            && (samePolicy || !hasGitBaseline)
-            && File.Exists(layout.IndexPath))
-        {
-            var view = records.TryGetValue(status.Mode, out var known)
-                ? known : TryNative(status.Mode, interruptible: true);
-            // On a large checkout, keep Git's verified records if the
-            // native discovery declined a staged or racy index. Without
-            // them every change invalidates the only cached text.
-            if (view == null && samePolicy && Index.Entries.Length > 4096 &&
-                Index.CanScopeStatus)
-                view = ReadBaseline(status.Mode);
-            if (view?.FormattingPaths(Index) is { } paths)
-            {
-                command = ["--literal-pathspecs", .. command, "--", .. paths];
-                narrowed = true;
-                if (Index.CanScopeStatus && !layout.HasPromisor &&
-                    !layout.NeedsExactEnvironment)
-                    untrackedKey = view.UntrackedKey;
-            }
-        }
-        if (status != null || !command.TakeWhile(arg => arg != "--")
-            .Any(arg => arg is "--cached" or "--staged"))
-            TrackSmallIndex();
-        // Override even explicit requests to trust stale FSMonitor bits.
-        var options = status != null ? Git.StatusOptions : Git.DiskOptions;
-        var result = git.Query(null, route.Display,
-            [.. route.Config, .. options, .. color, .. command],
-            checkNames: !narrowed && status is { Mode: not "no" });
-        bool difference = route.Operation == Operation.Diff && result.Code == 1 &&
-            command.TakeWhile(x => x != "--").Any(x => x is "--quiet" or "--exit-code");
-        if ((result.Code != 0 && !difference) || result.Error.Length > 0) return null;
+        var result = mode == null ? ReadDiff(route)
+            : ReadStatus(route, mode, out narrowed, out untrackedKey);
+        if (result == null || result.Error.Length > 0 ||
+            result.Code != 0 && !(result.Code == 1 && route.Diff is { ExitCode: true }))
+            return null;
         // Objects in alternate stores can change abbreviations without
         // generating a notification under either watched Git directory.
         if (result.Output.Length <= 16 * 1024 * 1024 &&
@@ -926,6 +904,69 @@ internal sealed partial class Repository(string root) : IDisposable
         if (!narrowed) fullScans++;
         observedAt = DateTime.UtcNow;
         return result;
+    }
+
+    private Result? ReadDiff(Route route)
+    {
+        string[] args = [.. Git.DiskOptions, route.Command, .. route.Args];
+        if (route.Command != "diff" || route.Diff!.Cached) return git.Read(args);
+        if (watch!.IndexStamp == default) return null;
+        if (route.Diff.Revision is { } target)
+        {
+            // A blob and one filename also make a valid diff. Never cache
+            // that form, an abbreviation in a SHA-256 repo, or a lazy fetch.
+            if (target != "HEAD" && target.Length != layout.HashLength * 2) return null;
+            var type = git.Read("--no-lazy-fetch", "cat-file", "-t", target);
+            if (type.Code != 0 || type.Error.Length != 0 ||
+                !type.Output.AsSpan().SequenceEqual("commit\n"u8)) return null;
+        }
+        return git.WorktreeDiff(args, Index, watch.IndexStamp.Modified);
+    }
+
+    private Result ReadStatus(Route route, string mode, out bool narrowed, out string? untrackedKey)
+    {
+        // 传输管道会改变 isatty. 自动配色取决于调用者的终端, 显式配置由 Git 解释.
+        bool dumb = route.Display?.Dumb ??
+            Environment.GetEnvironmentVariable("TERM") == "dumb";
+        string[] color = route.Terminal && layout.AutoColor && !dumb
+            ? ["-c", "color.status=always"] : [];
+        narrowed = false;
+        untrackedKey = null;
+        string[] command = [route.Command, .. route.Args];
+        // A directory listing can miss a write through another hard link.
+        // Never narrow a different -c policy using Git's tracked records,
+        // or seed the shared views with a command-line override. A
+        // custom filter can even observe the spelling of a boolean.
+        var fsCache = Array.FindLast(route.GlobalOptions, static arg =>
+            arg.StartsWith("core.fscache=", StringComparison.OrdinalIgnoreCase));
+        bool samePolicy = fsCache == null || layout.FsCache ==
+            fsCache.Equals("core.fscache=true", StringComparison.OrdinalIgnoreCase);
+        if (route.Status!.Ordinary && !layout.NeedsExactEnvironment
+            && (samePolicy || !hasGitBaseline)
+            && File.Exists(layout.IndexPath))
+        {
+            var view = records.TryGetValue(mode, out var known)
+                ? known : TryNative(mode, interruptible: true);
+            // On a large checkout, keep Git's verified records if the
+            // native discovery declined a staged or racy index. Without
+            // them every change invalidates the only cached text.
+            if (view == null && samePolicy && Index.Entries.Length > 4096 &&
+                Index.CanScopeStatus)
+                view = ReadBaseline(mode);
+            if (view?.FormattingPaths(Index) is { } paths)
+            {
+                command = [.. command, "--", .. paths];
+                if (!route.GlobalOptions.Contains("--literal-pathspecs"))
+                    command = ["--literal-pathspecs", .. command];
+                narrowed = true;
+                if (Index.CanScopeStatus && !layout.HasPromisor)
+                    untrackedKey = view.UntrackedKey;
+            }
+        }
+        // Override even explicit requests to trust stale FSMonitor bits.
+        return git.Query(null, route.Display,
+            [.. route.GlobalOptions, .. Git.StatusOptions, .. color, .. command],
+            checkNames: !narrowed && mode != "no");
     }
 
     private Result? Refresh(Route route, Result status)
@@ -954,7 +995,7 @@ internal sealed partial class Repository(string root) : IDisposable
         Result reply = optional ? status : refresh.Report(route.Args.Contains("-q"));
         var updates = refresh.Updates;
         var concurrent = DrainChanges(
-            ignoreWrites: optional && OrdinaryStatus(route));
+            ignoreWrites: route.Status is { Ordinary: true });
         if (concurrent.Any || !refresh.StillValid(root))
         {
             if (concurrent.Any && CanReconcile(concurrent))

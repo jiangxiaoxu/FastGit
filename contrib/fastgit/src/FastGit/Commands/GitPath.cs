@@ -4,6 +4,21 @@ namespace FastGit;
 
 internal static class GitPath
 {
+    // Git matches the original arguments. Only admit relative paths
+    // and glob magic, never additional inputs such as attr.
+    internal static bool IsSimplePathspec(string arg)
+    {
+        ReadOnlySpan<char> path = arg;
+        if (path.StartsWith(":(glob)")) path = path[":(glob)".Length..];
+        else if (path.StartsWith(":(top,glob)")) path = path[":(top,glob)".Length..];
+        if (path.IsEmpty || path[0] == '/' || path.ContainsAny(':', '\\'))
+            return false;
+        foreach (var part in path.Split('/'))
+            if (path[part] is ".." || path[part].Equals(".git", StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
     // Git 按 UTF-8 字节排序. UTF-16 中的高代理项应排在所有 BMP 字符之后.
     public static int Compare(string left, string right)
     {

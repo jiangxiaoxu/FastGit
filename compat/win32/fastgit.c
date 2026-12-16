@@ -275,12 +275,15 @@ static int is_candidate(const char *cmd)
 	return 0;
 }
 
-static int supported_options(int argc, const char **argv)
+static int supported_options(int argc, const char **argv, const char *cmd)
 {
 	/* Git has already applied -C and -c. The client checks each key. */
 	for (int i = 0; i < argc; i++) {
 		if (!strcmp(argv[i], "-C") || !strcmp(argv[i], "-c"))
 			i++;
+		else if (!strcmp(argv[i], "--literal-pathspecs") &&
+			 !strcmp(cmd, "status"))
+			continue;
 		else if (strcmp(argv[i], "--no-optional-locks") &&
 			 strcmp(argv[i], "--no-pager") &&
 			 strcmp(argv[i], "-P"))
@@ -326,7 +329,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	execute_fn run;
 
 	if (bypassed || !is_candidate(argv[0]) ||
-	    !supported_options(global_argc, global_argv))
+	    !supported_options(global_argc, global_argv, argv[0]))
 		return -1;
 	fastgit_active = 1;
 	/* An inherited -c can disable IPC without disabling local

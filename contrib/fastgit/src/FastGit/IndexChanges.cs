@@ -45,7 +45,8 @@ internal sealed partial class Repository
             generation++;
             return true;
         }
-        if (!index.CanScopeStatus || !next.CanScopeStatus) return false;
+        if (layout.NeedsExactEnvironment || !index.CanScopeStatus || !next.CanScopeStatus)
+            return false;
         var current = new WorktreeFiles(layout, next, git, watch!);
         long previous = new DateTimeOffset(changes.PreviousIndex.Modified)
             .ToUnixTimeSeconds();

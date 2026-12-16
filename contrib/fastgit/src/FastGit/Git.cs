@@ -75,6 +75,9 @@ internal sealed class Git(string root)
 
     public Result Read(params string[] args) => Query(null, args);
 
+    internal static bool IsFullObjectId(ReadOnlySpan<char> name) =>
+        name.Length is 40 or 64 && !name.ContainsAnyExcept("0123456789abcdefABCDEF");
+
     // Never trust cached index extensions. Only read-only status may
     // use Git for Windows' per-process directory cache.
     internal static readonly string[] StatusOptions = ["-c", "core.fsmonitor=false",
@@ -82,6 +85,26 @@ internal sealed class Git(string root)
     internal static readonly string[] DiskOptions = [.. StatusOptions,
         "-c", "core.fscache=false"];
     public Result Worktree(params string[] args) => Read([.. DiskOptions, .. args]);
+
+    // Stock diff refreshes stat-only changes even with --no-optional-locks.
+    // Turning off diff.autoRefreshIndex would also change the output. The
+    // bundled reader skips just the write. Give stock Git a private, locked
+    // snapshot with the same timestamp for racy entry checks.
+    public Result WorktreeDiff(string[] args, GitIndex index, DateTime modified)
+    {
+        if (InstallRoot != null) return Read(args);
+
+        string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        using var copy = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite,
+            FileShare.Read, FileOptions.DeleteOnClose);
+        RandomAccess.Write(copy, index.Data, 0);
+        File.SetLastWriteTimeUtc(copy, modified);
+        if (File.GetLastWriteTimeUtc(copy) != modified)
+            throw new IOException("Cannot preserve the Git index timestamp.");
+        using var held = File.OpenHandle(path + ".lock", FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, FileOptions.DeleteOnClose);
+        return Query(null, null, args, indexFile: path);
+    }
 
     // Keep one global staged rename/copy comparison. The bundled Git
     // limits only its worktree pass and reads literal names from stdin.
@@ -216,7 +239,7 @@ internal sealed class Git(string root)
         Query(input, null, args);
 
     public Result Query(byte[]? input, StatusDisplay? display, string[] args,
-        bool checkNames = false)
+        bool checkNames = false, string? indexFile = null)
     {
         var start = new ProcessStartInfo(Reader)
         {
@@ -229,6 +252,7 @@ internal sealed class Git(string root)
         };
         ApplyEnvironment(start);
         display?.Apply(start);
+        if (indexFile != null) start.Environment["GIT_INDEX_FILE"] = indexFile;
         // Keep child commands out of the daemon. The packaged Git can
         // still clone LFS snapshots during status and index refreshes.
         start.Environment["FASTGIT_BYPASS"] = InstallRoot == null

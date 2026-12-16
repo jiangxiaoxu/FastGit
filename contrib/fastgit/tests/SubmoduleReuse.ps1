@@ -26,26 +26,33 @@ $other = @{ FG_SUBMODULE_CALLER = 'other'; GIT_NO_LAZY_FETCH = '1' }
 $status = '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall'
 $branch = '-c', 'core.fsmonitor=false', '--no-optional-locks', 'status',
 	'--porcelain=v2', '--branch', '--no-ahead-behind', '--ignore-submodules=dirty'
+$launcher = '--no-optional-locks', 'status', '--porcelain=v2', '--no-renames',
+	'--ignore-submodules=none', '--untracked-files=all', '-z'
+$changes = '--no-optional-locks', '--literal-pathspecs', 'status', '--porcelain=v2',
+	'-z', '--renames', '--untracked-files=all', '--ignored=no'
+$changesBranch = $changes[0..3] + @('--branch', '--no-ahead-behind') + $changes[4..7]
+$ignoreAll = $status + '--ignore-submodules=all'
 $long = '--no-optional-locks', 'status', '--long'
 $others = 'ls-files', '--others', '--exclude-standard', '-z'
 $stage = 'ls-files', '--stage', '-z'
 $sandbox = New-TestSandbox
 $repo = "$sandbox/super project"
+$editor = "$sandbox/editor"
 $link = "$repo/deps/empty"
 $prepared = "$sandbox/prepared"
 $store = "$sandbox/external gitdir"
 $log = "$sandbox/filter.log"
 
-function Invoke-Reference([string[]]$Command, [hashtable]$Caller = $owner) {
+function Invoke-Reference([string[]]$Command, [hashtable]$Caller = $owner, [int]$ExpectedExit = 0) {
 	$settings = $Caller + @{ FASTGIT_BYPASS = '1' }
-	Invoke-Program $Git $Command $repo $settings
+	Invoke-Program $Git $Command $repo $settings -ExpectedExit $ExpectedExit
 }
 
-function Read-Status([string[]]$Command, [hashtable]$Caller = $owner) {
+function Read-Status([string[]]$Command, [hashtable]$Caller = $owner, [int]$ExpectedExit = 0) {
 	$index = "$repo/.git/index"
 	$before = [Convert]::ToBase64String([File]::ReadAllBytes($index))
 	$actual = Invoke-Program $client $Command $repo $Caller -ExpectedExit -1
-	$expected = Invoke-Reference $Command $Caller
+	$expected = Invoke-Reference $Command $Caller $ExpectedExit
 	Assert-ProgramEqual $actual $expected "$Command"
 	if ($before -cne [Convert]::ToBase64String([File]::ReadAllBytes($index))) {
 		throw "Read changed the index on $Command"
@@ -57,21 +64,94 @@ function Set-Warm([string[]]$Command) {
 	$null = Get-HotReadStats { Read-Status $Command }
 }
 
-function Assert-Route([string[]]$Command, [switch]$Forward) {
+function Assert-Route([string[]]$Command, [switch]$Forward, [switch]$Bypass,
+	[hashtable]$Caller = $other, [int]$ExpectedExit = 0) {
 	$before = Get-Stats
-	$after = Read-Status $Command $other
-	$hit = [int](!$Forward)
+	$after = Read-Status $Command $Caller $ExpectedExit
+	$hit = [int](!$Forward -and !$Bypass)
+	if ($hit -and $Command -contains 'status') {
+		Assert-ReadContinuity $before $after "$Command"
+	}
 	if ($after.pid -ne $before.pid -or
 		$after.forwarded -ne $before.forwarded + [int]$Forward.IsPresent -or
 		$after.hits -ne $before.hits + $hit -or
-		$after.sharedReads -ne $before.sharedReads + $hit -or
+		$after.sharedReads -ne $before.sharedReads + [int]($hit -and $Caller -ne $owner) -or
 		$after.misses -ne $before.misses -or
 		$after.gitCalls -ne $before.gitCalls -or
 		$after.fullScans -ne $before.fullScans -or
 		$after.baselineStarts -ne $before.baselineStarts -or
 		$after.indexWrites -ne $before.indexWrites) {
 		$data = @($before, $after) | ConvertTo-Json -Compress
-		throw "Unexpected route for $Command (forward=$Forward). $data"
+		throw "Unexpected route for $Command (forward=$Forward, bypass=$Bypass). $data"
+	}
+}
+
+function Test-EditorStatus {
+	$repo = $editor
+	[void][Directory]::CreateDirectory("$repo/src")
+	$null = Invoke-Reference @('init', '-q', '-b', 'main')
+	[File]::WriteAllText("$repo/.gitignore", "*.ignored`n")
+	[File]::WriteAllText("$repo/old name", 'rename')
+	foreach ($name in 'a', '[ab]') { [File]::WriteAllText("$repo/src/$name", 'base') }
+	$null = Invoke-Reference @('add', '--', '.gitignore', 'old name', 'src')
+	$null = Invoke-Reference $commit
+	$null = Invoke-Reference @('mv', '--', 'old name', 'new name')
+	foreach ($name in 'a', '[ab]') {
+		[File]::WriteAllText("$repo/src/$name", 'edit')
+		[File]::SetLastWriteTimeUtc("$repo/src/$name", [DateTime]::UtcNow.AddHours(-1))
+	}
+	[File]::WriteAllText("$repo/loose file", 'untracked')
+	[File]::WriteAllText("$repo/hidden.ignored", 'excluded')
+
+	# Start with the global switch. Subsequent nonliteral reads must
+	# still reach the same daemon and retain their own argument order.
+	foreach ($query in $changesBranch, $changes, $launcher, $status,
+		($status + '--ignored=traditional'), ($status + '--ignored=no')) {
+		Invoke-MonitoredTrial {
+			Set-Warm $query
+			Assert-Route $query
+			if ($query -contains '--literal-pathspecs') {
+				Assert-Route ($query + '--')
+			}
+		}
+	}
+	Assert-Route ($changes + @('--', 'src/[ab]')) -Bypass
+	Assert-Route ($changes + @('--', '--')) -Bypass
+	Assert-Route ($launcher + @('--', 'src')) -Bypass
+	Assert-Route (@('-c', 'core.fsmonitor=false') + $changes) -Bypass
+	Assert-Route (@('--no-literal-pathspecs') + $changes) -Bypass
+	Assert-Route $status -Caller ($other + @{ GIT_LITERAL_PATHSPECS = '1' }) -Bypass
+	Assert-Route ($status + '--ignore-submodules=invalid') -ExpectedExit 128 -Bypass
+
+	# A filter may read the global flag even without a path argument.
+	$clean = 'cat >/dev/null && printf %s "${GIT_LITERAL_PATHSPECS:-base}"'
+	$null = Invoke-Reference @('config', 'filter.probe.clean', $clean)
+	[File]::WriteAllText("$repo/.git/info/attributes", "src/a filter=probe`n")
+	if ([Text.Encoding]::UTF8.GetString((Invoke-Reference $status).Stdout).Contains(' src/a') -or
+		![Text.Encoding]::UTF8.GetString((Invoke-Reference $changes).Stdout).Contains(' src/a')) {
+		throw 'Expected the clean filter to distinguish literal status'
+	}
+	Set-Warm $status
+	Assert-Route $changes -Caller $owner -Forward
+	# A pending edit must not run a literal incremental filter before
+	# declining, or contaminate the next ordinary status.
+	[File]::WriteAllText("$repo/src/a", 'same')
+	[File]::SetLastWriteTimeUtc("$repo/src/a", [DateTime]::UtcNow.AddHours(-2))
+	Assert-Route $launcher -Caller $owner -Forward
+	Set-Warm $status
+
+	# Internal -c options are also observable by a clean filter. The
+	# original process must handle the complete query with its own inputs.
+	# Keep a real edit on the foreground path. Stock diff can refresh
+	# stat-only changes even with optional locks disabled.
+	$clean = 'cat >/dev/null && if test -n "$GIT_CONFIG_PARAMETERS"; then printf base; else printf filtered; fi'
+	$null = Invoke-Reference @('config', 'filter.probe.clean', $clean)
+	Set-Warm $stage
+	$oid = [Text.Encoding]::UTF8.GetString((Invoke-Reference @('rev-parse', 'HEAD')).Stdout).Trim()
+	$diff = '--no-optional-locks', 'diff', '--no-ext-diff', '--no-textconv',
+		'--name-only', '-z', $oid, '--', 'src'
+	foreach ($query in $launcher, ($status + '--ignored=no'), $diff) {
+		Assert-Route $query -Caller $owner -Forward
 	}
 }
 
@@ -92,6 +172,7 @@ try {
 		'--separate-git-dir', $store, $prepared)
 	$commit = '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
 		'commit', '-qm', 'base'
+	Test-EditorStatus
 	[File]::WriteAllText("$prepared/tracked", 'other')
 	$null = Invoke-Reference @('-C', $prepared, 'add', '--', 'tracked')
 	$null = Invoke-Reference (@('-C', $prepared) + $commit)
@@ -121,13 +202,30 @@ try {
 	Assert-Route $long
 	Assert-Route ($status + @('--', 'deps/empty')) -Forward
 
+	# A staged gitlink update is visible with none and untracked, but
+	# not with all. Every policy must have its own verified exact reply.
+	$changed = ('0' * 39) + '2'
+	$null = Invoke-Reference @('update-index', '--cacheinfo', "160000,$changed,deps/empty")
+	Set-Warm $status
+	foreach ($query in $launcher, $changes, $changesBranch, $ignoreAll,
+		($status + '--ignore-submodules'), ($status + '--ignore-submodules=none'),
+		($status + '--ignore-submodules=untracked')) {
+		Assert-Route $query -Forward
+		Set-Warm $query
+		Assert-Route $query
+	}
+	$null = Invoke-Reference @('update-index', '--cacheinfo', "160000,$oid,deps/empty")
+	Set-Warm $status
+
 	# A preexisting result cannot survive a new name, a nonempty
 	# boundary or replacement of the empty directory by another one.
 	[File]::WriteAllText("$repo/more", 'more')
 	Assert-Route $status -Forward
 	Set-Warm $status
 	Assert-Route $status
+	Set-Warm $launcher
 	[File]::WriteAllText("$link/unknown", 'unknown')
+	Assert-Route $launcher -Forward
 	Assert-Route $status -Forward
 	Set-Warm $status
 	[File]::Delete("$link/unknown")
@@ -199,7 +297,19 @@ try {
 	if ([Convert]::ToBase64String($dirty.Stdout) -ceq [Convert]::ToBase64String($clean.Stdout)) {
 		throw 'Expected the two native submodule results to differ'
 	}
-	Set-Warm $status
+	Set-Warm $stage
+	foreach ($query in $status, $launcher, $changes, $ignoreAll, ($status + '--ignore-submodules=untracked')) {
+		Assert-Route $query -Caller $owner -Forward
+		Assert-Route $query -Forward
+	}
+	# Even all can report a broken external gitdir during index refresh.
+	$config = [File]::ReadAllBytes("$store/config")
+	try {
+		[File]::AppendAllText("$store/config", "`n[bad config`n")
+		Assert-Route $ignoreAll -Caller $owner -ExpectedExit 128 -Forward
+	} finally {
+		[File]::WriteAllBytes("$store/config", $config)
+	}
 	[File]::WriteAllText($log, '')
 	Assert-Route $status -Forward
 	Assert-Route $others -Forward
@@ -212,7 +322,22 @@ try {
 	if (!$seen.Length -or ($seen -cne 'other')) {
 		throw "Unexpected nested filter environment: $seen"
 	}
+
+	# Moving just the external HEAD sends no worktree notification.
+	# The same caller must see the new commit even with dirty and -uno.
+	$plain = '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uno'
+	$dirtyOnly = $plain + '--ignore-submodules=dirty'
+	$queries = $plain, $dirtyOnly, ($dirtyOnly + @('--', 'deps/empty')),
+		@('--no-optional-locks', 'diff', '--name-only')
+	$before = Invoke-Reference $dirtyOnly
+	foreach ($query in $queries) { Assert-Route $query -Caller $owner -Forward }
+	$null = Invoke-Reference (@('-C', $link) + $commit + '--allow-empty')
+	$after = Invoke-Reference $dirtyOnly
+	if ($before.Stdout.Length -or [Text.Encoding]::UTF8.GetString($after.Stdout) -cnotmatch '^1 \.M SC\.\. ') {
+		throw 'Expected only the external submodule HEAD to change'
+	}
+	foreach ($query in $queries) { Assert-Route $query -Caller $owner -Forward }
 	Write-Host 'Submodule cache sharing and native fallback passed.'
 } finally {
-	Remove-TestSandbox @($link, $repo)
+	Remove-TestSandbox @($link, $repo, $editor)
 }

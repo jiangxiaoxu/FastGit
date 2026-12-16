@@ -70,7 +70,9 @@ internal static class GitMetadata
     private static bool IsRootRef(ReadOnlySpan<char> name)
     {
         const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
-        return name.Equals("HEAD", cmp) || name.EndsWith("_HEAD", cmp) ||
+        // A ref named like a full object ID can add an ambiguity warning.
+        return Git.IsFullObjectId(name) ||
+            name.Equals("HEAD", cmp) || name.EndsWith("_HEAD", cmp) ||
             name.Equals("AUTO_MERGE", cmp) || name.Equals("MERGE_AUTOSTASH", cmp) ||
             name.Equals("BISECT_EXPECTED_REV", cmp) ||
             name.Equals("NOTES_MERGE_PARTIAL", cmp) || name.Equals("NOTES_MERGE_REF", cmp);

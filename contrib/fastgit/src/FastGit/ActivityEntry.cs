@@ -175,6 +175,8 @@ internal sealed record ActivityEntry(string Kind, string Command,
             "USN parent path unavailable" or JournalFence.DeletedDirectory or
             "USN directory without matching notifications" or
             "external filter environment changed" or
+            "query requires original Git configuration" or
+            "initialized submodule" or "submodule changed during query" or
             "watcher overflow" or "watcher byte limit" or
             "watcher batch limit" or "invalid notification" or
             "snapshot expired" or

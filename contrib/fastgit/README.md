@@ -43,15 +43,20 @@ fastgit self --help
 | `fastgit --no-optional-locks status` | 不写 Git index, 也不处理其它进程的锁. 同样支持 `GIT_OPTIONAL_LOCKS=0`. |
 | `fastgit status` | 检查状态, 必要时允许刷新文件 stat. 默认遵循仓库的 `status.showUntrackedFiles`. |
 | `fastgit status -uall` | 列出新目录里的文件. `-unormal` 可折叠目录, `-uno` 不查新增文件. |
+| `fastgit --no-optional-locks status --ignore-submodules=none` | 全仓查询保留显式的子模块策略. 也支持 `untracked`, `dirty` 和 `all`. 已初始化的子模块由前台 Git 实查. |
+| `fastgit --no-optional-locks --literal-pathspecs status --porcelain=v2 --branch -z --ignored=no` | 无路径时可复用 Git 的完整输出, 包括分支头. 指定 literal 路径时透传. |
 | `fastgit ls-files` | 从内存索引输出常用的路径, stage, 冲突和标志组合. 支持 `--others --exclude-standard` 常用形式. |
+| `fastgit ls-files --others --exclude-standard -z -- <路径>...` | 支持普通相对路径, `:(glob)` 和 `:(top,glob)`. 由 Git 匹配原参数, 局部查询与全仓清单分开缓存. |
 | `fastgit update-index --refresh` | 显式写入. 只刷新匹配的 stat, 保留暂存内容及 Git 的 needs update 语义. `--no-optional-locks` 不会禁止此命令写入. |
 | `fastgit diff --cached --name-only` | 可复用只读路径清单. 还支持部分 `diff-files`, `diff-index` 和 `--no-optional-locks diff` 组合. |
+| `fastgit --no-optional-locks diff --name-only -z <完整提交 ID> -- <路径>...` | 比较单个 SHA-1 或 SHA-256 提交与工作树. 缓存键保留提交和每个路径参数. 首次查询仍由 Git 比较. |
 | `fastgit add`, `commit`, `push`, `lfs` 等 | 由 Git 实际执行, 继承调用者的工作目录, 环境和标准流. |
 
 `fastgit self explain -- <Git 参数>` 只预览静态路由. 加速器对工作树根目录和常见选项做优化. 在子目录调用, 替代索引, 复杂全局参数, 特殊路径规则或不支持的 Git 布局下可直接透传. 透传保留原生副作用. 脚本只想刷新元数据时不要把文件名追加在 `update-index --refresh` 后面, Git 会把后续路径作为索引更新操作处理.
 
 ### 文件变化如何变为可见
 
+- `self start` 只启动服务. 同一工作树既要全仓状态又要完整未跟踪清单时, 先查 `--no-optional-locks status --porcelain=v2 -z -uall`. 已核验的完整状态可直接回答无路径的 `ls-files --others --exclude-standard`. 反过来只得到文件名, 首次状态查询仍要检查已跟踪文件. 只需要状态时直接查即可.
 - 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 空闲 30 分钟后释放快照, 索引和目录监控, 保留服务进程. 下次查询按需重建缓存.
 - 大型索引的常用机器状态由 FastGit 直接扫描. Git 确认 HEAD 与暂存区一致后, FastGit 枚举所有含已跟踪文件的目录, 匹配索引 stat, 复核内容和缺失项. 对未跟踪子树, 交给 Git 应用忽略规则并列出文件, 保留 normal 折叠语义. `-uno` 使用已跟踪文件属性扫描.
 - 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. 内部 Git 只读 `status` 继承 `core.fscache`, 同时关闭 `core.fsmonitor` 和 `core.untrackedCache`. 自研扫描不受此选项影响. 索引写回前的核验和 `verify` 的独立磁盘对照仍关闭三项缓存. 透传命令保留用户配置.

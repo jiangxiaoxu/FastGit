@@ -13,20 +13,31 @@ internal sealed partial class Repository
 
     private object? CachedStatus(Route route, out StatusRequest request)
     {
-        request = StatusRequest.Parse(route.Args, layout.Untracked, route.Terminal);
-        if (route.Config.Length == 0 && request.Format != null && layout.CanRender)
-            return records.GetValueOrDefault(request.Mode);
+        request = route.Status!;
+        if (route.GlobalOptions.Length == 0 && request.Format != null && layout.CanRender)
+            return records.GetValueOrDefault(request.Mode ?? layout.Untracked);
         // Gitlinks never use a narrowed pathspec or a names-only key.
-        var key = ExactKey(route, ["status", .. route.Args]);
+        var key = ExactKey(route);
         return exact.TryGetValue((key, null), out var reply) ? reply : null;
+    }
+
+    // Even --ignore-submodules=all can consult a gitlink's HEAD during
+    // refresh. A gitfile can point to a separate, unwatched repository.
+    // Check the marker on both sides of a read, even for the original caller.
+    private bool HasSubmoduleRepository()
+    {
+        foreach (ref readonly var link in Index.Gitlinks.AsSpan())
+        {
+            var marker = PathProbe.Read(Path.Combine(root, link.Path, ".git"));
+            if (marker.Opened || marker.Listed) return true;
+        }
+        return false;
     }
 
     private EmptyGitlinks? ObserveGitlinks(Route route) =>
         !layout.HasPromisor && !layout.NeedsExactEnvironment &&
-        !layout.HasSubmoduleSummary &&
-        watch!.IndexStamp != default && Index.HasGitlinks &&
-        CachedStatus(route, out _) == null
-            ? EmptyGitlinks.Capture(root, Index, watch.RootIdentity.Volume)
+        !layout.HasSubmoduleSummary && CachedStatus(route, out _) == null
+            ? EmptyGitlinks.Capture(root, Index, watch!.RootIdentity.Volume)
             : null;
 
     // An initialization can race a Git child after any directory probe.
@@ -35,7 +46,7 @@ internal sealed partial class Repository
     private Result? ReuseGitlinkStatus(Route route)
     {
         if (route.Operation != Operation.Status || route.OptionalLocks ||
-            !watch!.HasCurrentBaseline || !OrdinaryStatus(route) ||
+            !watch!.HasCurrentBaseline || route.Status is not { Ordinary: true } ||
             route.Terminal && (layout.HasPager ||
                 layout.HasColumns && StatusRequest.MayUseColumns(route.Args)) ||
             CachedStatus(route, out var request) is not { } snapshot ||
@@ -70,9 +81,8 @@ internal sealed class EmptyGitlinks
     internal static EmptyGitlinks? Capture(string root, GitIndex index, ulong volume)
     {
         var proof = new EmptyGitlinks();
-        foreach (ref readonly var entry in index.Entries.AsSpan())
+        foreach (ref readonly var entry in index.Gitlinks.AsSpan())
         {
-            if (entry.Mode != 0xe000) continue;
             if (entry.Stage != 0 || entry.SkipWorktree || entry.AssumeValid ||
                 entry.IntentToAdd) return null;
             string path = root;

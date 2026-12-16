@@ -112,12 +112,15 @@ function Test-JournalFallback($Before, $After) {
 
 # If a vanished parent could not be resolved, the new watch can still
 # have a journal. Never apply this exception to worktree mismatches.
-function Test-ReadReset($Before, $After) {
+function Test-ReadReset($Before, $After, [switch]$DeferredDelete) {
 	$Before.journal -and $After.running -and $After.watching -and
 		$Before.pid -eq $After.pid -and
 		$After.overflows -eq $Before.overflows + 1 -and
 		$After.lastGap -eq $After.lastInvalidation -and
 		($After.lastGap -eq 'USN parent open failed: 87' -or
+		 ($DeferredDelete -and $After.lastGap -eq 'USN missing parent' -and
+			$After.lastGapDetail -eq 'delete history mismatch' -and
+			$After.hits -eq $Before.hits -and $After.gitCalls -gt $Before.gitCalls) -or
 		 (!$After.journal -and $After.lastGap -in
 			'USN parent open failed: 5', 'USN parent limit',
 			'USN time limit'))
@@ -125,8 +128,8 @@ function Test-ReadReset($Before, $After) {
 
 # Call only after confirming the output and index invariants.
 function Assert-ReadContinuity($Before, $After, [string]$Context,
-	[switch]$IndexOnly, [switch]$Others) {
-	if (!(Test-ReadReset $Before $After)) { return }
+	[switch]$IndexOnly, [switch]$Others, [switch]$DeferredDelete) {
+	if (!(Test-ReadReset $Before $After -DeferredDelete:$DeferredDelete)) { return }
 	$reused = $IndexOnly -and $After.hits -eq $Before.hits + 1 -and
 		$After.misses -eq $Before.misses -and $After.cachedReplies -gt 0
 	if ($After.baselineStarts -ne $Before.baselineStarts + 1 -or

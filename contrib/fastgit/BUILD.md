@@ -174,14 +174,24 @@ copy checked against the expected SHA-256 before publication.
 - `builtin/commit.c` tries the prepared status query after option and
   pathspec validation. Other eligible builtins use the hook in
   `run_builtin()`. The management entry is `git fastgit`.
+- `builtin/diff.c` skips the final optional index refresh for the
+  packaged service reader. Stock Git can refresh even with
+  `--no-optional-locks`, so the standalone backend runs worktree diffs
+  against a private index with the original bytes and modification time.
+  Both paths keep diffcore's filtering of stat-only changes.
 - `src/FastGit/NativeClient.cs` exports the NativeAOT entry points for
   preparation, execution, writer rechecks and exit notification.
   `fastgit_prepare_v2` distinguishes readers from native writers.
   `fastgit_execute_v4` checks Git's worktree root and default index
   after setup, including linked worktrees and subdirectory writers.
-  `Commands/Route.cs` limits read-only status overrides. Exact snapshots
-  are keyed by arguments and overrides. The separate writer allowlist
-  leaves configuration and editors in the foreground process.
+  `Commands/Route.cs` parses the status, diff and untracked listing
+  requests on both ends of the pipe. Keep global options and the original
+  argument order in the exact key. A literal status flag belongs to the
+  request, never to the daemon environment. `Commands/DiffRequest.cs`
+  separates revisions from pathspecs. A worktree diff with a revision
+  verifies the commit on a miss. Changes to objects and references
+  invalidate exact replies. The separate writer allowlist leaves
+  configuration and editors in the foreground process.
 - `Service.cs` manages the per-user, per-distribution worktree service.
   It compares release fingerprints and loaded assembly versions before
   a new active request can execute. This detects an old daemon image
@@ -562,6 +572,8 @@ against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
 client among shells, IDEs and Codex, including Chinese UTF-8 locales.
 The `SubmoduleReuse.ps1` cases cover empty and initialized submodules.
+`CommitDiff.ps1` covers SHA-1 and SHA-256 comparisons, object loss and
+replacement, pathspecs and stat-only refreshes.
 `Listings.ps1` checks independent untracked reads. Its optional
 `-Overflow` run stresses the metadata watch in a linked worktree.
 The packaged run also alternates launchers and checks a change to

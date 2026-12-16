@@ -173,6 +173,30 @@ replies share a separate cache of up to 32 entries and 64 MiB, with a
 recently used replies first. Index changes invalidate all listings.
 Keeping a reply longer does not extend the snapshot validation interval.
 
+For whole-tree reads, `git --no-optional-locks status` accepts explicit
+`--ignore-submodules` policies and `--ignored=no`. A global
+`--literal-pathspecs` can accompany a machine-readable status with no
+paths. Git supplies the exact output, including requested branch headers.
+Queries that would need to inspect an initialized submodule run in
+the foreground so changes in a separate Git directory remain visible.
+
+Repeated `ls-files --others --exclude-standard` calls with relative
+paths, `:(glob)` or `:(top,glob)` can reuse Git's response for those
+arguments. A path-limited result never populates the whole-tree list.
+The same pathspecs can limit a redirected
+`git --no-optional-locks diff --name-only -z <commit> -- <paths>`.
+Use a single full commit ID or `HEAD`. A different ID, path list or
+output format has its own cache entry. The first request can still
+require a full traversal.
+
+`git fastgit start` starts the service without scanning. If a workflow
+needs both status and a complete list of untracked files, ask for
+`git --no-optional-locks status --porcelain=v2 -z -uall` first. Its
+verified records can also serve `ls-files --others --exclude-standard`
+without pathspecs. A standalone listing does not check tracked contents
+or prepare a full status snapshot. After an edit it can leave those
+checks for the next status request.
+
 The daemon collects Windows notifications between commands. It combines
 repeated edits, keeps both names of a rename and checks metadata for
 ordinary tracked files. It runs no background content filters. The next
@@ -372,8 +396,8 @@ that shared snapshot. Custom filters, partial clones, submodules and
 different configuration paths can require the original environment.
 With uninitialized submodules, a compatible `--no-optional-locks status`
 can share an existing result if all submodule directories are present,
-empty and unchanged. Updates, new output formats and initialized
-submodules still require the original caller's environment or native Git.
+empty and unchanged. Updates and new output formats still require
+the original caller's environment or native Git.
 Keep clients on the same installation and worktree root.
 The `cmd\git.exe` launcher and `ucrt64\bin\git.exe` can share reads
 when the only difference before the bundled tools is a missing

@@ -42,7 +42,8 @@ public sealed class GitMetadataTests
             Assert.Equal(GitChange.Layout, GitMetadata.Classify(path, Modified, false, false));
         Assert.Equal(GitChange.Objects, GitMetadata.Classify("objects/pack/p.idx", Added, false, false));
         Assert.Equal(GitChange.Lfs, GitMetadata.Classify("lfs/tmp/2", Added, false, false));
-        foreach (string path in new[] { "FETCH_HEAD", "worktrees/other/HEAD" })
+        foreach (string path in new[] { "FETCH_HEAD", "worktrees/other/HEAD",
+            new string('A', 40), new string('f', 64) })
         {
             Assert.Equal(GitChange.Header, GitMetadata.Classify(path, Modified, false, false));
             Assert.Equal(GitChange.Refs, GitMetadata.Classify(path, Modified, false, true));

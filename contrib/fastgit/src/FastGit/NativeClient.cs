@@ -49,6 +49,7 @@ internal static unsafe class NativeClient
 
             List<string> args = new(globalCount + count);
             bool writerOptions = true;
+            bool literal = false;
             for (int i = 0; i < globalCount; i++)
             {
                 switch (Argument(globals[i]))
@@ -56,6 +57,10 @@ internal static unsafe class NativeClient
                     case "-C": i++; break; // handle_options already changed directory
                     case "-P": case "--no-pager": break;
                     case "--no-optional-locks": args.Add("--no-optional-locks"); break;
+                    case "--literal-pathspecs":
+                        literal = true;
+                        args.Add("--literal-pathspecs");
+                        break;
                     case "-c" when i + 1 < globalCount:
                         args.Add("-c");
                         var setting = Argument(globals[++i]);
@@ -70,6 +75,9 @@ internal static unsafe class NativeClient
             // Carry this invocation's -c switches with the query, not with
             // the long-lived process. Unknown overrides stay native.
             Git.CallerEnvironment.Remove("GIT_CONFIG_PARAMETERS");
+            // handle_options also exported this switch for the builtin.
+            // Pass it on the request, never to the daemon's environment.
+            if (literal) Git.CallerEnvironment.Remove("GIT_LITERAL_PATHSPECS");
             string name = Argument(command[0]);
             bool management = name == "fastgit";
             if (management && args.Contains("-c")) return 0;
@@ -77,6 +85,7 @@ internal static unsafe class NativeClient
             for (int i = 1; i < count; i++) args.Add(Argument(command[i]));
 
             var route = Route.Parse(args.ToArray(), terminal != 0);
+            if (literal && route.Operation != Operation.Status) return 0;
             if (route.Operation == Operation.Forward &&
                 !management && name != "status")
             {

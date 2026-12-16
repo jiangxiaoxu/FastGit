@@ -7,22 +7,28 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
     // Reporting a missing worktree must not start a new daemon.
     public bool Passive => Operation == Operation.Self && Args is ["stop" or "stats" or "status", ..];
 
-    public string[] Config { get; init; } = [];
+    public string[] GlobalOptions { get; init; } = [];
     public StatusDisplay? Display { get; init; }
+    public StatusRequest? Status { get; init; }
+    public DiffRequest? Diff { get; init; }
+    public OtherListings.Scope? OtherScope { get; init; }
+    public bool InspectsSubmodules => Status != null || Diff is { Cached: false };
 
     public static Route Parse(string[] args, bool terminal)
     {
         var cwd = Environment.CurrentDirectory;
         var locks = Environment.GetEnvironmentVariable("GIT_OPTIONAL_LOCKS")?.ToLowerInvariant();
         bool optional = locks is null or "1" or "true" or "on" or "yes";
-        bool delegateOnly = false;
+        bool delegateOnly = false, literal = false;
         List<string>? config = null;
         int i = 0;
         while (i < args.Length)
         {
             if (args[i] == "--no-optional-locks")
                 optional = false;
-            else if (args[i] is "--no-pager" or "--literal-pathspecs" or "--no-literal-pathspecs"
+            else if (args[i] == "--literal-pathspecs")
+                literal = true;
+            else if (args[i] is "--no-pager" or "--no-literal-pathspecs"
                 or "--glob-pathspecs" or "--noglob-pathspecs" or "--icase-pathspecs")
                 delegateOnly = true;
             else if (args[i] == "-c" && i + 1 < args.Length &&
@@ -60,11 +66,19 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
         if (name is "status" or "ls-files" && tail.Length != 0 &&
             Array.IndexOf(tail, "--") == tail.Length - 1)
             tail = tail[..^1];
-        // Only read-only, machine-readable status can opt into the narrow
-        // override list. Never discard any caller-supplied configuration.
-        if (config != null && (optional || name != "status" ||
-            !tail.TakeWhile(x => x != "--").Any(x => x is "--porcelain" or "--porcelain=v1" or "--porcelain=v2" or "-z")))
-            return Forward();
+        // Keep the global switch on the wire and in the exact reply key.
+        // Only accept a whole-tree query, never reinterpret literal names.
+        if (config != null || literal)
+        {
+            bool machineRead = !optional && name == "status" &&
+                tail.TakeWhile(x => x != "--").Any(x => x is "--porcelain" or
+                    "--porcelain=v1" or "--porcelain=v2" or "-z");
+            if (config != null && !machineRead) return Forward();
+            if (literal && machineRead && config == null && !tail.Contains("--"))
+                config = ["--literal-pathspecs"];
+            else if (literal)
+                delegateOnly = true; // Retain the command for native writer checks.
+        }
         if (name == "self" && !delegateOnly)
             return new(cwd, Operation.Self, tail, false, terminal, name);
         if (delegateOnly || name is not ("ls-files" or "status" or "update-index" or "diff" or "diff-index" or "diff-files") ||
@@ -72,16 +86,22 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
             ContextBlocker() != null || !IsRoot(cwd))
             return new(cwd, Operation.Forward, tail, optional, terminal, name);
 
+        var status = name == "status"
+            ? StatusRequest.Parse(tail, optional, terminal, literal) : null;
+        var diff = !terminal && name is ("diff" or "diff-index" or "diff-files")
+            ? DiffRequest.Parse(name, tail, optional) : null;
+        var others = name == "ls-files" ? OtherListings.Parse(tail) : null;
         var operation = name switch
         {
-            "status" when StatusRequest.Supports(tail) => Operation.Status,
-            "diff" or "diff-index" or "diff-files" when !terminal && CanCacheDiff(name, tail, optional) => Operation.Diff,
-            "ls-files" when IsOthers(tail) => Operation.Others,
+            _ when status != null => Operation.Status,
+            _ when diff != null => Operation.Diff,
+            _ when others != null => Operation.Others,
             "ls-files" when LsFiles.Supports(tail) => Operation.Files,
             "update-index" when IsRefresh(tail) => Operation.Refresh,
             _ => Operation.Forward
         };
-        return new(cwd, operation, tail, optional, terminal, name) { Config = config?.ToArray() ?? [] };
+        return new(cwd, operation, tail, optional, terminal, name)
+            { GlobalOptions = config?.ToArray() ?? [], Status = status, Diff = diff, OtherScope = others };
 
         Route Forward() => new(cwd, Operation.Forward, args, optional, terminal, "");
     }
@@ -133,27 +153,8 @@ internal sealed record Route(string Root, Operation Operation, string[] Args, bo
         return null;
     }
 
-    private static bool CanCacheDiff(string command, string[] args, bool optionalLocks)
-    {
-        // 仅缓存可复用的路径清单和退出码. 工作区 diff 默认可能刷新 stat, 保持前台执行.
-        var options = args.TakeWhile(x => x != "--").ToArray();
-        // Git can infer --no-index with two paths. The second input may
-        // be outside the worktree, or the command may need caller stdin.
-        if (command == "diff" && args.Length == options.Length + 3) return false;
-        if (command == "diff" && optionalLocks && !options.Any(x => x is "--cached" or "--staged")) return false;
-        return options.Any(x => x is "--name-only" or "--name-status" or "--raw" or "--quiet") &&
-            options.All(x => x is "--name-only" or "--name-status" or "--raw" or "--quiet" or "--exit-code"
-                or "--cached" or "--staged" or "--no-renames" or "--no-ext-diff" or "--no-textconv"
-                or "--full-index" or "--no-abbrev" or "--ita-invisible-in-index" or "--diff-filter=ADMTU"
-                or "-z" or "HEAD");
-    }
-
     private static bool IsRefresh(string[] args) =>
         args.Count(x => x is "--refresh" or "--really-refresh") == 1 &&
         args.All(x => x is "--refresh" or "--really-refresh" or "-q" or "--ignore-submodules") &&
         args[^1] is "--refresh" or "--really-refresh";
-
-    private static bool IsOthers(string[] args) =>
-        args.Any(x => x is "--others" or "-o") && args.Contains("--exclude-standard") &&
-        args.All(x => x is "--others" or "-o" or "--exclude-standard" or "-z" or "--full-name");
 }

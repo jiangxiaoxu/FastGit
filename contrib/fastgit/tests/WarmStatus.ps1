@@ -403,6 +403,34 @@ function Test-WarmStatus([string]$Scenario, [switch]$ReadOnly) {
 	$null = Invoke-Program $Exe @('self', 'stop')
 }
 
+function Test-RemovedGitlink {
+	# No gitlink remains in the index. The default diff-index probe
+	# can still hide a staged deletion that status has to report.
+	$scenario = 'last gitlink removed'
+	$readOnly = $true
+	$head = $utf8.GetString((Invoke-Native @('rev-parse', 'HEAD')).Stdout).Trim()
+	$modules = "$repo/.gitmodules"
+	[File]::WriteAllLines($modules, [string[]]@(
+		'[submodule "dep"]', 'path = dep', 'url = ./unused', 'ignore = all'))
+	[File]::SetLastWriteTimeUtc($modules, $stamp)
+	$null = Invoke-Native @('add', '--', '.gitmodules')
+	$null = Invoke-Native @('update-index', '--add', '--cacheinfo', "160000,$head,dep")
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+		'commit', '-qm', 'add ignored submodule')
+	$null = Invoke-Native @('update-index', '--force-remove', '--', 'dep')
+	$null = Invoke-Native @('diff-index', '--cached', '--quiet', 'HEAD', '--')
+	$initialIndex = Get-IndexState
+	$policy = $all + '--no-renames' + '--ignore-submodules=none'
+	$expected = Invoke-Native ($scan + $policy)
+	if ($utf8.GetString($expected.Stdout) -cnotmatch '^1 D\. S\.\.\. .* dep\0$') {
+		throw 'Expected Git to report the staged gitlink deletion'
+	}
+	$null = Get-HotReadStats { Compare-Status $policy }
+	$null = Get-HotReadStats { Compare-Status ($all + '--ignore-submodules=all') }
+	$null = Compare-Status $all
+	Write-Host 'Staged deletion of the last gitlink passed.'
+}
+
 function Test-WarmSequence {
 	if ($scenario -eq 'modes') {
 		$last = Compare-Status $none
@@ -579,6 +607,11 @@ try {
 		throw 'Expected 320 tracked worktree changes'
 	}
 	Test-WarmStatus 'bulk'
+	foreach ($file in ($bulk + $base[99..630])) {
+		[File]::WriteAllText($file, 'base')
+		[File]::SetLastWriteTimeUtc($file, $stamp)
+	}
+	Test-RemovedGitlink
 } finally {
 	Remove-TestSandbox @($repo)
 }

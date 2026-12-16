@@ -67,7 +67,7 @@ function Assert-Hit([string[]]$Command, $Before) {
 	$after
 }
 
-function Test-IndependentListing([scriptblock]$OnWarm) {
+function Test-IndependentListing([scriptblock]$OnWarm, [string[]]$Command = $others) {
 	Invoke-MonitoredTrial {
 		param($retry)
 		if ($retry) {
@@ -75,8 +75,8 @@ function Test-IndependentListing([scriptblock]$OnWarm) {
 			$null = Read-Checked $stage
 		}
 		$before = Get-Stats
-		$after = Read-Checked $others
-		Assert-ReadContinuity $before $after "cold $others" -Others
+		$after = Read-Checked $Command
+		Assert-ReadContinuity $before $after "cold $Command" -Others
 		if ($after.observedAt -or $after.fullScans -ne $before.fullScans -or
 			$after.statScans -ne $before.statScans -or
 			$after.untrackedScans -ne $before.untrackedScans + 1 -or
@@ -91,7 +91,7 @@ function Test-IndependentListing([scriptblock]$OnWarm) {
 			Write-Host 'USN unavailable. Checking listing output without requiring reuse across writes.'
 			return
 		}
-		$warm = Assert-Hit $others $after
+		$warm = Assert-Hit $Command $after
 		if ($OnWarm) { & $OnWarm $warm }
 	}
 }
@@ -167,6 +167,86 @@ function Set-SameStamp([string]$Path, [byte[]]$Data) {
 	[File]::SetLastWriteTimeUtc($Path, $stamp)
 }
 
+function Test-ScopedListings([string]$Repo) {
+	$index = "$repo/.git/index"
+	[void][Directory]::CreateDirectory("$repo/Source")
+	[void][Directory]::CreateDirectory("$repo/Plugins/Unit/Source")
+	$null = Invoke-Native @('init', '-q', '-b', 'main', '--object-format=sha1')
+	$ignore = "$repo/Source/.gitignore"
+	[File]::WriteAllText($ignore, "hidden.cpp`n")
+	$null = Invoke-Native @('add', '--', 'Source/.gitignore')
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
+	foreach ($name in 'Source/Feature.cpp', 'Source/hidden.cpp', 'Source/other 名.txt',
+		'Plugins/Unit/Source/Mod.cpp', 'loose', '-z', '--') {
+		[File]::WriteAllText("$repo/$name", 'data')
+	}
+	$roots = $others + '--', 'Source', 'Plugins'
+	$globs = $others + '--', ':(top,glob)**/Source/**/*.cpp', ':(glob)**/Source/**/*.h'
+	$globs += 1..42 | ForEach-Object { ":(top,glob)Config/$_/**" }
+	$null = Invoke-Native $others
+	$null = Get-HotReadStats { Read-Checked $stage }
+	Test-IndependentListing -Command $roots
+	$before = Get-Stats
+	$full = Read-Checked $others 'loose\0'
+	if (Test-JournalFallback $before $full) {
+		# A reset during the full listing retired the scoped reply.
+		# Populate it again and require both to hit on the new watch.
+		$full = Assert-Hit $others (Read-Checked $roots)
+	}
+	$null = Assert-Hit $roots $full
+
+	# Neither a folded nor a complete status view can answer a pathspec.
+	$normal = Read-Checked ($status + '-unormal')
+	$cold = Read-Checked $globs '^Plugins/Unit/Source/Mod\.cpp\0Source/Feature\.cpp\0$'
+	if ($cold.untrackedScans -ne $normal.untrackedScans + 1) {
+		throw 'Expected one independent scoped traversal after normal status'
+	}
+	$null = Assert-Hit $globs $cold
+	$null = Read-Checked ($status + '-uall')
+	$null = Get-HotReadStats { Read-Checked ($text + 'Source', 'Plugins') }
+	$null = Read-Checked ($text + '--', '-z', '--') '^--\n-z\n$'
+	$null = Read-Checked ($others + '--', 'Source/')
+	$null = Get-HotReadStats { Read-Checked ($others + '--', 'source/') }
+	$missing = $others + '--', 'missing'
+	$null = Get-HotReadStats { Read-Checked $missing '\A\z' }
+	[File]::WriteAllText("$repo/missing", 'new')
+	$null = Read-Checked $missing '^missing\0$'
+	$null = Read-Checked $globs
+	[File]::Move("$repo/Source/Feature.cpp", "$repo/Source/rename.cpp")
+	$null = Read-Checked $globs 'Source/rename\.cpp\0'
+	Set-SameStamp $ignore ($utf8.GetBytes("rename.cpp`n"))
+	$null = Read-Checked $globs 'Source/hidden\.cpp\0'
+	$null = Invoke-Native @('add', '--', 'Source/hidden.cpp')
+	$null = Read-Checked $globs '^Plugins/Unit/Source/Mod\.cpp\0$'
+	$null = Read-Checked $others 'loose\0'
+
+	# Attribute rules, errors and options after a path stay with Git.
+	$before = Get-Stats
+	foreach ($tail in @('--', ':(attr:policy)Source'), @('--', ':(bad)Source'),
+		@('--', ''), @('--', '../outside'), @('Source', '--bad-option')) {
+		$command = $others + $tail
+		$actual = Invoke-Program $client $command -ExpectedExit -1
+		$expected = Invoke-Program $Git $command -Environment @{ FASTGIT_BYPASS = '1' } -ExpectedExit -1
+		Assert-ProgramEqual $actual $expected "$command"
+	}
+	$after = Get-Stats
+	if ($after.gitCalls -ne $before.gitCalls -or $after.hits -ne $before.hits) {
+		throw 'An unsupported pathspec or option reached the cache'
+	}
+
+	# With this common prefix Git prunes the gitlink and lists its child.
+	$null = Invoke-Native @('update-index', '--add', '--cacheinfo', "160000,$('1' * 40),Plugins")
+	$before = Get-HotReadStats { Read-Checked $roots '^Source/other 名\.txt\0$' }
+	$deep = $others + '--', 'Plugins/Unit/Source/Mod.cpp'
+	Assert-ProgramEqual (Invoke-Program $client $deep) (Invoke-Native $deep) 'gitlink prefix'
+	$after = Get-Stats
+	if ($after.forwarded -ne $before.forwarded + 1 -or
+		$after.untrackedScans -ne $before.untrackedScans) {
+		throw 'A pathspec below a gitlink must use foreground Git'
+	}
+}
+
 function Test-OtherInputs([string]$Repo) {
 	[void][Directory]::CreateDirectory($repo)
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
@@ -180,6 +260,13 @@ function Test-OtherInputs([string]$Repo) {
 			$null = Invoke-Native @('add', '--', 'anchor')
 		}
 		[File]::WriteAllText($child, 'one')
+		if ($indexed) {
+			$scoped = $others + '--', 'nested/child'
+			foreach ($value in $valid, "invalid`n", $valid) {
+				[File]::WriteAllText($head, $value)
+				Assert-ProgramEqual (Invoke-Program $client $scoped) (Invoke-Native $scoped) 'nested child'
+			}
+		}
 		# Neither direction changes the worktree. With no child, even
 		# the empty reply hides a dependency on the external gitdir.
 		foreach ($name in 'nested/', 'nested/child', 'nested/', '', 'nested/') {
@@ -362,6 +449,7 @@ $sandbox = New-TestSandbox
 $main = "$sandbox/main"
 $repo = "$sandbox/tree"
 $special = "$sandbox/other"
+$scoped = "$sandbox/scoped"
 $saved = "$sandbox/saved"
 $large = "$sandbox/large"
 $linkedRule = "$sandbox/linked-rule"
@@ -470,10 +558,11 @@ try {
 		$before = $after
 	}
 	Test-SavedWrites $saved
+	Test-ScopedListings $scoped
 	Test-OtherInputs $special
 	Test-LinkedIgnore $linkedRule
 	if ($client -ne $Exe) { Test-LargeListing $large }
 	Write-Host 'Index and independent untracked listings passed.'
 } finally {
-	Remove-TestSandbox @($repo, $saved, $special, $linkedRule, $large)
+	Remove-TestSandbox @($repo, $saved, $scoped, $special, $linkedRule, $large)
 }
