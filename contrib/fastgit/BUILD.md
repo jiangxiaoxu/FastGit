@@ -32,16 +32,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.12 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.13 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.12-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.12-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.12-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.12-SHA256SUMS` with all three hashes
+- `FastGit-0.5.13-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.13-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.13-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.13-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.12-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.13-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -269,9 +269,11 @@ copy checked against the expected SHA-256 before publication.
   Writers check for an existing daemon without starting one. Waiting
   for a busy pipe and exchanging the request share a 50 ms budget.
   A timeout, absent service or missing worktree snapshot requests a
-  native FSMonitor recheck. An index listing cannot describe changes
-  made before the watch began. `builtin/add.c` limits the extra checks
-  to Git's parsed pathspec. Explicit FSMonitor flag edits bypass hints.
+  native FSMonitor recheck. A Git snapshot built with FSCache can miss
+  earlier edits through another hard link. Request a recheck unless a
+  complete refresh plan provides the dirty paths. `builtin/add.c` limits
+  the extra checks to Git's parsed pathspec. Explicit FSMonitor flag
+  edits bypass hints.
   `sequencer.c` rechecks after an external command or a todo editor.
   Exit notifications cover success and conflicts.
   Background prefetch checks the published file and never
@@ -376,6 +378,13 @@ copy checked against the expected SHA-256 before publication.
   separately from the tracked worktree records. When the repository
   has `objects/info/alternates`, the service cannot watch all object
   stores and does not cache exact replies.
+  For a bundled index transition, `--internal-worktree-paths=<bytes>`
+  reads NUL-terminated literal UTF-8 paths on stdin. Resolve each name
+  and its directory prefix separately in the sorted index. Use the
+  in-memory `CE_MATCHED` flags only for the worktree comparison.
+  The service keeps up to 131,072 pending paths between requests.
+  Large USN batches index up to 65,536 parent IDs and retain up to
+  262,144 write records. Missing evidence still invalidates the view.
   An index replacement can change the untracked set even if the old
   bytes are restored. Index changes during the query, monitoring gaps
   and ambiguous filter inputs can require a new baseline. A second
@@ -396,8 +405,12 @@ copy checked against the expected SHA-256 before publication.
   and uninstaller controls to `setup/Processes.iss`. The daemon's stop
   event is scoped to the installation and PID. The native FSMonitor
   client checks the server process before sending a quit packet.
-- `Repository.cs` owns snapshots. Baselines disable Git's filesystem
-  caches. The file watcher and optional USN journal invalidate stale data.
+- `Repository.cs` owns snapshots. Read-only Git status uses
+  `Git.StatusOptions` to disable FSMonitor and the untracked cache.
+  A different `core.fscache` override cannot use a Git baseline to
+  narrow a pathspec. Keep `Git.DiskOptions` for content checks, index
+  writes and independent verification. The file watcher and optional
+  USN journal invalidate stale data.
   After a gap, only pure index listings can cross a watch reset. Check
   the worktree, repository layout, configuration, rule signatures and
   complete index bytes, even for `index.skipHash`. Never carry a worktree
@@ -621,8 +634,8 @@ It checks unregistered directories, same-version retries, altered files
 and broken links. For a live upgrade, pass the absolute path to a verified
 older FastGit portable ZIP on the same Git base. The test reconstructs
 the installed layout, keeps Git commands running and checks rollback,
-interruption, recovery, daemon replacement and cleanup. Check all six
-supported upgrade paths for 0.5.12.
+interruption, recovery, daemon replacement and cleanup. Check all seven
+supported upgrade paths for 0.5.13.
 
 ```powershell
 just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
@@ -631,6 +644,7 @@ just test-hot-update D:\Releases\FastGit-0.5.8-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.9-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.10-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.11-PortableGit-2.56.1.2-64-bit.zip
+just test-hot-update D:\Releases\FastGit-0.5.12-PortableGit-2.56.1.2-64-bit.zip
 ```
 
 The benchmark compares the portable and stock Git launchers. It reads

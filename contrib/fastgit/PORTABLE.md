@@ -37,14 +37,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.12)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.13)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.12`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.13`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -252,9 +252,9 @@ Independent listings skip this pass. For a stable set of links within
 one worktree, status can check all the names, even if the write used
 an ignored name. For larger indexes, a Git-built baseline or an initial
 `-uno` stat scan can miss external writes. The same applies to a watch
-without journal access. If another
-tool edits such a link, use `git fastgit cache invalidate` before
-the next status or run the disk check under [Diagnostics](#diagnostics).
+without journal access. If another tool edits such a link, run the
+disk check under [Diagnostics](#diagnostics). Clearing the snapshot
+alone cannot repair stale file information in a directory listing.
 
 On NTFS, deleting a file with a live handle can move it to a protected
 system directory. Opening that parent by ID can return error 5. FastGit
@@ -336,8 +336,8 @@ each creation outside the monitored paths and the creation, write
 and deletion of the directory's sole file.
 Unresolved changes still require a fresh baseline.
 
-For indexes with more than 4,096 entries, a foreground read can use
-a 40 ms budget to check a large journal batch. Writer probes keep
+For indexes with more than 4,096 entries, foreground reads and index
+prefetch can use 40 ms to check a large journal batch. Writer probes keep
 the shorter budget. During a long scan, two successive checks that
 cannot open the same parent due to access denial can end the scan
 early and hand the request back to Git. Exceeding a hard limit on file
@@ -496,9 +496,10 @@ after acquiring the lock and finishing any `--pathspec-from-file=-`
 input. Reported edits can invalidate stale FSMonitor results. The
 daemon cannot mark a file clean for a writer. An empty service or an
 index listing alone cannot account for edits made before the watch.
+The same precaution applies to a Git snapshot built with FSCache
+unless a full refresh has independently checked the tracked files.
 In these cases supported writers recheck the working files they need.
-This can cost more on a large FSMonitor-enabled tree. Run a read-only
-porcelain status first to establish a worktree snapshot.
+This can cost more on a large FSMonitor-enabled tree.
 
 Rebase can request fresh hints after a todo editor or an external
 `exec` command. The service can prefetch a published index at command
@@ -506,11 +507,13 @@ exit, even after a conflict. It never retries a command that wrote an
 index.
 
 The next status checks the actual index, HEAD and notifications,
-including changes made by other Git installations. For ordinary files
-it can reuse unchanged paths and recheck changed files. Git compares
-the entire staging area with HEAD for rename detection and interprets
-unmerged stages. Special entries, lost events or changes beyond the
-bounded path list can require a full scan. A scoped status may skip its
+including changes made by other Git installations. The daemon keeps
+the complete index delta across large adds. It sends worktree paths
+to the bundled Git on stdin, so the Windows command line does not
+limit the batch. Git still compares the entire staging area with HEAD
+for rename detection and interprets unmerged stages. Special entries,
+lost events or a path list or status over 64 MiB can require a fresh
+baseline. A scoped status may skip its
 stat write. An explicit `git update-index --refresh` still verifies
 eligibility for a complete refresh.
 
@@ -523,13 +526,23 @@ Use `git fastgit stats --full --json` to see how much work was shared.
 - `indexWrites` counts the daemon's own stat updates. It excludes
   index files published by Git.
 
-The fork leaves `core.fsmonitor`, `core.fscache` and
-`core.untrackedCache` under Git's control. They can still help native
-commands. Read-only porcelain status accepts the three cache options
-together via `-c`, including `core.untrackedCache=keep`. The service
-disables them for its own disk comparisons.
-If a repository's configured Git hides a change, use the diagnostics
-below before deciding whether to turn off FSMonitor in that repository.
+For a status baseline or formatted output, the service honors
+`core.fscache` and disables `core.fsmonitor` and `core.untrackedCache`.
+Read-only porcelain status accepts these options together via `-c`,
+including `core.untrackedCache=keep`. FastGit's own tree scan is
+unchanged. Incremental content checks, index refresh checks and the
+independent comparison in `git fastgit verify` disable all three caches.
+
+FSCache can speed up cold reads, but a write through another hard link
+can leave stale metadata under the tracked name. This can hide an edit
+even when the other name was ignored or has since been removed. To
+turn off FSCache for one status request, use the command below. If your
+tools regularly write through other hard links, consider setting
+`core.fscache=false` in that repository.
+
+```powershell
+git --no-optional-locks -c core.fscache=false status --porcelain=v2 -uall
+```
 
 ## File and directory replacements
 
@@ -576,7 +589,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.12 can update registered copies of FastGit 0.5.6 through 0.5.11
+FastGit 0.5.13 can update registered copies of FastGit 0.5.6 through 0.5.12
 on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
 confirm the installation path, or choose **Hot update** when the full
 installer offers it. Both use the same offline updater. It keeps your
@@ -595,7 +608,7 @@ git --no-optional-locks status --short -uall
 git fastgit stats
 ```
 
-If the first report shows `FastGit 0.5.12   daemon 0.5.11 (PID 1234)`,
+If the first report shows `FastGit 0.5.13   daemon 0.5.12 (PID 1234)`,
 the old daemon is still running. The read-only status query triggers the
 switch. The second report should show matching versions and a new PID.
 Use `git fastgit restart` to switch immediately without a scan.
@@ -605,7 +618,7 @@ elevated terminal to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.12-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.13-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
