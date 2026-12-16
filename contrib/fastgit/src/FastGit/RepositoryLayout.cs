@@ -62,6 +62,7 @@ internal sealed class RepositoryLayout
     internal bool CustomMetadata => NeedsExactEnvironment || HasPromisor ||
         config.ContainsKey("lfs.storage") || HasAttributeTree;
     public bool MonitorConfigured { get; }
+    public bool? FsCache => BooleanValue("core.fscache", false);
     public bool HasChanged => inputs.Any(x => Stamp.Read(x.Key) != x.Value) ||
         inputVersions.Any(x => FileIdentity.VersionAt(x.Key) != x.Value);
 
@@ -345,7 +346,7 @@ internal sealed class RepositoryLayout
         Result Read() => git.Read("config", "--null", "--show-origin", "--get-regexp",
             @"^(attr\.tree$|diff\.orderfile$|" +
             @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|" +
-            @"autocrlf|fsmonitor|sparsecheckout|attributesfile|excludesfile|" +
+            @"autocrlf|fsmonitor|fscache|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
             @"column\.(ui|status)$|" +
             @"filter\..*\.(clean|process)|lfs\.(storage|extension\..*\.clean)$|" +

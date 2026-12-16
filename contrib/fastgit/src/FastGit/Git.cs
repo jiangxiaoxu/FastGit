@@ -75,10 +75,12 @@ internal sealed class Git(string root)
 
     public Result Read(params string[] args) => Query(null, args);
 
-    // FSMonitor 的有效位可能掩盖真实删除. 新基线, 局部核对和最终检查使用同一套磁盘语义.
-    // 仅覆盖此次只读子进程, 不改仓库配置或磁盘 index.
-    internal static readonly string[] DiskOptions = ["-c", "core.fsmonitor=false",
-        "-c", "core.untrackedCache=false", "-c", "core.fscache=false"];
+    // Never trust cached index extensions. Only read-only status may
+    // use Git for Windows' per-process directory cache.
+    internal static readonly string[] StatusOptions = ["-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false"];
+    internal static readonly string[] DiskOptions = [.. StatusOptions,
+        "-c", "core.fscache=false"];
     public Result Worktree(params string[] args) => Read([.. DiskOptions, .. args]);
 
     // Accumulate failed checks across all the scoped reads of one

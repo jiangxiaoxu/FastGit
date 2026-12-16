@@ -191,6 +191,7 @@ function Test-LinkedWrites {
 try {
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Program $git @('init', '-q', '-b', 'main')
+    $null = Invoke-Program $git @('config', 'core.fscache', 'true')
     # 4608 个普通文件横跨 96 个叶子目录, 共享 blob, mtime 早于索引.
     foreach ($tree in 'Script', 'Source/Systems', 'Content/Maps') {
         for ($group = 0; $group -lt 32; $group++) {

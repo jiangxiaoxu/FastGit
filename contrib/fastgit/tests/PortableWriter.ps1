@@ -286,6 +286,31 @@ try {
 	$null = Get-NativeText ($scan + @('checkout', 'HEAD', '--', 'f'))
 	Initialize-FrozenIndex
 
+	# Make an edit invisible to both the frozen hook and a status
+	# baseline built with FSCache. A writer still needs to recheck f.
+	$null = Get-NativeText @('config', 'core.fscache', 'true')
+	$filter = 'if test "$(git config --get core.fscache)" = true; then cat >/dev/null && printf base; else cat; fi'
+	$null = Get-NativeText @('config', 'filter.probe.clean', $filter)
+	[File]::WriteAllText("$repo/.git/info/attributes", 'f filter=probe')
+	[File]::WriteAllText("$repo/f", 'edit')
+	[File]::SetLastWriteTimeUtc("$repo/f", $old.AddMinutes(1))
+	$off = '-c', 'core.fscache=false'
+	if ((Get-NativeText ($off + $query)) -or
+		(Get-NativeText ($off + $scan + $query)) -cnotmatch '^1 \.M [^\0]+ f\0$') {
+		throw 'Expected only the strict check to find f'
+	}
+	$before = Assert-HotChanges ''
+	$null = Invoke-Program $git ($off + @('add', '--', 'f'))
+	Assert-Writer $before 'add after FSCache status'
+	if ((Get-NativeText @('cat-file', 'blob', ':f')) -cne 'edit') {
+		throw 'The FSCache baseline hid an edit from add'
+	}
+	[File]::Delete("$repo/.git/info/attributes")
+	$null = Get-NativeText @('config', '--unset', 'filter.probe.clean')
+	$null = Get-NativeText @('config', '--unset', 'core.fscache')
+	$null = Get-NativeText ($scan + @('checkout', 'HEAD', '--', 'f'))
+	Initialize-FrozenIndex
+
 	# Warm only the exact output cache before the first writer.
 	$plain = '--no-optional-locks', 'status'
 	[File]::WriteAllText("$repo/only-exact", 'plain edit')

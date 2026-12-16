@@ -321,7 +321,7 @@ internal sealed partial class Repository
         if (status)
         {
             string mode = full ? "all" : layout.Untracked;
-            var snapshot = Records(mode);
+            var snapshot = Records(mode, strict: true);
             snapshot.ConfirmDeletions(root);
             var cached = snapshot.Render(StatusFormat.V2, true, layout.QuotePath);
             var official = git.Worktree("status", "--porcelain=v2", "-z",

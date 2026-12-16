@@ -54,8 +54,9 @@ fastgit self --help
 
 - 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 空闲 30 分钟后释放快照, 索引和目录监控, 保留服务进程. 下次查询按需重建缓存.
 - 大型索引的常用机器状态由 FastGit 直接扫描. Git 确认 HEAD 与暂存区一致后, FastGit 枚举所有含已跟踪文件的目录, 匹配索引 stat, 复核内容和缺失项. 对未跟踪子树, 交给 Git 应用忽略规则并列出文件, 保留 normal 折叠语义. `-uno` 使用已跟踪文件属性扫描.
-- 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. FastGit 的磁盘核验只对相应只读子进程关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`, 避免把旧有效位或目录结果当作干净状态. 首次扫描和失效后的重建可能慢于启用缓存的 Git. 直接透传的其它命令保留用户配置.
-- 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项保留对应的关闭缓存的 Git 输出. 热查询在可信状态下不再启动 Git.
+- 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. 内部 Git 只读 `status` 继承 `core.fscache`, 同时关闭 `core.fsmonitor` 和 `core.untrackedCache`. 自研扫描不受此选项影响. 索引写回前的核验和 `verify` 的独立磁盘对照仍关闭三项缓存. 透传命令保留用户配置.
+- 启用 `core.fscache` 后, 通过另一硬链接写入可能使目录中的文件信息过期, 导致漏报. 即使别名在工作树内, 已被忽略或已删除, 也有此风险. 可用 `git --no-optional-locks -c core.fscache=false status --porcelain=v2 -uall` 单次禁用, 或用 `git fastgit verify --full` 独立核对. 经常通过别名写入时, 建议在仓库中关闭 `core.fscache`.
+- 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项缓存对应的 Git 输出. 热查询在可信状态下不再启动 Git.
 - Windows `ReadDirectoryChangesW` watches the worktree and Git metadata.
   The daemon collects notifications, merges duplicate edits and checks
   ordinary file metadata while it waits. The next request checks file

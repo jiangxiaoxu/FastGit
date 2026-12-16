@@ -29,7 +29,10 @@ internal sealed partial class Repository
             // Later notifications cannot describe earlier edits.
             // If an external writer replaced the index, no previous
             // worktree result can certify what the new index contains.
+            // FSCache can omit a pre-watch hard-link edit. A complete
+            // refresh plan supplies an independent dirty list below.
             if (records.Count == 0 ||
+                (hasGitBaseline && layout.FsCache != false && refresh == null) ||
                 (pending.Index &&
                 (prefetched?.Delta == null ||
                  FileIdentity.At(layout.IndexPath) != prefetched.Identity)))

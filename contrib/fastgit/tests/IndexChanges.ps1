@@ -75,6 +75,71 @@ function Assert-Query(
 	}
 }
 
+function Test-FsCache {
+	$repo = "$sandbox/fscache"
+	$index = "$repo/.git/index"
+	[void][IO.Directory]::CreateDirectory($repo)
+	$null = Invoke-Native @('init', '-q', '-b', 'main')
+	$null = Invoke-Native @('config', 'core.filemode', 'false')
+	$null = Invoke-Native @('config', 'core.fscache', 'true')
+	# Make the effective option observable without depending on stale
+	# directory entries. A clean view narrows formatting to a.txt alone.
+	$null = Invoke-Native @('config', 'filter.probe.clean',
+		'cat >/dev/null && git config --get core.fscache')
+	[IO.File]::WriteAllText("$repo/.git/info/attributes", 'z.txt filter=probe')
+	$old = [DateTimeOffset]::FromUnixTimeSeconds(1600000000).UtcDateTime
+	foreach ($file in 'a.txt', 'z.txt') {
+		[IO.File]::WriteAllText("$repo/$file", "true`n")
+		[IO.File]::SetLastWriteTimeUtc("$repo/$file", $old)
+	}
+	$null = Invoke-Native @('add', '--', 'a.txt', 'z.txt')
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
+	foreach ($file in 'a.txt', 'z.txt') {
+		[IO.File]::SetLastWriteTimeUtc("$repo/$file", $old.AddMinutes(1))
+	}
+	$read = @('--no-optional-locks') + $all
+	$on = '-c', 'core.fscache=true'
+	$off = '-c', 'CORE.FSCACHE=false'
+	$state = Get-IndexState
+	$clean = Invoke-Native $read
+	$dirty = Invoke-Native ($off + $read)
+	if ($clean.Stdout.Length -or
+		$utf8.GetString($dirty.Stdout) -cnotmatch '^1 \.M [^\0]+ z\.txt\0$') {
+		throw 'The clean filter did not distinguish the FSCache settings'
+	}
+	$before = Get-HotReadStats {
+		Assert-ProgramEqual (Invoke-Program $client $read) $clean 'inherited FSCache'
+		Get-Stats
+	}
+	Assert-ProgramEqual (Invoke-Program $client ($on + $off + $read)) $dirty 'FSCache off'
+	Assert-ProgramEqual (Invoke-Program $client ($off + $on + $read)) $clean 'FSCache on'
+	$upper = @('-c', 'core.fscache=TRUE') + $read
+	Assert-ProgramEqual (Invoke-Program $client $upper) (Invoke-Native $upper) 'literal override'
+	Assert-ProgramEqual (Invoke-Program $client $read) $clean 'unchanged baseline'
+	if ((Get-IndexState) -cne $state -or (Get-Stats).forwarded -ne $before.forwarded) {
+		throw 'FSCache overrides wrote the index or bypassed the daemon'
+	}
+	$manager = if ($client -eq $Exe) { 'self' } else { 'fastgit' }
+	$verify = Invoke-Program $client @($manager, 'verify', '--full') -ExpectedExit 1
+	if ($utf8.GetString($verify.Stderr) -notmatch 'Git status comparison failed') {
+		throw 'Verification missed the discrepancy with uncached Git'
+	}
+	# A cold verification after the reset must not seed the next query.
+	$null = Invoke-Program $client @($manager, 'verify', '--full')
+	Assert-ProgramEqual (Invoke-Program $client $read) $clean 'status after verification'
+
+	# A strict refresh can update a.txt but must leave z.txt untouched.
+	$debug = 'ls-files', '--debug', '--', 'z.txt'
+	$prior = Invoke-Native $debug
+	$refresh = Invoke-Program $client @('update-index', '--refresh') -ExpectedExit 1
+	if ($utf8.GetString($refresh.Stdout).TrimEnd() -cne 'z.txt: needs update' -or
+		(Get-Stats).indexWrites -ne $before.indexWrites + 1) {
+		throw 'Expected one strict refresh with a dirty z.txt'
+	}
+	Assert-ProgramEqual (Invoke-Native $debug) $prior 'dirty entry after refresh'
+}
+
 function Test-ReplacedAliases {
 	$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($sandbox))
 	if ($drive.DriveFormat -notin 'NTFS', 'ReFS') { return }
@@ -521,9 +586,10 @@ try {
 		'detached-tip')
 	Test-LinkedInputs $linked "$repo/.git"
 	Test-ReplacedAliases
+	Test-FsCache
 	Write-Host 'Index change tests passed.'
 } finally {
-	Remove-TestSandbox @("$repo/sub", $repo, $linked,
+	Remove-TestSandbox @("$repo/sub", $repo, $linked, "$sandbox/fscache",
 		"$sandbox/alias-delete", "$sandbox/alias-move-existing",
 		"$sandbox/alias-move-new", "$sandbox/alias-external", "$sandbox/alias-late")
 }

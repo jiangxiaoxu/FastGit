@@ -28,6 +28,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private long hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites, generation, forwarded;
     private long indexTransitions;
     private bool scopedStatus;
+    private bool hasGitBaseline;
     private string? scanFallback;
     private long failedDiscoveries;
     private int scannedDirectories, untrackedCandidates;
@@ -692,7 +693,6 @@ internal sealed partial class Repository(string root) : IDisposable
             case Operation.Status:
             {
                 var request = StatusRequest.Parse(args, layout.Untracked, route.Terminal);
-                // The permitted overrides do not change the native file set.
                 // Keep rendering and the output cache specific to the options.
                 if (route.Config.Length == 0 && request.Format is { } format && layout.CanRender)
                     return Result.Ok(Records(request.Mode, interruptible: true)
@@ -704,7 +704,8 @@ internal sealed partial class Repository(string root) : IDisposable
         }
     }
 
-    private StatusRecords Records(string mode, bool interruptible = false)
+    private StatusRecords Records(string mode, bool interruptible = false,
+        bool strict = false)
     {
         if (records.TryGetValue(mode, out var snapshot))
         {
@@ -712,22 +713,27 @@ internal sealed partial class Repository(string root) : IDisposable
             return snapshot;
         }
         misses++;
-        return TryNative(mode, interruptible) ?? ReadBaseline(mode);
+        return TryNative(mode, interruptible) ?? ReadBaseline(mode, strict);
     }
 
-    private StatusRecords ReadBaseline(string mode)
+    private StatusRecords ReadBaseline(string mode, bool strict = false)
     {
+        var options = strict ? Git.DiskOptions : Git.StatusOptions;
         var result = ScanWithNotifications(_ =>
-            git.Query(null, null, [.. Git.DiskOptions, "status", "--porcelain=v2", "-z",
+            git.Query(null, null, [.. options, "status", "--porcelain=v2", "-z",
                 "--no-show-stash", $"--untracked-files={mode}"], checkNames: mode != "no"));
         if (result.Code != 0 || result.Error.Length > 0 || result.Output.Length > 16 * 1024 * 1024)
             throw new NotSupportedException("Git status requires direct execution");
         var snapshot = StatusRecords.Parse(result.Output);
         snapshot.ConfirmDeletions(root);
+        fullScans++;
+        // A cold verification must not change the next status policy.
+        if (strict) return snapshot;
         records.Add(mode, snapshot);
+        // Tracked records survive mode changes and partial index updates.
+        hasGitBaseline = true;
         if (Index.Entries.Length > 4096 && refresh == null)
             scopedStatus = true;
-        fullScans++;
         observedAt = DateTime.UtcNow;
         return snapshot;
     }
@@ -864,7 +870,17 @@ internal sealed partial class Repository(string root) : IDisposable
             ? ["-c", "color.status=always"] : [];
         bool narrowed = false;
         string? untrackedKey = null;
+        // A directory listing can miss a write through another hard link.
+        // Never narrow a different -c policy using Git's tracked records,
+        // or seed the shared views with a command-line override. A
+        // custom filter can even observe the spelling of a boolean.
+        var fsCache = Array.FindLast(route.Config, static arg =>
+            arg.StartsWith("core.fscache=", StringComparison.OrdinalIgnoreCase));
+        bool samePolicy = fsCache == null || layout.FsCache ==
+            fsCache.Equals("core.fscache=true", StringComparison.OrdinalIgnoreCase);
         if (status != null && OrdinaryStatus(route)
+            && (fsCache == null || !layout.NeedsExactEnvironment)
+            && (samePolicy || !hasGitBaseline)
             && File.Exists(layout.IndexPath))
         {
             var view = records.TryGetValue(status.Mode, out var known)
@@ -872,7 +888,7 @@ internal sealed partial class Repository(string root) : IDisposable
             // On a large checkout, keep Git's verified records if the
             // native discovery declined a staged or racy index. Without
             // them every change invalidates the only cached text.
-            if (view == null && Index.Entries.Length > 4096 &&
+            if (view == null && samePolicy && Index.Entries.Length > 4096 &&
                 Index.CanScopeStatus)
                 view = ReadBaseline(status.Mode);
             if (view?.FormattingPaths(Index) is { } paths)
@@ -887,10 +903,10 @@ internal sealed partial class Repository(string root) : IDisposable
         if (status != null || !command.TakeWhile(arg => arg != "--")
             .Any(arg => arg is "--cached" or "--staged"))
             TrackSmallIndex();
-        // The final disk-validation options also disable stale FSMonitor
-        // bits for clients which explicitly enabled the built-in monitor.
+        // Override even explicit requests to trust stale FSMonitor bits.
+        var options = status != null ? Git.StatusOptions : Git.DiskOptions;
         var result = git.Query(null, route.Display,
-            [.. route.Config, .. Git.DiskOptions, .. color, .. command],
+            [.. route.Config, .. options, .. color, .. command],
             checkNames: !narrowed && status is { Mode: not "no" });
         bool difference = route.Operation == Operation.Diff && result.Code == 1 &&
             command.TakeWhile(x => x != "--").Any(x => x is "--quiet" or "--exit-code");
@@ -1033,6 +1049,7 @@ internal sealed partial class Repository(string root) : IDisposable
         ignored = null;
         files = null;
         scopedStatus = false;
+        hasGitBaseline = false;
         refresh = null;
         records.Clear();
         exact.Clear();
