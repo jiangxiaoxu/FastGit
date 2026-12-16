@@ -16,6 +16,9 @@ Git, which adds features for large monorepos hosted on Azure DevOps.
 This document provides guidance for developing and debugging in
 Git for Windows.
 
+For FastGit work, including its native Git integration, also follow
+[`contrib/fastgit/AGENTS.md`](contrib/fastgit/AGENTS.md).
+
 ## Repository Structure
 
 ### Branch Naming Patterns
