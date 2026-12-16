@@ -29,6 +29,9 @@ internal sealed partial class Repository(string root) : IDisposable
     private long indexTransitions;
     private bool scopedStatus;
     private bool hasGitBaseline;
+    // Match the worktree watch's normal queue target. Unlike an index
+    // delta, pending notifications can accumulate across many writers.
+    internal const int PendingPathLimit = 128 * 1024;
     private string? scanFallback;
     private long failedDiscoveries;
     private int scannedDirectories, untrackedCandidates;
@@ -278,7 +281,7 @@ internal sealed partial class Repository(string root) : IDisposable
             !changes.Lost && !changes.Metadata &&
             (records.Count != 0 || refresh != null))
             changes = CheckWrites(changes, ignored != null && known != null,
-                checkLinks, canRelist ? 8192 : 512);
+                checkLinks);
         // Drop affected views before any retry or writer probe. Index
         // listings do not depend on ignore rules or worktree links.
         if (changes.RebuildWorktree)
@@ -308,7 +311,7 @@ internal sealed partial class Repository(string root) : IDisposable
         first.Paths.AddRange(changes.Paths);
         Coalesce(first.Paths);
         // Bound the queue across writers even when no reader arrives.
-        bool large = first.Paths.Count > 8192;
+        bool large = first.Paths.Count > PendingPathLimit;
         return new Changes(first.Metadata || changes.Metadata || large,
             first.Lost || changes.Lost, large ? [] : first.Paths,
             large ? "pending path budget" : changes.Reason ?? first.Reason,
@@ -340,7 +343,7 @@ internal sealed partial class Repository(string root) : IDisposable
         lastGapDetail = changes.GapDetail;
     }
 
-    private Changes CheckWrites(Changes changes, bool canIgnore, bool checkLinks, int limit)
+    private Changes CheckWrites(Changes changes, bool canIgnore, bool checkLinks)
     {
         // The other name of a hard link may be tracked and need not
         // receive a matching notification. A relist of the reported
@@ -367,7 +370,7 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             if (changes.JournalWrite) continue; // Already opened by ID.
             if (!probes.Add(item.Path)) continue;
-            if (probes.Count > limit)
+            if (probes.Count > PendingPathLimit)
                 return changes with
                 {
                     Metadata = true, Reason = "modified path budget"
@@ -404,7 +407,7 @@ internal sealed partial class Repository(string root) : IDisposable
             {
                 if (item.Kind is not (ChangeKind.Added or ChangeKind.RenamedTo) ||
                     !probes.Add(item.Path)) continue;
-                if (probes.Count > limit) break;
+                if (probes.Count > PendingPathLimit) break;
                 using var file = FileIdentity.OpenLink(Path.Combine(root, item.Path));
                 if (file.IsInvalid || FileIdentity.Inspect(file) != FileIdentity.Links.Single)
                     continue;
@@ -449,7 +452,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 }
                 else if (Boundaries.Boundary(name) == null) return false;
                 if (probes.Add(name)) aliases.Add(new(name, ChangeKind.Modified));
-                if (probes.Count > 512) return false;
+                if (probes.Count > PendingPathLimit) return false;
             }
             return true;
         }
@@ -604,6 +607,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (slash < 0) listAll = true;
                 else scopes.Add(item.Path[..slash]);
             }
+            // Hand large edits to Advance in one batch instead of
+            // potentially starting a clean filter for each file.
             if (entries.Count > 512) return false;
         }
         if ((listAll || scopes.Count > 0) &&
@@ -722,7 +727,8 @@ internal sealed partial class Repository(string root) : IDisposable
         var result = ScanWithNotifications(_ =>
             git.Query(null, null, [.. options, "status", "--porcelain=v2", "-z",
                 "--no-show-stash", $"--untracked-files={mode}"], checkNames: mode != "no"));
-        if (result.Code != 0 || result.Error.Length > 0 || result.Output.Length > 16 * 1024 * 1024)
+        if (result.Code != 0 || result.Error.Length > 0 ||
+            result.Output.Length > StatusRecords.ByteLimit)
             throw new NotSupportedException("Git status requires direct execution");
         var snapshot = StatusRecords.Parse(result.Output);
         snapshot.ConfirmDeletions(root);

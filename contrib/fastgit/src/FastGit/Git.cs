@@ -83,6 +83,31 @@ internal sealed class Git(string root)
         "-c", "core.fscache=false"];
     public Result Worktree(params string[] args) => Read([.. DiskOptions, .. args]);
 
+    // Keep one global staged rename/copy comparison. The bundled Git
+    // limits only its worktree pass and reads literal names from stdin.
+    public Result? TrackedStatus(HashSet<string> paths)
+    {
+        string[] args = ["--literal-pathspecs", "status", "--porcelain=v2",
+            "-z", "--no-show-stash", "-uno"];
+        if (InstallRoot == null)
+        {
+            var selected = StatusRecords.Compact(paths);
+            if (selected == null && paths.Sum(x => (long)x.Length + 3) > 16000)
+                return null;
+            return Worktree([.. args, "--", .. selected ?? [.. paths]]);
+        }
+
+        StatusRecords.RemoveDescendants(paths);
+        long bytes = paths.Sum(path => (long)Encoding.UTF8.GetByteCount(path) + 1);
+        if (bytes > StatusRecords.ByteLimit) return null;
+        var input = new byte[(int)bytes];
+        int offset = 0;
+        foreach (string path in paths)
+            offset += Encoding.UTF8.GetBytes(path, input.AsSpan(offset)) + 1;
+        return Query(input, [.. DiskOptions, .. args,
+            $"--internal-worktree-paths={input.Length}"]);
+    }
+
     // Accumulate failed checks across all the scoped reads of one
     // request. A later successful walk cannot certify an earlier one.
     private bool unverifiedNames;

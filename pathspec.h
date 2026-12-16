@@ -32,6 +32,9 @@ struct pathspec {
 	unsigned int has_wildcard:1;
 	unsigned int recursive:1;
 	unsigned int recurse_submodules:1;
+#ifdef WITH_FASTGIT
+	unsigned int use_ce_matched:1; /* Internal status worktree selection. */
+#endif
 	unsigned magic;
 	int max_depth;
 	struct pathspec_item {

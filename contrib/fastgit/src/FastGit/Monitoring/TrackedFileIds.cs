@@ -8,10 +8,11 @@ internal sealed class TrackedFileIds
     private readonly Dictionary<UInt128, string> names;
     private Dictionary<UInt128, HashSet<string>>? aliases;
     private HashSet<string>? touched;
-    private int remaining = 8192;
+    private int remaining;
 
     public TrackedFileIds(GitIndex index, ReadOnlySpan<UInt128> ids)
     {
+        remaining = Math.Max(ids.Length, Repository.PendingPathLimit);
         names = new(ids.Length);
         for (int i = 0; i < ids.Length; ++i)
             Add(ids[i], index.Entries[i].Path);
@@ -30,11 +31,13 @@ internal sealed class TrackedFileIds
     // of redundant invalidations only. Bound growth between baselines.
     public void Update(string root, string path)
     {
-        if (remaining <= 0 ||
-            FileIdentity.At(Path.Combine(root, path)) is not { } file)
+        if (FileIdentity.At(Path.Combine(root, path)) is not { } file)
             return;
-        if (names.TryGetValue(file.Id, out var prior) && prior == path)
+        if (names.TryGetValue(file.Id, out var prior) &&
+            (prior == path || aliases?.GetValueOrDefault(file.Id)?.Contains(path) == true))
             return;
+        if (remaining == 0)
+            throw new NotSupportedException("tracked file ID limit");
         Add(file.Id, path);
         remaining--;
     }

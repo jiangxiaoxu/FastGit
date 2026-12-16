@@ -26,7 +26,6 @@ internal sealed class GitIndex
     private const int StatLength = 40;
     private const int NameMask = 0x0fff;
     private const int Extended = 0x4000;
-    private const int ChangeLimit = 512;
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static readonly SearchValues<char> InvalidNameChars = SearchValues.Create("\\:<>\"|?*");
 
@@ -80,13 +79,14 @@ internal sealed class GitIndex
             ReadUInt32BigEndian(header[8..]) <= limit;
     }
 
-    // A null set requires a full refresh. A rename includes both paths.
+    // The delta shares names with the two indexes and cannot grow
+    // beyond their union. A rename includes both paths.
     // Passing a retired snapshot transfers its storage even on failure.
     // No other reader may use it. The current snapshot stays immutable,
     // including any arrays shared with the retired snapshot.
     public GitIndex ReadChanged(string indexPath,
-        out HashSet<string>? changed, GitIndex? spare = null) =>
-        Read(indexPath, HashLength, this, spare, out changed);
+        out HashSet<string> changed, GitIndex? spare = null) =>
+        Read(indexPath, HashLength, this, spare, out changed!);
 
     private static GitIndex Read(string indexPath, int hashLength,
         GitIndex? previous, GitIndex? spare, out HashSet<string>? changed)
@@ -220,7 +220,6 @@ internal sealed class GitIndex
                 return false;
 
             changed.Add(old.Path);
-            if (changed.Count > ChangeLimit) return false;
             var raw = body[old.Offset..next];
             var updated = old with
             {
@@ -242,7 +241,7 @@ internal sealed class GitIndex
 
     // Offsets, v4 prefix encoding and padding can change on insertion.
     // Compare decoded paths in Git order and all persisted fields.
-    private HashSet<string>? ChangedPaths(GitIndex current)
+    private HashSet<string> ChangedPaths(GitIndex current)
     {
         var changed = new HashSet<string>(StringComparer.Ordinal);
         int i = 0, j = 0;
@@ -262,7 +261,6 @@ internal sealed class GitIndex
                 if (!Fields(old).SequenceEqual(current.Fields(entry)))
                     changed.Add(entry.Path);
             }
-            if (changed.Count > ChangeLimit) return null;
         }
         return changed;
     }

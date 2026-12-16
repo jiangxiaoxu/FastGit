@@ -329,22 +329,16 @@ public sealed class IndexDeltaTests : IDisposable
     }
 
     [Fact]
-    public void FallsBackOnlyAboveTheDistinctPathLimit()
+    public void KeepsLargeDeltasForInPlaceEditsInsertionsAndRemovals()
     {
-        var names = Enumerable.Range(0, 513).Select(i => $"{i:D3}").ToArray();
+        var names = Enumerable.Range(0, 8193).Select(i => $"dir/{i:D5}").ToArray();
         var entries = names.Select(n => Entry(n)).ToArray();
         var old = GitIndex.Parse(Create(2, entries));
-        foreach (var entry in entries[..512]) entry[0] ^= 1;
-        ReadDelta(old, Create(2, entries), names[..512]);
-        entries[^1][0] ^= 1;
+        foreach (var entry in entries) entry[0] ^= 1;
         var after = Create(2, entries);
-        File.WriteAllBytes(_path, after);
-        var empty = GitIndex.Parse(Create(2, []));
-        foreach (var source in new[] { old, empty })
-        {
-            var current = source.ReadChanged(_path, out var changed);
-            Assert.Null(changed);
-            Assert.Equal(after.AsSpan(), current.Data);
-        }
+        var current = ReadDelta(old, after, names);
+        Assert.Same(old.Entries, current.Entries);
+        var empty = ReadDelta(current, Create(2, []), names);
+        ReadDelta(empty, after, names);
     }
 }

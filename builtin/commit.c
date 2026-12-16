@@ -44,7 +44,9 @@
 #include "pretty.h"
 #include "trailer.h"
 #ifdef WITH_FASTGIT
+#include "abspath.h"
 #include "compat/win32/fastgit.h"
+#include "utf8.h"
 #endif
 
 static const char * const builtin_commit_usage[] = {
@@ -1537,6 +1539,54 @@ static int git_status_config(const char *k, const char *v,
 	return git_diff_ui_config(k, v, ctx, NULL);
 }
 
+#ifdef WITH_FASTGIT
+static void mark_worktree_path(struct index_state *istate,
+			       const char *name, int len)
+{
+	int pos = index_name_pos_sparse(istate, name, len);
+
+	/* The insertion point for stage zero also finds unmerged entries. */
+	if (pos < 0)
+		pos = -1 - pos;
+	for (; pos < istate->cache_nr; pos++) {
+		struct cache_entry *ce = istate->cache[pos];
+
+		if (strncmp(ce->name, name, len) ||
+		    (ce_namelen(ce) != len && name[len - 1] != '/'))
+			break;
+		ce->ce_flags |= CE_MATCHED;
+	}
+}
+
+static void read_worktree_paths(struct index_state *istate, const char *bytes)
+{
+	struct strbuf path = STRBUF_INIT;
+	unsigned int remaining;
+
+	if (!isdigit(*bytes) || strtoul_ui(bytes, 10, &remaining) || !remaining)
+		die("invalid internal worktree status request");
+	while (remaining) {
+		if (strbuf_getwholeline(&path, stdin, '\0') == EOF ||
+		    path.len < 2 || path.len > remaining || path.len > INT_MAX ||
+		    path.buf[path.len - 1] || !is_utf8(path.buf) ||
+		    is_absolute_path(path.buf) || strchr(path.buf, '\\') ||
+		    path.buf[path.len - 2] == '/' ||
+		    normalize_path_copy(path.buf, path.buf) ||
+		    strlen(path.buf) != path.len - 1)
+			die("invalid internal worktree status request");
+		remaining -= path.len;
+
+		/* "dir-file" can sort between "dir" and "dir/child". */
+		mark_worktree_path(istate, path.buf, path.len - 1);
+		path.buf[path.len - 1] = '/';
+		mark_worktree_path(istate, path.buf, path.len);
+	}
+	if (fgetc(stdin) != EOF || ferror(stdin))
+		die("invalid internal worktree status request");
+	strbuf_release(&path);
+}
+#endif
+
 int cmd_status(int argc,
 const char **argv,
 const char *prefix,
@@ -1544,6 +1594,9 @@ struct repository *repo UNUSED)
 {
 	static int no_renames = -1;
 	static const char *rename_score_arg = (const char *)-1;
+#ifdef WITH_FASTGIT
+	static const char *worktree_paths_arg;
+#endif
 	static struct wt_status s;
 	unsigned int progress_flag = 0;
 	int fd;
@@ -1551,9 +1604,9 @@ struct repository *repo UNUSED)
 	static struct option builtin_status_options[] = {
 		OPT__VERBOSE(&verbose, N_("be verbose")),
 #ifdef WITH_FASTGIT
-		OPT_HIDDEN_BOOL(0, "internal-worktree-paths",
-				&s.worktree_paths_only,
-				N_("limit only the worktree comparison")),
+		OPT_STRING_F(0, "internal-worktree-paths", &worktree_paths_arg,
+			     N_("bytes"), N_("read worktree paths from stdin"),
+			     PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
 #endif
 		OPT_SET_INT('s', "short", &status_format,
 			    N_("show status concisely"), STATUS_FORMAT_SHORT),
@@ -1627,18 +1680,20 @@ struct repository *repo UNUSED)
 	    s.show_untracked_files == SHOW_NO_UNTRACKED_FILES)
 		die(_("Unsupported combination of ignored and untracked-files arguments"));
 
+#ifdef WITH_FASTGIT
+	if (worktree_paths_arg &&
+	    (argc || prefix || use_optional_locks() || !s.null_termination ||
+	     status_format != STATUS_FORMAT_PORCELAIN_V2 ||
+	     s.show_untracked_files != SHOW_NO_UNTRACKED_FILES))
+		die("invalid internal worktree status request");
+#endif
+
 	parse_pathspec(&s.pathspec, 0,
 		       PATHSPEC_PREFER_FULL,
 		       prefix, argv);
 
 #ifdef WITH_FASTGIT
-	if (s.worktree_paths_only &&
-	    (prefix || use_optional_locks() || !s.null_termination ||
-	     status_format != STATUS_FORMAT_PORCELAIN_V2 ||
-	     s.show_untracked_files != SHOW_NO_UNTRACKED_FILES))
-		die("invalid internal worktree status request");
-
-	if (!prefix) {
+	if (!prefix && !worktree_paths_arg) {
 		int result = fastgit_execute(the_repository, prefix);
 
 		if (result >= 0)
@@ -1651,6 +1706,12 @@ struct repository *repo UNUSED)
 	    status_format != STATUS_FORMAT_PORCELAIN_V2)
 		progress_flag = REFRESH_PROGRESS;
 	repo_read_index(the_repository);
+#ifdef WITH_FASTGIT
+	if (worktree_paths_arg) {
+		read_worktree_paths(the_repository->index, worktree_paths_arg);
+		s.pathspec.use_ce_matched = 1;
+	}
+#endif
 	refresh_index(the_repository->index,
 		      REFRESH_QUIET|REFRESH_UNMERGED|progress_flag,
 		      &s.pathspec, NULL, NULL);

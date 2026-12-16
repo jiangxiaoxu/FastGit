@@ -8,6 +8,8 @@ internal enum StatusFormat { V1, V2, Short }
 
 internal sealed class StatusRecords
 {
+    internal const int ByteLimit = 64 * 1024 * 1024;
+
     // Prefix 包括路径前最后一个空格. v2 的模式, 对象 ID 和相似度按原文输出.
     private readonly record struct Change(string Prefix, string? Source);
 
@@ -415,11 +417,13 @@ internal sealed class StatusRecords
             return true;
         }
 
+        var selected = scopes.GetAlternateLookup<ReadOnlySpan<char>>();
         bool Selected(string path)
         {
-            foreach (var prefix in scopes)
-                if (path.StartsWith(prefix, StringComparison.Ordinal) &&
-                    (path.Length == prefix.Length || path[prefix.Length] == '/')) return true;
+            if (scopes.Contains(path)) return true;
+            for (int slash = path.IndexOf('/'); slash >= 0;
+                slash = path.IndexOf('/', slash + 1))
+                if (selected.Contains(path.AsSpan(0, slash))) return true;
             return false;
         }
 

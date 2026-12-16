@@ -107,9 +107,6 @@ struct wt_status {
 	char *branch;
 	const char *reference;
 	struct pathspec pathspec;
-#ifdef WITH_FASTGIT
-	int worktree_paths_only;
-#endif
 	int verbose;
 	int amend;
 	enum commit_whence whence;

@@ -6,11 +6,11 @@ internal sealed partial class Repository
     // No caller supplies the staged objects or a list of "clean" paths.
     private bool Advance(Changes changes)
     {
-        if (index == null || changes.Paths.Count > 8192) return false;
+        if (index == null) return false;
         if (records.Count == 0 && !changes.Index && !changes.Refs)
             return false;
 
-        HashSet<string>? delta = new(StringComparer.Ordinal);
+        var delta = new HashSet<string>(StringComparer.Ordinal);
         GitIndex next = index;
         if (changes.Index)
         {
@@ -45,8 +45,7 @@ internal sealed partial class Repository
             generation++;
             return true;
         }
-        if (delta == null || !index.CanScopeStatus ||
-            !next.CanScopeStatus) return false;
+        if (!index.CanScopeStatus || !next.CanScopeStatus) return false;
         var current = new WorktreeFiles(layout, next, git, watch!);
         long previous = new DateTimeOffset(changes.PreviousIndex.Modified)
             .ToUnixTimeSeconds();
@@ -58,10 +57,7 @@ internal sealed partial class Repository
             {
                 if ((e.MTimeSeconds >= previous) !=
                     current.IsRacy(e.MTimeSeconds))
-                {
                     delta.Add(e.Path);
-                    if (delta.Count > 512) return false;
-                }
             }
         }
 
@@ -69,8 +65,10 @@ internal sealed partial class Repository
         var scopes = new HashSet<string>(StringComparer.Ordinal);
         UntrackedPaths? after = null;
         bool moved = false;
-        foreach (string path in
-            delta.Concat(changes.Paths.Select(x => x.Path)))
+        // An edit followed by add can appear in both sources. Check
+        // each name once, even across several consecutive writers.
+        delta.UnionWith(changes.Paths.Select(x => x.Path));
+        foreach (string path in delta)
         {
             if (IsRule(path)) return false;
 
@@ -118,21 +116,14 @@ internal sealed partial class Repository
         // relative to a new HEAD. The latter can move without index edits.
         bool native = Git.InstallRoot != null;
         foreach (var snapshot in records.Values)
-        {
-            foreach (string path in
-                snapshot.TrackedPaths(native || changes.Refs))
-            {
-                paths.Add(path);
-                if (paths.Count > 8192) return false;
-            }
-        }
+            paths.UnionWith(snapshot.TrackedPaths(native || changes.Refs));
         if (!native && changes.Refs)
         {
             var staged = git.Worktree("diff-index", "--cached", "-z",
                 "--no-renames", "--name-only", "--no-ext-diff",
                 "--no-textconv", "--ignore-submodules=none", "HEAD", "--");
             if (staged.Code != 0 || staged.Error.Length != 0 ||
-                staged.Output.Length > 64 * 1024) return false;
+                staged.Output.Length > StatusRecords.ByteLimit) return false;
             paths.UnionWith(staged.Utf8.Split('\0',
                 StringSplitOptions.RemoveEmptyEntries));
         }
@@ -146,20 +137,9 @@ internal sealed partial class Repository
         byte[] tracked = [];
         if (paths.Count > 0)
         {
-            string[]? selected = StatusRecords.Compact(paths);
-            if (selected == null)
-            {
-                if (paths.Count > 512 ||
-                    paths.Sum(x => x.Length + 3) > 16000) return false;
-                selected = [.. paths];
-            }
-            // One pathspec preserves global rename/copy pairing.
-            string[] scope = native ? ["--internal-worktree-paths"] : [];
-            var status = git.Worktree(["--literal-pathspecs", "status",
-                .. scope, "--porcelain=v2", "-z", "--no-show-stash",
-                "-uno", "--", .. selected]);
-            if (status.Code != 0 || status.Error.Length != 0 ||
-                status.Output.Length > 16 * 1024 * 1024) return false;
+            var status = git.TrackedStatus(paths);
+            if (status == null || status.Code != 0 || status.Error.Length != 0 ||
+                status.Output.Length > StatusRecords.ByteLimit) return false;
             tracked = status.Output;
         }
 
@@ -190,9 +170,6 @@ internal sealed partial class Repository
         {
             foreach (string path in delta)
                 if (current.TryFind(path, out _)) known.Update(root, path);
-            foreach (var change in changes.Paths)
-                if (current.TryFind(change.Path, out _))
-                    known.Update(root, change.Path);
         }
         files = current;
         refresh = null;

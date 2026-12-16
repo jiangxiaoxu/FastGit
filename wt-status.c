@@ -873,10 +873,7 @@ void wt_status_collect(struct wt_status *s)
 	 * The daemon knows which files need a worktree check. Compare
 	 * the entire index with HEAD for staged changes and renames.
 	 */
-	if (s->worktree_paths_only) {
-		clear_pathspec(&s->pathspec);
-		memset(&s->pathspec, 0, sizeof(s->pathspec));
-	}
+	s->pathspec.use_ce_matched = 0;
 #endif
 
 	if (s->is_initial) {

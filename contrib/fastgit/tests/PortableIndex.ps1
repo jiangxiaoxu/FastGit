@@ -119,6 +119,88 @@ function Test-TrackedAdd {
 	}
 }
 
+function Test-WorktreePaths {
+	[void][Directory]::CreateDirectory("$repo/a/sub")
+	[void][Directory]::CreateDirectory("$repo/new")
+	$null = Invoke-Program $git @('init', '-q', '-b', 'main') -Environment $bypass
+	$literal = '-[x] 文件'
+	$selected = 'a/one', 'a/sub/two', $literal, 'last'
+	$outside = 'a-', 'a0', '-x 文件', 'Case', 'staged'
+	$files = $selected + $outside + 'old'
+	foreach ($name in $files) { [File]::WriteAllText("$repo/$name", $name) }
+	$null = Invoke-Program $git (@('--literal-pathspecs', 'add', '--') + $files) `
+		-Environment $bypass
+	$status = '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c',
+		'core.untrackedCache=false', '-c', 'core.fscache=false',
+		'--literal-pathspecs', 'status', '--porcelain=v2', '-z', '--no-show-stash', '-uno'
+	$option = '--internal-worktree-paths'
+	$one = $utf8.GetBytes("a`0")
+	$index = "$repo/.git/index"
+	function Get-ScopeIndexState {
+		$ticks = [File]::GetLastWriteTimeUtc($index).Ticks
+		"$ticks " + [Convert]::ToBase64String([File]::ReadAllBytes($index))
+	}
+	$before = Get-ScopeIndexState
+	$want = Invoke-Program $git $status -Environment $bypass
+	$got = Invoke-Program $git ($status + "$option=2") -Environment $bypass -StdinBytes $one
+	Assert-ProgramEqual $got $want 'initial staged paths outside the worktree scope'
+	if ((Get-ScopeIndexState) -cne $before) { throw 'Initial status changed the index' }
+
+	$null = Invoke-Program $git @('-c', 'user.name=Test', '-c',
+		'user.email=a@test.invalid', 'commit', '-qm', 'base') -Environment $bypass
+	$null = Invoke-Program $git @('mv', 'old', 'new/dest') -Environment $bypass
+	[File]::AppendAllText("$repo/staged", ' staged')
+	$null = Invoke-Program $git @('add', '--', 'staged') -Environment $bypass
+	$blob = Invoke-Program $git @('rev-parse', 'HEAD:old') -Environment $bypass
+	$oid = $utf8.GetString($blob.Stdout).Trim()
+	$stages = foreach ($n in 1..3) { "100644 $oid $n`tconflict`n" }
+	$null = Invoke-Program $git @('update-index', '--index-info') `
+		-Environment $bypass -StdinBytes $utf8.GetBytes((-join $stages))
+	[File]::WriteAllText("$repo/conflict", 'unmerged')
+
+	# The full reference includes only the selected worktree edits. Later
+	# edits outside the scope must leave the staged entries unchanged.
+	foreach ($name in $selected) { [File]::AppendAllText("$repo/$name", ' edit') }
+	$want = Invoke-Program $git $status -Environment $bypass
+	$text = $utf8.GetString($want.Stdout)
+	if (!$text.Contains(" new/dest`0old`0") -or !$text.Contains('u UU ')) {
+		throw 'Expected a staged rename and three conflict stages'
+	}
+	foreach ($name in $outside + 'new/dest') { [File]::AppendAllText("$repo/$name", ' edit') }
+	$before = Get-ScopeIndexState
+	# Removed index paths can be absent. Put a real match beyond 32K.
+	$missing = foreach ($n in 1..2048) { "removed-from-index-$n" }
+	$paths = @('a', $literal, 'case', 'conflict') + $missing + 'last'
+	$payload = $utf8.GetBytes(($paths -join "`0") + "`0")
+	$got = Invoke-Program $git ($status + "$option=$($payload.Length)") `
+		-Environment $bypass -StdinBytes $payload
+	Assert-ProgramEqual $got $want 'literal worktree scope with global staged changes'
+
+	function Assert-RejectedScope([string]$Length, [byte[]]$Data,
+		[string[]]$Command = $status, [string[]]$Extra = @()) {
+		$read = $Command + "$option=$Length" + $Extra
+		$result = Invoke-Program $git $read -Environment $bypass `
+			-StdinBytes $Data -ExpectedExit -1
+		if (!$result.ExitCode -or $result.Stdout.Length -or
+			!$utf8.GetString($result.Stderr).Contains('invalid internal worktree status request')) {
+			throw "Expected rejection of $read with stdin $([Convert]::ToHexString($Data))"
+		}
+	}
+	Assert-RejectedScope 0 @()
+	Assert-RejectedScope '2x' $one
+	Assert-RejectedScope 3 $one
+	Assert-RejectedScope 1 $utf8.GetBytes('a')
+	Assert-RejectedScope 3 $utf8.GetBytes("a`0`0")
+	Assert-RejectedScope 2 $utf8.GetBytes("a`0b`0")
+	Assert-RejectedScope 2 @(0xff, 0)
+	Assert-RejectedScope 5 $utf8.GetBytes("../a`0")
+	Assert-RejectedScope 2 $one -Extra @('--', 'a')
+	Assert-RejectedScope 2 $one -Command ($status -ne '--no-optional-locks')
+	if ((Get-ScopeIndexState) -cne $before) {
+		throw 'Worktree scope changed the index'
+	}
+}
+
 $sandbox = New-TestSandbox
 $repos = @()
 try {
@@ -182,7 +264,10 @@ try {
 		$null = Invoke-Program $git @('fastgit', 'stop')
 	}
 	Test-TrackedAdd
-	Write-Output 'Portable index, SHA1DC, tracked add and commit passed.'
+	$repo = "$sandbox/worktree paths"
+	$repos += $repo
+	Test-WorktreePaths
+	Write-Output 'Portable index, SHA1DC, tracked add, commit and worktree paths passed.'
 } finally {
 	Remove-TestSandbox $repos
 }
