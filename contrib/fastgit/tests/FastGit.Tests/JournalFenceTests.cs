@@ -233,6 +233,41 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void ParentLookupFollowsTheSurvivorMovedByDirectoryDeletion()
+    {
+        var batch = new ParentBatch(stackalloc ParentId[128]);
+        try
+        {
+            var budget = new ReadBudget(new TestClock());
+            long position = 100;
+            UInt128 survivor = ((UInt128)1 << 96) + 7;
+            Assert.True(batch.Append(ChildPage(position, 3, 8, 7, 0x80000200, false),
+                ref position, ref budget, out _));
+            Assert.True(batch.Append(DistinctPage(position, 1, 129),
+                ref position, ref budget, out _));
+            Assert.True(batch.Append(ChildPage(position, 3, 9, survivor, 0x80000200, false),
+                ref position, ref budget, out _));
+            Assert.True(batch.TryFollowDeletion(new(7, true), ref budget));
+            Assert.True(batch.Append(DeletePage(position, 3, 7, survivor),
+                ref position, ref budget, out _));
+            Assert.True(batch.CanResolve);
+            Assert.False(batch.TryFollowDeletion(new(7, true), ref budget));
+
+            // The V2 parent with the same value remains independent. The
+            // V3 survivor moved from the last slot into the first one.
+            Assert.True(batch.Append(ChildPage(position, 3, 10, survivor, 0x80000200, false),
+                ref position, ref budget, out _));
+            Assert.Equal(130, batch.Items.Length);
+            Assert.Equal(((UInt128)7, false), batch.Items[7].Key);
+            Assert.Equal((survivor, true), batch.Items[0].Key);
+            Assert.True(batch.Items[0].DeletedSubtree);
+            Assert.Equal(4, batch.Items[0].Edits.Removed);
+            Assert.True(batch.TryFollowDeletion(new(survivor, true), ref budget));
+        }
+        finally { batch.Dispose(); }
+    }
+
+    [Fact]
     public void OnlyDistinctParentsTriggerTheExtendedDeadline()
     {
         var batch = new ParentBatch(stackalloc ParentId[128]);
@@ -271,14 +306,17 @@ public sealed partial class JournalFenceTests
             long position = 1;
             for (int first = 1; first <= ParentBatch.Limit; first += 1000)
             {
+                Assert.True(budget.TryBeginPage());
                 int count = Math.Min(1000, ParentBatch.Limit - first + 1);
                 var page = DistinctPage(position, first, count);
                 Assert.True(batch.Append(page, ref position, ref budget,
                     out _));
             }
-            Assert.Equal(ParentBatch.Limit, batch.Items.Length);
+            Assert.True(batch.Append(DistinctPage(position, 4095, 3),
+                ref position, ref budget, out _));
+            Assert.Equal(64 * 1024, batch.Items.Length);
             long prior = position;
-            var extra = DistinctPage(position, (int)position, 1);
+            var extra = DistinctPage(position, ParentBatch.Limit + 1, 1);
             Assert.False(batch.Append(extra, ref position, ref budget,
                 out var error));
             Assert.Equal(PageError.ParentLimit, error);
@@ -966,7 +1004,7 @@ public sealed partial class JournalFenceTests
         Assert.True(edits.Written!.SetEquals([high + 1, high + 2]));
         for (int i = 3; i < WriteBatch.Limit; ++i)
             sibling = batch.Record(sibling, (uint)i);
-        Assert.Equal(WriteBatch.Limit, sibling);
+        Assert.Equal(256 * 1024, sibling);
         Assert.Equal(sibling, batch.Record(sibling, WriteBatch.Limit - 1));
         int overflow = batch.Record(sibling, high);
         Assert.True(overflow < 0);

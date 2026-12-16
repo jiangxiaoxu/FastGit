@@ -74,7 +74,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     // for parents that turn out to be outside the worktree.
     internal sealed class WriteBatch
     {
-        internal const int Limit = 8192;
+        internal const int Limit = 256 * 1024;
         private readonly List<(UInt128 Child, int Previous)> writes = [];
 
         internal int Record(int head, UInt128 child)
@@ -191,6 +191,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
     internal readonly record struct ParentId(UInt128 Value, bool Extended)
     {
+        public (UInt128, bool) Key => (Value, Extended);
         public bool DeletedSubtree { get; init; }
         public TreeEdits Edits { get; init; }
         public UInt128 FirstChild { get; init; }
@@ -256,9 +257,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal ref struct ParentBatch(Span<ParentId> initial)
     {
         private const int ShortestRecord = 64;
-        internal const int Limit = BasePages * PageSize / ShortestRecord;
+        internal const int Limit = 64 * 1024;
         private Span<ParentId> storage = initial;
         private ParentId[]? rented;
+        private Dictionary<(UInt128, bool), int>? positions;
         private int count;
         private DeletionRace? race;
 
@@ -270,7 +272,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
         public bool TryFollowDeletion(ParentId id, ref ReadBudget budget)
         {
-            if (FindId(Items, id) < 0) return false;
+            if (FindId(Items, id, positions) < 0) return false;
             if (race == null) race = new(id);
             else if (!race.TryNext(id)) return false;
             budget.Extend();
@@ -291,8 +293,16 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 rented = next;
                 storage = next.AsSpan(0, Math.Min(next.Length, Limit));
             }
+            // Index only batches that can outgrow the inline table. A page
+            // can repeat one parent many times, so size by actual IDs.
+            if (possible > InlineParents && positions == null)
+            {
+                positions = new(count);
+                for (int i = 0; i < count; i++)
+                    positions.Add(storage[i].Key, i);
+            }
             return ParsePage(page, ref position, storage, ref count,
-                ref budget, out error, source, observeFile, race);
+                ref budget, out error, source, observeFile, race, positions);
         }
 
         private void ReleaseStorage()
@@ -306,6 +316,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public void Dispose()
         {
             ReleaseStorage();
+            positions = null;
             count = 0;
             race = null;
         }
@@ -842,7 +853,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal static bool ParsePage(ReadOnlySpan<byte> data, ref long position,
         Span<ParentId> parents, ref int count, ref ReadBudget budget,
         out PageError error, JournalFence? source = null,
-        Action<UInt128>? observeFile = null, DeletionRace? race = null)
+        Action<UInt128>? observeFile = null, DeletionRace? race = null,
+        Dictionary<(UInt128, bool), int>? positions = null)
     {
         error = PageError.Invalid;
         if (data.Length <= 8)
@@ -906,7 +918,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 data = data[size..];
                 continue;
             }
-            int parent = FindId(parents[..count], id);
+            int parent = FindId(parents[..count], id, positions);
             bool first = parent < 0;
             if (first)
             {
@@ -922,6 +934,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 }
                 parent = count++;
                 parents[parent] = id with { FirstChild = child.Value };
+                positions?.Add(id.Key, parent);
             }
 
             // One notification can cover repeated writes to one file.
@@ -979,7 +992,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             // edit must still disqualify the surviving parent.
             if (directory && (reason & delete) != 0)
             {
-                int old = FindId(parents[..count], child);
+                int old = FindId(parents[..count], child, positions);
                 if (old == parent) return false;
                 if (old >= 0)
                 {
@@ -992,6 +1005,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         Edits = current.Edits.Merge(parents[old].Edits)
                     };
                     parents[old] = parents[--count];
+                    if (positions != null)
+                    {
+                        positions.Remove(child.Key);
+                        if (old != count) positions[parents[old].Key] = old;
+                    }
                 }
             }
             data = data[size..];
@@ -1004,8 +1022,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
         new(extended ? ReadUInt128LittleEndian(data) :
             ReadUInt64LittleEndian(data), extended);
 
-    private static int FindId(ReadOnlySpan<ParentId> parents, ParentId id)
+    private static int FindId(ReadOnlySpan<ParentId> parents, ParentId id,
+        Dictionary<(UInt128, bool), int>? positions)
     {
+        if (positions != null)
+            return positions.TryGetValue(id.Key, out int index) ? index : -1;
         for (int i = 0; i < parents.Length; i++)
             if (parents[i].Extended == id.Extended &&
                 parents[i].Value == id.Value)
