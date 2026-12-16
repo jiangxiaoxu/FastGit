@@ -87,6 +87,39 @@ public sealed partial class IgnoreInputsTests
         Assert.True(inputs.Changed(root, 7, []));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void ALocalLinkWriteRequiresOneKnownRule(bool replaced, bool mixed)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("fastgit-rule-link-");
+        try
+        {
+            string path = Path.Combine(dir.FullName, ".gitignore");
+            File.WriteAllText(path, "foo");
+            var id = FileIdentity.VersionAt(path)!.Value.Id;
+            var inputs = new IgnoreInputs();
+            long remaining = IgnoreInputs.ReadLimit;
+            Assert.True(inputs.Remember(path, ref remaining));
+            if (replaced)
+            {
+                File.Move(path, path + ".old");
+                File.WriteAllText(path, "bar");
+            }
+            Assert.True(CreateHardLinkW(Path.Combine(dir.FullName, "alias"), path, 0));
+            inputs.Observe(id.Id);
+            var edit = new PathChange(".gitignore", ChangeKind.Modified);
+            var second = mixed ? new PathChange("other", ChangeKind.Modified) : edit;
+            bool confirmed = !replaced && !mixed;
+            Assert.Equal(confirmed, inputs.Changed(dir.FullName, id.Volume, [edit, second]));
+            Assert.Equal(confirmed, inputs.Matches(dir.FullName, id.Volume, new("",
+                id.Id, FileIdentity.At(dir.FullName)!.Value.Id, true)));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Fact]
     public void RejectsAConflictingScopedReadUntilTheViewIsDiscarded()
     {

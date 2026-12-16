@@ -148,6 +148,22 @@ internal sealed class IgnoreInputs
         touched = null;
         if (conflicting) return true;
         if (files.Count == 0) return false;
+        // ReFS can report an external hard-link write as a modification
+        // of the original rule. Retire the worktree views before the local
+        // relist forgets the rule's ID. The index is checked independently.
+        if (seen is { Count: 1 } && paths is [{ Kind: ChangeKind.Modified } first, ..] &&
+            Path.GetFileName(first.Path.AsSpan()).Equals(".gitignore", StringComparison.OrdinalIgnoreCase) &&
+            paths.TrueForAll(item => item == first))
+        {
+            string path = Path.GetFullPath(first.Path, root);
+            if (files.TryGetValue(path, out var rule) && journalVolume == rule.Id.Volume &&
+                seen.Contains(rule.Id.Id))
+            {
+                using var file = FileIdentity.OpenLink(path);
+                if (!file.IsInvalid && FileIdentity.Inspect(file, out var count) == FileIdentity.Links.Multiple &&
+                    count > 1 && FileIdentity.Read(file) == rule.Id) return true;
+            }
+        }
         // An atomic save can notify the original name but only report
         // data writes to the replacement ID. The local relist will read it.
         foreach (var item in paths)
