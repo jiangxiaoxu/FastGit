@@ -44,6 +44,37 @@ The matching archive in `artifacts/source` is named
 `FastGit-0.5.15-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
+## GitHub release
+
+Tag the commit used for the tested build as `v<version>` and title the
+release `FastGit <version> for Windows x64`. From the repository root,
+identify the standard installer and compute its SHA-256 digest.
+
+```powershell
+$names = & ./contrib/fastgit/scripts/Get-PackageNames.ps1
+$tag = "v$($names.Tag)"
+Get-FileHash -Algorithm SHA256 -LiteralPath "artifacts/dist/$($names.Installer)" |
+    Format-List Path, Hash
+```
+
+Attach only `$names.Installer`. It also handles hot updates. Include the
+download link, digest, supported upgrade paths and changes since the
+previous release in the notes.
+
+Write each paragraph on one source line, including paragraphs in list
+items. GitHub renders line breaks inside release paragraphs as `<br>`.
+The 76-column limit applies to commit messages. Keep blank lines between
+paragraphs and preserve line breaks in code blocks.
+
+After publishing, check the rendered notes for unintended breaks and
+verify that the download link and digest match the published installer.
+
+```powershell
+gh api -H 'Accept: application/vnd.github.full+json' `
+    "repos/jiangxiaoxu/FastGit/releases/tags/$tag" `
+    --jq '.body_html, (.assets[] | .browser_download_url, .digest)'
+```
+
 ## Manual Windows builds
 
 `.github/workflows/main.yml` runs one `windows-2025` x64 job only on

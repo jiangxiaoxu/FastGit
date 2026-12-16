@@ -6,4 +6,4 @@
 - 索引读写以 Git for Windows 的同版本结果为对照. 带锁的候选写入只更新已核实的 stat, 不替换暂存对象. 已发出的写请求不能自动重放.
 - 有副作用的测试只用新建的临时仓库. 已有大型仓库用 `--no-optional-locks status`, `ls-files` 和 `self verify` 做只读验收. `update-index --refresh` 是显式写操作.
 - `just test` 验收开发构建, `just test-publish` 验收 Windows x64 NativeAOT 发布版. 测试代码和用法见 README.md.
-- 发布 GitHub Release 时只上传标准安装包 `FastGit-<版本>-Git-<Git版本>-64-bit.exe`. 该安装包已支持热更新.
+- [发布 GitHub Release](BUILD.md#github-release) 时只上传支持热更新的标准安装包 `FastGit-<版本>-Git-<Git版本>-64-bit.exe`. 正文和列表项内的每个段落写在一行, 由页面自动折行.
