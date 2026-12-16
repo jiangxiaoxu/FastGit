@@ -7,6 +7,10 @@ neither a separate Git installation nor a .NET runtime.
 
 ## Choose a package
 
+The [GitHub release](https://github.com/jiangxiaoxu/FastGit/releases/latest)
+provides the standard installer for both new installations and hot
+updates. Local builds also produce a standalone updater and a portable ZIP.
+
 - **Installer**. Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
   The FastGit wizard keeps Git's upgrade identity, Git Bash and Git CMD.
   With a previous installation, **Only show new options** starts checked.
@@ -37,14 +41,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.14)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.15)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.14`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.15`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -620,12 +624,12 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.14 can update registered copies of FastGit 0.5.6 through 0.5.13
-on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
-confirm the installation path, or choose **Hot update** when the full
-installer offers it. Both use the same offline updater. It keeps your
-settings, selected components and uninstaller. If you deselected Git LFS
-during setup, it stays uninstalled.
+FastGit 0.5.15 can update registered copies of FastGit 0.5.6 through 0.5.14
+on Git for Windows `2.56.1.windows.2`. Choose **Hot update** when the
+installer offers it. If you have the standalone Update EXE, double-click
+it and confirm the installation path. Both use the same offline updater.
+It keeps your settings, selected components and uninstaller. If you
+deselected Git LFS during setup, it stays uninstalled.
 
 Running commands can finish with their loaded code. Files switch one at
 a time, so wait for success before starting new commands. Then check
@@ -639,17 +643,17 @@ git --no-optional-locks status --short -uall
 git fastgit stats
 ```
 
-If the first report shows `FastGit 0.5.14   daemon 0.5.13 (PID 1234)`,
+If the first report shows `FastGit 0.5.15   daemon 0.5.14 (PID 1234)`,
 the old daemon is still running. The read-only status query triggers the
 switch. The second report should show matching versions and a new PID.
 Use `git fastgit restart` to switch immediately without a scan.
 
-For a scripted update, run the downloaded EXE from PowerShell. Use an
-elevated terminal to change an all-users installation. `--check` inspects
+Run the standalone updater from PowerShell. Use an elevated terminal
+to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.14-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.15-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
