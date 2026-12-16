@@ -37,14 +37,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.13)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.14)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.13`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.14`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add` and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Each file has
@@ -517,6 +517,13 @@ baseline. A scoped status may skip its
 stat write. An explicit `git update-index --refresh` still verifies
 eligibility for a complete refresh.
 
+With `status.showUntrackedFiles=all` and FSMonitor off, a stat refresh
+can keep Git's untracked cache for the next native Git command. The
+daemon checks the cache format and the times of cached directories and
+global ignore files. If any of those times fall in the same second as
+the old index or later, the daemon clears the directory cache so Git
+will check it again. An existing FSMonitor extension also prevents reuse.
+
 Use `git fastgit stats --full --json` to see how much work was shared.
 
 - `writerChecks` counts writer requests handled by a warm daemon.
@@ -589,7 +596,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.13 can update registered copies of FastGit 0.5.6 through 0.5.12
+FastGit 0.5.14 can update registered copies of FastGit 0.5.6 through 0.5.13
 on Git for Windows `2.56.1.windows.2`. Double-click the Update EXE and
 confirm the installation path, or choose **Hot update** when the full
 installer offers it. Both use the same offline updater. It keeps your
@@ -608,7 +615,7 @@ git --no-optional-locks status --short -uall
 git fastgit stats
 ```
 
-If the first report shows `FastGit 0.5.13   daemon 0.5.12 (PID 1234)`,
+If the first report shows `FastGit 0.5.14   daemon 0.5.13 (PID 1234)`,
 the old daemon is still running. The read-only status query triggers the
 switch. The second report should show matching versions and a new PID.
 Use `git fastgit restart` to switch immediately without a scan.
@@ -618,7 +625,7 @@ elevated terminal to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.13-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.14-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```

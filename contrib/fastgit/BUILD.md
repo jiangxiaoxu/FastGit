@@ -32,16 +32,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.13 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.14 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.13-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.13-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.13-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.13-SHA256SUMS` with all three hashes
+- `FastGit-0.5.14-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.14-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.14-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.14-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.13-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.14-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## Manual Windows builds
@@ -306,6 +306,12 @@ copy checked against the expected SHA-256 before publication.
   `wt-status.c` still compares the entire index to HEAD. The standalone
   backend uses a separate cached diff when refs change. Git interprets
   ordinary file conflicts across stages 1, 2 and 3.
+- For a stat refresh in all mode without FSMonitor, `Index/IndexWriter.cs`
+  checks the old index mtime on the same handles used to compare its
+  bytes. `Index/UntrackedCache.cs` walks the directory records and three
+  EWAH bitmaps from `dir.c`. It keeps UNTR intact only when advancing the
+  index time cannot mask a racy directory or ignore file. `Refresh.ps1`
+  checks both reuse and a same-second addition against native Git.
 - `Monitoring/PathProbe.cs` checks the directory entry and path type
   before accepting a deletion caused by a file and directory swap.
   `StatusRecords.cs` records replacement directories so a move can
@@ -634,8 +640,8 @@ It checks unregistered directories, same-version retries, altered files
 and broken links. For a live upgrade, pass the absolute path to a verified
 older FastGit portable ZIP on the same Git base. The test reconstructs
 the installed layout, keeps Git commands running and checks rollback,
-interruption, recovery, daemon replacement and cleanup. Check all seven
-supported upgrade paths for 0.5.13.
+interruption, recovery, daemon replacement and cleanup. Check all eight
+supported upgrade paths for 0.5.14.
 
 ```powershell
 just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
@@ -645,6 +651,7 @@ just test-hot-update D:\Releases\FastGit-0.5.9-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.10-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.11-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.12-PortableGit-2.56.1.2-64-bit.zip
+just test-hot-update D:\Releases\FastGit-0.5.13-PortableGit-2.56.1.2-64-bit.zip
 ```
 
 The benchmark compares the portable and stock Git launchers. It reads
