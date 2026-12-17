@@ -167,6 +167,31 @@ function Assert-NativeRoutes {
 	Assert-HotView
 }
 
+function Assert-DashedReadRoute {
+	# Built-in hardlinks enter git.c through the dashed argv[0] path.
+	# Keep one in the packaged git-core directory so load_client() sees
+	# the same installation layout as a normal git.exe invocation.
+	$dashed = "$Root/ucrt64/libexec/git-core/git-status.exe"
+	$gitImage = "$Root/ucrt64/libexec/git-core/git.exe"
+	$created = $false
+	if (![File]::Exists($dashed)) {
+		$null = New-Item -ItemType HardLink -Path $dashed -Target $gitImage
+		$created = $true
+	}
+	try {
+		$before = Get-Stats
+		$actual = Invoke-Program $dashed @('--porcelain=v2', '-z', '-uall')
+		$expected = Invoke-Program $git ($scan + $status) -Environment $bypass
+		Assert-ProgramEqual $actual $expected 'dashed git-status route'
+		$after = Get-Stats
+		if ($after.hits -le $before.hits) {
+			throw 'Dashed git-status did not use the daemon route'
+		}
+	} finally {
+		if ($created -and [File]::Exists($dashed)) { [File]::Delete($dashed) }
+	}
+}
+
 $sandbox = New-TestSandbox
 $repo = "$sandbox/writer routes"
 $linked = "$sandbox/linked tree"
@@ -225,6 +250,7 @@ try {
 		'no hook')
 	Assert-Commit $local $local 'no hook' 'third' 'xx'
 	Assert-NativeRoutes
+	Assert-DashedReadRoute
 
 	$main = Get-Stats
 	$index = "$repo/.git/index"

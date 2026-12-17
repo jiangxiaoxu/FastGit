@@ -965,6 +965,19 @@ int cmd_main(int argc, const char **argv)
 	if (skip_prefix(cmd, "git-", &cmd)) {
 		strvec_push(&args, cmd);
 		strvec_pushv(&args, argv + 1);
+#ifdef WITH_FASTGIT
+		/* Dashed builtins enter here without the normal command dispatch.
+		 * Give the daemon route the same first chance as `git <command>`. */
+		{
+			int allow_client = !inherited_config && use_pager != 1;
+			int result = fastgit_prepare(0, argv + 1, argc, args.v,
+						     allow_client);
+			if (result >= 0) {
+				strvec_clear(&args);
+				return result;
+			}
+		}
+#endif
 		handle_builtin(&args);
 		strvec_clear(&args);
 		die(_("cannot handle %s as a builtin"), cmd);

@@ -294,24 +294,39 @@ static int supported_options(int argc, const char **argv, const char *cmd)
 
 static HMODULE load_client(wchar_t *path, DWORD capacity)
 {
-	static const wchar_t * const programs[] = {
-		L"\\ucrt64\\bin\\git.exe",
-		L"\\ucrt64\\libexec\\git-core\\git.exe"
+	static const wchar_t * const directories[] = {
+		L"\\ucrt64\\bin\\",
+		L"\\ucrt64\\libexec\\git-core\\"
 	};
 	static const wchar_t dll[] = L"\\ucrt64\\bin\\fastgit-client.dll";
 	DWORD len = GetModuleFileNameW(NULL, path, capacity);
+	const wchar_t *name;
+	size_t name_len;
 
 	/* Never search PATH, the working tree or a custom GIT_EXEC_PATH. */
 	if (!len || len >= capacity)
 		return NULL;
-	for (size_t i = 0; i < ARRAY_SIZE(programs); i++) {
-		size_t n = wcslen(programs[i]);
+	name = wcsrchr(path, L'\\');
+	if (!name || !name[1])
+		return NULL;
+	name++;
+	name_len = wcslen(name);
+	/* Installed dashed builtins are hardlinks to the same git image. */
+	if (_wcsicmp(name, L"git.exe") &&
+	    (name_len < 8 || _wcsnicmp(name, L"git-", 4) ||
+	     _wcsicmp(name + name_len - 4, L".exe")))
+		return NULL;
 
-		if (len <= n || _wcsicmp(path + len - n, programs[i]))
+	for (size_t i = 0; i < ARRAY_SIZE(directories); i++) {
+		size_t dir_len = wcslen(directories[i]);
+		size_t suffix_len = dir_len + name_len;
+
+		if (len <= suffix_len ||
+		    _wcsnicmp(path + len - suffix_len, directories[i], dir_len))
 			continue;
-		if (len - n + ARRAY_SIZE(dll) > capacity)
+		if (len - suffix_len + ARRAY_SIZE(dll) > capacity)
 			return NULL;
-		memcpy(path + len - n, dll, sizeof(dll));
+		memcpy(path + len - suffix_len, dll, sizeof(dll));
 		return LoadLibraryExW(path, NULL,
 				      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
 				      LOAD_LIBRARY_SEARCH_SYSTEM32);
