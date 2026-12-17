@@ -81,9 +81,12 @@ function Assert-Shared(
 	# A native bypass can leave fullScans and forwarded unchanged.
 	$hits = $after.hits - $before.hits
 	$misses = $after.misses - $before.misses
-	# Only the first request for each exact diff needs a scan.
-	$scans = [int]($NewView -and $Command -contains 'diff')
-	if ($after.fullScans -ne $before.fullScans + $scans -or
+	# A new diff still runs Git, scoped to the native status plan.
+	$diff = $NewView -and $Command -contains 'diff'
+	if ($after.fullScans -ne $before.fullScans -or
+		($diff -and ($hits -or $misses -ne 1 -or
+		 $after.gitCalls -ne $before.gitCalls + 1 -or
+		 $after.statScans -ne $before.statScans)) -or
 		$after.untrackedScans -ne $before.untrackedScans -or
 		$after.forwarded -ne $before.forwarded -or
 		$hits + $misses -lt 1 -or

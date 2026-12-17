@@ -38,7 +38,8 @@ internal static class Help
                fastgit [-C <root>] self <command> [<args>]
 
         Git commands keep their native arguments. Eligible status, ls-files,
-        diff queries and index refreshes use the local service. Other calls run Git.
+        diff, check-ignore, check-attr --cached and index refreshes use the
+        local service. Other calls run Git.
         Use --no-optional-locks status for a read-only index check.
         Index writers wait for busy locks. Stable, abandoned locks are backed up.
         FASTGIT_LOCK_TIMEOUT_MS limits the wait (0 keeps native lock behavior).
@@ -67,7 +68,7 @@ internal static class Help
         if (args is ["capabilities"] or ["capabilities", "--json"])
         {
             string[] commands = ["status", "ls-files", "diff", "diff-files", "diff-index",
-                "update-index --refresh", "update-index --really-refresh"];
+                "check-ignore", "check-attr --cached", "update-index --refresh", "update-index --really-refresh"];
             if (args.Length == 1) return Result.Text("Candidates: " + string.Join(", ", commands) + "\nSelf: " + string.Join(", ", Topics.Keys));
             return Result.Text(System.Text.Json.JsonSerializer.Serialize(
                 new Capabilities("win-x64", "git", commands, Topics.Keys.ToArray()), Reports.Default.Capabilities));

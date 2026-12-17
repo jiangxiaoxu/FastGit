@@ -14,6 +14,9 @@
 #include "commit.h"
 #include "preload-index.h"
 #include "revision.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static const char diff_files_usage[] =
 "git diff-files [-q] [-0 | -1 | -2 | -3 | -c | --cc] [<common-diff-options>] [<path>...]"
@@ -28,6 +31,9 @@ int cmd_diff_files(int argc,
 	struct rev_info rev;
 	int result;
 	unsigned options = 0;
+#ifdef WITH_FASTGIT
+	const char *paths;
+#endif
 
 	show_usage_if_asked(argc, argv, diff_files_usage);
 
@@ -48,6 +54,9 @@ int cmd_diff_files(int argc,
 	prefix = precompose_argv_prefix(argc, argv, prefix);
 
 	argc = setup_revisions(argc, argv, &rev, NULL);
+#ifdef WITH_FASTGIT
+	paths = fastgit_diff_paths(&argc, argv);
+#endif
 	while (1 < argc && argv[1][0] == '-') {
 		if (!strcmp(argv[1], "--base"))
 			rev.max_count = 1;
@@ -84,6 +93,11 @@ int cmd_diff_files(int argc,
 	    (rev.diffopt.output_format & DIFF_FORMAT_PATCH))
 		diff_merges_set_dense_combined_if_unset(&rev);
 
+#ifdef WITH_FASTGIT
+	if (paths)
+		fastgit_preload_diff(&rev, paths);
+	else
+#endif
 	if (repo_read_index_preload(the_repository, &rev.diffopt.pathspec, 0) < 0)
 		die_errno("repo_read_index_preload");
 	run_diff_files(&rev, options);

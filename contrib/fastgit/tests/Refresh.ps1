@@ -37,15 +37,22 @@ function Assert-NoWrite([string[]]$Arguments, [int]$ExitCode = 0, [hashtable]$En
     Assert-ProgramEqual $actual $expected "$variant $Arguments"
 }
 
-function Assert-Refresh([string[]]$Arguments, [int]$ExitCode = 0, [switch]$RequireWriter) {
+function Assert-Refresh([string[]]$Arguments, [int]$ExitCode = 0, [switch]$RequireWriter,
+    [switch]$RequireNative, [switch]$RewriteOnly) {
     # 在同一工作树中给原生 Git 一份保留原 mtime 的独立索引, 确保 racy 判定也用同一基线.
     $reference = @{ GIT_INDEX_FILE = "$sandbox/reference.index" }
     [IO.File]::Copy($index, $reference.GIT_INDEX_FILE, $true)
+    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
     $beforeEntries = Invoke-Program $git $debugEntries
     $expected = Invoke-Program $git $Arguments -Environment $reference -ExpectedExit $ExitCode
     $expectedEntries = Invoke-Program $git $debugEntries -Environment $reference
     $expectedStatus = Invoke-Program $git ($uncached + $status) -Environment $reference
-    if ([Convert]::ToBase64String($beforeEntries.Stdout) -ceq [Convert]::ToBase64String($expectedEntries.Stdout)) {
+    if ($RewriteOnly) {
+        Assert-ProgramEqual $beforeEntries $expectedEntries 'stat unchanged after forced rewrite'
+        if ($mtime -eq [IO.File]::GetLastWriteTimeUtc($reference.GIT_INDEX_FILE)) {
+            throw "Git did not rewrite the index for $Arguments"
+        }
+    } elseif ([Convert]::ToBase64String($beforeEntries.Stdout) -ceq [Convert]::ToBase64String($expectedEntries.Stdout)) {
         throw "Invalid $variant fixture, Git did not refresh any entry for $Arguments"
     }
 
@@ -54,8 +61,16 @@ function Assert-Refresh([string[]]$Arguments, [int]$ExitCode = 0, [switch]$Requi
     $after = Get-Stats
     $context = "$variant $Arguments"
     Assert-ProgramEqual $actual $expected $context
-    if ($RequireWriter -and ($before.pid -ne $after.pid -or $after.indexWrites -ne ($before.indexWrites + 1))) {
+    if ($RequireWriter -and ($before.pid -ne $after.pid -or $after.forwarded -ne $before.forwarded -or
+        $after.indexWrites -ne ($before.indexWrites + 1))) {
         throw "Expected one autonomous index write for $context, got $($before.indexWrites) -> $($after.indexWrites)"
+    }
+    if ($RequireNative -and ($before.pid -ne $after.pid -or $after.indexWrites -ne $before.indexWrites -or
+        $after.forwarded -ne $before.forwarded + 1)) {
+        throw "Expected native fallback before writing for $context"
+    }
+    if ($RewriteOnly -and $mtime -eq [IO.File]::GetLastWriteTimeUtc($index)) {
+        throw "Expected forced index rewrite for $context"
     }
     if ([IO.File]::Exists("$index.lock")) { throw "Leaked index.lock after $context" }
     # Git 自己回读每项 stat, 暂存 OID 和工作区状态. 不要求 Git 重建的扩展逐字节相同.
@@ -177,6 +192,7 @@ try {
                 $noWait = @{ FASTGIT_LOCK_TIMEOUT_MS = '0' }
                 Assert-NoWrite $status -Environment $noWait
                 Assert-NoWrite $refresh -ExitCode 128 -Environment $noWait
+                Assert-NoWrite @('update-index', '--really-refresh', '-q') -ExitCode 128 -Environment $noWait
                 if ([IO.File]::ReadAllText("$index.lock") -cne 'other writer') { throw 'External index.lock changed' }
             } finally {
                 [IO.File]::Delete("$index.lock")
@@ -185,20 +201,88 @@ try {
             [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(3))
             Assert-Refresh $refresh -ExitCode 1 -RequireWriter
             [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(4))
-            Assert-Refresh @('update-index', '-q', '--refresh')
+            Assert-Refresh @('update-index', '-q', '--refresh') -RequireWriter
+
+            # Git rewrites even unchanged index bytes on EINVAL with --really-refresh.
+            Assert-Refresh @('update-index', '-qq', '--really-refresh', '--') -RewriteOnly -RequireNative
 
             # 显式刷新不受 --no-optional-locks 抑制. --really-refresh 还会清除已改文件的 assume-valid.
             $null = Invoke-Program $git @('update-index', '--assume-unchanged', '--', 'dirty.txt')
             [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(5))
-            Assert-Refresh (@('--no-optional-locks') + $refresh) -ExitCode 1
+            Assert-Refresh (@('--no-optional-locks') + $refresh) -ExitCode 1 -RequireNative
             [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(6))
-            Assert-Refresh @('update-index', '--really-refresh') -ExitCode 1
+            Assert-Refresh @('update-index', '--really-refresh') -ExitCode 1 -RequireNative
 
             # 同长改写后, 令 dirty.txt 的时间同时匹配旧条目和 index. 刷新别的文件不能掩盖它.
             [IO.File]::SetLastWriteTimeUtc("$repo/dirty.txt", $baseTime)
             [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(7))
             [IO.File]::SetLastWriteTimeUtc($index, $baseTime)
             Assert-Refresh $status
+
+            # 刷新回调只采纳此前的参数. 忽略已确认的缺失仍须报告内容变化.
+            [IO.File]::Delete("$repo/partial.txt")
+            Write-FixtureFile dirty.txt changed 8
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(8))
+            Assert-Refresh @('update-index', '--ignore-missing', '--unmerged', '--ignore-submodules',
+                '--refresh', '-q', '--no-ignore-missing', '--') -ExitCode 1 -RequireWriter
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(9))
+            Assert-Refresh @('update-index', '--ignore-missing', '--no-ignore-missing', '--no-unmerged',
+                '--no-ignore-submodules', '--really-refresh', '--ignore-missing', '--') -ExitCode 1 -RequireWriter
+            [IO.File]::Delete("$repo/dirty.txt")
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(10))
+            Assert-Refresh @('update-index', '--ignore-missing', '--refresh', '--') -RequireWriter
+
+            # 同一缺失路径超过 MAX_PATH 时, Git 只在 core.longpaths 启用后忽略它.
+            $longName = 'x' * 220 + '.txt'
+            Write-FixtureFile $longName clean
+            $null = Invoke-Program $git @('-c', 'core.longpaths=true', 'add', '--', $longName)
+            $staged = Invoke-Program $git $stage
+            [IO.File]::Delete("$repo/$longName")
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(11))
+            Assert-Refresh @('update-index', '--ignore-missing', '--refresh') -ExitCode 1 -RequireNative
+            $null = Invoke-Program $git @('config', 'core.longpaths', 'true')
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(12))
+            Assert-Refresh @('update-index', '--ignore-missing', '--refresh') -RequireWriter
+
+            # 由 Git 按回调当时的标记处理被普通文件替换的 gitlink.
+            $head = [Text.Encoding]::UTF8.GetString((Invoke-Program $git @('rev-parse', 'HEAD')).Stdout).Trim()
+            $null = Invoke-Program $git @('update-index', '--add', '--cacheinfo', "160000,$head,link")
+            Write-FixtureFile .gitmodules "[submodule `"link`"]`npath = link`nurl = ./link`n"
+            $null = Invoke-Program $git @('config', 'submodule.link.ignore', 'all')
+            Write-FixtureFile link blocked
+            $staged = Invoke-Program $git $stage
+            $gitlinkScans = (Get-Stats).statScans
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(13))
+            Assert-Refresh @('update-index', '--ignore-missing', '--ignore-submodules', '--refresh') -RequireNative
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(14))
+            Assert-Refresh @('update-index', '--ignore-missing', '--no-ignore-submodules',
+                '--refresh', '--ignore-submodules') -ExitCode 1 -RequireNative
+            if ((Get-Stats).statScans -ne $gitlinkScans) { throw 'Scanned before native gitlink refresh' }
+            $null = Invoke-Program $git @('update-index', '--force-remove', '--', 'link')
+
+            # Git reports ENOTDIR when a file has replaced a tracked path's parent.
+            [void][IO.Directory]::CreateDirectory("$repo/parent")
+            Write-FixtureFile parent/child.txt clean
+            $null = Invoke-Program $git @('add', '--', 'parent/child.txt')
+            $staged = Invoke-Program $git $stage
+            [IO.File]::Delete("$repo/parent/child.txt")
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(15))
+            Assert-Refresh @('update-index', '--ignore-missing', '--really-refresh') -RequireWriter
+            [IO.Directory]::Delete("$repo/parent")
+            Write-FixtureFile parent blocked
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(16))
+            Assert-Refresh @('update-index', '--ignore-missing', '--refresh') -ExitCode 1 -RequireNative
+
+            # -q 不屏蔽未合并项. --unmerged 也只对后续刷新生效.
+            $oid = [Text.Encoding]::UTF8.GetString((Invoke-Program $git @('rev-parse', ':dirty.txt')).Stdout).Trim()
+            $stages = foreach ($n in 1..3) { "100644 $oid $n`tconflict`n" }
+            $null = Invoke-Program $git @('update-index', '--index-info') `
+                -StdinBytes ([Text.Encoding]::UTF8.GetBytes((-join $stages)))
+            $staged = Invoke-Program $git $stage
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(17))
+            Assert-Refresh @('update-index', '-zq', '--refresh', '--unmerged') -ExitCode 1 -RequireNative
+            [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(18))
+            Assert-Refresh @('update-index', '-q', '--unmerged', '--refresh') -RequireNative
         } elseif ($variant -eq 'extensions') {
             Assert-Refresh $status
             Assert-Extensions

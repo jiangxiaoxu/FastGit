@@ -150,7 +150,8 @@ function Test-EditorStatus {
 	$oid = [Text.Encoding]::UTF8.GetString((Invoke-Reference @('rev-parse', 'HEAD')).Stdout).Trim()
 	$diff = '--no-optional-locks', 'diff', '--no-ext-diff', '--no-textconv',
 		'--name-only', '-z', $oid, '--', 'src'
-	foreach ($query in $launcher, ($status + '--ignored=no'), $diff) {
+	foreach ($query in $launcher, ($status + '--ignored=no'),
+		(@('-c', 'status.short=true') + $status), $diff) {
 		Assert-Route $query -Caller $owner -Forward
 	}
 }

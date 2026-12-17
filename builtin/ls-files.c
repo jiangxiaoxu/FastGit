@@ -28,6 +28,9 @@
 #include "submodule.h"
 #include "odb.h"
 #include "hex.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 
 static int abbrev;
@@ -407,6 +410,14 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 	if (show_others || show_killed) {
 		if (!show_others)
 			dir->flags |= DIR_COLLECT_KILLED_ONLY;
+#ifdef WITH_FASTGIT
+		/*
+		 * Even without exclude rules a nested gitfile can affect
+		 * the listing. Never restart a failed standard rule check.
+		 */
+		if (!exc_given)
+			fastgit_begin_others();
+#endif
 		fill_directory(dir, repo->index, &pathspec);
 		if (show_others)
 			show_other_files(repo->index, dir);

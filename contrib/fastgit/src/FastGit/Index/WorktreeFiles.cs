@@ -6,7 +6,7 @@ namespace FastGit;
 
 internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git git, Observation watch)
 {
-    private enum Conversion { Raw, Git, Lfs }
+    private enum Conversion { Raw, Git, Lfs, External }
     private Dictionary<string, Conversion> conversions = new(StringComparer.Ordinal);
     public WorktreeFiles AfterRefresh(GitIndex updated) =>
         new(layout, updated, git, watch) { conversions = this.conversions };
@@ -114,14 +114,14 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         }
         if (pending == null) yield break;
         stop.ThrowIfCancellationRequested();
-        LoadAttributes(pending.Select(x => x.Entry.Path));
+        LoadAttributes(pending.Select(x => x.Entry.Path), stop);
+        var modified = CheckConversions(pending, stop);
         foreach (var (entry, stat) in pending)
         {
-            // A filter already running must finish. Do not start the
-            // next one if the service has rejected this baseline.
             stop.ThrowIfCancellationRequested();
-            bool dirty = !MatchesContent(entry,
-                Path.Combine(layout.Root, entry.Path), stat.Stamp, stop);
+            bool dirty = conversions[entry.Path] == Conversion.Raw
+                ? !MatchesContent(entry, Path.Combine(layout.Root, entry.Path), stat.Stamp, stop)
+                : modified.Contains(entry.Path);
             var result = new FileCheck(stat.Stamp, dirty,
                 dirty ? null : stat.Update);
             checkedPaths[entry.Path] = result;
@@ -129,58 +129,106 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         }
     }
 
-    private void LoadAttributes(IEnumerable<string> paths)
+    private void LoadAttributes(IEnumerable<string> paths, CancellationToken stop)
     {
         // 小索引首次内容复核时一次取齐, 避免连续编辑不同文件时逐个重复启动 Git.
         // 大索引只读取已变化路径, 不为几十万条记录分配属性文本.
         if (conversions.Count == 0 && index.Entries.Length <= 4096 && index.Data.Length <= 1024 * 1024)
             paths = index.Entries.Select(e => e.Path).Distinct(StringComparer.Ordinal);
-        var names = paths.Where(x => !conversions.ContainsKey(x)).ToArray();
-        if (names.Length == 0) return;
+        foreach (var names in paths.Where(x => !conversions.ContainsKey(x)).Chunk(4096))
+        {
+            stop.ThrowIfCancellationRequested();
+            ReadAttributes(names);
+        }
+    }
+
+    private void ReadAttributes(string[] names)
+    {
         byte[] input = Encoding.UTF8.GetBytes(string.Join('\0', names) + "\0");
         var check = git.Query(input, "check-attr", "-z", "--stdin", "filter", "working-tree-encoding", "text",
             "eol", "ident", "crlf");
         string[] fields = check.Utf8.Split('\0');
         if (check.Code != 0 || check.Error.Length != 0 || fields.Length != 18 * names.Length + 1)
             throw new NotSupportedException("cannot determine clean filters");
+        bool ambiguous = layout.AmbiguousFilters;
+        bool raw = layout.RawText && !ambiguous;
         int i = 0;
         foreach (var name in names)
         {
-            bool ordinary = layout.RawText && !layout.AmbiguousFilters;
-            bool lfs = fields[i + 1] == "filter" && fields[i + 2] == "lfs" && layout.StandardLfs;
+            if (fields[i + 1] != "filter")
+                throw new NotSupportedException("unexpected filter attribute");
+            bool ordinary = raw;
+            // A custom clean filter can observe our private -c settings
+            // or GIT_LITERAL_PATHSPECS and falsely report a clean file.
+            bool external = layout.HasCustomFilters && (ambiguous ||
+                fields[i + 2] is not ("unspecified" or "unset"));
+            bool lfs = fields[i + 2] == "lfs" && layout.StandardLfs;
             for (int j = 0; j < 6; ++j, i += 3)
             {
                 if (fields[i] != name) throw new NotSupportedException("unexpected attribute path");
                 ordinary &= fields[i + 2] is "unspecified" or "unset";
             }
-            conversions[name] = ordinary ? Conversion.Raw : lfs ? Conversion.Lfs : Conversion.Git;
+            conversions[name] = external ? Conversion.External :
+                ordinary ? Conversion.Raw : lfs ? Conversion.Lfs : Conversion.Git;
+        }
+    }
+
+    // A running clean filter must finish before cancellation. Check
+    // large assets individually and split smaller batches by total size.
+    internal static bool FitsConversionBatch(int count, long bytes, long next) =>
+        count == 0 || count < 512 && next <= 64 * 1024 * 1024 - bytes;
+
+    // Preserve index-aware CRLF, encoding and clean filter semantics.
+    private HashSet<string> CheckConversions(List<(IndexEntry Entry, Probe Stat)> pending,
+        CancellationToken stop)
+    {
+        var modified = new HashSet<string>(StringComparer.Ordinal);
+        var batch = new HashSet<string>(StringComparer.Ordinal);
+        bool lfs = false;
+        int length = 0;
+        long bytes = 0;
+        foreach (var (entry, stat) in pending)
+        {
+            var conversion = conversions[entry.Path];
+            if (conversion == Conversion.Raw) continue;
+            if (conversion == Conversion.External)
+                throw new NotSupportedException("clean filter requires the original Git invocation");
+            int cost = entry.Path.Length + 3;
+            if (Git.InstallRoot == null && cost > 16000)
+                throw new NotSupportedException("worktree path exceeds Git's path limit");
+            if (!FitsConversionBatch(batch.Count, bytes, stat.Stamp.Length) ||
+                Git.InstallRoot == null && length + cost > 16000)
+                CheckBatch();
+            batch.Add(entry.Path);
+            lfs |= conversion == Conversion.Lfs;
+            length += cost;
+            bytes += stat.Stamp.Length;
+        }
+        if (batch.Count > 0) CheckBatch();
+        return modified;
+
+        void CheckBatch()
+        {
+            stop.ThrowIfCancellationRequested();
+            var snapshots = lfs ? watch.LfsChecks() : null;
+            // An incomplete or ambiguous response cannot renew the watch.
+            snapshots?.BeginCheck();
+            var status = git.TrackedStatus(batch, checkContent: true);
+            if (status == null || status.Code != 0 || status.Error.Length != 0 ||
+                status.Output.Length > StatusRecords.ByteLimit)
+                throw new NotSupportedException("Git clean filter could not confirm content");
+            StatusRecords.Parse(status.Output).CollectModified(batch, modified);
+            snapshots?.EndCheck();
+            batch.Clear();
+            length = 0;
+            bytes = 0;
+            lfs = false;
         }
     }
 
     private bool MatchesContent(IndexEntry entry, string path, Stamp stamp,
         CancellationToken stop)
     {
-        var conversion = conversions[entry.Path];
-        if (conversion != Conversion.Raw)
-        {
-            // CRLF 和 clean 转换可依赖当前索引. hash-object 并不保证加载相同基线.
-            var snapshots = conversion == Conversion.Lfs ? watch.LfsChecks() : null;
-            // A failed native scan can fall back to Git on the same watch.
-            // Leave the check outstanding if Git's answer was ambiguous.
-            snapshots?.BeginCheck();
-            var status = git.Query(null, null, [.. Git.DiskOptions,
-                "--literal-pathspecs", "status", "--porcelain=v2", "-z", "--no-renames",
-                "--no-show-stash", "--untracked-files=no", "--", entry.Path]);
-            if (status.Code != 0 || status.Error.Length != 0)
-                throw new NotSupportedException("Git clean filter could not confirm content");
-            if (status.Output.Length != 0 && (status.Output.Length <= 4 ||
-                status.Output[0] != '1' ||
-                status.Output.AsSpan().IndexOf((byte)0) != status.Output.Length - 1))
-                throw new NotSupportedException("ambiguous clean filter status");
-            snapshots?.EndCheck();
-            return status.Output.Length == 0 || status.Output[3] == '.';
-        }
-
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
             bufferSize: 1, FileOptions.SequentialScan);
         using var digest = IncrementalHash.CreateHash(index.HashLength == 20 ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
@@ -199,17 +247,28 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
-    public RefreshPlan Prepare(IndexEntry[]? scanned = null, CancellationToken stop = default)
+    public RefreshPlan Prepare(Func<IndexEntry[]?>? discover = null, CancellationToken stop = default)
     {
         if (!layout.CanWrite) throw new NotSupportedException("native hooks or repository settings");
         if (index.Extensions.Any(x => x.Signature is not ("TREE" or "REUC" or "IEOT" or "EOIE" or "UNTR" or "FSMN")))
             throw new NotSupportedException("unsupported index extension");
+        // StatScan can open extended paths that mingw_lstat rejects.
+        // Match handle_long_path's absolute UTF-16 length limits.
+        int pathLimit = (layout.LongPaths ? 4096 - 6 : 260) - layout.Root.Length -
+            (Path.EndsInDirectorySeparator(layout.Root) ? 0 : 1);
+        bool canScopeDiff = true;
         foreach (ref readonly var e in index.Entries.AsSpan())
         {
-            if (IsRacy(e.MTimeSeconds) || (index.Entries.Length <= 4096 && !IsRegular(e)) || e.AssumeValid || e.Stage != 0 || e.IntentToAdd)
-                throw new NotSupportedException("special or racy index entry");
+            if (IsRacy(e.MTimeSeconds) || e.AssumeValid || e.Stage != 0 || e.IntentToAdd ||
+                index.Entries.Length <= 4096 && !IsRegular(e) ||
+                discover != null && (e.SkipWorktree || e.Mode == 0xe000))
+                throw new NotSupportedException(discover != null
+                    ? "special index entries" : "special or racy index entry");
+            if (e.Path.Length >= pathLimit)
+                throw new NotSupportedException("worktree path exceeds Git's path limit");
+            canScopeDiff &= IsRegular(e) && !IsSmudged(index, e);
         }
-        var plan = new RefreshPlan();
+        var plan = new RefreshPlan(canScopeDiff);
         if (index.Entries.Length <= 4096)
         {
             foreach (var (e, check) in Inspect(index.Entries, true, stop: stop))
@@ -217,7 +276,15 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
         }
         else
         {
-            var candidates = scanned ?? StatScan.Candidates(layout.Root, index, layout.TrustCTime);
+            // Only walk the tree once the index, extensions and path
+            // lengths are known to support a complete refresh plan.
+            stop.ThrowIfCancellationRequested();
+            var scanned = discover?.Invoke();
+            stop.ThrowIfCancellationRequested();
+            UInt128[]? ids = scanned == null && watch.HasJournal &&
+                StatScan.SupportsFileIds(layout.Root, watch.RootIdentity)
+                ? new UInt128[index.Entries.Length] : null;
+            var candidates = scanned ?? StatScan.Candidates(layout.Root, index, layout.TrustCTime, ids, stop);
             var special = candidates.Where(e => !IsRegular(e)).Select(e => e.Path).ToArray();
             if (special.Length != 0)
             {
@@ -230,12 +297,24 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
             }
             foreach (var (entry, state) in Inspect(
                 candidates.Where(IsRegular), true, stop: stop)) plan.Set(entry, state);
+            if (ids != null)
+            {
+                // A confirmed deletion has no ID until the name returns.
+                // Do not publish a partial table after an ambiguous lookup.
+                for (int i = 0; i < ids.Length; i++)
+                    if (ids[i] == 0 && !plan.Missing(index.Entries[i].Path))
+                    {
+                        ids = null;
+                        break;
+                    }
+                watch.Tracked = ids == null ? null : new TrackedFileIds(index, ids);
+            }
         }
         return plan;
     }
 }
 
-internal sealed class RefreshPlan
+internal sealed class RefreshPlan(bool canScopeDiff)
 {
     private readonly Dictionary<string, WorktreeFiles.FileCheck> pending = new(StringComparer.Ordinal);
     public void Set(IndexEntry entry, WorktreeFiles.FileCheck check)
@@ -246,17 +325,47 @@ internal sealed class RefreshPlan
 
     public void Published(StatUpdate[] updates)
     {
-        foreach (var change in updates) pending.Remove(change.Entry.Path);
+        foreach (var change in updates)
+        {
+            // A newly zeroed size may look smudged to Git.
+            if (change.Size == 0 && change.Entry.Size != 0) canScopeDiff = false;
+            pending.Remove(change.Entry.Path);
+        }
+    }
+
+    public IReadOnlyCollection<string>? DiffPaths(GitIndex index)
+    {
+        // diff-files also sees stat-only changes. Let Git decide which
+        // of these pairs survive diffcore, even on a clean worktree.
+        if (!canScopeDiff || index.Entries.Length <= Math.Max(1, pending.Count))
+            return null;
+        if (pending.Count == 0) return [index.Entries[0].Path];
+        return Git.InstallRoot == null ? StatusRecords.Compact(pending.Keys) : pending.Keys;
     }
 
     public IEnumerable<KeyValuePair<string, WorktreeFiles.FileCheck>> Dirty => pending.Where(p => p.Value.Dirty);
+    public bool Missing(string path) => pending.TryGetValue(path, out var check) &&
+        check.Dirty && check.Stamp == default;
     public int DirtyCount => Dirty.Count();
+    public bool HasUpdates => pending.Values.Any(p => p.Update.HasValue);
     public StatUpdate[] Updates => pending.Values.Where(x => x.Update.HasValue).Select(x => x.Update!.Value).ToArray();
     public bool StillValid(string root) => pending.All(p => Stamp.Read(Path.Combine(root, p.Key)) == p.Value.Stamp);
-    public Result Report(bool quiet)
+    public Result Report(RefreshRequest request, string root)
     {
-        if (quiet) return Result.Ok([]);
-        var names = Dirty.Select(p => p.Key).Order(Comparer<string>.Create(GitPath.Compare));
+        // Only a confirmed deletion has a default stamp. On EINVAL,
+        // --really-refresh forces a rewrite even if no stat changed.
+        if (request.Really && !HasUpdates && Dirty.Any(p => p.Value.Stamp != default))
+            throw new NotSupportedException("really-refresh requires an index rewrite");
+        if (request.Quiet) return Result.Ok([]);
+        // .NET also reports a missing child for ENOTDIR. Git only
+        // suppresses ENOENT, so let it resolve an uncertain prefix.
+        if (request.IgnoreMissing)
+            foreach (var (path, check) in Dirty)
+                if (check.Stamp == default && path.Contains('/') &&
+                    !Directory.Exists(Path.GetDirectoryName(Path.Combine(root, path))))
+                    throw new NotSupportedException("missing or non-directory parent");
+        var names = Dirty.Where(p => !request.IgnoreMissing || p.Value.Stamp != default)
+            .Select(p => p.Key).Order(Comparer<string>.Create(GitPath.Compare));
         string text = string.Concat(names.Select(name => name + ": needs update\n"));
         return new(text.Length == 0 ? 0 : 1, Encoding.UTF8.GetBytes(text), []);
     }

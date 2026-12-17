@@ -27,6 +27,9 @@
 #include "date.h"
 #include "object-file-convert.h"
 #include "prio-queue.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static int get_oid_oneline(struct repository *r, const char *, struct object_id *,
 			   const struct commit_list *);
@@ -1791,6 +1794,13 @@ static enum get_oid_result get_oid_with_context_1(struct repository *repo,
 		if (flags & GET_OID_RECORD_PATH)
 			oc->path = xstrdup(cp);
 
+#ifdef WITH_FASTGIT
+		if (repo == the_repository &&
+		    fastgit_lookup_index(repo, name, cp, stage, oid, &oc->mode)) {
+			free(new_path);
+			return 0;
+		}
+#endif
 		if (!repo->index || !repo->index->cache)
 			repo_read_index(repo);
 		pos = index_name_pos(repo->index, cp, namelen);

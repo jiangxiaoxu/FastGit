@@ -74,6 +74,46 @@ function Assert-Uncached([string[]]$Command, [int]$Exit = 0) {
 	}
 }
 
+function Test-DiffDrivers {
+	# Both drivers depend on a file outside the watch. Even a quiet
+	# query can run them. Let the original process do it exactly once.
+	$probe = "$sandbox/different"
+	$calls = "$sandbox/calls"
+	$attributes = "$repo/.git/info/attributes"
+	[File]::WriteAllText("$sandbox/external", 'printf x >>"$HOME/calls"
+test ! -f "$HOME/different"'.Replace("`r", ''))
+	[File]::WriteAllText("$sandbox/text", 'printf t >>"$HOME/calls"
+if test -f "$HOME/different"; then cat "$1"; else printf same; fi'.Replace("`r", ''))
+	$query = 'diff', '--cached', '--quiet', '--diff-filter=M', $target, '--', 'Source/一.cpp'
+	$null = Invoke-Native @('config', 'diff.trustExitCode', 'true')
+	foreach ($driver in 'external', 'text') {
+		if ($driver -eq 'external') {
+			$key = 'diff.external'
+			$expected = 'xx'
+		} else {
+			$key = 'diff.probe.textconv'
+			[File]::WriteAllText($attributes, "*.cpp diff=probe`n")
+			$expected = 'tttt'
+		}
+		$null = Invoke-Native @('config', $key, ('sh "$HOME/' + $driver + '"'))
+		foreach ($exit in 0, 1) {
+			if ($exit) { [File]::WriteAllText($probe, '') }
+			else { [File]::Delete($probe) }
+			[File]::WriteAllText($calls, '')
+			$before = Get-Stats
+			$after = Read-Diff $query -Exit $exit
+			if ([File]::ReadAllText($calls) -cne $expected -or
+				$after.hits -ne $before.hits -or $after.misses -ne $before.misses) {
+				throw "Cached or replayed $driver diff"
+			}
+		}
+		$null = Get-HotReadStats { Read-Diff (@('diff', '--no-ext-diff') + $query[1..($query.Length - 1)]) -Exit 1 }
+		$null = Invoke-Native @('config', '--unset', $key)
+	}
+	[File]::Delete($attributes)
+	$null = Invoke-Native @('config', '--unset', 'diff.trustExitCode')
+}
+
 function Test-StatOnlyDiff {
 	$null = Invoke-Native @('-c', 'core.untrackedCache=true', 'status', '--porcelain=v2')
 	# The unscoped diff must also see a same-size edit with the original
@@ -154,6 +194,20 @@ try {
 		$null = Invoke-Native @('add', '--', 'Plugins')
 		Assert-Warm $diff
 		Assert-Warm $raw
+		# Plumbing defaults to raw. Exercise inclusion, exclusion and
+		# all-or-none filters with staged and unstaged changes present.
+		$tree = Get-Revision 'HEAD^{tree}'
+		foreach ($command in @(
+			@('diff-files', '-z', '--diff-filter=d', '--'),
+			@('diff-index', '--cached', 'HEAD', '--diff-filter=ACMR', '--'),
+			@('diff-index', '--cached', '-z', $target, '--', 'Source'),
+			@('diff', '--cached', '--name-status', '--diff-filter', 'A*', $tree, '--'),
+			@('diff', '--staged', '--raw', '-M50%', '--abbrev=10', $target, '--'),
+			@('diff', '--cached', '--name-only', '--find-renames=80%', '--diff-filter=AM', '--')
+		)) {
+			$null = Get-HotReadStats { Read-Diff $command }
+		}
+		Assert-Uncached @('diff-files', '--diff-filter=Z') 129
 
 		$null = Invoke-Native @('replace', $target, $tip)
 		Assert-Warm $diff
@@ -181,6 +235,7 @@ try {
 		if ($format -eq 'sha256') {
 			Assert-Uncached ($names + $target.Substring(0, 40) + '--' + $paths)
 		}
+		if ($format -eq 'sha1') { Test-DiffDrivers }
 		Test-StatOnlyDiff
 		Write-Host "$format commit diff, pathspecs and invalidation passed."
 	}

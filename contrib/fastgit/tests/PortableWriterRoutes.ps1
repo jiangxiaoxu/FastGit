@@ -74,6 +74,11 @@ cat
 					throw 'No read in the filter'
 				}
 			}
+			# A single-object lookup cannot wait for this blocked filter.
+			$blob = 'cat-file', '-p', ':entry'
+			$expected = Invoke-Program $git $blob -Environment $bypass
+			$actual = Invoke-Program $git $blob -TimeoutMs 3000
+			Assert-ProgramEqual $actual $expected 'index lookup during a busy read'
 			$add = 'add', '--', 'loose'
 			$null = Invoke-Program $git $add -TimeoutMs 5000
 		} finally {
@@ -135,7 +140,8 @@ function Assert-NativeRoutes {
 	$ignore = "$sandbox/ignore"
 	[File]::WriteAllText($ignore, "/loose`n")
 	$before = Get-Stats
-	Assert-Read (@('-C', 'sub') + $status)
+	Assert-Read @('-C', 'sub', '--no-optional-locks', 'status', '--porcelain=v2')
+	Assert-Read (@('-C', 'sub') + $status + @('--', 'entry'))
 	Assert-Read (@('-C', 'sub') + $stage)
 	Assert-Read (@('-c', "core.excludesFile=$ignore") + $status)
 	if ((Get-Stats).writerChecks -ne $before.writerChecks) {
@@ -167,28 +173,85 @@ function Assert-NativeRoutes {
 	Assert-HotView
 }
 
-function Assert-DashedReadRoute {
-	# Built-in hardlinks enter git.c through the dashed argv[0] path.
-	# Keep one in the packaged git-core directory so load_client() sees
-	# the same installation layout as a normal git.exe invocation.
-	$dashed = "$Root/ucrt64/libexec/git-core/git-status.exe"
-	$gitImage = "$Root/ucrt64/libexec/git-core/git.exe"
-	$created = $false
-	if (![File]::Exists($dashed)) {
-		$null = New-Item -ItemType HardLink -Path $dashed -Target $gitImage
-		$created = $true
-	}
-	try {
-		$before = Get-Stats
-		$actual = Invoke-Program $dashed @('--porcelain=v2', '-z', '-uall')
-		$expected = Invoke-Program $git ($scan + $status) -Environment $bypass
-		Assert-ProgramEqual $actual $expected 'dashed git-status route'
-		$after = Get-Stats
-		if ($after.hits -le $before.hits) {
-			throw 'Dashed git-status did not use the daemon route'
+function Assert-SubdirectoryReads {
+	foreach ($options in @('--porcelain'), @('--porcelain=2', '-z', '-uall'), @('-sz')) {
+		$query = @('-C', 'sub', '--no-optional-locks', 'status') + $options
+		$null = Get-HotReadStats {
+			Assert-Read $query
+			Get-Stats
 		}
-	} finally {
-		if ($created -and [File]::Exists($dashed)) { [File]::Delete($dashed) }
+	}
+	if ((Get-Stats "$repo/sub").running) { throw 'Started a subdirectory daemon' }
+}
+
+function Assert-DashedReadRoute {
+	$gitImage = "$Root/ucrt64/libexec/git-core/git.exe"
+	# A dashed builtin cannot take global options. Match the read-only
+	# status above so an optional refresh cannot invalidate the listing.
+	$readOnly = @{ GIT_OPTIONAL_LOCKS = '0' }
+	foreach ($command in ($status | Select-Object -Skip 1), $stage) {
+		$name = $command[0]
+		$options = $command[1..($command.Length - 1)]
+		$dashed = "$Root/ucrt64/libexec/git-core/git-$name.exe"
+		$created = $false
+		if (![File]::Exists($dashed)) {
+			$null = New-Item -ItemType HardLink -Path $dashed -Target $gitImage
+			$created = $true
+		}
+		try {
+			$expected = Invoke-Program $git ($scan + $command) `
+				-Environment ($bypass + $readOnly)
+			$null = Get-HotReadStats {
+				$actual = Invoke-Program $dashed $options -Environment $readOnly
+				Assert-ProgramEqual $actual $expected "git-$name.exe"
+				Get-Stats
+			}
+			$null = Get-HotReadStats {
+				$actual = Invoke-Program $git (@("$name.exe") + $options) `
+					-Environment $readOnly
+				Assert-ProgramEqual $actual $expected "git $name.exe"
+				Get-Stats
+			}
+		} finally {
+			if ($created -and [File]::Exists($dashed)) { [File]::Delete($dashed) }
+		}
+	}
+}
+
+function Assert-AliasRoutes {
+	$readOnly = @{ GIT_OPTIONAL_LOCKS = '0' }
+	$null = Get-DiskText @('config', 'alias.view', 'status --porcelain=v2 -z -uall')
+	$null = Get-DiskText @('config', 'alias.deep', 'view')
+	$null = Get-DiskText @('config', 'alias.entries', 'ls-files -s -z')
+	$null = Get-DiskText @('config', 'alias.info', 'fastgit stats --full --json')
+	$null = Get-DiskText @('config', 'alias.shell-view', '!git status --porcelain=v2 -z -uall')
+	$warm = Get-HotReadStats {
+		Assert-Read @('deep') $readOnly
+		Get-Stats
+	}
+	foreach ($command in $status, @('view'), @('entries'), $stage) {
+		$warm = Get-HotReadStats {
+			Assert-Read $command $readOnly
+			Get-Stats
+		}
+	}
+	$stats = Invoke-Program $git @('info')
+	if (($utf8.GetString($stats.Stdout) | ConvertFrom-Json).pid -ne $warm.pid) {
+		throw 'Management alias selected a different service'
+	}
+	# Neither a shell alias nor a caller-supplied exec path is an
+	# ordinary builtin expansion. The original Git must run them.
+	Assert-Read @('shell-view') $readOnly
+	Assert-Read $status @{ GIT_EXEC_PATH = "$Root/ucrt64/libexec/git-core" }
+	Assert-Read @('-c', 'alias.local=status -sb', 'local') $readOnly
+	$loop = '-c', 'alias.fgloop=fastgit', '-c', 'alias.fastgit=fgloop', 'fgloop'
+	$original = Invoke-Program $git $loop -Environment $bypass -ExpectedExit 128
+	$result = Invoke-Program $git $loop -ExpectedExit 128 -TimeoutMs 3000
+	Assert-ProgramEqual $result $original 'disabled management alias loop'
+	$after = Get-Stats
+	if ($after.hits -ne $warm.hits -or $after.misses -ne $warm.misses -or
+		$after.forwarded -ne $warm.forwarded) {
+		throw 'A native alias or environment override reached the daemon'
 	}
 }
 
@@ -250,7 +313,9 @@ try {
 		'no hook')
 	Assert-Commit $local $local 'no hook' 'third' 'xx'
 	Assert-NativeRoutes
+	Assert-SubdirectoryReads
 	Assert-DashedReadRoute
+	Assert-AliasRoutes
 
 	$main = Get-Stats
 	$index = "$repo/.git/index"

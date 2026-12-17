@@ -176,6 +176,19 @@ function Test-WorktreePaths {
 		-Environment $bypass -StdinBytes $payload
 	Assert-ProgramEqual $got $want 'literal worktree scope with global staged changes'
 
+	# A filter batch must not repeat the global rename or unrelated
+	# conflict. A staged file in the batch only contributes its Y column.
+	$batch = $utf8.GetBytes((($selected + 'staged') -join "`0") + "`0")
+	$check = $status + '--no-renames' + '--internal-worktree-only'
+	$got = Invoke-Program $git ($check + "$option=$($batch.Length)") `
+		-Environment @{ FASTGIT_BYPASS = 'client' } -StdinBytes $batch
+	$rows = $utf8.GetString($got.Stdout).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)
+	if ($got.Stderr.Length -or $rows.Count -ne $selected.Count + 1 -or
+		($rows -cnotmatch '^1 \.M N\.\.\. ') -or
+		(Compare-Object ($selected + 'staged') ($rows -creplace '^1 \.M (?:\S+ ){6}', '') -CaseSensitive)) {
+		throw 'Expected only the selected worktree modifications'
+	}
+
 	function Assert-RejectedScope([string]$Length, [byte[]]$Data,
 		[string[]]$Command = $status, [string[]]$Extra = @()) {
 		$read = $Command + "$option=$Length" + $Extra
@@ -196,6 +209,7 @@ function Test-WorktreePaths {
 	Assert-RejectedScope 5 $utf8.GetBytes("../a`0")
 	Assert-RejectedScope 2 $one -Extra @('--', 'a')
 	Assert-RejectedScope 2 $one -Command ($status -ne '--no-optional-locks')
+	Assert-RejectedScope 2 $one -Command $check
 	if ((Get-ScopeIndexState) -cne $before) {
 		throw 'Worktree scope changed the index'
 	}

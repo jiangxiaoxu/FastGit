@@ -269,7 +269,7 @@ public sealed class TreeScanTests : IDisposable
         if (!OperatingSystem.IsWindows()) return;
         Assert.Throws<NotSupportedException>(() => Scan(GitIndex.Parse(Create(2, [Entry("sub", mode: 0xe000)]))));
         Assert.Throws<NotSupportedException>(() => Scan(GitIndex.Parse(Create(3, [Entry("skip", extra: 0x4000)]))));
-        var missing = Enumerable.Range(0, 257).Select(i => Entry($"file-{i:D3}")).ToArray();
+        var missing = Enumerable.Range(0, 513).Select(i => Entry($"file-{i:D3}")).ToArray();
         Assert.Throws<NotSupportedException>(() => Scan(GitIndex.Parse(Create(2, missing))));
     }
 }

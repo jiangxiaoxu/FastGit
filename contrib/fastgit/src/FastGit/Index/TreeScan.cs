@@ -56,10 +56,11 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         private bool[] visited = null!;
         private readonly byte[] state = new byte[index.Entries.Length];
         private readonly UInt128[] ids = new UInt128[index.Entries.Length];
+        private readonly int candidateLimit = StatScan.CandidateLimit(index.Entries.Length);
         private readonly List<string> others = [];
         private readonly List<string> folders = [];
         private readonly PathBudget budget = new();
-        private int otherCount;
+        private int otherCount, changed;
 
         private ReadOnlySpan<char> Name(int id)
         {
@@ -117,8 +118,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             queue = new int[directories.Count];
             visited = new bool[directories.Count];
             visited[0] = true;
-            var options = ScanOptions;
-            options.CancellationToken = stop;
+            var options = StatScan.Options(root, stop);
             try
             {
                 int start = 0;
@@ -130,10 +130,10 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                         var buffer = ArrayPool<char>.Shared.Rent(65536);
                         prefix.AsSpan().CopyTo(buffer);
                         return buffer;
-                    }, (i, _, buffer) =>
+                    }, (i, loop, buffer) =>
                     {
                         Visit(queue[i], buffer.AsSpan(0, 32768),
-                            buffer.AsSpan(32768, 32768), prefix.Length, idsOnly);
+                            buffer.AsSpan(32768, 32768), prefix.Length, idsOnly, loop);
                         return buffer;
                     }, buffer => ArrayPool<char>.Shared.Return(buffer));
                     start = end;
@@ -150,7 +150,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         {
             Walk(idsOnly: false);
             // 先限制候选量, 批量删除无需为每项单独打开父目录后才回退.
-            Span<int> selected = stackalloc int[256];
+            var selected = new int[candidateLimit];
             int count = 0;
             for (int i = 0; i < state.Length; ++i)
             {
@@ -161,6 +161,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             var candidates = new IndexEntry[count];
             for (int i = 0; i < count; i++)
             {
+                stop.ThrowIfCancellationRequested();
                 int id = selected[i];
                 candidates[i] = index.Entries[id];
                 if (state[id] == 0) PathProbe.RequireMissing(Path.Combine(root, candidates[i].Path));
@@ -170,6 +171,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                 for (int i = 1; i < directories.Count; ++i)
                 {
                     if (visited[i]) continue;
+                    stop.ThrowIfCancellationRequested();
                     try { _ = File.GetAttributes(Path.Combine(root, Name(~i).ToString())); }
                     catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
                     throw new IOException("Directory enumeration omitted an existing tracked directory.");
@@ -195,7 +197,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         }
 
         private void Visit(int directory, Span<char> buffer,
-            Span<char> namesBuffer, int rootLength, bool idsOnly)
+            Span<char> namesBuffer, int rootLength, bool idsOnly, ParallelLoopState loop)
         {
             var parent = Name(~directory);
             var disk = buffer[rootLength..];
@@ -226,11 +228,13 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                 var lookup = names.GetAlternateLookup<ReadOnlySpan<char>>();
                 Span<byte> page = stackalloc byte[4096];
                 int cursor = 0;
-                while (cursor != 0 || ReadDirectory(handle, page))
+                while (true)
                 {
                     if (cursor == 0)
                     {
+                        // A sibling may have exhausted the scan budget.
                         stop.ThrowIfCancellationRequested();
+                        if (loop.IsExceptional || !ReadDirectory(handle, page)) break;
                         if (idsOnly && Interlocked.Increment(ref identityPages) > 1024)
                             throw new NotSupportedException("File ID scan limit.");
                     }
@@ -288,6 +292,10 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                         state[id] = !link && entry.Mode != 0xa000 &&
                             StatScan.MatchesFile(index, entry, trustCTime,
                                 file, indexSeconds) ? (byte)1 : (byte)2;
+                    // Count missing names after the walk. Stop early if
+                    // known mismatches alone already exceed the limit.
+                    if (state[id] == 2 && Interlocked.Increment(ref changed) > candidateLimit)
+                        throw new NotSupportedException("Too many tracked changes for tree scan.");
                 }
             }
             finally { CloseHandle(handle); }

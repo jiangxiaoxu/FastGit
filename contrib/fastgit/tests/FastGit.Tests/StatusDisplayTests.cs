@@ -31,6 +31,25 @@ public sealed class StatusDisplayTests
     }
 
     [Fact]
+    public void OnlyABuiltinAliasCanTrimOneMatchingExecDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string root = @"D:\Program Files\Git";
+        const string exec = "D:/Program Files/Git/ucrt64/libexec/git-core";
+        var env = new Dictionary<string, string?>
+        {
+            ["PATH"] = exec + ";" + root + @"\ucrt64\bin",
+            ["GIT_EXEC_PATH"] = exec
+        };
+        Assert.Equal(0, Git.AliasPrefix(env, root));
+        env["FASTGIT_BUILTIN_ALIAS"] = "1";
+        Assert.Equal(exec.Length + 1, Git.AliasPrefix(env, root));
+        Assert.Equal(0, Git.AliasPrefix(env, root + "-other"));
+        env["PATH"] = exec + "-other;" + env["PATH"];
+        Assert.Equal(0, Git.AliasPrefix(env, root));
+    }
+
+    [Fact]
     public void IgnoresOnlyToolPathsFollowingTheBundledBinaries()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -47,15 +66,20 @@ public sealed class StatusDisplayTests
     [Fact]
     public void OnlyLongStatusNeedsNativeTerminalColumns()
     {
-        Assert.True(StatusRequest.MayUseColumns([]));
-        Assert.True(StatusRequest.MayUseColumns(["--long", "-uall"]));
-        Assert.True(StatusRequest.MayUseColumns(["--", "-z"]));
-        Assert.True(StatusRequest.MayUseColumns(["--short", "--long"]));
-        Assert.True(StatusRequest.MayUseColumns(["--porcelain", "--long"]));
-        Assert.False(StatusRequest.MayUseColumns(["--long", "--short"]));
-        Assert.False(StatusRequest.MayUseColumns(["--short", "-b"]));
-        Assert.False(StatusRequest.MayUseColumns(["--porcelain=v2"]));
-        Assert.False(StatusRequest.MayUseColumns(["-z", "-uall"]));
+        static bool Columns(params string[] args) =>
+            StatusRequest.Parse(args, false, true, false)!.MayUseColumns;
+        Assert.True(Columns());
+        Assert.True(Columns("--long", "-uall"));
+        Assert.True(Columns("--", "-z"));
+        Assert.True(Columns("--short", "--long"));
+        Assert.True(Columns("--porcelain", "--long"));
+        Assert.True(Columns("-sz", "--no-short", "--no-null"));
+        Assert.False(Columns("--no-column"));
+        Assert.False(Columns("--long", "--short"));
+        Assert.False(Columns("--short", "-b"));
+        Assert.False(Columns("--porcelain=v2"));
+        Assert.False(Columns("-z", "-uall"));
+        Assert.False(Columns("-bzunormal"));
     }
 
     [Fact]

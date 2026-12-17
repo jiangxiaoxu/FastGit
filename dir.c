@@ -1018,6 +1018,11 @@ static int read_skip_worktree_file_from_index(struct index_state *istate,
 	if (!ce_skip_worktree(istate->cache[pos]))
 		return -1;
 
+#ifdef WITH_FASTGIT
+	/* There is no worktree file to verify. The blob can even live
+	 * in an alternate object store outside the directory watches. */
+	fastgit_check_others = 0;
+#endif
 	return do_read_blob(&istate->cache[pos]->oid, oid_stat, size_out, data_out);
 }
 

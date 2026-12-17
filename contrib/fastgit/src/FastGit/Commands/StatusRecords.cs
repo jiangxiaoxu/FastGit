@@ -51,6 +51,21 @@ internal sealed class StatusRecords
         }
     }
 
+    // Stock Git also reports staged changes for the selected names.
+    // Only the worktree column can invalidate a content match.
+    internal void CollectModified(HashSet<string> requested, HashSet<string> modified)
+    {
+        if (HasUntracked) throw new NotSupportedException("unexpected untracked files");
+        foreach (var (path, change) in _changes)
+        {
+            if (change.Prefix[0] == '1' && change.Prefix[3] == '.') continue;
+            if (change.Prefix[0] != '1' || change.Prefix[3] != 'M' ||
+                change.Prefix[5] != 'N' || !requested.Contains(path))
+                throw new NotSupportedException("ambiguous clean filter status");
+            modified.Add(path);
+        }
+    }
+
     public string[]? FormattingPaths(GitIndex index)
     {
         // A verified Git baseline is useful even without a writable stat
@@ -436,11 +451,10 @@ internal sealed class StatusRecords
         return true;
     }
 
-    public byte[] Others(bool nul, bool quotePath, bool allFiles)
+    public byte[] Others(bool nul, bool quotePath, bool allowDirectories)
     {
-        // In -uall, a trailing slash denotes a nested repository.
-        // Only a folded view could hide ordinary files beneath it.
-        if (!allFiles && _others.Any(x => x.EndsWith('/')))
+        // Both nested repositories and folded directories end in '/'.
+        if (!allowDirectories && _others.Any(x => x.EndsWith('/')))
             throw new NotSupportedException("Folded untracked directory.");
         var output = new ArrayBufferWriter<byte>();
         WriteOthers(output, null, nul, quotePath);

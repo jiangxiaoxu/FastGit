@@ -44,9 +44,9 @@
 #include "pretty.h"
 #include "trailer.h"
 #ifdef WITH_FASTGIT
-#include "abspath.h"
 #include "compat/win32/fastgit.h"
-#include "utf8.h"
+#include "hex.h"
+#include "refs.h"
 #endif
 
 static const char * const builtin_commit_usage[] = {
@@ -1540,50 +1540,43 @@ static int git_status_config(const char *k, const char *v,
 }
 
 #ifdef WITH_FASTGIT
-static void mark_worktree_path(struct index_state *istate,
-			       const char *name, int len)
+static int has_replacement(const struct reference *ref UNUSED, void *data UNUSED)
 {
-	int pos = index_name_pos_sparse(istate, name, len);
-
-	/* The insertion point for stage zero also finds unmerged entries. */
-	if (pos < 0)
-		pos = -1 - pos;
-	for (; pos < istate->cache_nr; pos++) {
-		struct cache_entry *ce = istate->cache[pos];
-
-		if (strncmp(ce->name, name, len) ||
-		    (ce_namelen(ce) != len && name[len - 1] != '/'))
-			break;
-		ce->ce_flags |= CE_MATCHED;
-	}
+	return 1;
 }
 
-static void read_worktree_paths(struct index_state *istate, const char *bytes)
+/*
+ * Reuse Git's final option values, including abbreviated long options,
+ * negations and deferred status configuration. Only these printers ignore
+ * verbose and column settings. Keep the original argv for other requests.
+ */
+static void fastgit_status_options(struct strvec *args, const struct wt_status *s)
 {
-	struct strbuf path = STRBUF_INIT;
-	unsigned int remaining;
-
-	if (!isdigit(*bytes) || strtoul_ui(bytes, 10, &remaining) || !remaining)
-		die("invalid internal worktree status request");
-	while (remaining) {
-		if (strbuf_getwholeline(&path, stdin, '\0') == EOF ||
-		    path.len < 2 || path.len > remaining || path.len > INT_MAX ||
-		    path.buf[path.len - 1] || !is_utf8(path.buf) ||
-		    is_absolute_path(path.buf) || strchr(path.buf, '\\') ||
-		    path.buf[path.len - 2] == '/' ||
-		    normalize_path_copy(path.buf, path.buf) ||
-		    strlen(path.buf) != path.len - 1)
-			die("invalid internal worktree status request");
-		remaining -= path.len;
-
-		/* "dir-file" can sort between "dir" and "dir/child". */
-		mark_worktree_path(istate, path.buf, path.len - 1);
-		path.buf[path.len - 1] = '/';
-		mark_worktree_path(istate, path.buf, path.len);
+	switch (status_format) {
+	case STATUS_FORMAT_PORCELAIN:
+		strvec_push(args, "--porcelain=v1");
+		break;
+	case STATUS_FORMAT_PORCELAIN_V2:
+		strvec_push(args, "--porcelain=v2");
+		strvec_push(args, s->show_stash ? "--show-stash" : "--no-show-stash");
+		break;
+	case STATUS_FORMAT_SHORT:
+		strvec_push(args, "--short");
+		break;
+	default:
+		return;
 	}
-	if (fgetc(stdin) != EOF || ferror(stdin))
-		die("invalid internal worktree status request");
-	strbuf_release(&path);
+	if (s->null_termination)
+		strvec_push(args, "-z");
+	strvec_push(args, s->show_untracked_files == SHOW_ALL_UNTRACKED_FILES ?
+		    "-uall" : s->show_untracked_files == SHOW_NO_UNTRACKED_FILES ?
+		    "-uno" : "-unormal");
+	strvec_push(args, s->show_branch ? "--branch" : "--no-branch");
+	if (s->show_branch)
+		strvec_push(args, s->ahead_behind_flags == AHEAD_BEHIND_FULL ?
+			    "--ahead-behind" : "--no-ahead-behind");
+	if (ignored_arg)
+		strvec_push(args, "--ignored=no");
 }
 #endif
 
@@ -1596,6 +1589,7 @@ struct repository *repo UNUSED)
 	static const char *rename_score_arg = (const char *)-1;
 #ifdef WITH_FASTGIT
 	static const char *worktree_paths_arg;
+	static int headers_only;
 #endif
 	static struct wt_status s;
 	unsigned int progress_flag = 0;
@@ -1607,6 +1601,12 @@ struct repository *repo UNUSED)
 		OPT_STRING_F(0, "internal-worktree-paths", &worktree_paths_arg,
 			     N_("bytes"), N_("read worktree paths from stdin"),
 			     PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
+		OPT_BOOL_F(0, "internal-worktree-only", &s.worktree_only,
+			   N_("omit staged changes in a worktree content check"),
+			   PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
+		OPT_BOOL_F(0, "internal-status-headers", &headers_only,
+			   N_("print only porcelain v2 headers"),
+			   PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
 #endif
 		OPT_SET_INT('s', "short", &status_format,
 			    N_("show status concisely"), STATUS_FORMAT_SHORT),
@@ -1681,6 +1681,40 @@ struct repository *repo UNUSED)
 		die(_("Unsupported combination of ignored and untracked-files arguments"));
 
 #ifdef WITH_FASTGIT
+	if (s.worktree_only) {
+		const char *bypass = getenv("FASTGIT_BYPASS");
+
+		if (!worktree_paths_arg || !bypass || strcmp(bypass, "client") ||
+		    no_renames != 1 || s.show_branch || s.show_stash)
+			die("invalid internal worktree status request");
+	}
+	/*
+	 * The daemon already has the records. Keep tracking, detached
+	 * HEAD and stash semantics in Git without reading the index again.
+	 */
+	if (headers_only) {
+		const char *bypass = getenv("FASTGIT_BYPASS");
+
+		if (!bypass || strcmp(bypass, "client") || argc || prefix ||
+		    worktree_paths_arg || use_optional_locks() ||
+		    status_format != STATUS_FORMAT_PORCELAIN_V2)
+			die("invalid internal status header request");
+		s.status_format = status_format;
+		s.is_initial = !!repo_get_oid(the_repository, s.reference,
+					      &s.oid_commit);
+		/* Prefix the private reply with a reusable HEAD or an empty
+		 * field. A replace ref can change the tree under the same ID. */
+		if (!s.is_initial &&
+		    !refs_for_each_replace_ref(get_main_ref_store(the_repository),
+					       has_replacement, NULL))
+			fputs(oid_to_hex(&s.oid_commit), stdout);
+		fputc('\0', stdout);
+		wt_status_get_state(the_repository, &s.state,
+				    s.branch && !strcmp(s.branch, "HEAD"));
+		wt_status_print(&s);
+		wt_status_collect_free_buffers(&s);
+		return 0;
+	}
 	if (worktree_paths_arg &&
 	    (argc || prefix || use_optional_locks() || !s.null_termination ||
 	     status_format != STATUS_FORMAT_PORCELAIN_V2 ||
@@ -1693,8 +1727,22 @@ struct repository *repo UNUSED)
 		       prefix, argv);
 
 #ifdef WITH_FASTGIT
-	if (!prefix && !worktree_paths_arg) {
-		int result = fastgit_execute(the_repository, prefix);
+	/* Porcelain v1 always prints from the root. V2 and short do so
+	 * for NUL records, but quoted V2 names can still use the prefix. */
+	if (!worktree_paths_arg &&
+	    (!prefix || (!argc && !s.pathspec.nr && !use_optional_locks() &&
+			 (s.null_termination || status_format == STATUS_FORMAT_PORCELAIN ||
+			  (status_format == STATUS_FORMAT_PORCELAIN_V2 && !s.relative_paths))))) {
+		struct strvec options = STRVEC_INIT;
+		int result;
+
+		if (fastgit_active && !argc && !s.pathspec.nr &&
+		    s.show_ignored_mode == SHOW_NO_IGNORED && !ignore_submodule_arg &&
+		    no_renames == -1 && (intptr_t)rename_score_arg == -1)
+			fastgit_status_options(&options, &s);
+		result = fastgit_execute(the_repository, prefix,
+					 options.nr ? options.v : NULL);
+		strvec_clear(&options);
 
 		if (result >= 0)
 			return result;
@@ -1708,7 +1756,7 @@ struct repository *repo UNUSED)
 	repo_read_index(the_repository);
 #ifdef WITH_FASTGIT
 	if (worktree_paths_arg) {
-		read_worktree_paths(the_repository->index, worktree_paths_arg);
+		fastgit_read_worktree_paths(the_repository->index, worktree_paths_arg);
 		s.pathspec.use_ce_matched = 1;
 	}
 #endif

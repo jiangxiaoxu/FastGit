@@ -129,15 +129,41 @@ function Test-FsCache {
 	$null = Invoke-Program $client @($manager, 'verify', '--full')
 	Assert-ProgramEqual (Invoke-Program $client $read) $clean 'status after verification'
 
-	# A strict refresh can update a.txt but must leave z.txt untouched.
+	# A private -c or --literal-pathspecs would hide a same-size edit.
+	# Only the original refresh can update a.txt and leave z.txt alone.
+	$filter = 'if test -n "$GIT_LITERAL_PATHSPECS$GIT_CONFIG_PARAMETERS" || test "$GIT_OPTIONAL_LOCKS" = false; ' +
+		'then cat >/dev/null && printf "true\n"; else cat; fi'
+	$null = Invoke-Native @('config', 'filter.probe.clean', $filter)
+	[IO.File]::WriteAllText("$repo/z.txt", "edit`n")
+	[IO.File]::SetLastWriteTimeUtc("$repo/z.txt", $old.AddMinutes(2))
+	$copy = @{ GIT_INDEX_FILE = "$sandbox/filter.index"; FASTGIT_BYPASS = '1' }
+	[IO.File]::Copy($index, $copy.GIT_INDEX_FILE)
 	$debug = 'ls-files', '--debug', '--', 'z.txt'
 	$prior = Invoke-Native $debug
-	$refresh = Invoke-Program $client @('update-index', '--refresh') -ExpectedExit 1
-	if ($utf8.GetString($refresh.Stdout).TrimEnd() -cne 'z.txt: needs update' -or
-		(Get-Stats).indexWrites -ne $before.indexWrites + 1) {
-		throw 'Expected one strict refresh with a dirty z.txt'
+	$staged = Invoke-Native $stage
+	$null = Get-HotReadStats {
+		Assert-ProgramEqual (Invoke-Program $client $read) $dirty 'filter read without private config'
+		Get-Stats
 	}
+	$branch = $read + '--branch'
+	Assert-ProgramEqual (Invoke-Program $client $branch) (Invoke-Native $branch) 'filter with headers'
+	$locks = @{ GIT_OPTIONAL_LOCKS = 'false' }
+	Assert-ProgramEqual (Invoke-Program $client $all -Environment $locks) $clean 'literal lock setting'
+	$command = 'update-index', '--refresh'
+	$expected = Invoke-Program $Git $command -Environment $copy -ExpectedExit 1
+	$before = Get-Stats
+	$refresh = Invoke-Program $client $command -ExpectedExit 1
+	$after = Get-Stats
+	Assert-ProgramEqual $refresh $expected 'custom filter refresh'
+	if ($utf8.GetString($refresh.Stdout).TrimEnd() -cne 'z.txt: needs update' -or
+		$after.indexWrites -ne $before.indexWrites -or $after.forwarded -ne $before.forwarded + 1) {
+		throw 'Expected Git to refresh with the original filter environment'
+	}
+	$entries = 'ls-files', '--debug'
+	Assert-ProgramEqual (Invoke-Native $entries) (Invoke-Program $Git $entries -Environment $copy) 'filter stat'
 	Assert-ProgramEqual (Invoke-Native $debug) $prior 'dirty entry after refresh'
+	Assert-ProgramEqual (Invoke-Native $stage) $staged 'filter staged objects'
+	Assert-ProgramEqual (Invoke-Native $read) $dirty 'edit after refresh'
 }
 
 function Test-ReplacedAliases {

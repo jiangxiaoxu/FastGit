@@ -9,6 +9,68 @@ public sealed class StatScanTests : IDisposable
     private string FilePath(string name) => Path.Combine(scratch.FullName, name);
     public void Dispose() => scratch.Delete(recursive: true);
 
+    [Theory]
+    [InlineData(0, 512)]
+    [InlineData(4097, 512)]
+    [InlineData(51200, 512)]
+    [InlineData(51201, 513)]
+    [InlineData(51300, 513)]
+    [InlineData(517244, 5173)]
+    [InlineData(int.MaxValue, 21474837)]
+    public void CandidateLimitUsesOnePercentOrTheMinimum(int entries, int expected) =>
+        Assert.Equal(expected, StatScan.CandidateLimit(entries));
+
+    [Fact]
+    public void ConversionBatchesBoundBothFilterInputAndPathCount()
+    {
+        const long limit = 64L * 1024 * 1024;
+        Assert.True(WorktreeFiles.FitsConversionBatch(511, limit - 1, 1));
+        Assert.False(WorktreeFiles.FitsConversionBatch(512, 512, 1));
+        Assert.False(WorktreeFiles.FitsConversionBatch(1, limit - 1, 2));
+        Assert.True(WorktreeFiles.FitsConversionBatch(0, 0, long.MaxValue));
+        Assert.False(WorktreeFiles.FitsConversionBatch(1, long.MaxValue, 0));
+    }
+
+    [Fact]
+    public void ADirtyPlanDoesNotAlwaysNeedAnIndexWrite()
+    {
+        var index = GitIndex.Parse(Create(2, [Entry("dirty"), Entry("touched")]));
+        var plan = new RefreshPlan(true);
+        plan.Set(index.Entries[0], new(default, true, null));
+        Assert.False(plan.HasUpdates);
+        var update = new StatUpdate(index.Entries[1], 1, 0, 2, 0, 4);
+        plan.Set(index.Entries[1], new(default, false, update));
+        Assert.True(plan.HasUpdates);
+        plan.Published([update]);
+        Assert.False(plan.HasUpdates);
+        Assert.Equal("dirty", Assert.Single(plan.Dirty).Key);
+    }
+
+    [Theory]
+    [InlineData("ReFS", 32, 4, true)]
+    [InlineData("ReFS", 2, 2, true)]
+    [InlineData("NTFS", 32, 16, false)]
+    [InlineData("NTFS", 1, 1, false)]
+    [InlineData(null, 8, 8, false)]
+    public void BoundsMetadataReadsAndSkipsOnlyExtraLargeReFsPasses(
+        string? format, int processors, int limit, bool skipLarge)
+    {
+        Assert.Equal(limit, StatScan.WorkerLimit(format, processors));
+        Assert.False(StatScan.SkipOptionalPass(format, 4096));
+        Assert.Equal(skipLarge, StatScan.SkipOptionalPass(format, 4097));
+    }
+
+    [Fact]
+    public void InterruptedStatScanDoesNotPublishCandidates()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var index = GitIndex.Parse(Create(2, [Entry("file")]));
+        var stop = new CancellationToken(true);
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            StatScan.Candidates(scratch.FullName, index, true, stop: stop));
+        Assert.Equal(stop, error.CancellationToken);
+    }
+
     // 用 FileInfo 独立构造基线, 避免扫描器和测试共用 FILETIME 的换算代码.
     private byte[] Add(string name, int size = 4, uint mode = 0x81a4, int stage = 0,
         bool assumeValid = false, int extra = 0, int hashLength = 20)
@@ -100,6 +162,25 @@ public sealed class StatScanTests : IDisposable
     }
 
     [Fact]
+    public void TrackedOnlyScanCollectsIdsForCleanAndModifiedNames()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = scratch.FullName;
+        var directory = FileIdentity.At(root)!.Value;
+        Assert.False(StatScan.SupportsFileIds(root, directory with { Volume = ~directory.Volume }));
+        if (!StatScan.SupportsFileIds(root, directory)) return;
+        var index = GitIndex.Parse(Create(3, [
+            Add("a"), Add("b/edited"), Add("gone"), Add("z")
+        ]));
+        File.AppendAllText(FilePath("b/edited"), "more");
+        File.Delete(FilePath("gone"));
+        var ids = new UInt128[index.Entries.Length];
+        var candidates = StatScan.Candidates(root, index, true, ids);
+        Assert.Equal(new[] { "b/edited", "gone" }, candidates.Select(e => e.Path));
+        Assert.Equal(index.Entries.Select(e => FileIdentity.At(FilePath(e.Path))?.Id ?? 0), ids);
+    }
+
+    [Fact]
     public void ComparesEveryStatFieldAndHonorsTrustCTime()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -149,8 +230,8 @@ public sealed class StatScanTests : IDisposable
         var candidates = StatScan.Candidates(scratch.FullName, index, true);
         Assert.Equal(new[] { "file-001", "file-512" }, candidates.Select(e => e.Path));
 
-        byte[][] missing = Enumerable.Range(0, 257).Select(i => Entry($"missing-{i:D3}")).ToArray();
-        var limit = GitIndex.Parse(Create(2, missing[..256]));
+        byte[][] missing = Enumerable.Range(0, 513).Select(i => Entry($"missing-{i:D3}")).ToArray();
+        var limit = GitIndex.Parse(Create(2, missing[..512]));
         Assert.Equal(limit.Entries, StatScan.Candidates(scratch.FullName, limit, true));
         var bulk = GitIndex.Parse(Create(2, missing));
         Assert.Throws<NotSupportedException>(() => StatScan.Candidates(scratch.FullName, bulk, true));

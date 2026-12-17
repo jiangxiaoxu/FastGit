@@ -42,6 +42,8 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long ImportedTrees { get; init; }
     public long ScanBatches { get; init; }
     public long? AbortedScans { get; init; }
+    public int? CandidateLimit { get; init; }
+    public long? FailedDiscoveries { get; init; }
     public string? LastGapDetail { get; init; }
     public string? RenewalBlocker { get; init; }
     public string? RenewalDetail { get; init; }
@@ -249,6 +251,8 @@ internal sealed partial class Repository
             ImportedTrees = importedTrees,
             ScanBatches = scanBatches,
             AbortedScans = abortedScans,
+            CandidateLimit = index == null ? null : StatScan.CandidateLimit(index.Entries.Length),
+            FailedDiscoveries = failedDiscoveries,
             LastGapDetail = lastGapDetail,
             RenewalBlocker = watch?.RenewalBlocker,
             RenewalDetail = ActivityEntry.SafeRenewalDetail(

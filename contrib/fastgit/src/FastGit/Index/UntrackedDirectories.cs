@@ -6,10 +6,6 @@ internal sealed partial record TreeScan
 {
     private string Root { get; init; } = "";
     private IReadOnlyList<string> Folders { get; init; } = [];
-    private static ParallelOptions ScanOptions => new()
-    {
-        MaxDegreeOfParallelism = Math.Min(16, Environment.ProcessorCount)
-    };
 
     // Bound each check-ignore input, including NULs. Charge a minimum
     // per name to also bound allocations for short names and empty trees.
@@ -57,18 +53,19 @@ internal sealed partial record TreeScan
     // Only Git can decide whether a file is ignored. A root can be
     // dropped if we saw its entire tree and Git ignored every leaf.
     public void PruneIgnoredDirectories(HashSet<string> scopes,
-        Func<string[], HashSet<string>?> visible)
+        Func<string[], HashSet<string>?> visible, CancellationToken stop = default)
     {
+        if (Folders.Count == 0) return;
         var budget = new PathBudget();
         var complete = new List<(string Folder, List<string> Files)>();
-        Parallel.ForEach(Folders, ScanOptions, (folder, loop) =>
+        Parallel.ForEach(Folders, StatScan.Options(Root, stop), (folder, loop) =>
         {
             if (budget.Exhausted) loop.Stop();
             else if (scopes.Contains(folder))
             {
                 try
                 {
-                    if (Leaves(folder, budget) is { } files)
+                    if (Leaves(folder, budget, stop) is { } files)
                         lock (complete) complete.Add((folder, files));
                 }
                 catch (Exception e) when (e is IOException or
@@ -82,13 +79,14 @@ internal sealed partial record TreeScan
 
         var paths = complete.SelectMany(x => x.Files).ToArray();
         Array.Sort(paths, GitPath.Compare);
+        stop.ThrowIfCancellationRequested();
         HashSet<string>? kept = paths.Length == 0 ? [] : visible(paths);
         if (kept == null) return;
         foreach (var (folder, files) in complete)
             if (!files.Exists(kept.Contains)) scopes.Remove(folder);
     }
 
-    private List<string>? Leaves(string folder, PathBudget budget)
+    private List<string>? Leaves(string folder, PathBudget budget, CancellationToken stop)
     {
         var start = new DirectoryInfo(Path.Combine(Root, folder));
         if (!CanDescend(start.Name, start.Attributes)) return null;
@@ -97,8 +95,10 @@ internal sealed partial record TreeScan
         var files = new List<string>();
         while (pending.TryPop(out var parent))
         {
+            stop.ThrowIfCancellationRequested();
             foreach (var item in parent.Directory.EnumerateFileSystemInfos())
             {
+                stop.ThrowIfCancellationRequested();
                 if (Special(item.Name, item.Attributes)) return null;
                 string path = parent.Path + "/" + item.Name;
                 if (!budget.Include(path)) return null;

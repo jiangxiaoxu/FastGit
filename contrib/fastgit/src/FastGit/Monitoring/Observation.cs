@@ -40,6 +40,7 @@ internal sealed class Observation : IDisposable
     private readonly FileIdentity? infoDirectory;
     public const int WatchOnlyLifetimeMs = 30_000;
     public bool HasJournal => journal != null;
+    internal string? VolumeFormat { get; }
     public bool CanRetainWorktree { get; }
     internal long RecoveredDeletes => journal?.RecoveredDeletes ?? 0;
     internal long RecoveredDeletesFromMemory => journal?.RecoveredDeletesFromMemory ?? 0;
@@ -99,8 +100,8 @@ internal sealed class Observation : IDisposable
                     initial?.Volume == RootIdentity.Volume ? initial : null);
             // On ReFS an open reader can hide a removal from both a
             // directory watch and the parent directory timestamps.
-            CanRetainWorktree = HasJournal ||
-                JournalFence.GetVolumeFormat(layout.Root) is not ("ReFS" or null);
+            VolumeFormat = JournalFence.GetVolumeFormat(layout.Root);
+            CanRetainWorktree = HasJournal || VolumeFormat is not ("ReFS" or null);
             renewal = new Renewal(HasJournal);
             index = Stamp.Read(layout.IndexPath);
             infoDirectory = FileIdentity.At(Path.Combine(layout.CommonDir,
@@ -412,6 +413,7 @@ internal sealed class Observation : IDisposable
         var previous = index;
         bool changedIndex = Changed(ref index, layout.IndexPath);
         bool objects = false;
+        ObjectBatch? objectBatch = null;
         bool refs = Changed(ref head, headPath);
         refs |= Changed(ref packed, packedPath);
         if (metadata) renewal.Block();
@@ -549,8 +551,9 @@ internal sealed class Observation : IDisposable
                 case GitChange.Index:
                     changedIndex |= !publishing;
                     break;
-                case GitChange.Objects when cachedOutput || layout.HasAttributeTree:
-                    objects = true;
+                case GitChange.Objects:
+                    objects |= cachedOutput || layout.HasAttributeTree;
+                    (objectBatch ??= new()).Observe(local, kind);
                     break;
                 case GitChange.Refs:
                     refs = true;
@@ -642,6 +645,9 @@ internal sealed class Observation : IDisposable
                 snapshots = lfs.NextBatch();
             }
         }
+        // Reuse the global staged comparison for a possible overwrite.
+        // A headers-only refresh cannot validate the referenced tree.
+        if (objectBatch?.RecheckTracked == true) refs = objects = true;
         bool ignoreRules = ignoreInputs.Changed(layout.Root,
             HasJournal ? RootIdentity.Volume : null, paths);
         if (ignoreRules) renewal.Block("rule");
@@ -747,6 +753,7 @@ internal sealed class Observation : IDisposable
         // name in a different directory. No sibling event rules this out.
         reason ??= lost ? "watcher overflow" : metadata
             ? invalidation ?? "Git metadata event" :
+            objectBatch?.RebuildWorktree == true ? "object store changed" :
             ignoreRules ? "configuration or rule changed" :
             edits.WorktreeLinksChanged ? "worktree links changed" :
             edits.Incomplete ? "worktree write limit" :
@@ -758,7 +765,8 @@ internal sealed class Observation : IDisposable
         var changes = new Changes(metadata, lost, paths, reason,
             changedIndex, refs, objects, previous)
         {
-            RebuildWorktree = ignoreRules || edits.WorktreeLinksChanged || edits.Incomplete,
+            RebuildWorktree = objectBatch?.RebuildWorktree == true ||
+                ignoreRules || edits.WorktreeLinksChanged || edits.Incomplete,
             // These paths already passed a complete file ID check.
             Written = journalWrite || linkedWrite != null || relistImport
                 ? null : edits.Written,

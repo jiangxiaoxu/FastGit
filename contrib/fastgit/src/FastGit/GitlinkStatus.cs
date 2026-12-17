@@ -14,7 +14,7 @@ internal sealed partial class Repository
     private object? CachedStatus(Route route, out StatusRequest request)
     {
         request = route.Status!;
-        if (route.GlobalOptions.Length == 0 && request.Format != null && layout.CanRender)
+        if (CanRenderStatus(route))
             return records.GetValueOrDefault(request.Mode ?? layout.Untracked);
         // Gitlinks never use a narrowed pathspec or a names-only key.
         var key = ExactKey(route);
@@ -48,7 +48,7 @@ internal sealed partial class Repository
         if (route.Operation != Operation.Status || route.OptionalLocks ||
             !watch!.HasCurrentBaseline || route.Status is not { Ordinary: true } ||
             route.Terminal && (layout.HasPager ||
-                layout.HasColumns && StatusRequest.MayUseColumns(route.Args)) ||
+                layout.HasColumns && route.Status.MayUseColumns) ||
             CachedStatus(route, out var request) is not { } snapshot ||
             !emptyGitlinks.TryGetValue(snapshot, out var links) ||
             !links.StillEmpty())

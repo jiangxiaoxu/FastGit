@@ -19,7 +19,7 @@ function Compare-Command([string[]] $Command, [hashtable] $Variables = @{}) {
 
 function Assert-LayoutStatus([bool]$Dirty) {
     $disk = @('-c', 'core.fsmonitor=false') + $status
-    $expected = Invoke-Program $git $disk
+    $expected = Invoke-Program $git $disk -Environment $client
     if (($expected.Stdout.Length -ne 0) -ne $Dirty) {
         throw "Unexpected reference status for dirty=$Dirty"
     }
@@ -96,6 +96,35 @@ function Test-ConfigOptions {
         $before = $after
         $stamp = $stamp.AddMinutes(1)
     }
+
+    # An empty XDG_CONFIG_HOME lets each Windows default appear after a hit.
+    [IO.File]::Delete($include)
+    [IO.File]::SetLastWriteTimeUtc($file, $stamp)
+    $client = @{ APPDATA = "$sandbox/roaming"; XDG_CONFIG_HOME = ''; GIT_ATTR_NOSYSTEM = '1' }
+    $rules = "$sandbox/roaming/Git"
+    [void][IO.Directory]::CreateDirectory($rules)
+    $null = Invoke-Program $git @('config', 'core.excludesFile',
+        ':(optional)~/optional-ignore') -Environment $client
+    $null = Invoke-Program $Exe @('self', 'restart') -Environment $client
+    $null = Assert-LayoutStatus $true
+    [IO.File]::WriteAllText("$rules/attributes", "*.txt text`n")
+    $null = Assert-LayoutStatus $false
+    [IO.File]::WriteAllText("$repo/loose", 'contents')
+    $null = Assert-LayoutStatus $true
+    [IO.File]::WriteAllText("$rules/ignore", "loose`n")
+    $null = Assert-LayoutStatus $false
+    [IO.File]::WriteAllText("$sandbox/optional-ignore", "other`n")
+    $null = Assert-LayoutStatus $true
+    [IO.File]::Delete("$sandbox/optional-ignore")
+    $null = Assert-LayoutStatus $false
+
+    $other = $client.Clone()
+    $other.APPDATA = "$sandbox/elsewhere"
+    Compare-Command $status $other
+    # Both defaults exist. Preserve Git's warning and its choice of file.
+    [void][IO.Directory]::CreateDirectory("$sandbox/.config/git")
+    [IO.File]::WriteAllText("$sandbox/.config/git/ignore", "other`n")
+    Compare-Command $status $client
 }
 
 try {

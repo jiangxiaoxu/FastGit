@@ -93,6 +93,45 @@ internal static class GitMetadata
     }
 }
 
+// New objects can change abbreviations. Losing an existing object can
+// also invalidate the staged comparison without moving HEAD or the index.
+internal sealed class ObjectBatch
+{
+    private HashSet<string>? published;
+    internal bool RebuildWorktree { get; private set; }
+    internal bool RecheckTracked { get; private set; }
+
+    internal void Observe(string path, ChangeKind kind)
+    {
+        if (RebuildWorktree) return;
+        const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+        const string hex = "0123456789abcdefABCDEF";
+        var name = path.AsSpan("objects".Length);
+        bool removed = kind is ChangeKind.Removed or ChangeKind.RenamedFrom;
+        // A directory can disappear with no notifications for its children.
+        if (name.Equals("/info/alternates", cmp) ||
+            removed && (name.IsEmpty || name.Equals("/info", cmp) ||
+                name.Equals("/pack", cmp) || name.Length == 3 &&
+                !name[1..].ContainsAnyExcept(hex)))
+        {
+            RebuildWorktree = true;
+            return;
+        }
+        bool loose = name.Length is 42 or 66 && name[3] == '/' &&
+            !name[1..3].ContainsAnyExcept(hex) && !name[4..].ContainsAnyExcept(hex);
+        bool pack = name.StartsWith("/pack/", cmp) &&
+            (name.EndsWith(".pack", cmp) || name.EndsWith(".idx", cmp) ||
+             name.StartsWith("/pack/multi-pack-index", cmp));
+        if (!loose && !pack) return;
+        if (removed) RebuildWorktree = true;
+        // A rename can be followed by a timestamp notification. A
+        // standalone Modified can also be an in-place rewrite.
+        else if (kind == ChangeKind.Modified)
+            RecheckTracked |= published?.Contains(path) != true;
+        else (published ??= new(StringComparer.Ordinal)).Add(path);
+    }
+}
+
 // A name in .git must not excuse an unreported sibling such as index.
 // For otherwise unrelated root entries pair every journal ID with a
 // live, matching notification before removing that parent from the set.

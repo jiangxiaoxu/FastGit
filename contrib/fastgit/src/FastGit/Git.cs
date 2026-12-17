@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.IO.MemoryMappedFiles;
 using System.Text;
@@ -6,6 +7,8 @@ namespace FastGit;
 
 internal sealed record Result(int Code, byte[] Output, byte[] Error)
 {
+    // Present only on porcelain headers joined to verified status records.
+    internal string? StatusHead { get; init; }
     public static Result Ok(byte[] bytes) => new(0, bytes, []);
     public static Result Text(string text, int code = 0) => new(code, Encoding.UTF8.GetBytes(text + "\n"), []);
     public static Result Failure(string reason, int code = 1) => new(code, [], Encoding.UTF8.GetBytes("fastgit: " + reason + "\n"));
@@ -45,6 +48,19 @@ internal sealed class Git(string root)
     private static Dictionary<string, string?>? invocation;
     public static IDictionary<string, string?> CallerEnvironment =>
         invocation ??= new(new ProcessStartInfo().Environment, StringComparer.OrdinalIgnoreCase);
+
+    // A non-shell alias launches another Git after setup_path(). Only
+    // accept this installation's own exec directory as an extra prefix.
+    internal static int AliasPrefix(IDictionary<string, string?> env, string? root)
+    {
+        if (root == null || !env.TryGetValue("FASTGIT_BUILTIN_ALIAS", out var marker) ||
+            marker != "1" || !env.TryGetValue("GIT_EXEC_PATH", out var exec) || exec == null ||
+            !env.TryGetValue("PATH", out var path) || path == null ||
+            !path.StartsWith(exec + ";", StringComparison.Ordinal) ||
+            !exec.Replace('/', '\\').Equals(Path.Combine(root, "ucrt64", "libexec", "git-core"),
+                StringComparison.OrdinalIgnoreCase)) return 0;
+        return exec.Length + 1;
+    }
 
     public static void ApplyEnvironment(ProcessStartInfo start)
     {
@@ -106,21 +122,37 @@ internal sealed class Git(string root)
         return Query(null, null, args, indexFile: path);
     }
 
-    // Keep one global staged rename/copy comparison. The bundled Git
-    // limits only its worktree pass and reads literal names from stdin.
-    public Result? TrackedStatus(HashSet<string> paths)
+    // An index transition needs one global staged rename/copy comparison.
+    // A batch of content checks only needs the worktree pass.
+    public Result? TrackedStatus(HashSet<string> paths, bool checkContent = false)
     {
-        string[] args = ["--literal-pathspecs", "status", "--porcelain=v2",
+        string[] args = ["status", "--porcelain=v2",
             "-z", "--no-show-stash", "-uno"];
-        if (InstallRoot == null)
+        if (checkContent)
+        {
+            // Never compact content checks to a directory. That could
+            // invoke a clean filter for a path outside the batch.
+            args = [.. args, "--no-renames"];
+            if (InstallRoot == null)
+                return Worktree(["--literal-pathspecs", .. args, "--", .. paths]);
+            args = [.. args, "--internal-worktree-only"];
+        }
+        else if (InstallRoot == null)
         {
             var selected = StatusRecords.Compact(paths);
             if (selected == null && paths.Sum(x => (long)x.Length + 3) > 16000)
                 return null;
-            return Worktree([.. args, "--", .. selected ?? [.. paths]]);
+            return Worktree(["--literal-pathspecs", .. args, "--", .. selected ?? [.. paths]]);
         }
 
-        StatusRecords.RemoveDescendants(paths);
+        if (!checkContent) StatusRecords.RemoveDescendants(paths);
+        return ReadWorktreePaths(args, paths);
+    }
+
+    // The bundled status and diff readers resolve literal names in the
+    // index. Keep one comparison even when argv cannot hold the list.
+    public Result? ReadWorktreePaths(string[] args, IReadOnlyCollection<string> paths)
+    {
         long bytes = paths.Sum(path => (long)Encoding.UTF8.GetByteCount(path) + 1);
         if (bytes > StatusRecords.ByteLimit) return null;
         var input = new byte[(int)bytes];
@@ -238,6 +270,28 @@ internal sealed class Git(string root)
     public Result Query(byte[]? input, params string[] args) =>
         Query(input, null, args);
 
+    // A repeated --format field can expand a small index far beyond
+    // the reply limit. Never stop draining a pipe while waiting for Git.
+    internal static async Task<bool> Capture(Stream source, MemoryStream target, int limit)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            int count;
+            while ((count = await source.ReadAsync(buffer)) != 0)
+            {
+                if (count > limit - target.Length)
+                {
+                    await source.CopyToAsync(Stream.Null);
+                    return false;
+                }
+                target.Write(buffer, 0, count);
+            }
+            return true;
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     public Result Query(byte[]? input, StatusDisplay? display, string[] args,
         bool checkNames = false, string? indexFile = null)
     {
@@ -251,6 +305,7 @@ internal sealed class Git(string root)
             CreateNoWindow = true
         };
         ApplyEnvironment(start);
+        start.Environment.Remove("FASTGIT_BUILTIN_ALIAS");
         display?.Apply(start);
         if (indexFile != null) start.Environment["GIT_INDEX_FILE"] = indexFile;
         // Keep child commands out of the daemon. The packaged Git can
@@ -273,8 +328,8 @@ internal sealed class Git(string root)
         using var process = Process.Start(start)!;
         using var output = new MemoryStream();
         using var errors = new MemoryStream();
-        var readOut = process.StandardOutput.BaseStream.CopyToAsync(output);
-        var readErr = process.StandardError.BaseStream.CopyToAsync(errors);
+        var readOut = Capture(process.StandardOutput.BaseStream, output, Service.ReplyLimit);
+        var readErr = Capture(process.StandardError.BaseStream, errors, Service.ReplyLimit);
         try
         {
             if (input is not null) process.StandardInput.BaseStream.Write(input);
@@ -285,6 +340,8 @@ internal sealed class Git(string root)
         }
         process.WaitForExit();
         Task.WhenAll(readOut, readErr).GetAwaiter().GetResult();
+        if (!readOut.Result || !readErr.Result)
+            throw new NotSupportedException("Git output exceeds the reply limit");
         if (inputs != null && !IgnoreInputs.Read(inputs, root)) unverifiedNames = true;
         double elapsed = Stopwatch.GetElapsedTime(started).TotalSeconds;
         ElapsedSeconds += elapsed;

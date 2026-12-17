@@ -25,7 +25,7 @@ internal static partial class IndexLock
         private bool early;
 
         internal static bool EarlyLock(string command) =>
-            command is "add" or "stage" or "rm" or "mv";
+            command is "add" or "stage" or "rm" or "mv" or "checkout-index";
 
         internal Result? Check(string command)
         {
@@ -99,7 +99,9 @@ internal static partial class IndexLock
         }
 
         bool writer = route.Operation == Operation.Forward;
-        if (!MayWrite(route) || Route.ContextBlocker(writer) != null ||
+        // Native writers have already passed Prepare and any builtin
+        // option checks. Do not second-guess Git's checkout-index parser.
+        if ((nativeIndex == null && !MayWrite(route)) || Route.ContextBlocker(writer) != null ||
             Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
             return null;
         if (nativeIndex != null) return nativeIndex.Check(route.Command);
@@ -132,13 +134,68 @@ internal static partial class IndexLock
             "apply" => options.Any(x => x is "--index" or "--cached" or "--3way" or "-3"),
             // With options and no subcommand Git assumes "stash push".
             "stash" => route.Args is [] or
-                ["push" or "pop" or "apply" or "save" or "branch", ..] ||
+                ["push" or "pop" or "apply" or "save" or "branch" or "create", ..] ||
                 route.Args[0].StartsWith('-'),
             "update-index" => !options.Any(x => x is "--show-index-version" or "--test-untracked-cache"),
-            "restore" or "reset" or "commit" or "checkout" or "switch" or "read-tree"
+            "checkout-index" => CheckoutIndexWrites(route.Args),
+            "sparse-checkout" => route.Args is
+                ["init" or "set" or "add" or "reapply" or "disable", ..],
+            "merge-recursive" or "merge-recursive-ours" or "merge-recursive-theirs"
+                or "merge-subtree" => MergeStrategyWrites(route.Args),
+            "restore" or "reset" or "commit" or "checkout" or "switch" or "read-tree" or "write-tree"
                 or "merge" or "rebase" or "cherry-pick" or "revert" or "pull" or "am" => true,
             _ => false
         };
+    }
+
+    // These strategies require exactly two heads after the delimiter.
+    // Leave advanced strategy options and malformed invocations to Git.
+    private static bool MergeStrategyWrites(string[] args)
+    {
+        static bool Revision(string arg) => arg.Length != 0 && arg[0] != '-';
+        return args is [.., "--", var head, var remote] && Revision(head) && Revision(remote) &&
+            args.Take(args.Length - 3).All(arg =>
+                Revision(arg) || arg is "--ours" or "--theirs" or "--subtree");
+    }
+
+    // Standalone preflight and "explain" only. Leave unfamiliar options
+    // to Git, especially those that may consume an option-like argument.
+    private static bool CheckoutIndexWrites(string[] args)
+    {
+        bool update = false, temp = false, prefix = false, allStages = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (arg == "--") break;
+            if (arg.Length < 2 || arg[0] != '-') continue;
+            if (arg[1] != '-')
+            {
+                var flags = arg.AsSpan(1);
+                if (flags.ContainsAnyExcept("afqnuz")) return false;
+                update |= flags.Contains('u');
+                continue;
+            }
+
+            if (arg is "--prefix" or "--stage" && i + 1 < args.Length)
+                arg += "=" + args[++i];
+            switch (arg)
+            {
+                case "--in" or "--ind" or "--inde" or "--index": update = true; break;
+                case "--no-in" or "--no-ind" or "--no-inde" or "--no-index": update = false; break;
+                case "--temp": temp = true; break;
+                case "--no-temp": temp = false; break;
+                case "--stage=all": allStages = true; break;
+                case "--stage=1" or "--stage=2" or "--stage=3": allStages = false; break;
+                case "--no-prefix" or "--prefix=": prefix = false; break;
+                case "--all" or "--force" or "--quiet" or "--no-create"
+                    or "--stdin" or "--ignore-skip-worktree-bits": break;
+                default:
+                    if (!arg.StartsWith("--prefix=", StringComparison.Ordinal)) return false;
+                    prefix = true;
+                    break;
+            }
+        }
+        return update && !temp && !prefix && !allStages;
     }
 
     // 无竞争时只做路径探测. 真正等待和备份前必须由 Git 确认当前工作树的 index.

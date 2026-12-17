@@ -54,6 +54,20 @@ public sealed class UntrackedDirectoryTests : IDisposable
     }
 
     [Fact]
+    public void CancelledPruningLeavesTheRequestedScopesIntact()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Write("one/leaf.txt");
+        var tree = Scan();
+        var scopes = tree.Others.ToHashSet(StringComparer.Ordinal);
+        var stop = new CancellationToken(true);
+        var error = Assert.Throws<OperationCanceledException>(() =>
+            tree.PruneIgnoredDirectories(scopes, _ => throw new InvalidOperationException(), stop));
+        Assert.Equal(stop, error.CancellationToken);
+        Assert.Equal("one", Assert.Single(scopes));
+    }
+
+    [Fact]
     public void OnlyConfirmsWhollyUntrackedOrdinaryRootDirectories()
     {
         if (!OperatingSystem.IsWindows()) return;

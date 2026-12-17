@@ -21,6 +21,7 @@ internal sealed class RepositoryLayout
     private readonly HashSet<string> worktreeInputs =
         new(StringComparer.OrdinalIgnoreCase);
     internal List<string> ExcludePaths { get; } = [];
+    internal List<string> AttributePaths { get; } = [];
     private readonly MetadataInputs metadata;
     private readonly string? head;
     private readonly byte[]? rules;
@@ -33,6 +34,7 @@ internal sealed class RepositoryLayout
     public int HashLength { get; }
     public bool QuotePath => Flag("core.quotepath", true);
     public bool TrustCTime => Flag("core.trustctime", true);
+    public bool LongPaths => BooleanValue("core.longpaths", false) == true;
     // Both input and true require Git's index-aware CRLF check.
     public bool RawText => Get("core.autocrlf", "false") != "input" &&
         !Flag("core.autocrlf", false);
@@ -46,9 +48,12 @@ internal sealed class RepositoryLayout
         "all" => "all",
         _ => throw new NotSupportedException("unknown status.showUntrackedFiles")
     };
+    private string StatusColor => Get("color.status", Get("color.ui", "auto"));
     public bool CanRender => !Flag("status.branch", false) && !Flag("status.showstash", false)
-        && Get("color.status", Get("color.ui", "auto")) is not ("always" or "true");
-    public bool AutoColor => Get("color.status", Get("color.ui", "auto")) == "auto";
+        && StatusColor != "always";
+    public bool AutoColor => StatusColor is "auto" or "true" or "yes" or "on" or "1";
+    internal bool HasExternalDiff { get; private set; }
+    internal bool HasTextconv { get; private set; }
     public bool HasColumns => config.ContainsKey("column.ui") ||
         config.ContainsKey("column.status");
     public bool HasPager => config.ContainsKey("pager.status") || config.ContainsKey("pager.ls-files");
@@ -56,7 +61,8 @@ internal sealed class RepositoryLayout
     public bool CanWrite { get; }
     public bool AmbiguousFilters => config.Keys.Any(k => k.StartsWith("filter.unset.", StringComparison.OrdinalIgnoreCase)
         || k.StartsWith("filter.unspecified.", StringComparison.OrdinalIgnoreCase));
-    public bool NeedsExactEnvironment { get; private set; }
+    public bool HasCustomFilters { get; private set; }
+    public bool NeedsExactEnvironment { get; }
     public bool StandardLfs => !NeedsExactEnvironment && !HasPromisor &&
         !config.ContainsKey("lfs.storage") &&
         config.GetValueOrDefault("filter.lfs.process") == "git-lfs filter-process";
@@ -180,23 +186,36 @@ internal sealed class RepositoryLayout
         Observe(Path.Combine(Root, ".git"));
         Observe(Path.Combine(CommonDir, "config"));
         Observe(Path.Combine(GitDir, "config.worktree"));
-        Observe(Path.Combine(CommonDir, "info", "attributes"));
-        ObserveExclude(Path.Combine(CommonDir, "info", "exclude"));
+        Observe(Path.Combine(CommonDir, "info", "attributes"), AttributePaths);
+        Observe(Path.Combine(CommonDir, "info", "exclude"), ExcludePaths);
         string home = HomeDirectory();
-        string xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") ?? Path.Combine(home, ".config");
-        Observe(Path.Combine(home, ".gitconfig"));
-        Observe(Path.Combine(xdg, "git", "config"));
-        Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL"));
-        Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_SYSTEM"));
-        Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitconfig"));
+        string? xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        string? appData = Environment.GetEnvironmentVariable("APPDATA");
+        string[] Defaults(string name) => DefaultFiles(name, home, xdg, appData);
+        if (Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL") is { } global)
+            Observe(global);
+        else
+        {
+            Observe(Path.Combine(home, ".gitconfig"));
+            foreach (string path in Defaults("config")) Observe(path);
+        }
+        string etc = SystemDirectory(Git.Executable);
+        if (SystemEnabled("GIT_CONFIG_NOSYSTEM"))
+            Observe(Environment.GetEnvironmentVariable("GIT_CONFIG_SYSTEM") ??
+                Path.Combine(etc, "gitconfig"));
         ReadConfig(git, home);
         if (Flag("core.sparsecheckout", false) || config.ContainsKey("extensions.refstorage") &&
             Get("extensions.refstorage", "files") != "files")
             throw new NotSupportedException("nonstandard worktree or ref storage");
         // A non-boolean FSMonitor setting can name an external hook.
         bool? monitor = BooleanValue("core.fsmonitor", false);
+        // Our internal core.fsmonitor=false would hide Git's diagnostic
+        // for the old boolean when no modern boolean takes precedence.
+        if ((!config.ContainsKey("core.fsmonitor") || !monitor.HasValue) &&
+            BooleanValue("core.usebuiltinfsmonitor", false) != false)
+            throw new NotSupportedException("legacy FSMonitor setting");
         MonitorConfigured = monitor != false;
-        NeedsExactEnvironment |= !monitor.HasValue;
+        NeedsExactEnvironment = HasCustomFilters || !monitor.HasValue;
         SimpleStat = !Flag("core.filemode", true) &&
             !Flag("core.ignorestat", false) && monitor.HasValue &&
             Get("core.checkstat", "default") == "default";
@@ -204,27 +223,24 @@ internal sealed class RepositoryLayout
             !config.Keys.Any(k => k.StartsWith("hook.", StringComparison.OrdinalIgnoreCase)) &&
             !Flag("core.splitindex", false) && !config.ContainsKey("core.sharedrepository");
 
-        ObserveRules("core.excludesfile", "ignore");
-        ObserveRules("core.attributesfile", "attributes");
-        ObserveRules("diff.orderfile", null);
-        Observe(Path.Combine(Path.GetDirectoryName(Git.Executable)!, "..", "etc", "gitattributes"));
+        ObserveRules("core.excludesfile", Defaults("ignore"), ExcludePaths);
+        ObserveRules("core.attributesfile", Defaults("attributes"), AttributePaths);
+        ObserveRules("diff.orderfile", []);
+        if (SystemEnabled("GIT_ATTR_NOSYSTEM"))
+            Observe(Path.Combine(etc, "gitattributes"), AttributePaths);
         metadata = new(inputs.Keys);
 
         if (head != null && !NeedsExactEnvironment) rules = RuleSignature();
 
-        void ObserveExclude(string path)
-        {
-            Observe(path);
-            ExcludePaths.Add(Path.GetFullPath(path, Root));
-        }
+        static bool SystemEnabled(string key) =>
+            Environment.GetEnvironmentVariable(key)?.ToLowerInvariant() is not
+                ("true" or "yes" or "on" or "1");
 
-        void ObserveRules(string key, string? fallback)
+        void ObserveRules(string key, string[] defaults, List<string>? rulePaths = null)
         {
-            string? standard = fallback == null ? null : Path.Combine(xdg, "git", fallback);
             foreach (var file in RuleFiles(config.GetValueOrDefault(key),
-                home, standard, Expand))
-                if (key == "core.excludesfile") ObserveExclude(file);
-                else Observe(file);
+                home, defaults, Expand))
+                Observe(file, rulePaths);
 
             // Ask this installation to expand its prefix or a named
             // user's home. Omit the optional marker so even a path
@@ -242,12 +258,35 @@ internal sealed class RepositoryLayout
         }
     }
 
+    // The launchers and the native Git binaries share one etc directory.
+    internal static string SystemDirectory(string executable)
+    {
+        string dir = Path.GetDirectoryName(Path.GetFullPath(executable))!;
+        if (dir.EndsWith(@"\ucrt64\bin", StringComparison.OrdinalIgnoreCase))
+            return Path.GetFullPath(@"..\..\etc", dir);
+        if (dir.EndsWith(@"\ucrt64\libexec\git-core", StringComparison.OrdinalIgnoreCase))
+            return Path.GetFullPath(@"..\..\..\etc", dir);
+        return Path.GetFullPath(@"..\etc", dir);
+    }
+
+    // xdg_config_home_for chooses each file separately. Watch both
+    // candidates so Git can switch paths or warn when both exist.
+    internal static string[] DefaultFiles(string name, string home,
+        string? xdg, string? appData)
+    {
+        if (!string.IsNullOrEmpty(xdg)) return [Path.Combine(xdg, "git", name)];
+        List<string> files = [];
+        if (!string.IsNullOrEmpty(appData)) files.Add(Path.Combine(appData, "Git", name));
+        if (home.Length > 0) files.Add(Path.Combine(home, ".config", "git", name));
+        return [.. files];
+    }
+
     // git_config_pathname falls back to XDG when an optional file
     // is absent. Keep watching the candidate as it can appear later.
     internal static string[] RuleFiles(string? value, string home,
-        string? standard, Func<string, string> expand)
+        string[] defaults, Func<string, string> expand)
     {
-        if (value == null) return standard == null ? [] : [standard];
+        if (value == null) return defaults;
         const string marker = ":(optional)";
         bool optional = value.StartsWith(marker, StringComparison.Ordinal);
         if (optional) value = value[marker.Length..];
@@ -258,7 +297,7 @@ internal sealed class RepositoryLayout
         else if (value.StartsWith('~') ||
             value.StartsWith("%(prefix)/", StringComparison.Ordinal))
             value = expand(value);
-        return optional && standard != null ? [value, standard] : [value];
+        return optional ? [value, .. defaults] : [value];
     }
 
     // Global rules and a linked worktree's current branch can live
@@ -299,10 +338,11 @@ internal sealed class RepositoryLayout
         }
     }
 
-    private void Observe(string? path)
+    private void Observe(string? path, List<string>? paths = null)
     {
         if (string.IsNullOrEmpty(path)) return;
         string full = Path.GetFullPath(path, Root);
+        paths?.Add(full);
         var stamp = Stamp.Read(full);
         if (!inputs.TryAdd(full, stamp)) return;
         if (WorktreeInput(Root, full) is { } relative)
@@ -346,9 +386,9 @@ internal sealed class RepositoryLayout
     {
         // 只读取会影响本工具行为的配置, 不收集其他配置的值.
         Result Read() => git.Read("config", "--null", "--show-origin", "--get-regexp",
-            @"^(attr\.tree$|diff\.orderfile$|" +
-            @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|" +
-            @"autocrlf|fsmonitor|fscache|sparsecheckout|attributesfile|excludesfile|" +
+            @"^(attr\.tree$|diff\.(orderfile|external|.*\.(command|textconv))$|index\.threads$|" +
+            @"core\.(quotepath|filemode|checkstat|trustctime|ignorestat|longpaths|" +
+            @"autocrlf|fsmonitor|usebuiltinfsmonitor|fscache|sparsecheckout|attributesfile|excludesfile|" +
             @"lockfilepid|sharedrepository|splitindex)|color\.(ui|status)|" +
             @"column\.(ui|status)$|" +
             @"filter\..*\.(clean|process)|lfs\.(storage|extension\..*\.clean)$|" +
@@ -383,8 +423,16 @@ internal sealed class RepositoryLayout
                 Observe(Path.GetFullPath(value, Path.GetDirectoryName(Path.GetFullPath(origin, Root))!));
             }
             string key = parts[0].ToLowerInvariant();
+            // git_status_config treats the two spellings as one option.
+            if (key == "status.color") key = "color.status";
+            if (key.StartsWith("diff.", StringComparison.Ordinal) && key != "diff.orderfile")
+            {
+                if (key.EndsWith(".textconv", StringComparison.Ordinal)) HasTextconv = true;
+                else HasExternalDiff = true;
+                continue;
+            }
             if (key.StartsWith("lfs.extension.", StringComparison.Ordinal))
-                NeedsExactEnvironment = true;
+                HasCustomFilters = true;
             // Even a possible lazy fetch can depend on the caller.
             if (key == "extensions.partialclone" ||
                 key.StartsWith("remote.", StringComparison.Ordinal))
@@ -396,10 +444,17 @@ internal sealed class RepositoryLayout
                 (key, value) is not
                     (("filter.lfs.clean", "git-lfs clean -- %f") or
                      ("filter.lfs.process", "git-lfs filter-process")))
-                NeedsExactEnvironment = true;
+                HasCustomFilters = true;
             if (key == "attr.tree") RefDependentConfig = true;
             config[key] = value;
         }
+        // The in-memory listing does not enter do_read_index(). Leave
+        // unusual numeric syntax and invalid settings to Git's parser.
+        if (config.TryGetValue("index.threads", out var threads) &&
+            !BooleanValue("index.threads", false).HasValue &&
+            (threads.StartsWith('0') || !int.TryParse(threads,
+                System.Globalization.NumberStyles.None, null, out _)))
+            throw new NotSupportedException("unsupported index.threads setting");
 
         // The first read can discover an include only after parsing it.
         // Do not pair stale options with a newer version of that file.

@@ -89,6 +89,11 @@ function Test-Running([bool]$Watching) {
 	if ($text.Contains($before.git) -or !$full.Contains($before.git)) {
 		throw "Expected Git path only in the detailed output: $full"
 	}
+	if ($before.failedDiscoveries -ne 0 -or $full.Contains('Candidate limit') -ne $Watching -or
+		($Watching -and $before.candidateLimit -ne 512) -or
+		(!$Watching -and $null -ne $before.candidateLimit)) {
+		throw "Unexpected scan budget or eager index read: $full"
+	}
 
 	$after = Read-Stats status --json --full
 	foreach ($view in $summary, $alias, $after) {

@@ -64,8 +64,8 @@ internal sealed partial class Repository(string root) : IDisposable
         try
         {
             bool checksWorktree = route.Operation is Operation.Status or
-                Operation.Others or Operation.Refresh or Operation.Diff;
-            Result? RequireOriginal() => route.Operation is Operation.Status or Operation.Others
+                Operation.WorktreeListing or Operation.Refresh or Operation.Diff or Operation.PathQuery;
+            Result? RequireOriginal() => route.Operation is Operation.Status or Operation.WorktreeListing
                 ? EnvironmentFallback("status requires the original environment")
                 : EnvironmentFallback();
             if (watch != null && !sameEnvironment &&
@@ -88,7 +88,7 @@ internal sealed partial class Repository(string root) : IDisposable
             if (watch != null && NeedsOriginalConfiguration(route) && !layout.HasChanged)
                 return Fallback("query requires original Git configuration");
             bool status = route.Operation == Operation.Status;
-            bool listing = route.Operation is Operation.Files or Operation.Others;
+            bool listing = route.NamesOnly;
             bool ordinary = route.Status is { Ordinary: true };
             bool foregroundRead = route.Operation != Operation.Refresh;
             long started = Stopwatch.GetTimestamp();
@@ -99,7 +99,7 @@ internal sealed partial class Repository(string root) : IDisposable
             // 持续写入则直接交给 Git. 此循环从不跨越写入点.
             for (int attempt = 0; ; ++attempt)
             {
-                EnsureFresh(ordinary, foregroundRead, listing);
+                var refreshed = EnsureFresh(ordinary, foregroundRead, listing, route);
                 if (expensive && records.Count == 0)
                     return Fallback("baseline changed during scan");
                 if (!sameEnvironment && layout.NeedsExactEnvironment) return Fallback("external filter environment changed");
@@ -107,8 +107,7 @@ internal sealed partial class Repository(string root) : IDisposable
                     return RequireOriginal();
                 if (route.Terminal && layout.HasPager) return Fallback("configured pager");
                 if (route.Terminal && layout.HasColumns &&
-                    route.Operation == Operation.Status &&
-                    StatusRequest.MayUseColumns(route.Args))
+                    route.Status is { MayUseColumns: true })
                     return Fallback("terminal column layout");
                 if (NeedsOriginalConfiguration(route))
                     return Fallback("query requires original Git configuration");
@@ -118,7 +117,15 @@ internal sealed partial class Repository(string root) : IDisposable
                     return Fallback("initialized submodule");
                 var links = gitlinks && sameEnvironment && ordinary
                     ? ObserveGitlinks(route) : null;
-                var result = Query(route, out var cacheKey);
+                (string Request, string? Names)? cacheKey;
+                Result? result;
+                if (refreshed is { } updated)
+                {
+                    result = updated.Reply;
+                    cacheKey = result.Output.Length <= 16 * 1024 * 1024 ? updated.Key : null;
+                    misses++;
+                }
+                else result = Query(route, out cacheKey);
                 if (result == null) return Fallback("unsupported output or arguments");
                 var concurrent = DrainChanges(
                     canRelist: attempt == 0 || status,
@@ -126,9 +133,8 @@ internal sealed partial class Repository(string root) : IDisposable
                     ignoreWrites: ordinary && cacheKey is not { Names: null },
                     foregroundRead: foregroundRead,
                     listing: listing ? ListingCheck.After : ListingCheck.None);
-                bool defer = concurrent.Any && CanReconcile(concurrent) &&
-                    (route.Operation == Operation.Files ||
-                     route.Operation == Operation.Others && concurrent.ListingWrite != null);
+                bool defer = listing && concurrent.Any && CanReconcile(concurrent) &&
+                    (route.Operation == Operation.Files || concurrent.ListingWrite != null);
                 if (concurrent.Any && !defer) DiscardUnverifiedWorktree();
                 if (attempt != 0 && status && concurrent.UntrackedRemoval)
                 {
@@ -159,9 +165,9 @@ internal sealed partial class Repository(string root) : IDisposable
                         CachedStatus(route, out _) is { } snapshot)
                         emptyGitlinks.AddOrUpdate(snapshot, links);
                     if (!sameEnvironment && route.Operation is
-                        Operation.Files or Operation.Others or Operation.Status or Operation.Diff)
+                        Operation.Files or Operation.WorktreeListing or Operation.Status or Operation.Diff or Operation.PathQuery)
                         sharedReads++;
-                    if (route.Operation == Operation.Status && route.OptionalLocks && !route.Args.Contains("--") ||
+                    if (route.Status is { HasPaths: false } && route.OptionalLocks ||
                         route.Operation == Operation.Refresh)
                         return Refresh(route, result);
                     return result;
@@ -173,14 +179,14 @@ internal sealed partial class Repository(string root) : IDisposable
                     concurrent.Reason;
                 // Retrying an incremental read is cheap. Do not commit
                 // to a second long full scan before returning to Git.
-                expensive = (fullScans != before || route.Operation == Operation.Others &&
+                expensive = (fullScans != before || route.Operation == Operation.WorktreeListing &&
                     git.UntrackedScans != beforeOthers) &&
                     Stopwatch.GetElapsedTime(started).TotalSeconds >= 1;
                 if (CanReconcile(concurrent))
                 {
                     pending = concurrent;
                     if (attempt != 0 || expensive &&
-                        !(ordinary || route.Operation == Operation.Others))
+                        !(ordinary || route.Operation == Operation.WorktreeListing))
                         return Fallback(reason);
                     continue;
                 }
@@ -209,7 +215,7 @@ internal sealed partial class Repository(string root) : IDisposable
             Reset();
             if (writing || route.Operation == Operation.Self ||
                 e is UnconfirmedDeletionException &&
-                route.Operation is not (Operation.Files or Operation.Others))
+                route.Operation is not (Operation.Files or Operation.WorktreeListing or Operation.PathQuery))
                 return Result.Failure(e.Message, 128);
             return Fallback(e.Message);
         }
@@ -230,13 +236,62 @@ internal sealed partial class Repository(string root) : IDisposable
         !changes.Metadata && !changes.Lost && !changes.Index &&
         !layout.NeedsExactEnvironment;
 
-    private bool NeedsOriginalConfiguration(Route route) =>
-        (layout.NeedsExactEnvironment || layout.HasPromisor) &&
-        (route.Status is { ExplicitPolicy: true } || route.Diff is { Cached: false });
+    private bool NeedsOriginalConfiguration(Route route)
+    {
+        // An external clean filter can see both GIT_OPTIONAL_LOCKS
+        // and the -c switches used to reproduce a terminal or override
+        // Git's caches. Pass through explicit FSCache settings verbatim.
+        if (layout.HasCustomFilters && route.Status != null &&
+            (route.OptionalLocks || route.Terminal || layout.MonitorConfigured ||
+                route.GlobalOptions.Any(arg => arg != "-c" &&
+                    !arg.StartsWith("core.fscache=", StringComparison.OrdinalIgnoreCase))))
+            return true;
+        // Even --name-only compares contents with --exit-code. The
+        // driver's output and exit code can depend on unwatched files.
+        if (route.Command == "diff" && route.Diff is { ExitCode: true } &&
+            (layout.HasExternalDiff || layout.HasTextconv))
+        {
+            var options = route.Args.TakeWhile(arg => arg != "--");
+            if (!options.Contains("--no-ext-diff") &&
+                (layout.HasExternalDiff || !options.Contains("--no-textconv"))) return true;
+        }
+        // A staged rename can fetch a missing blob, too. Only the
+        // original Git may use the caller's transport, stdin and stderr.
+        return route.Operation == Operation.PathQuery && layout.CustomMetadata ||
+            route.Listing is { Modified: true } && (layout.CustomMetadata || layout.MonitorConfigured) ||
+            layout.HasPromisor && route.Diff != null ||
+            layout.NeedsExactEnvironment && route.Diff is { Cached: false } ||
+            (layout.NeedsExactEnvironment || layout.HasPromisor) &&
+            route.Status is { ExplicitPolicy: true };
+    }
 
     private bool CanLimitUntracked => index is { CanScopeStatus: true } &&
         !layout.NeedsExactEnvironment && !layout.HasPromisor &&
         !records.Values.Any(x => x.HasDirectoryReplacements);
+
+    private bool CanRenderStatus(Route route)
+    {
+        var request = route.Status!;
+        if (request.Output != StatusOutput.Records || !layout.CanRender) return false;
+        if (route.GlobalOptions.Length == 0) return true;
+        if (!request.MachineReadable || layout.CustomMetadata || Index.HasGitlinks)
+            return false;
+        // Porcelain ignores the deferred display settings. The request
+        // already carries the final untracked mode. Keep Git's printer
+        // for stash configuration and any change to non-NUL quoting.
+        foreach (var arg in route.GlobalOptions)
+        {
+            if (arg is "-c" or "--literal-pathspecs") continue;
+            switch (arg.Split('=', 2)[0].ToLowerInvariant())
+            {
+                case "status.short" or "status.branch" or "status.aheadbehind":
+                case "status.showuntrackedfiles":
+                case "core.quotepath" when request.Nul: break;
+                default: return false;
+            }
+        }
+        return true;
+    }
 
     private bool ConfirmUntracked(Route route, Result result, Changes changes)
     {
@@ -246,8 +301,7 @@ internal sealed partial class Repository(string root) : IDisposable
             changes.Paths.Count > 128 ||
             changes.Paths.Sum(x => x.Path.Length + 3) > 16000)
             return false;
-        bool rendered = route.GlobalOptions.Length == 0 &&
-            request.Format != null && layout.CanRender;
+        bool rendered = CanRenderStatus(route);
         // Never reuse --ignored, an arbitrary pathspec or unkeyed text.
         if (!rendered && !exact.Entries.Any(pair => pair.Key.Names == names &&
             ReferenceEquals(pair.Value, result))) return false;
@@ -475,8 +529,10 @@ internal sealed partial class Repository(string root) : IDisposable
     private sealed record SavedListings(FileIdentity Root, RepositoryLayout Layout,
         GitIndex Index, (string Key, Result Value)[] Replies);
 
-    private void EnsureFresh(bool ignoreWrites = false, bool foregroundRead = false,
-        bool listing = false)
+    private readonly record struct UpdatedHeaders(Result Reply, (string Request, string? Names) Key);
+
+    private UpdatedHeaders? EnsureFresh(bool ignoreWrites = false, bool foregroundRead = false,
+        bool listing = false, Route? route = null)
     {
         SavedListings? saved = null;
         if (watch != null)
@@ -504,7 +560,16 @@ internal sealed partial class Repository(string root) : IDisposable
                 Reset("tracked path was a directory");
             else if (changes.Index || changes.Refs)
             {
+                var headers = changes.RefsOrObjectsOnly && !changes.Objects &&
+                    route is { OptionalLocks: false, Status.Output: StatusOutput.WithHeaders }
+                    ? RefreshHeaders(route) : null;
                 exact.Clear();
+                if (headers != null)
+                {
+                    generation++;
+                    observedAt = DateTime.UtcNow;
+                    return headers;
+                }
                 if (!Advance(changes))
                     Reset("index or reference needs full validation");
             }
@@ -513,7 +578,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (listing && (changes.ListingWrite != null || CanDeferContentChecks(changes)))
                 {
                     pending = changes;
-                    return;
+                    return null;
                 }
                 if (changes.Objects) exact.Clear();
                 if (!Incremental(changes.Paths, previews))
@@ -528,7 +593,7 @@ internal sealed partial class Repository(string root) : IDisposable
             else if (changes.RebuildWorktree)
                 generation++;
         }
-        if (watch != null) return;
+        if (watch != null) return null;
         bool useJournal = Environment.TickCount64 >= retryJournalAt;
         var initial = useJournal ? JournalFence.FindInitialUnlinks(root) : null;
         layout = new RepositoryLayout(root, git);
@@ -537,6 +602,7 @@ internal sealed partial class Repository(string root) : IDisposable
         baselineStarts++;
         generation++;
         if (saved != null) RestoreListings(saved);
+        return null;
     }
 
     private void RestoreListings(SavedListings saved)
@@ -582,11 +648,12 @@ internal sealed partial class Repository(string root) : IDisposable
     private bool Incremental(List<PathChange> changes,
         Dictionary<string, WorktreeFiles.Probe>? previews)
     {
-        // An external clean filter can see the literal pathspec and
-        // private configuration used for a single-file content check.
+        // An external clean filter can see the private configuration
+        // and pathspec used for content checks.
         if (index == null || layout.NeedsExactEnvironment || !MayReconcileWorktree)
             return false;
         var entries = new Dictionary<string, IndexEntry>(StringComparer.Ordinal);
+        int candidateLimit = StatScan.CandidateLimit(index.Entries.Length);
         var scopes = new HashSet<string>(StringComparer.Ordinal);
         bool listAll = false;
         foreach (var item in changes)
@@ -623,9 +690,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (slash < 0) listAll = true;
                 else scopes.Add(item.Path[..slash]);
             }
-            // Hand large edits to Advance in one batch instead of
-            // potentially starting a clean filter for each file.
-            if (entries.Count > 512) return false;
+            // Hand a larger change set to Git's scoped comparison.
+            if (entries.Count > candidateLimit) return false;
         }
         if ((listAll || scopes.Count > 0) &&
             !RefreshOthers(listAll ? null : scopes)) return false;
@@ -694,30 +760,49 @@ internal sealed partial class Repository(string root) : IDisposable
                 return Result.Ok([]);
             case Operation.Diff:
                 return Exact(route, out cacheKey);
+            case Operation.PathQuery:
+                return ReadPathQuery(route, out cacheKey);
             case Operation.Files:
             {
-                string key = string.Join('\0', args);
+                string key = ExactKey(route);
                 if (listings.TryGetValue(key, out var cached))
                 {
                     hits++;
                     return cached;
                 }
                 misses++;
-                var bytes = LsFiles.Render(Index, args, layout.QuotePath);
-                if (bytes is null || bytes.Length > 256 * 1024 * 1024) return null;
-                var result = Result.Ok(bytes);
+                var options = route.Files!;
+                Result result;
+                if (options.UseGit)
+                {
+                    // Validate the complete index before Git can open a
+                    // split index or expand a sparse directory from trees.
+                    if (!options.FullWidth(Index.HashLength) ||
+                        (long)options.FormatBytes * Index.Entries.Length > Service.ReplyLimit)
+                        return null;
+                    result = git.Read([.. Git.DiskOptions, .. route.GlobalOptions,
+                        route.Command, .. args]);
+                    if (result.Code != 0 || result.Error.Length != 0) return null;
+                }
+                else
+                {
+                    var bytes = LsFiles.Render(Index, options, layout.QuotePath);
+                    if (bytes == null) return null;
+                    result = Result.Ok(bytes);
+                }
+                if (result.Output.Length > Service.ReplyLimit) return null;
                 listings.Add(key, result);
                 return result;
             }
-            case Operation.Others:
-                return ListOthers(route, out cacheKey);
+            case Operation.WorktreeListing:
+                return ListWorktree(route, out cacheKey);
             case Operation.Status:
             {
                 var request = route.Status!;
                 // Keep rendering and the output cache specific to the options.
-                if (route.GlobalOptions.Length == 0 && request.Format is { } format && layout.CanRender)
+                if (CanRenderStatus(route))
                     return Result.Ok(Records(request.Mode ?? layout.Untracked, interruptible: true)
-                        .Render(format, request.Nul, layout.QuotePath));
+                        .Render(request.Format!.Value, request.Nul, layout.QuotePath));
                 return Exact(route, out cacheKey);
             }
             default: return null;
@@ -733,15 +818,29 @@ internal sealed partial class Repository(string root) : IDisposable
             return snapshot;
         }
         misses++;
-        return TryNative(mode, interruptible) ?? ReadBaseline(mode, strict);
+        return TryNative(mode, interruptible) ?? ReadBaseline(mode, strict, interruptible);
     }
 
-    private StatusRecords ReadBaseline(string mode, bool strict = false)
+    private string[] StatusOptions()
     {
-        var options = strict ? Git.DiskOptions : Git.StatusOptions;
+        // An FSMonitor hook also requires the original environment,
+        // but it must stay disabled for independent worktree checks.
+        if (!layout.HasCustomFilters) return Git.StatusOptions;
+        // Do not inject private configuration into a clean filter.
+        // Without these overrides Git must have no cached state to trust.
+        if (layout.MonitorConfigured || watch!.IndexStamp != default &&
+            Index.Extensions.Any(e => e.Signature is "UNTR" or "FSMN"))
+            throw new NotSupportedException("clean filter requires original Git cache settings");
+        return [];
+    }
+
+    private StatusRecords ReadBaseline(string mode, bool strict = false, bool interruptible = false)
+    {
+        var options = strict ? Git.DiskOptions : StatusOptions();
         var result = ScanWithNotifications(_ =>
             git.Query(null, null, [.. options, "status", "--porcelain=v2", "-z",
-                "--no-show-stash", $"--untracked-files={mode}"], checkNames: mode != "no"));
+                "--no-show-stash", $"--untracked-files={mode}"], checkNames: mode != "no"),
+            interruptible);
         if (result.Code != 0 || result.Error.Length > 0 ||
             result.Output.Length > StatusRecords.ByteLimit)
             throw new NotSupportedException("Git status requires direct execution");
@@ -797,8 +896,7 @@ internal sealed partial class Repository(string root) : IDisposable
         {
             try
             {
-                snapshot = ScanWithNotifications(token => Discover(mode, token),
-                    interruptible && mode != "no");
+                snapshot = ScanWithNotifications(token => Discover(mode, token), interruptible);
                 records.Add(mode, snapshot);
                 nativeScans++;
                 fullScans++;
@@ -817,43 +915,13 @@ internal sealed partial class Repository(string root) : IDisposable
     private StatusRecords Discover(string mode, CancellationToken stop)
     {
         scannedDirectories = untrackedCandidates = 0;
-        // 路径级工作树判定要求已暂存侧为空. HEAD 不可用或有暂存时保留 Git 的全局重命名语义.
-        if (Index.Entries.Any(e => e.Stage != 0 || e.AssumeValid || e.IntentToAdd ||
-            e.SkipWorktree || e.Mode == 0xe000 || Files.IsRacy(e.MTimeSeconds)))
-            throw new NotSupportedException("special index entries");
-        // A removed gitlink is absent from the index. Repository settings
-        // can hide its staged deletion from diff-index, but not from status.
-        var head = git.Read("diff-index", "--cached", "--quiet", "--no-ext-diff",
-            "--no-textconv", "--ignore-submodules=none", "HEAD", "--");
-        if (head.Code != 0 || head.Error.Length != 0)
-            throw new NotSupportedException("index differs from HEAD or HEAD unavailable");
-
         TreeScan? tree = null;
-        if (mode != "no")
-        {
-            long start = Stopwatch.GetTimestamp();
-            try
-            {
-                tree = TreeScan.Read(root, Index, layout.TrustCTime,
-                    new DateTimeOffset(watch!.IndexStamp.Modified)
-                        .ToUnixTimeSeconds(), stop);
-            }
-            finally
-            {
-                treeScanSeconds += Stopwatch.GetElapsedTime(start)
-                    .TotalSeconds;
-            }
-        }
-        scannedDirectories = tree?.Directories ?? 0;
-        untrackedCandidates = tree?.OtherCount ?? 0;
-        if (tree == null) statScans++;
-        stop.ThrowIfCancellationRequested();
-        var plan = Files.Prepare(tree?.Candidates, stop);
+        var plan = Files.Prepare(Scan, stop);
         stop.ThrowIfCancellationRequested();
         var snapshot = StatusRecords.FromWorktree(Index, Files, plan);
         if (tree != null)
         {
-            if (!UntrackedPaths.Discover(git, snapshot, mode, tree,
+            if (!UntrackedPaths.Discover(git, snapshot, mode, tree, stop,
                 out var excluded))
                 throw new NotSupportedException(
                     "untracked scope requires full Git traversal");
@@ -865,6 +933,36 @@ internal sealed partial class Repository(string root) : IDisposable
         refresh = plan;
         scanFallback = null;
         return snapshot;
+
+        IndexEntry[]? Scan()
+        {
+            // A removed gitlink is absent from the index. Repository settings
+            // can hide its staged deletion from diff-index, but not from status.
+            var head = git.Read("diff-index", "--cached", "--quiet", "--no-ext-diff",
+                "--no-textconv", "--ignore-submodules=none", "HEAD", "--");
+            if (head.Code != 0 || head.Error.Length != 0)
+                throw new NotSupportedException("index differs from HEAD or HEAD unavailable");
+            if (mode == "no")
+            {
+                statScans++;
+                return null;
+            }
+            long start = Stopwatch.GetTimestamp();
+            try
+            {
+                tree = TreeScan.Read(root, Index, layout.TrustCTime,
+                    new DateTimeOffset(watch!.IndexStamp.Modified)
+                        .ToUnixTimeSeconds(), stop);
+                scannedDirectories = tree.Directories;
+                untrackedCandidates = tree.OtherCount;
+                return tree.Candidates;
+            }
+            finally
+            {
+                treeScanSeconds += Stopwatch.GetElapsedTime(start)
+                    .TotalSeconds;
+            }
+        }
     }
 
     private static string ExactKey(Route route) =>
@@ -878,7 +976,9 @@ internal sealed partial class Repository(string root) : IDisposable
         cacheKey = null;
         string key = ExactKey(route);
         string? mode = route.Status is { } request ? request.Mode ?? layout.Untracked : null;
-        if (exact.TryGetValue((key, null), out var output) ||
+        bool worktreeDiff = route.Diff is { Cached: false };
+        if ((!worktreeDiff || watch!.Tracked != null) &&
+            exact.TryGetValue((key, null), out var output) ||
             mode != null && records.TryGetValue(mode, out var prior)
             && prior.UntrackedKey is { } names &&
             exact.TryGetValue((key, names), out output))
@@ -890,14 +990,15 @@ internal sealed partial class Repository(string root) : IDisposable
         if (route.InspectsSubmodules) TrackSmallIndex();
         bool narrowed = false;
         string? untrackedKey = null;
-        var result = mode == null ? ReadDiff(route)
+        var result = mode == null ? ReadDiff(route, out narrowed)
             : ReadStatus(route, mode, out narrowed, out untrackedKey);
         if (result == null || result.Error.Length > 0 ||
             result.Code != 0 && !(result.Code == 1 && route.Diff is { ExitCode: true }))
             return null;
         // Objects in alternate stores can change abbreviations without
         // generating a notification under either watched Git directory.
-        if (result.Output.Length <= 16 * 1024 * 1024 &&
+        if ((!worktreeDiff || watch!.Tracked != null) &&
+            result.Output.Length <= 16 * 1024 * 1024 &&
             !File.Exists(Path.Combine(layout.CommonDir, "objects", "info",
                 "alternates")))
             cacheKey = (key, untrackedKey);
@@ -906,24 +1007,74 @@ internal sealed partial class Repository(string root) : IDisposable
         return result;
     }
 
-    private Result? ReadDiff(Route route)
+    private Result? ReadDiff(Route route, out bool narrowed)
     {
-        string[] args = [.. Git.DiskOptions, route.Command, .. route.Args];
-        if (route.Command != "diff" || route.Diff!.Cached) return git.Read(args);
-        if (watch!.IndexStamp == default) return null;
-        if (route.Diff.Revision is { } target)
+        narrowed = false;
+        string[] command = route.Args;
+        var diff = route.Diff!;
+        bool worktree = route.Command == "diff" && !diff.Cached;
+        if (worktree && watch!.IndexStamp == default) return null;
+        // Only index-to-worktree comparisons can use this plan. Leave
+        // user pathspecs intact and keep the original argv as the key.
+        // The plan needs file IDs to catch writes through outside links.
+        if (route.Command is "diff" or "diff-files" &&
+            route.Diff is { Cached: false, Revision: null } &&
+            route.GlobalOptions.Length == 0 && refresh != null && watch!.Tracked != null)
+        {
+            int separator = Array.IndexOf(command, "--");
+            if ((separator < 0 || separator == command.Length - 1) &&
+                refresh.DiffPaths(Index) is { Count: > 0 } paths)
+            {
+                narrowed = true;
+                var options = command.TakeWhile(arg => arg != "--");
+                if (Git.InstallRoot != null)
+                    return git.ReadWorktreePaths([route.Command, .. options], paths);
+                command = [.. options, "--", .. paths.Select(path => ":(literal)" + path)];
+            }
+        }
+        string[] args = [.. Git.DiskOptions, route.Command, .. command];
+        if (diff.Revision is { } target && (worktree || target != "HEAD"))
         {
             // A blob and one filename also make a valid diff. Never cache
             // that form, an abbreviation in a SHA-256 repo, or a lazy fetch.
             if (target != "HEAD" && target.Length != layout.HashLength * 2) return null;
             var type = git.Read("--no-lazy-fetch", "cat-file", "-t", target);
             if (type.Code != 0 || type.Error.Length != 0 ||
-                !type.Output.AsSpan().SequenceEqual("commit\n"u8)) return null;
+                !type.Output.AsSpan().SequenceEqual("commit\n"u8) &&
+                !(diff.Cached && type.Output.AsSpan().SequenceEqual("tree\n"u8))) return null;
         }
-        return git.WorktreeDiff(args, Index, watch.IndexStamp.Modified);
+        return worktree ? git.WorktreeDiff(args, Index, watch!.IndexStamp.Modified) : git.Read(args);
     }
 
-    private Result ReadStatus(Route route, string mode, out bool narrowed, out string? untrackedKey)
+    // A previously published pair proves the records and HEAD agreed
+    // at the last drain. Never use the HEAD read before the watch started.
+    private UpdatedHeaders? RefreshHeaders(Route route)
+    {
+        if (layout.CustomMetadata || layout.RefDependentConfig ||
+            !records.TryGetValue(route.Status!.Mode ?? layout.Untracked, out var view) ||
+            view.UntrackedKey is not { } names) return null;
+        var key = (ExactKey(route), names);
+        if (!exact.TryGetValue(key, out var prior) || prior?.StatusHead == null)
+            return null;
+        var result = ReadHeaders(route, view, prior.StatusHead);
+        return result == null ? null : new(result, key);
+    }
+
+    private Result? ReadHeaders(Route route, StatusRecords view, string? previous = null)
+    {
+        var headers = git.Read([.. Git.StatusOptions, "status", .. route.Args,
+            "--internal-status-headers"]);
+        if (headers.Code != 0 || headers.Error.Length != 0) return null;
+        int end = Array.IndexOf(headers.Output, (byte)0);
+        if (end != 0 && end != layout.HashLength * 2) return null;
+        string? head = end == 0 ? null : Encoding.ASCII.GetString(headers.Output, 0, end);
+        if (previous != null && previous != head) return null;
+        var body = view.Render(StatusFormat.V2, route.Status!.Nul, layout.QuotePath);
+        return new Result(0, [.. headers.Output.AsSpan(end + 1), .. body], [])
+            { StatusHead = head };
+    }
+
+    private Result? ReadStatus(Route route, string mode, out bool narrowed, out string? untrackedKey)
     {
         // 传输管道会改变 isatty. 自动配色取决于调用者的终端, 显式配置由 Git 解释.
         bool dumb = route.Display?.Dumb ??
@@ -953,6 +1104,17 @@ internal sealed partial class Repository(string root) : IDisposable
             if (view == null && samePolicy && Index.Entries.Length > 4096 &&
                 Index.CanScopeStatus)
                 view = ReadBaseline(mode);
+            // Git computes branch and stash headers against the same
+            // monitored refs. The final drain checks both halves before
+            // publishing the combined reply under the original argv.
+            if (view != null && Git.InstallRoot != null && !layout.HasPromisor &&
+                route.Status.Output == StatusOutput.WithHeaders &&
+                route.GlobalOptions.Length == 0 && !Index.HasGitlinks)
+            {
+                narrowed = true;
+                if (Index.CanScopeStatus) untrackedKey = view.UntrackedKey;
+                return ReadHeaders(route, view);
+            }
             if (view?.FormattingPaths(Index) is { } paths)
             {
                 command = [.. command, "--", .. paths];
@@ -963,19 +1125,28 @@ internal sealed partial class Repository(string root) : IDisposable
                     untrackedKey = view.UntrackedKey;
             }
         }
-        // Override even explicit requests to trust stale FSMonitor bits.
         return git.Query(null, route.Display,
-            [.. route.GlobalOptions, .. Git.StatusOptions, .. color, .. command],
+            [.. route.GlobalOptions, .. StatusOptions(), .. color, .. command],
             checkNames: !narrowed && mode != "no");
     }
 
     private Result? Refresh(Route route, Result status)
     {
         bool optional = route.Operation == Operation.Status;
-        // The scoped check did not create a complete stat plan. A later
-        // explicit refresh still prepares and verifies the whole index.
-        if (optional && scopedStatus && refresh == null) return status;
+        // Execute has just verified this same result for a read-only
+        // caller. With continuous file ID tracking and nothing to write,
+        // do not reopen every dirty file on each optional status hit.
+        if (optional && refresh != null &&
+            watch is { HasJournal: true, HasCurrentBaseline: true, Tracked: not null } &&
+            !refresh.HasUpdates) return status;
+        // Avoid a second pass over a large ReFS worktree solely for an
+        // optional write. Explicit refresh still verifies the whole index.
+        if (optional && refresh == null && (scopedStatus || index != null &&
+            StatScan.SkipOptionalPass(watch!.VolumeFormat, index.Entries.Length))) return status;
         if (!optional && File.Exists(layout.IndexPath + ".lock")) return new(Service.WaitForIndex, [], []);
+        // diff-files can hide a gitlink under submodule.<name>.ignore.
+        // update-index decides from its own flags at the refresh callback.
+        if (!optional && Index.HasGitlinks) return Fallback("native gitlink refresh");
         try
         {
             if (refresh == null)
@@ -992,7 +1163,7 @@ internal sealed partial class Repository(string root) : IDisposable
             if (Index.Entries.Length > 4096) scopedStatus = true;
             return status;
         }
-        Result reply = optional ? status : refresh.Report(route.Args.Contains("-q"));
+        Result reply = optional ? status : refresh.Report(route.Refresh!, root);
         var updates = refresh.Updates;
         var concurrent = DrainChanges(
             ignoreWrites: route.Status is { Ordinary: true });

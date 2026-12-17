@@ -869,6 +869,10 @@ void wt_status_collect(struct wt_status *s)
 	trace2_region_leave("status", "worktrees", s->repo);
 
 #ifdef WITH_FASTGIT
+	/* A content check only needs the index-to-worktree result. */
+	if (s->worktree_only)
+		return;
+
 	/*
 	 * The daemon knows which files need a worktree check. Compare
 	 * the entire index with HEAD for staged changes and renames.

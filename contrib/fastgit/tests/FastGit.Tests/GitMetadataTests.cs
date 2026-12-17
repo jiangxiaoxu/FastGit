@@ -52,6 +52,54 @@ public sealed class GitMetadataTests
     }
 
     [Fact]
+    public void ObjectLossAlsoInvalidatesRecordsWithoutHeaders()
+    {
+        foreach (string path in new[] { "objects", "objects/AB", "objects/pack",
+            "objects/info", "objects/pack/pack-a.pack", "objects/pack/pack-a.idx",
+            "objects/pack/multi-pack-index", "objects/ab/" + new string('0', 38),
+            "objects/ab/" + new string('f', 62) })
+        foreach (var kind in new[] { Removed, RenamedFrom })
+        {
+            var batch = new ObjectBatch();
+            batch.Observe(path, kind);
+            Assert.True(batch.RebuildWorktree);
+        }
+        foreach (var kind in new[] { Added, Modified, Removed, RenamedFrom, RenamedTo })
+        {
+            var batch = new ObjectBatch();
+            batch.Observe("objects/info/alternates", kind);
+            Assert.True(batch.RebuildWorktree);
+        }
+    }
+
+    [Theory]
+    [InlineData(40)]
+    [InlineData(64)]
+    public void OnlyAWriteToAnExistingObjectRequiresAStagedComparison(int digits)
+    {
+        string hash = new('a', digits);
+        var publish = new ObjectBatch();
+        foreach (string path in new[] { "objects", "objects/aa", "objects/pack" })
+            publish.Observe(path, Modified);
+        foreach (string path in new[] { "objects/aa/tmp_obj_123456",
+            "objects/pack/tmp_pack_123456", "objects/pack/tmp_idx_123456",
+            "objects/pack/pack-" + hash + ".keep", "objects/info/commit-graphs/graph-" + hash + ".graph" })
+            publish.Observe(path, Removed);
+        foreach (string path in new[] { "objects/aa/" + hash[2..],
+            "objects/pack/pack-" + hash + ".pack", "objects/pack/pack-" + hash + ".idx" })
+        {
+            publish.Observe(path, RenamedTo);
+            publish.Observe(path, Modified);
+            var existing = new ObjectBatch();
+            existing.Observe(path, Modified);
+            Assert.True(existing.RecheckTracked);
+            Assert.False(existing.RebuildWorktree);
+        }
+        Assert.False(publish.RecheckTracked);
+        Assert.False(publish.RebuildWorktree);
+    }
+
+    [Fact]
     public void RootNotificationsMustAccountForEveryIdOnTheSameVolume()
     {
         UInt128 second = ((UInt128)1 << 96) | 7;

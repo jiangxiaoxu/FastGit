@@ -9,12 +9,14 @@ public sealed class ActivityEntryTests
     public void DifferencesAndRefreshReportsAreNotFailures()
     {
         Assert.False(ActivityEntry.IsError(Operation.Diff, 1));
+        Assert.False(ActivityEntry.IsError(Operation.PathQuery, 1));
         Assert.False(ActivityEntry.IsError(Operation.Refresh, 1));
         Assert.False(ActivityEntry.IsError(Operation.Refresh,
             Service.WaitForIndex));
         Assert.False(ActivityEntry.IsError(Operation.Status, 0));
         Assert.True(ActivityEntry.IsError(Operation.Status, 1));
         Assert.True(ActivityEntry.IsError(Operation.Diff, 128));
+        Assert.True(ActivityEntry.IsError(Operation.PathQuery, 128));
         Assert.True(ActivityEntry.IsError(Operation.Refresh, 128));
     }
 
@@ -44,6 +46,11 @@ public sealed class ActivityEntryTests
 
     [Theory]
     [InlineData("untracked status changed")]
+    [InlineData("legacy FSMonitor setting")]
+    [InlineData("object store changed")]
+    [InlineData("Too many stat candidates for an incremental refresh.")]
+    [InlineData("clean filter requires the original Git invocation")]
+    [InlineData("clean filter requires original Git cache settings")]
     [InlineData("idle timeout")]
     [InlineData("USN missing parent")]
     [InlineData("background notification read failed")]

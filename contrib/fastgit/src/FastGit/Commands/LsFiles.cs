@@ -1,11 +1,15 @@
+using System.Globalization;
 using System.Text;
 
 namespace FastGit;
 
 internal static class LsFiles
 {
-    private sealed class Options
+    internal sealed class Options
     {
+        public bool UseGit;
+        public int FormatBytes;
+        public int Abbrev;
         public bool Zero;
         public bool Stage;
         public bool Unmerged;
@@ -14,16 +18,25 @@ internal static class LsFiles
         public bool Deduplicate;
         public bool ErrorUnmatch;
         public readonly List<string> Paths = [];
+
+        public bool FullWidth(int hashLength) => Abbrev == 0 || Abbrev >= hashLength * 2;
     }
 
-    public static bool Supports(string[] args) => Parse(args) is not null;
-
-    private static Options? Parse(string[] args)
+    public static Options? Parse(string[] args, List<string>? globals = null)
     {
-        var options = new Options();
-        bool pathsOnly = false;
+        var options = new Options { UseGit = globals?.Exists(x => x != "--no-replace-objects") == true };
+        bool pathsOnly = false, format = false, expectFormat = false;
         foreach (string arg in args)
         {
+            if (expectFormat || !pathsOnly && arg.StartsWith("--format=", StringComparison.Ordinal))
+            {
+                var spec = arg.AsSpan(expectFormat ? 0 : "--format=".Length);
+                if (!IndexFormat(spec)) return null;
+                options.FormatBytes = Encoding.UTF8.GetByteCount(spec);
+                options.UseGit = format = true;
+                expectFormat = false;
+                continue;
+            }
             if (!pathsOnly && arg.StartsWith('-'))
             {
                 switch (arg)
@@ -34,6 +47,12 @@ internal static class LsFiles
                     case "--unmerged": options.Unmerged = true; break;
                     case "--deduplicate": options.Deduplicate = true; break;
                     case "--error-unmatch": options.ErrorUnmatch = true; break;
+                    case "--format": expectFormat = true; break;
+                    case "--no-abbrev": options.Abbrev = 0; break;
+                    case var _ when arg.StartsWith("--abbrev=", StringComparison.Ordinal):
+                        if (!int.TryParse(arg.AsSpan("--abbrev=".Length), NumberStyles.None,
+                            CultureInfo.InvariantCulture, out options.Abbrev)) return null;
+                        break;
                     case "-": return null;
                     default:
                         foreach (char flag in arg.AsSpan(1))
@@ -63,26 +82,89 @@ internal static class LsFiles
             }
             if (path.StartsWith("./", StringComparison.Ordinal))
                 path = path[2..];
-            if (path.Length == 0 || path.StartsWith('/') || path.AsSpan().ContainsAny(":\\*?[]")
+            if (path.Length == 0 || path.StartsWith('/') || path.Contains('\\')
                 || path.Contains("//", StringComparison.Ordinal))
                 return null;
+            if (path.AsSpan().ContainsAny(":*?[]"))
+            {
+                if (!IndexPathspec(path)) return null;
+                options.UseGit = true;
+                continue;
+            }
             foreach (var component in path.AsSpan().Split('/'))
                 if (path.AsSpan()[component] is "." or "..")
                     return null;
             options.Paths.Add(path);
         }
+        if (expectFormat || format && (options.Stage || options.Tag ||
+            options.Deduplicate)) return null;
         options.Stage |= options.Unmerged;
+        // Only full object names are independent of the object database.
+        // Recheck the actual hash width when the index is available.
+        if (!options.Stage && !format) options.Abbrev = 0;
+        if (!options.FullWidth(20)) return null;
         // Git 的 -v 也显示标记, 但只有 -t 和 stage 模式会取消 --deduplicate.
         options.Deduplicate &= !options.Stage && !options.Tag;
         options.Tag |= options.Valid;
         return options;
     }
 
-    public static byte[]? Render(GitIndex index, string[] args, bool quotePath = true)
+    // Git matches the original argument, including any global literal
+    // policy. Exclude attr magic and paths that need repository discovery.
+    private static bool IndexPathspec(string path)
     {
-        var options = Parse(args);
-        if (options is null)
-            return null;
+        if (path.StartsWith(":(", StringComparison.Ordinal))
+        {
+            int end = path.IndexOf(')');
+            if (end < 3) return false;
+            var magic = path.AsSpan(2, end - 2);
+            bool glob = false, literal = false;
+            foreach (var word in magic.Split(','))
+            {
+                switch (magic[word])
+                {
+                    case "top" or "icase" or "exclude": break;
+                    case "glob": glob = true; break;
+                    case "literal": literal = true; break;
+                    default: return false;
+                }
+            }
+            if (glob && literal) return false;
+            path = path[(end + 1)..];
+        }
+        else if (path is [':', '/' or '!' or '^', ..]) path = path[2..];
+        return GitPath.IsSimplePathspec(path);
+    }
+
+    // Keep the same escape boundaries as show_ce_fmt. Object sizes,
+    // EOL and attribute fields read inputs outside the index.
+    private static bool IndexFormat(ReadOnlySpan<char> format)
+    {
+        for (int i = 0; i < format.Length; i++)
+        {
+            if (format[i] != '%') continue;
+            if (++i == format.Length) return false;
+            if (format[i] is '%' or 'n') continue;
+            if (format[i] == 'x' && i + 2 < format.Length &&
+                char.IsAsciiHexDigit(format[i + 1]) && char.IsAsciiHexDigit(format[i + 2]))
+            {
+                i += 2;
+                continue;
+            }
+            int end = format[i..].IndexOf(')');
+            if (end < 0 || format.Slice(i, end + 1) is not ("(objectmode)" or
+                "(objectname)" or "(objecttype)" or "(stage)" or "(path)")) return false;
+            i += end;
+        }
+        return true;
+    }
+
+    public static byte[]? Render(GitIndex index, string[] args, bool quotePath = true) =>
+        Parse(args) is { } options ? Render(index, options, quotePath) : null;
+
+    public static byte[]? Render(GitIndex index, Options options, bool quotePath)
+    {
+        if (options.UseGit || !options.FullWidth(index.HashLength)) return null;
         var ranges = Select(index.Entries, options);
         if (ranges is null)
             return null;

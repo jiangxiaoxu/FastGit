@@ -23,6 +23,7 @@ $Git = (Get-Item -LiteralPath $Git).FullName
 $cached = 'ls-files', '--cached'
 $stage = 'ls-files', '--stage', '-z'
 $others = 'ls-files', '--others', '--exclude-standard', '-z'
+$rawOthers = 'ls-files', '-oz'
 $text = 'ls-files', '-o', '--full-name', '--exclude-standard'
 $status = 'status', '--porcelain=v2', '-z'
 $utf8 = [Text.Encoding]::UTF8
@@ -31,7 +32,7 @@ function Invoke-Native([string[]]$Command, [string]$Directory = $repo) {
 	Invoke-Program $Git $Command $Directory -Environment @{ FASTGIT_BYPASS = '1' }
 }
 
-function Read-Checked([string[]]$Command, [string]$Pattern) {
+function Read-Checked([string[]]$Command, [string]$Pattern, [switch]$AllowForwarded) {
 	$data = [File]::ReadAllBytes($index)
 	$mtime = [File]::GetLastWriteTimeUtc($index)
 	$read = @('--no-optional-locks') + $Command
@@ -46,7 +47,7 @@ function Read-Checked([string[]]$Command, [string]$Pattern) {
 		throw "$Command changed the index"
 	}
 	$after = Get-Stats
-	if (!$after.watching -or $after.forwarded -or $after.indexWrites) {
+	if (!$after.watching -or (!$AllowForwarded -and $after.forwarded) -or $after.indexWrites) {
 		throw "$Command lost acceleration. $($after | ConvertTo-Json -Compress)"
 	}
 	$after
@@ -76,14 +77,34 @@ function Test-IndependentListing([scriptblock]$OnWarm, [string[]]$Command = $oth
 		}
 		$before = Get-Stats
 		$after = Read-Checked $Command
-		Assert-ReadContinuity $before $after "cold $Command" -Others
+		Assert-ReadContinuity $before $after "cold $Command" -Others -DeferredDelete
+		# A deferred ReFS close can also arrive during discovery. The
+		# daemon must discard that scan, reopen the watch and enumerate
+		# once more. Repeat the complete cold/hot measurement once.
+		if (!$retry -and $before.journal -and $after.running -and $after.pid -eq $before.pid -and
+			$after.lastGap -ceq 'USN missing parent' -and $after.lastGapDetail -clike 'delete *' -and
+			$after.lastInvalidation -ceq 'working tree changed during query: USN missing parent' -and
+			$after.overflows -eq $before.overflows + 1 -and
+			$after.baselineStarts -eq $before.baselineStarts + 1 -and
+			$after.generation -eq $before.generation + 1 -and
+			$after.hits -eq $before.hits -and $after.misses -eq $before.misses + 2 -and
+			$after.untrackedScans -eq $before.untrackedScans + 2 -and
+			$after.gitCalls -eq $before.gitCalls + 4 -and !$after.observedAt -and
+			$after.fullScans -eq $before.fullScans -and $after.statScans -eq $before.statScans -and
+			$after.incrementalScans -eq $before.incrementalScans -and
+			$after.indexTransitions -eq $before.indexTransitions) {
+			$gap = [InvalidOperationException]::new("Cold $Command retried after $($after.lastGapDetail)")
+			$gap.Data['FastGitReadGap'] = $true
+			$gap.Data['FastGitPid'] = $after.pid
+			throw $gap
+		}
 		if ($after.observedAt -or $after.fullScans -ne $before.fullScans -or
 			$after.statScans -ne $before.statScans -or
 			$after.untrackedScans -ne $before.untrackedScans + 1 -or
 			$after.gitCalls -ne $before.gitCalls + 1) {
 			$data = @($before, $after) | Select-Object hits, misses, fullScans, statScans,
 				untrackedScans, gitCalls, observedAt, generation, baselineStarts,
-				overflows, lastGap, lastInvalidation, indexTransitions,
+				overflows, lastGap, lastGapDetail, lastInvalidation, indexTransitions,
 				backgroundBatches, incrementalScans | ConvertTo-Json -Compress
 			throw "Cold ls-files --others must enumerate only untracked paths. $data"
 		}
@@ -165,6 +186,233 @@ function Set-SameStamp([string]$Path, [byte[]]$Data) {
 	if ([FileInfo]::new($Path).Length -ne $Data.Length) { throw "Size change: $Path" }
 	[File]::WriteAllBytes($Path, $Data)
 	[File]::SetLastWriteTimeUtc($Path, $stamp)
+}
+
+function Test-IndexPatterns([string]$Repo) {
+	$index = "$repo/.git/index"
+	[void][Directory]::CreateDirectory("$repo/Docs")
+	$null = Invoke-Native @('init', '-q', '-b', 'main')
+	foreach ($name in 'Docs/Guide.MD', 'Docs/guide[1].md', 'Docs/guide1.md', 'README.md', '中文.txt', '--') {
+		[File]::WriteAllText("$repo/$name", 'base')
+	}
+	$null = Invoke-Native @('add', '--', 'Docs', 'README.md', '中文.txt', '--')
+	$before = Get-HotReadStats { Read-Checked $stage }
+	$plain = '--no-replace-objects', 'ls-files', '-sz'
+	$cold = Read-Checked $plain
+	if ($cold.gitCalls -ne $before.gitCalls -or $cold.misses -ne $before.misses + 1) {
+		throw 'Full stage IDs must render from the index with --no-replace-objects'
+	}
+	$before = Assert-Hit $plain $cold
+	$icase = 'ls-files', '-sz', '--', ':(icase)*.md'
+	$glob = 'ls-files', '-z', '--', ':(glob)Docs/*.md'
+	$brackets = 'ls-files', '-z', '--', 'Docs/guide[1].md'
+	$quote = 'ls-files', '--', '中文.txt'
+	$format = '--format=%(objectmode) %(objecttype) %(objectname) %(stage)%x09%(path)'
+	# Identical argv after ls-files can have different results with
+	# global literal or quote settings. Each key must warm independently.
+	foreach ($command in $icase, $glob, $brackets, (@('--literal-pathspecs') + $brackets),
+		(@('--literal-pathspecs') + $glob), (@('-c', 'core.quotePath=false') + $quote),
+		(@('-c', 'core.quotePath=true') + $quote), @('ls-files', '-z', $format),
+		@('ls-files', '--format', '%(path)%x00%(stage)', '--', ':(literal)Docs/guide[1].md'),
+		@('ls-files', '-z', '--', ':(top,glob,icase)**/*.md', ':(exclude)Docs/guide1.md', '--')) {
+		$cold = Read-Checked $command
+		if ($cold.observedAt -or $cold.fullScans -or $cold.statScans -or $cold.untrackedScans -or
+			$cold.pid -ne $before.pid -or $cold.misses -ne $before.misses + 1 -or
+			$cold.hits -ne $before.hits -or $cold.gitCalls -ne $before.gitCalls + 1) {
+			throw "Expected one index-only Git query for $command. $($cold | ConvertTo-Json -Compress)"
+		}
+		$before = Assert-Hit $command $cold
+	}
+	$before = Assert-Hit $brackets $before
+	[File]::WriteAllText("$repo/README.md", 'changed')
+	$before = Assert-Hit $icase $before
+	$null = Invoke-Native @('add', '--', 'README.md')
+	$cold = Read-Checked $icase
+	if ($cold.misses -le $before.misses -or $cold.gitCalls -le $before.gitCalls) {
+		throw 'A complex listing survived a staged object change'
+	}
+	$before = Assert-Hit $icase $cold
+	foreach ($tail in @('--format=%(objectsize)'), @('--format=%(eolinfo:worktree)'),
+		@('--', ':(attr:lang)*'), @('--', ':(unknown)*'), @('-s', '--format=%(path)')) {
+		$command = @('ls-files') + $tail
+		$actual = Invoke-Program $client $command -ExpectedExit -1
+		$expected = Invoke-Program $Git $command -Environment @{ FASTGIT_BYPASS = '1' } -ExpectedExit -1
+		Assert-ProgramEqual $actual $expected "$command"
+	}
+	$after = Get-Stats
+	if ($after.gitCalls -ne $before.gitCalls -or $after.hits -ne $before.hits -or
+		$after.misses -ne $before.misses) {
+		throw 'A non-index input or invalid format reached the listing cache'
+	}
+	# Git writes matching entries before reporting an unmatched path.
+	$failed = 'ls-files', '--error-unmatch', '--', ':(icase)readme.md', ':(glob)missing-*'
+	$expected = Invoke-Program $Git $failed -Environment @{ FASTGIT_BYPASS = '1' } -ExpectedExit 1
+	foreach ($i in 1..2) {
+		Assert-ProgramEqual (Invoke-Program $client $failed -ExpectedExit 1) $expected "unmatched $i"
+	}
+	if ((Get-Stats).forwarded -ne $after.forwarded + 2) { throw 'A failed listing was cached' }
+	$null = Invoke-Native @('config', 'index.threads', 'invalid')
+	$expected = Invoke-Program $Git $plain -Environment @{ FASTGIT_BYPASS = '1' } -ExpectedExit 128
+	Assert-ProgramEqual (Invoke-Program $client $plain -ExpectedExit 128) $expected 'invalid index.threads'
+}
+
+function Test-SkippedIgnore([string]$Repo) {
+	$index = "$repo/.git/index"
+	[void][Directory]::CreateDirectory($repo)
+	$null = Invoke-Native @('init', '-q', '-b', 'main')
+	[File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
+	[File]::WriteAllText("$repo/test.tmp", 'file')
+	$null = Invoke-Native @('add', '--', '.gitignore')
+	$null = Invoke-Native @('update-index', '--skip-worktree', '.gitignore')
+	[File]::Delete("$repo/.gitignore")
+	# An alternate's rule blob can disappear outside the watch. Neither
+	# a missing file on disk nor the unchanged index proves its contents.
+	$oid = $utf8.GetString((Invoke-Native @('rev-parse', ':.gitignore')).Stdout).Trim()
+	$loose = $oid.Substring(0, 2) + '/' + $oid.Substring(2)
+	$objects = "$sandbox/rules-objects"
+	[void][Directory]::CreateDirectory([Path]::GetDirectoryName("$objects/$loose"))
+	[File]::Move("$repo/.git/objects/$loose", "$objects/$loose")
+	[File]::WriteAllText("$repo/.git/objects/info/alternates", $objects.Replace('\', '/') + "`n")
+	$query = 'ls-files', '-oiz', '--exclude-standard'
+	$null = Read-Checked $query '^test\.tmp\0$'
+	$null = Read-Checked ($status + '-unormal') '^1 A\.'
+	[File]::Move("$objects/$loose", "$sandbox/rule-blob")
+	$null = Read-Checked $query '^$'
+	$null = Read-Checked ($status + '-unormal') '\? test\.tmp\0'
+	[File]::Move("$sandbox/rule-blob", "$objects/$loose")
+	$null = Read-Checked $query '^test\.tmp\0$'
+}
+
+function Test-ListingModes([string]$Target) {
+	# Keep late closes of the nested repository's config locks outside
+	# the watched tree on ReFS.
+	$repo = "$sandbox/modes-seed"
+	[void][Directory]::CreateDirectory($repo)
+	$null = Invoke-Native @('init', '-q', '-b', 'main', '--object-format=sha1')
+	[File]::WriteAllText("$repo/.gitignore", "/ignored/`n*.tmp`n")
+	[File]::WriteAllText("$repo/replaced", 'tracked')
+	$null = Invoke-Native @('add', '--', 'replaced', '.gitignore')
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
+	[File]::Move("$repo/replaced", "$sandbox/original")
+	foreach ($name in 'replaced', 'empty', 'ignored', 'loose') {
+		[void][Directory]::CreateDirectory("$repo/$name")
+	}
+	$null = Invoke-Native @('init', '-q', 'nested')
+	foreach ($name in 'replaced/child', 'ignored/one', 'loose/名', 'loose/hidden.tmp',
+		'nested/child', '--exclude-standard', '-oz') {
+		[File]::WriteAllText("$repo/$name", 'data')
+	}
+	Copy-Item -LiteralPath $repo -Destination $Target -Recurse -Force
+	$repo = $Target
+	$index = "$repo/.git/index"
+	$standard = $rawOthers + '--exclude-standard'
+	$folded = 'ls-files', '-zo', '--directory', '--no-empty-directory', '--exclude-standard'
+	$ignored = 'ls-files', '-ioz', '--exclude-standard'
+	$null = Invoke-Native $rawOthers
+	# Git stops at nested/. The standalone survey opens it, which can
+	# deliver a delayed ReFS timestamp change on first enumeration.
+	$null = [Directory]::GetFiles("$repo/nested")
+	$null = Get-HotReadStats { Read-Checked @('ls-files', '-sz', '--abbrev=0') }
+	$null = Read-Checked @('ls-files', '-s', '--abbrev=40')
+	$null = Read-Checked @('ls-files', '-s', '--no-abbrev')
+	Test-IndependentListing -Command $rawOthers
+
+	# A tracked file replaced by a directory hides its children in
+	# normal mode. A nested repository keeps its slash in both views.
+	$normal = Get-HotReadStats { Read-Checked ($status + '-unormal') '\? loose/\0\? nested/\0$' }
+	$null = Assert-Hit $folded $normal
+	$null = Get-HotReadStats { Read-Checked ($standard + '--directory') 'empty/\0' }
+	$all = Get-HotReadStats { Read-Checked ($status + '-uall') '\? nested/\0\? replaced/child\0$' }
+	$hot = Assert-Hit $standard $all
+	$null = Assert-Hit @('ls-files', '-zo', '--exclude-standard') $hot
+	$null = Get-HotReadStats { Read-Checked $rawOthers 'ignored/one\0' }
+	$null = Get-HotReadStats { Read-Checked $ignored 'loose/hidden\.tmp\0' }
+	$null = Get-HotReadStats { Read-Checked @('ls-files', '-coz', '--exclude-standard') 'replaced\0$' }
+	$null = Get-HotReadStats { Read-Checked @('ls-files', '-vo', '--exclude-standard') '\? nested/\n' }
+	$null = Read-Checked @('ls-files', '-o', '--', '--exclude-standard', '-oz') '^--exclude-standard\n-oz\n$'
+
+	# Ordinary status may suppress an ignored edit. It must still retire
+	# exact listings that include files inside that directory.
+	[File]::WriteAllText("$repo/ignored/two", 'new')
+	$null = Read-Checked ($status + '-unormal')
+	$null = Read-Checked $rawOthers 'ignored/two\0'
+	$null = Read-Checked $ignored 'ignored/two\0'
+	[File]::Delete("$repo/ignored/one")
+	$null = Read-Checked $rawOthers
+	$null = Read-Checked $ignored
+}
+
+function Test-WorktreeListings([string]$Repo) {
+	$index = "$repo/.git/index"
+	[void][Directory]::CreateDirectory("$repo/src")
+	[void][Directory]::CreateDirectory("$repo/block")
+	$null = Invoke-Native @('init', '-q', '-b', 'main')
+	$null = Invoke-Native @('config', 'core.fsmonitor', 'false')
+	[File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
+	foreach ($name in 'src/edited', 'src/gone', 'leaf', 'block/file') {
+		[File]::WriteAllText("$repo/$name", 'base')
+	}
+	$null = Invoke-Native @('add', '--', 'src', 'block', 'leaf', '.gitignore')
+	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
+		'user.email=test@example.invalid', 'commit', '-qm', 'base')
+	[File]::WriteAllText("$repo/src/loose", 'untracked')
+	[File]::WriteAllText("$repo/src/skip.tmp", 'ignored')
+	$modified = 'ls-files', '-mz', '--', 'src/edited'
+	$mixed = 'ls-files', '--modified', '-otz', '--exclude-standard', '--', ':(glob)src/*'
+	$warm = Get-HotReadStats { Read-Checked ($status + '-uall') '^\? src/loose\0$' }
+	function Test-ListingResult([string[]]$Command, [string]$Pattern, [switch]$Modified) {
+		# Without USN, -m can use foreground Git. The forwarded counter
+		# is cumulative, so still require a hit on every names-only repeat.
+		if ($Modified -and !$warm.journal) {
+			$null = Read-Checked $Command $Pattern -AllowForwarded
+		} else {
+			$null = Get-HotReadStats { Read-Checked $Command $Pattern -AllowForwarded:(!$warm.journal) }
+		}
+	}
+	Test-ListingResult $modified '\A\z' -Modified
+	Test-ListingResult $mixed '^\? src/loose\0$' -Modified
+	[File]::WriteAllText("$repo/src/edited", 'EDIT')
+	[File]::SetLastWriteTimeUtc("$repo/src/edited", [DateTime]::UtcNow.AddHours(-1))
+	Test-ListingResult $mixed '^\? src/loose\0C src/edited\0$' -Modified
+	Test-ListingResult $modified '^src/edited\0$' -Modified
+
+	# A names-only read can defer the same-size restore. The next -m
+	# must consume it before looking up its previous exact reply.
+	$before = Read-Checked $others '^src/loose\0$' -AllowForwarded:(!$warm.journal)
+	[File]::WriteAllText("$repo/src/edited", 'base')
+	[File]::SetLastWriteTimeUtc("$repo/src/edited", [DateTime]::UtcNow.AddHours(-2))
+	if ($before.journal) { $null = Assert-Hit $others $before }
+	else { $null = Read-Checked $others -AllowForwarded }
+	Test-ListingResult $modified '\A\z' -Modified
+	Test-ListingResult $mixed '^\? src/loose\0$' -Modified
+
+	[File]::Delete("$repo/src/gone")
+	$both = 'ls-files', '-dmz'
+	Test-ListingResult $modified '\A\z' -Modified
+	Test-ListingResult $both '^src/gone\0src/gone\0$' -Modified
+	Test-ListingResult ($both + '--deduplicate') '^src/gone\0$' -Modified
+	$tagged = 'ls-files', '-dmctz', '--deduplicate', '--', 'src/gone'
+	Test-ListingResult $tagged '^H src/gone\0R src/gone\0C src/gone\0$' -Modified
+	$deleted = 'ls-files', '--deleted'
+	Test-ListingResult $deleted '^src/gone\n$'
+	[File]::WriteAllText("$repo/src/gone", 'base')
+	Test-ListingResult $deleted '\A\z'
+	Test-ListingResult $both '\A\z' -Modified
+
+	# Block a tracked directory with a file and a tracked file with a directory.
+	$killed = 'ls-files', '--killed', '-vz'
+	Test-ListingResult $killed '\A\z'
+	[Directory]::Move("$repo/block", "$sandbox/block")
+	[File]::Move("$repo/leaf", "$repo/block")
+	[void][Directory]::CreateDirectory("$repo/leaf")
+	[File]::WriteAllText("$repo/leaf/child", 'new')
+	Test-ListingResult $killed '^K block\0K leaf/child\0$'
+	$withOthers = 'ls-files', '-kotz', '--exclude-standard'
+	Test-ListingResult $withOthers '^\? block\0\? leaf/child\0\? src/loose\0K block\0K leaf/child\0$'
+	[File]::Delete("$repo/block")
+	[File]::Delete("$repo/leaf/child")
+	Test-ListingResult $killed '\A\z'
 }
 
 function Test-ScopedListings([string]$Repo) {
@@ -261,10 +509,11 @@ function Test-OtherInputs([string]$Repo) {
 		}
 		[File]::WriteAllText($child, 'one')
 		if ($indexed) {
-			$scoped = $others + '--', 'nested/child'
-			foreach ($value in $valid, "invalid`n", $valid) {
-				[File]::WriteAllText($head, $value)
-				Assert-ProgramEqual (Invoke-Program $client $scoped) (Invoke-Native $scoped) 'nested child'
+			foreach ($command in $rawOthers, ($others + '--', 'nested/child')) {
+				foreach ($value in $valid, "invalid`n", $valid) {
+					[File]::WriteAllText($head, $value)
+					Assert-ProgramEqual (Invoke-Program $client $command) (Invoke-Native $command) "nested $command"
+				}
 			}
 		}
 		# Neither direction changes the worktree. With no child, even
@@ -449,6 +698,9 @@ $sandbox = New-TestSandbox
 $main = "$sandbox/main"
 $repo = "$sandbox/tree"
 $special = "$sandbox/other"
+$patterns = "$sandbox/patterns"
+$modes = "$sandbox/modes"
+$worktree = "$sandbox/worktree"
 $scoped = "$sandbox/scoped"
 $saved = "$sandbox/saved"
 $large = "$sandbox/large"
@@ -558,11 +810,16 @@ try {
 		$before = $after
 	}
 	Test-SavedWrites $saved
+	Test-IndexPatterns $patterns
+	Test-SkippedIgnore "$sandbox/skipped-ignore"
+	Test-ListingModes $modes
+	Test-WorktreeListings $worktree
 	Test-ScopedListings $scoped
 	Test-OtherInputs $special
 	Test-LinkedIgnore $linkedRule
 	if ($client -ne $Exe) { Test-LargeListing $large }
 	Write-Host 'Index and independent untracked listings passed.'
 } finally {
-	Remove-TestSandbox @($repo, $saved, $scoped, $special, $linkedRule, $large)
+	Remove-TestSandbox @($repo, $saved, $patterns, $modes, $worktree, $scoped, $special, $linkedRule, $large,
+		"$sandbox/skipped-ignore")
 }

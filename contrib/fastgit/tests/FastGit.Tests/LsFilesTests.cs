@@ -24,7 +24,7 @@ public sealed class LsFilesTests
 
     private static void Check(string expected, GitIndex index, string[] args, bool quotePath = true)
     {
-        Assert.True(LsFiles.Supports(args));
+        Assert.False(Assert.IsType<LsFiles.Options>(LsFiles.Parse(args)).UseGit);
         byte[]? result = LsFiles.Render(index, args, quotePath);
         Assert.NotNull(result);
         Assert.Equal(Encoding.UTF8.GetBytes(expected), result);
@@ -55,7 +55,14 @@ public sealed class LsFilesTests
     public void SupportsSha256AndFullObjectNames()
     {
         var index = GitIndex.Parse(Create(2, [Entry("a", hashLength: 32)], hashLength: 32), hashLength: 32);
-        Check($"100644 {Oid}15161718191a1b1c1d1e1f20 0\ta\n", index, ["--stage"]);
+        string expected = $"100644 {Oid}15161718191a1b1c1d1e1f20 0\ta\n";
+        Check(expected, index, ["--stage"]);
+        Check(expected, index, ["-s", "--abbrev=0"]);
+        Check(expected, index, ["-s", "--abbrev=64"]);
+        Check(expected, index, ["-s", "--abbrev=8", "--no-abbrev"]);
+        Assert.Null(LsFiles.Render(index, ["-s", "--abbrev=40"]));
+        Check($"100644 {Oid} 0\t-s\n", Example(), ["-s", "--abbrev=40", "--", "-s"]);
+        Assert.Null(LsFiles.Parse(["-u", "--no-abbrev", "--abbrev=8"]));
     }
 
     [Fact]
@@ -92,13 +99,83 @@ public sealed class LsFilesTests
     }
 
     [Theory]
-    [InlineData("-m")]
-    [InlineData("-of")]
-    [InlineData("--others")]
-    [InlineData("--abbrev=8")]
-    [InlineData("--format=%(path)")]
     [InlineData(":(icase)*.as")]
     [InlineData("Script/*.as")]
+    [InlineData(":(top,glob,icase)**/*.as")]
+    [InlineData(":(literal)Script/[a].as")]
+    [InlineData(":(exclude)Script/")]
+    [InlineData(":!Script/")]
+    [InlineData(":^Script/")]
+    [InlineData(":/Script/")]
+    public void ComplexIndexPathsUseGitWithoutPartialRendering(string path)
+    {
+        string[] args = ["-sz", "--", "mod", path];
+        Assert.True(Assert.IsType<LsFiles.Options>(LsFiles.Parse(args)).UseGit);
+        Assert.Null(LsFiles.Render(Example(), args));
+    }
+
+    [Fact]
+    public void LiteralAndQuotePoliciesKeepTheOriginalArguments()
+    {
+        string[] args = ["-sz", "--", "Script/"];
+        Assert.False(LsFiles.Parse(args, ["--no-replace-objects"])!.UseGit);
+        Assert.True(LsFiles.Parse(args, ["--literal-pathspecs"])!.UseGit);
+        Assert.True(LsFiles.Parse(args, ["-c", "core.quotePath=false"])!.UseGit);
+        Assert.True(LsFiles.Parse(["--", ":(glob)*"], ["--literal-pathspecs"])!.UseGit);
+    }
+
+    [Fact]
+    public void FormatAtomsMustOnlyReadTheIndex()
+    {
+        const string format = "%(objectmode) %(objectname) %(stage)%x09%(objecttype) %(path)%n%%";
+        Assert.True(LsFiles.Parse(["-cz", "--format=" + format])!.UseGit);
+        Assert.True(LsFiles.Parse(["--format", format, "--", "*.as"])!.UseGit);
+        Assert.True(LsFiles.Parse(["-u", "--format=" + format])!.UseGit);
+        Assert.True(LsFiles.Parse(["-v", "--format=" + format])!.UseGit);
+        Assert.True(LsFiles.Parse(["--format=%%(objectsize)"])!.UseGit);
+        Assert.False(LsFiles.Parse(["--", "--format=%(objectsize)"])!.UseGit);
+        Assert.Null(LsFiles.Parse(["--format"]));
+        Assert.Null(LsFiles.Parse(["--format=" + format, "--abbrev=8"]));
+        foreach (var atom in new[] { "objectsize", "objectsize:padded", "eolinfo:index",
+            "eolinfo:worktree", "eolattr", "unknown" })
+            Assert.Null(LsFiles.Parse(["--format=%(path)%x00%%%(" + atom + ")"]));
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(131072, true)]
+    [InlineData(131073, false)]
+    [InlineData(524288, false)]
+    public async Task LargeRepliesAreDrainedEvenWhenTheyCannotBeReturned(int size, bool fits)
+    {
+        const int limit = 131072;
+        using var source = new MemoryStream(new byte[size]);
+        using var output = new MemoryStream();
+        Assert.Equal(fits, await Git.Capture(source, output, limit));
+        Assert.Equal(source.Length, source.Position);
+        Assert.True(output.Length <= limit);
+        if (fits) Assert.Equal(source.Length, output.Length);
+    }
+
+    [Theory]
+    [InlineData("-m")]
+    [InlineData("-d")]
+    [InlineData("-f")]
+    [InlineData("-of")]
+    [InlineData("--eol")]
+    [InlineData("--debug")]
+    [InlineData("--recurse-submodules")]
+    [InlineData("--others")]
+    [InlineData("--abbrev=8")]
+    [InlineData("--abbrev=")]
+    [InlineData("--abbrev=0x40")]
+    [InlineData("--format=%(path)")]
+    [InlineData(":(top,attr:lang)*.as")]
+    [InlineData(":(prefix:1)Script/")]
+    [InlineData(":(literal,glob)Script/")]
+    [InlineData(":(icase)../Script/")]
+    [InlineData(":(icase)/Script/")]
+    [InlineData(":(glob)C:/Script/")]
     [InlineData("../outside")]
     [InlineData("/Script")]
     [InlineData("C:\\Script\\file")]
@@ -107,7 +184,7 @@ public sealed class LsFilesTests
     public void UnsupportedCallsAreNeverPartiallyRendered(string arg)
     {
         string[] args = ["-s", arg];
-        Assert.False(LsFiles.Supports(args));
+        Assert.Null(LsFiles.Parse(args));
         Assert.Null(LsFiles.Render(Example(), args));
     }
 

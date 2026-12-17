@@ -125,6 +125,9 @@ struct wt_status {
 	int commit_template;
 	int show_branch;
 	int show_stash;
+#ifdef WITH_FASTGIT
+	int worktree_only;
+#endif
 	int hints;
 	enum ahead_behind_flags ahead_behind_flags;
 	int detect_rename;

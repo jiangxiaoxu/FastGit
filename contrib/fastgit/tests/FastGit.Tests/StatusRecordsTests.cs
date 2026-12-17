@@ -14,6 +14,21 @@ public sealed class StatusRecordsTests
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
 
     [Fact]
+    public void ContentChecksSeparateWorkingFilesFromUnrelatedStagedChanges()
+    {
+        var status = StatusRecords.Parse(Bytes(
+            $"1 M. {Regular}staged\0{Modified}dirty\0" +
+            $"1 MM {Regular}both\0" + $"1 A. {Regular}added\0"));
+        HashSet<string> changed = new(StringComparer.Ordinal);
+        status.CollectModified(["dirty", "both", "added", "clean"], changed);
+        Assert.True(changed.SetEquals(["dirty", "both"]));
+        Assert.Throws<NotSupportedException>(() => status.CollectModified(["both"], []));
+        foreach (var record in new[] { Conflict, Rename + "new\0", "? ", $"1 .D {Regular}" })
+            Assert.Throws<NotSupportedException>(() =>
+                StatusRecords.Parse(Bytes(record + "path\0")).CollectModified(["path"], []));
+    }
+
+    [Fact]
     public void CachedNamesCanExceedTheCommandLineBudget()
     {
         var records = StatusRecords.Parse([]);
@@ -91,9 +106,9 @@ public sealed class StatusRecordsTests
             records.Others(false, false, true));
         var nested = StatusRecords.Parse("? repo/\0"u8.ToArray());
         Assert.Throws<NotSupportedException>(() =>
-            nested.Others(true, true, allFiles: false));
+            nested.Others(true, true, allowDirectories: false));
         Assert.Equal("repo/\0"u8.ToArray(),
-            nested.Others(true, true, allFiles: true));
+            nested.Others(true, true, allowDirectories: true));
         Assert.Equal("?? repo/\n"u8.ToArray(), nested.Render(StatusFormat.Short, false, true));
     }
 

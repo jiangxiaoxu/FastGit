@@ -7,15 +7,33 @@ namespace FastGit;
 internal static unsafe partial class StatScan
 {
     private const int BlockSize = 512;
-    private const int MaxCandidates = 256;
+    // Keep at least 1% of the index eligible, including a partial hundred.
+    // This bounds the paths to recheck, not the size of the index scan.
+    internal static int CandidateLimit(int entries) => Math.Max(512, (int)((entries + 99L) / 100));
     private const int PathCapacity = 32768;
     private const long UnixEpochSeconds = 11_644_473_600L;
 
+    // Limit concurrent metadata requests on ReFS across both kinds of
+    // baseline and the traversal of untracked directories.
+    internal static int WorkerLimit(string? format, int processors) =>
+        Math.Min(format == "ReFS" ? 4 : 16, processors);
+
+    internal static bool SkipOptionalPass(string? format, int entries) =>
+        format == "ReFS" && entries > 4096;
+
+    internal static ParallelOptions Options(string root, CancellationToken stop = default) => new()
+    {
+        MaxDegreeOfParallelism = WorkerLimit(JournalFence.GetVolumeFormat(root), Environment.ProcessorCount),
+        CancellationToken = stop
+    };
+
     // 仅筛选需重新核实的条目. 读取失败和缺失都交给调用方区分, 不在此判定删除或读取内容.
-    public static IndexEntry[] Candidates(string root, GitIndex index, bool trustCTime)
+    public static IndexEntry[] Candidates(string root, GitIndex index, bool trustCTime,
+        UInt128[]? fileIds = null, CancellationToken stop = default)
     {
         if (!OperatingSystem.IsWindows())
             throw new NotSupportedException("Windows file attributes are required.");
+        stop.ThrowIfCancellationRequested();
         if (index.Entries.Length == 0) return [];
 
         string prefix = Path.GetFullPath(root).Replace('/', '\\').TrimEnd('\\') + "\\";
@@ -24,11 +42,10 @@ internal static unsafe partial class StatScan
         if (prefix.Length >= PathCapacity)
             throw new NotSupportedException("Worktree path exceeds the Windows path limit.");
 
-        int[] positions = new int[MaxCandidates];
+        int[] positions = new int[CandidateLimit(index.Entries.Length)];
         int count = 0;
         int blocks = (index.Entries.Length + BlockSize - 1) / BlockSize;
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(16, Environment.ProcessorCount) };
-        Parallel.For(0, blocks, options, (block, loop) =>
+        Parallel.For(0, blocks, Options(root, stop), (block, loop) =>
         {
             // 同一块内复用 UTF-16 缓冲区, 避免给每个文件创建绝对路径和 FileInfo.
             char[] buffer = ArrayPool<char>.Shared.Rent(PathCapacity);
@@ -42,7 +59,12 @@ internal static unsafe partial class StatScan
                 {
                     for (int i = start; i < end; i++)
                     {
-                        if (Unchanged(index, index.Entries[i], trustCTime, fullPath, relative)) continue;
+                        if ((i & 31) == 0)
+                        {
+                            stop.ThrowIfCancellationRequested();
+                            if (loop.IsStopped) return;
+                        }
+                        if (Unchanged(index, i, trustCTime, fullPath, relative, fileIds)) continue;
                         int slot = Interlocked.Increment(ref count) - 1;
                         if (slot >= positions.Length)
                         {
@@ -67,9 +89,10 @@ internal static unsafe partial class StatScan
         return result;
     }
 
-    private static bool Unchanged(GitIndex index, in IndexEntry entry,
-        bool trustCTime, char* fullPath, Span<char> relative)
+    private static bool Unchanged(GitIndex index, int position,
+        bool trustCTime, char* fullPath, Span<char> relative, UInt128[]? fileIds)
     {
+        ref readonly var entry = ref index.Entries[position];
         if (entry.Mode is not (0x81a4 or 0x81ed) || entry.Stage != 0 || entry.IntentToAdd ||
             entry.AssumeValid || entry.SkipWorktree ||
             entry.Path.Length >= relative.Length)
@@ -78,8 +101,37 @@ internal static unsafe partial class StatScan
         // 长路径前缀下 Win32 不会自动把斜杠转换为反斜杠.
         entry.Path.AsSpan().Replace(relative, '/', '\\');
         relative[entry.Path.Length] = '\0';
-        return MatchesFile(index, entry, trustCTime, fullPath, long.MaxValue);
+        if (fileIds == null)
+            return MatchesFile(index, entry, trustCTime, fullPath, long.MaxValue);
+
+        // Get both the stat and the full ReFS identity in one path lookup.
+        // A missing name still goes through the usual deletion checks.
+        FileStat stat;
+        if (!ReadStat(fullPath, &stat) ||
+            (stat.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            return false;
+        fileIds[position] = stat.Id;
+        return stat.Id != 0 && stat.Created >= 0 && stat.Modified >= 0 &&
+            stat.Length >= 0 && !WorktreeFiles.IsSmudged(index, entry) &&
+            Matches(index, Current(entry, stat.Length, stat.Created, stat.Modified), trustCTime);
     }
+
+    // Older Windows builds and some volumes lack this information
+    // class. Verify the root against the watch's open handle first.
+    internal static bool SupportsFileIds(string root, FileIdentity directory)
+    {
+        try
+        {
+            FileStat stat;
+            fixed (char* path = root)
+                return ReadStat(path, &stat) && stat.Volume == directory.Volume &&
+                    stat.Id != 0 && stat.Id == directory.Id;
+        }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
+    private static bool ReadStat(char* path, FileStat* stat) =>
+        GetFileInformationByName(path, 3 /* FileStatBasicByNameInfo */, stat, sizeof(FileStat)) != 0;
 
     internal static bool MatchesFile(GitIndex index, in IndexEntry entry,
         bool trustCTime, char* fullPath, long indexSeconds)
@@ -133,4 +185,20 @@ internal static unsafe partial class StatScan
 
     [LibraryImport("kernel32.dll")]
     private static partial int GetFileAttributesExW(char* path, int infoLevel, FileData* data);
+
+    // FILE_STAT_BASIC_INFORMATION. The legacy 64-bit ID at offset 0
+    // cannot be compared to a ReFS journal record.
+    [StructLayout(LayoutKind.Explicit, Size = 104)]
+    private struct FileStat
+    {
+        [FieldOffset(8)] public long Created;
+        [FieldOffset(24)] public long Modified;
+        [FieldOffset(48)] public long Length;
+        [FieldOffset(56)] public FileAttributes Attributes;
+        [FieldOffset(80)] public ulong Volume;
+        [FieldOffset(88)] public UInt128 Id;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int GetFileInformationByName(char* path, int infoClass, FileStat* data, int size);
 }

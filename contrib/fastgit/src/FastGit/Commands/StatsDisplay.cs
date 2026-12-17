@@ -150,11 +150,13 @@ internal static class StatsDisplay
             Line("Expiry detail", ActivityEntry.SafeRenewalDetail(
                 s.LastRenewalBlocker, s.LastRenewalDetail));
             Line("Scan fallback", s.ScanFallback);
+            if (s.CandidateLimit is { } limit) Line("Candidate limit", $"{limit:N0}");
             lines.Add("");
             Line("Snapshots", $"generation {s.Generation:N0}   baselines {s.BaselineStarts:N0}" +
                 $"   shared reads {s.SharedReads:N0}");
             Line("Scan detail", $"native {s.NativeScans:N0}   stat {s.StatScans:N0}" +
-                $"   untracked {s.UntrackedScans:N0}");
+                $"   untracked {s.UntrackedScans:N0}" +
+                (s.FailedDiscoveries is { } failures ? $"   discovery fallbacks {failures:N0}" : ""));
             Line("Tree", $"directories {s.ScannedDirectories:N0}" +
                 $"   untracked candidates {s.UntrackedCandidates:N0}");
             Line("Scan batches", $"total {s.ScanBatches:N0}" +

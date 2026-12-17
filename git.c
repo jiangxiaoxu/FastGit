@@ -511,9 +511,9 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 
 	validate_cache_entries(repo->index);
 #ifdef WITH_FASTGIT
-	/* status validates its options and pathspec before trying FastGit. */
-	if (!help && p->fn != cmd_status)
-		status = fastgit_execute(no_repo ? NULL : repo, prefix);
+	/* These builtins decide after parsing their own options. */
+	if (!help && p->fn != cmd_status && p->fn != cmd_checkout_index)
+		status = fastgit_execute(no_repo ? NULL : repo, prefix, NULL);
 #endif
 	if (status < 0)
 		status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
@@ -849,6 +849,18 @@ static int is_deprecated_command(const char *cmd)
 	return builtin && (builtin->option & DEPRECATED);
 }
 
+static int is_builtin_alias_target(const char *name)
+{
+#ifdef WITH_FASTGIT
+	/* A disabled client must leave alias resolution and loop detection
+	 * in this process, even for an alias named "fastgit". */
+	if (!strcmp(name, "fastgit") && use_pager != 1 &&
+	    !getenv(CONFIG_DATA_ENVIRONMENT) && !getenv("FASTGIT_BYPASS"))
+		return 1;
+#endif
+	return !!get_builtin(name);
+}
+
 static int run_argv(struct strvec *args)
 {
 	int done_alias = 0;
@@ -877,7 +889,7 @@ static int run_argv(struct strvec *args)
 		 */
 		if (!done_alias)
 			handle_builtin(args);
-		else if (get_builtin(args->v[0])) {
+		else if (is_builtin_alias_target(args->v[0])) {
 			struct child_process cmd = CHILD_PROCESS_INIT;
 			int err;
 
@@ -894,6 +906,11 @@ static int run_argv(struct strvec *args)
 
 			strvec_push(&cmd.args, "git");
 			strvec_pushv(&cmd.args, args->v);
+#ifdef WITH_FASTGIT
+			/* Only this dispatch is a builtin alias. A hook or a
+			 * shell alias may be running under its parent's lock. */
+			strvec_push(&cmd.env, "FASTGIT_BUILTIN_ALIAS=1");
+#endif
 
 			trace_argv_printf(cmd.args.v, "trace: exec:");
 
@@ -1009,6 +1026,8 @@ int cmd_main(int argc, const char **argv)
 		int allow_client = !inherited_config && use_pager != 1;
 		int result = fastgit_prepare(argv - global_argv, global_argv,
 					     argc, argv, allow_client);
+		if (getenv("FASTGIT_BUILTIN_ALIAS"))
+			unsetenv("FASTGIT_BUILTIN_ALIAS");
 		if (result >= 0)
 			return result;
 	}

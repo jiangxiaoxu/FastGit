@@ -20,6 +20,9 @@
 #include "read-cache-ll.h"
 #include "setup.h"
 #include "sparse-index.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 #define CHECKOUT_ALL 4
 static int nul_term_line;
@@ -222,6 +225,7 @@ int cmd_checkout_index(int argc,
 	int prefix_length;
 	int force = 0, quiet = 0, not_new = 0;
 	int index_opt = 0;
+	int defer_read = 0;
 	int err = 0;
 	int pc_workers, pc_threshold;
 	struct option builtin_checkout_index_options[] = {
@@ -259,13 +263,15 @@ int cmd_checkout_index(int argc,
 	prepare_repo_settings(repo);
 	repo->settings.command_requires_full_index = 0;
 
-	if (repo_read_index(repo) < 0) {
+#ifdef WITH_FASTGIT
+	/* A queued writer must read the index published by its predecessor. */
+	defer_read = fastgit_writer_pending();
+#endif
+	if (!defer_read && repo_read_index(repo) < 0)
 		die("invalid cache");
-	}
 
 	argc = parse_options(argc, argv, prefix, builtin_checkout_index_options,
 			builtin_checkout_index_usage, 0);
-	state.istate = repo->index;
 	state.force = force;
 	state.quiet = quiet;
 	state.not_new = not_new;
@@ -285,10 +291,21 @@ int cmd_checkout_index(int argc,
 	 */
 	if (index_opt && !state.base_dir_len && !to_tempfile) {
 		state.refresh_cache = 1;
-		state.istate = repo->index;
-		repo_hold_locked_index(repo, &lock_file,
-				       LOCK_DIE_ON_ERROR);
+#ifdef WITH_FASTGIT
+		if (defer_read) {
+			int result = fastgit_execute(repo, prefix, NULL);
+
+			if (result >= 0)
+				return result;
+			fastgit_lock_index_before_read(repo, &lock_file, 0);
+			fastgit_recheck();
+		} else
+#endif
+			repo_hold_locked_index(repo, &lock_file, LOCK_DIE_ON_ERROR);
 	}
+	if (defer_read && repo_read_index(repo) < 0)
+		die("invalid cache");
+	state.istate = repo->index;
 
 	get_parallel_checkout_configs(&pc_workers, &pc_threshold);
 	if (pc_workers > 1)

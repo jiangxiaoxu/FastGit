@@ -12,7 +12,7 @@ namespace FastGit;
 internal static partial class Service
 {
     private const int RequestLimit = 256 * 1024;
-    private const int ReplyLimit = 256 * 1024 * 1024;
+    internal const int ReplyLimit = 256 * 1024 * 1024;
     private const int DelegateToGit = -1;
     public const int WaitForIndex = -2;
     private const int Retire = -3;
@@ -34,21 +34,14 @@ internal static partial class Service
 
     private static InputKind Inputs(Route route)
     {
-        if (route.Operation is Operation.Files or Operation.Others ||
+        if (route.NamesOnly ||
             route.Diff is { Nul: true, Cached: false, Revision: not null })
             return InputKind.Records;
         if (route.Operation == Operation.Self &&
             route.Args is ["verify", ..] or ["index", "verify"])
             return InputKind.Records;
-        if (route.Operation != Operation.Status) return InputKind.Strict;
-        var options = route.Args.TakeWhile(x => x != "--");
-        // A mixed format can still select the colored short printer.
-        if (options.Any(x => x is "--long" or "--short" or "-s" or
-            "-bs" or "-sb"))
-            return InputKind.Display;
-        if (options.Any(x => x is "-z" or "--porcelain" or
-            "--porcelain=v1" or "--porcelain=v2")) return InputKind.Records;
-        return InputKind.Display;
+        if (route.Status == null) return InputKind.Strict;
+        return route.Status.MachineReadable ? InputKind.Records : InputKind.Display;
     }
 
     private static string Context(InputKind kind = InputKind.Strict,
@@ -56,9 +49,10 @@ internal static partial class Service
     {
         // 外部 clean filter 可以依赖任意环境变量. 只比较本地摘要, 不传递或记录环境值.
         var environment = Git.CallerEnvironment;
-        var keys = environment.Keys.Cast<string>().Where(x => !x.Equals("GIT_OPTIONAL_LOCKS",
-            StringComparison.OrdinalIgnoreCase) && !x.Equals("FASTGIT_LOCK_TIMEOUT_MS", StringComparison.OrdinalIgnoreCase))
-            .Order(StringComparer.OrdinalIgnoreCase);
+        int aliasPrefix = Git.AliasPrefix(environment, Git.InstallRoot);
+        bool useAppData = !environment.TryGetValue("XDG_CONFIG_HOME", out var xdg) ||
+            string.IsNullOrEmpty(xdg);
+        var keys = environment.Keys.Order(StringComparer.OrdinalIgnoreCase);
         var file = new FileInfo(Git.ServiceExecutable);
         // ZIP timestamps have only two-second precision. Check packaged
         // binary digests as well, even for same-size updates.
@@ -73,9 +67,15 @@ internal static partial class Service
         {
             // 调用者每次都可能携带新的会话标识. Git 本身的输入与外部过滤器的环境分开核对.
             string name = key.ToUpperInvariant();
+            // The daemon drops both variables at startup. Its read
+            // commands set GIT_OPTIONAL_LOCKS=0. Other spellings can
+            // still be observed by a custom filter.
+            if (name == "GIT_OPTIONAL_LOCKS" && environment[key] == "0") continue;
             // Keep the original inputs for external commands. The
             // normalized digest only applies to compatible local reads.
             all.Append('\0').Append(key).Append('=').Append(environment[key]);
+            if (name is "GIT_OPTIONAL_LOCKS" or "FASTGIT_LOCK_TIMEOUT_MS") continue;
+            if (aliasPrefix != 0 && name == "GIT_EXEC_PATH") continue;
             if (kind != InputKind.Strict &&
                 Route.LocalReadSetting(name, environment[key]))
                 continue;
@@ -105,25 +105,26 @@ internal static partial class Service
             // Keep the search order through the bundled tools. A client
             // invoking the real Git directly may put another helper
             // first. Only the trailing editor paths are immaterial.
-            if (name == "PATH" && kind != InputKind.Strict &&
-                Git.HasBundledTools)
+            if (name == "PATH")
             {
-                // Standalone readers always enter the cmd launcher.
-                if (Git.InstallRoot != null)
+                string path = (environment[key] ?? "")[aliasPrefix..];
+                if (kind != InputKind.Strict && Git.HasBundledTools)
                 {
-                    string path = environment[key] ?? "";
+                    // Standalone readers always enter the cmd launcher.
+                    if (Git.InstallRoot == null) continue;
                     if (missingBin != null) path = path[(missingBin.Length + 1)..];
-                    git.Append('\0').Append("PATH=").Append(
-                        ToolSearchPath(path, Git.InstallRoot));
+                    path = ToolSearchPath(path, Git.InstallRoot);
                 }
+                git.Append('\0').Append("PATH=").Append(path);
                 continue;
             }
             if (name.StartsWith("GIT_", StringComparison.Ordinal) ||
                 name.StartsWith("LC_", StringComparison.Ordinal) ||
                 kind == InputKind.Display && name == "COLUMNS" ||
+                useAppData && name == "APPDATA" ||
                 name is "FASTGIT_LFS_COW" or
                     "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH"
-                    or "XDG_CONFIG_HOME" or "PATH" or "PATHEXT" or "SYSTEMROOT"
+                    or "XDG_CONFIG_HOME" or "PATHEXT" or "SYSTEMROOT"
                     or "LANG" or "LANGUAGE" or "TERM" or "NO_COLOR")
                 git.Append('\0').Append(name).Append('=')
                     .Append(environment[key]);
@@ -153,7 +154,7 @@ internal static partial class Service
         return Git.InstallRoot is { } root &&
             env.TryGetValue("HOME", out string? home) &&
             env.TryGetValue("PATH", out string? path)
-            ? MissingHomeBin(home, path, root) : null;
+            ? MissingHomeBin(home, path?[Git.AliasPrefix(env, root)..], root) : null;
     }
 
     internal static string? MissingHomeBin(string? home, string? path,
@@ -176,10 +177,10 @@ internal static partial class Service
         StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint GetFileAttributesW(string path);
 
-    // This private request neither starts a service nor executes Git.
-    // A positive reply also identifies the event for the published index.
+    // Private probes never start a service or execute Git.
     private const string WriterRequest = "__writer_hints";
-    private const int WriterTimeoutMs = 50;
+    private const string LookupRequest = "__index_lookup";
+    private const int ProbeTimeoutMs = 50;
 
     public static string? WriterHints(string root, Span<byte> output)
     {
@@ -187,24 +188,63 @@ internal static partial class Service
         // Only a complete reply can narrow Git's FSMonitor recheck.
         output.Clear();
         output[0] = (byte)'/';
+        var paths = Probe(root, WriterRequest, output.Length, out var name);
+        if (paths == null) return null;
+        if (paths.Length == 0) output[0] = 0;
+        else
+        {
+            if (paths[^1] != 0) return null;
+            paths.CopyTo(output);
+        }
+        return name + ".published";
+    }
+
+    public static int LookupIndex(string root, string file, string path,
+        int stage, Span<byte> oid)
+    {
+        string query = $"{LookupRequest}\0{file}\0{oid.Length}\0{stage}\0{path}";
+        int length = sizeof(int) + oid.Length;
+        byte[]? reply = Probe(root, query, length, out _);
+        if (reply?.Length != length) return 0;
+        int mode = BinaryPrimitives.ReadInt32LittleEndian(reply);
+        if (mode is not (0x81a4 or 0x81ed or 0xa000 or 0xe000)) return 0;
+        reply.AsSpan(sizeof(int)).CopyTo(oid);
+        return mode;
+    }
+
+    private static byte[]? Probe(string root, string command, int limit,
+        out string name)
+    {
+        name = "";
         if (FileIdentity.At(root) is not { } identity) return null;
-        string name = Id(root, identity);
-	// On Windows even Connect(0) can wait on a busy pipe. Check
-	// presence first so there is no wait on a cold worktree.
-	if (!Mutex.TryOpenExisting(name, out var running)) return null;
-	running.Dispose();
+        name = Id(root, identity);
+        // On Windows even Connect(0) can wait on a busy pipe. Never
+        // send a new private request to an older service that might
+        // retire itself on the build mismatch.
+        if (command == WriterRequest)
+        {
+            if (!Mutex.TryOpenExisting(name, out var running)) return null;
+            running.Dispose();
+        }
+        else
+        {
+            if (!EventWaitHandle.TryOpenExisting(name + ".lookup1", out var marker))
+                return null;
+            marker.Dispose();
+        }
         using var client = new NamedPipeClientStream(".", name,
             PipeDirection.InOut,
             PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
         byte[] body = Encoding.UTF8.GetBytes(
-            string.Join('\0', Context(), "0", "0", WriterRequest));
+            string.Join('\0', Context(), "0", "0", command));
+        if (body.Length > RequestLimit) return null;
         byte[] request = new byte[body.Length + 4];
         BinaryPrimitives.WriteInt32LittleEndian(request, body.Length);
         body.CopyTo(request, 4);
-	// Connect once, sharing the same deadline with the exchange.
-	using var deadline = new CancellationTokenSource(WriterTimeoutMs);
-	try { client.Connect(WriterTimeoutMs); }
-	catch (TimeoutException) { return null; }
+        // Connect once, sharing the same deadline with the exchange.
+        using var deadline = new CancellationTokenSource(ProbeTimeoutMs);
+        try { client.Connect(ProbeTimeoutMs); }
+        catch (TimeoutException) { return null; }
         var token = deadline.Token;
         client.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
         byte[] header = new byte[12];
@@ -212,17 +252,13 @@ internal static partial class Service
             .GetAwaiter().GetResult();
         int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
         int code = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (code != 0 || (uint)length > output.Length) return null;
-        if (length == 0) output[0] = 0;
-        else
-        {
-            byte[] paths = new byte[length];
-            client.ReadExactlyAsync(paths, token).AsTask()
-                .GetAwaiter().GetResult();
-            if (paths[^1] != 0) return null;
-            paths.CopyTo(output);
-        }
-        return name + ".published";
+        if (code != 0 || (uint)length > limit ||
+            BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(8)) != 0)
+            return null;
+        if (length == 0) return [];
+        byte[] data = new byte[length];
+        client.ReadExactlyAsync(data, token).AsTask().GetAwaiter().GetResult();
+        return data;
     }
 
     public static int? Call(Route route, bool replaced = false)
@@ -246,11 +282,12 @@ internal static partial class Service
             string context = Context(input, input == InputKind.Strict ?
                 null : MissingHomeBin());
             string output = (route.Terminal ? "1" : "0") + settings?.Key;
+            string locks = route.FromSubdirectory ? "p" : route.OptionalLocks ? "1" : "0";
             // Keep the wire request readable by pre-update daemons. The
             // requesting client owns the choice of summary or full output.
             string[] args = stats ? [route.Args[0], "--json"] : route.Args;
             return Encoding.UTF8.GetBytes(string.Join('\0',
-                [context, output, route.OptionalLocks ? "1" : "0",
+                [context, output, locks,
                  .. route.GlobalOptions, route.Command, .. args]));
         }
         byte[] request = Request(display);
@@ -417,6 +454,8 @@ internal static partial class Service
             EventResetMode.AutoReset, name + ".published");
         using var displayTable = new EventWaitHandle(true,
             EventResetMode.ManualReset, name + ".display2");
+        using var lookup = new EventWaitHandle(true,
+            EventResetMode.ManualReset, name + ".lookup1");
         string context = Context();
         string? missingBin = MissingHomeBin();
         string statusContext = Context(InputKind.Display, missingBin);
@@ -531,6 +570,14 @@ internal static partial class Service
                     Respond(pipe, active ? repository.WriterHints() : null);
                     continue;
                 }
+                if (fields is [_, "0", "0", LookupRequest, var file,
+                    "20" or "32", [>= '0' and <= '3'], var path])
+                {
+                    active = fields[0] == context && Attached();
+                    Respond(pipe, active ? repository.LookupIndex(file,
+                        fields[5] == "20" ? 20 : 32, fields[6][0] - '0', path) : null);
+                    continue;
+                }
                 if (!Attached() || (!route.Passive && !sameBuild))
                 {
                     repository.Dispose();
@@ -556,9 +603,11 @@ internal static partial class Service
                     .SequenceEqual(expected.AsSpan(64, 64));
                 active = !route.Passive;
                 if (!self)
+                    // A clean filter or submodule can inspect GIT_PREFIX.
+                    // Apply the existing cross-environment restrictions.
                     reply = repository.QueryWithActivity(route,
                         sameGit && route.Root == root,
-                        fields[0] == expected, pipe);
+                        fields[2] != "p" && fields[0] == expected, pipe);
                 else if ((sameGit || route.Args is ["stats" or "status", ..]) &&
                     route.Root == root)
                     reply = repository.Execute(route, fields[0] == expected);

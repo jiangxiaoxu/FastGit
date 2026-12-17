@@ -96,9 +96,10 @@ internal sealed class UntrackedPaths
     }
 
     public static bool Discover(Git git, StatusRecords snapshot, string mode,
-        TreeScan tree, out string[] ignored)
+        TreeScan tree, CancellationToken stop, out string[] ignored)
     {
         ignored = [];
+        stop.ThrowIfCancellationRequested();
         if (mode == "no" || tree.OtherCount == 0) return true;
         string[] candidates = tree.Others;
         if (tree.OtherCount != candidates.Length)
@@ -108,7 +109,8 @@ internal sealed class UntrackedPaths
         if (scopes == null) return false;
         ignored = tree.IgnoredRoots(scopes);
         if (!StatusRecords.Fits(scopes))
-            tree.PruneIgnoredDirectories(scopes, git.Visible);
+            tree.PruneIgnoredDirectories(scopes, git.Visible, stop);
+        stop.ThrowIfCancellationRequested();
         return scopes.Count == 0 || Refresh(git, snapshot, mode, scopes);
     }
 

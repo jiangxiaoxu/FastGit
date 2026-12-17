@@ -55,11 +55,10 @@ internal sealed record ActivityEntry(string Kind, string Command,
     internal static double Since(long start) =>
         Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
 
-    // Exact only returns diff exit 1 for --quiet or --exit-code.
-    // Refresh reports a dirty tracked path with the same status.
+    // Exit 1 can mean a difference, a dirty path or no ignore match.
     internal static bool IsError(Operation operation, int code) =>
         code > 0 && !(code == 1 &&
-            operation is Operation.Diff or Operation.Refresh);
+            operation is Operation.Diff or Operation.Refresh or Operation.PathQuery);
 
     internal static ActivityEntry StatusFailure(long start, Exception error) =>
         new("error", "status", Since(start), error switch
@@ -102,7 +101,9 @@ internal sealed record ActivityEntry(string Kind, string Command,
         "mv" or "commit" or "checkout" or "switch" or "merge" or
         "reset" or "read-tree" or "restore" or "cherry-pick" or
         "rebase" or "pull" or "am" or "revert" or "stash" or "apply" or
-        "lock"
+        "checkout-index" or "sparse-checkout" or "write-tree" or
+        "merge-recursive" or "merge-recursive-ours" or "merge-recursive-theirs" or
+        "merge-subtree" or "check-ignore" or "check-attr" or "lock"
             => command,
         _ => "other"
     };
@@ -147,7 +148,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
             {
                 "index update" => "index changed during query",
                 "reference or operation update" => "refs changed during query",
-                "object database update" => "objects changed during query",
+                "object database update" or "object store changed" => "objects changed during query",
                 "multiple worktree links" or "unresolved worktree link" or
                 "worktree links changed" or "snapshot expired" or
                 "configuration or rule changed" => reason[during.Length..],
@@ -175,6 +176,8 @@ internal sealed record ActivityEntry(string Kind, string Command,
             "USN parent path unavailable" or JournalFence.DeletedDirectory or
             "USN directory without matching notifications" or
             "external filter environment changed" or
+            "clean filter requires the original Git invocation" or
+            "clean filter requires original Git cache settings" or
             "query requires original Git configuration" or
             "initialized submodule" or "submodule changed during query" or
             "watcher overflow" or "watcher byte limit" or
@@ -193,7 +196,13 @@ internal sealed record ActivityEntry(string Kind, string Command,
             "unsupported output or arguments" or "refresh baseline changed" or
             "untracked status changed" or
             "configured pager" or "terminal column layout" or
-            "special index entries" or
+            "special index entries" or "legacy FSMonitor setting" or "object store changed" or
+            "Too many stat candidates for an incremental refresh." or
+            "worktree path exceeds Git's path limit" or
+            "really-refresh requires an index rewrite" or
+            "missing or non-directory parent" or
+            "native gitlink refresh" or "unsupported index.threads setting" or
+            "Git output exceeds the reply limit" or
             "Too many tracked changes for tree scan." or
             "index differs from HEAD or HEAD unavailable" or
             "untracked scope requires full Git traversal" => reason,

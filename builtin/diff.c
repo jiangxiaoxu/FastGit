@@ -25,6 +25,9 @@
 #include "setup.h"
 #include "oid-array.h"
 #include "tree.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 #define DIFF_NO_INDEX_EXPLICIT 1
 #define DIFF_NO_INDEX_IMPLICIT 2
@@ -262,6 +265,9 @@ static void refresh_index_quietly(void)
 static void builtin_diff_files(struct rev_info *revs, int argc, const char **argv)
 {
 	unsigned int options = 0;
+#ifdef WITH_FASTGIT
+	const char *paths = fastgit_diff_paths(&argc, argv);
+#endif
 
 	while (1 < argc && argv[1][0] == '-') {
 		if (!strcmp(argv[1], "--base"))
@@ -292,6 +298,11 @@ static void builtin_diff_files(struct rev_info *revs, int argc, const char **arg
 		diff_merges_set_dense_combined_if_unset(revs);
 
 	setup_work_tree(the_repository);
+#ifdef WITH_FASTGIT
+	if (paths)
+		fastgit_preload_diff(revs, paths);
+	else
+#endif
 	if (repo_read_index_preload(the_repository, &revs->diffopt.pathspec,
 				    0) < 0) {
 		die_errno("repo_read_index_preload");
