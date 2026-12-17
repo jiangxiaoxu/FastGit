@@ -43,11 +43,14 @@ fastgit self --help
 | `fastgit --no-optional-locks status` | 不写 Git index, 也不处理其它进程的锁. 同样支持 `GIT_OPTIONAL_LOCKS=0`. |
 | `fastgit status` | 检查状态, 必要时允许刷新文件 stat. 默认遵循仓库的 `status.showUntrackedFiles`. |
 | `fastgit status -uall` | 列出新目录里的文件. `-unormal` 可折叠目录, `-uno` 不查新增文件. |
+| `fastgit --no-optional-locks status --porcelain=2 -zb --ahead-behind` | Git 计算分支头和精确的领先/落后数. `--no-ahead-behind` 使用 Git 的快速判断. 两者分别缓存. |
 | `fastgit --no-optional-locks status --ignore-submodules=none` | 全仓查询保留显式的子模块策略. 也支持 `untracked`, `dirty` 和 `all`. 已初始化的子模块由前台 Git 实查. |
 | `fastgit --no-optional-locks --literal-pathspecs status --porcelain=v2 --branch -z --ignored=no` | 无路径时可复用 Git 的完整输出, 包括分支头. 指定 literal 路径时透传. |
-| `fastgit ls-files` | 从内存索引输出常用的路径, stage, 冲突和标志组合. 支持 `--others --exclude-standard` 常用形式. |
+| `fastgit ls-files` | 从内存索引输出常用的路径, stage, 冲突和标志组合. `--no-replace-objects ls-files -sz` 也可用. 由 Git 匹配 `:(icase)` 等路径和处理只读索引字段的 `--format`. |
 | `fastgit ls-files --others --exclude-standard -z -- <路径>...` | 支持普通相对路径, `:(glob)` 和 `:(top,glob)`. 由 Git 匹配原参数, 局部查询与全仓清单分开缓存. |
-| `fastgit update-index --refresh` | 显式写入. 只刷新匹配的 stat, 保留暂存内容及 Git 的 needs update 语义. `--no-optional-locks` 不会禁止此命令写入. |
+| `fastgit ls-files -dmz`, `fastgit ls-files --killed` | 由 Git 判断删除, 修改和文件/目录冲突, 保留顺序和重复项. 修改查询只在具备文件 ID 跟踪时复用结果. |
+| `fastgit check-ignore -v -- <路径>...`, `fastgit check-attr --cached -a -- <路径>...` | 重复的命令行路径查询可复用 Git 的结果. `--stdin` 交给 Git 逐条处理. |
+| `fastgit update-index --refresh` | 显式写入. 只刷新匹配的 stat, 保留暂存内容及 Git 的 needs update 语义. 支持单次 `--really-refresh` 和刷新前的 `-q`, `--ignore-missing`. `--no-optional-locks` 不会禁止此命令写入. |
 | `fastgit diff --cached --name-only` | 可复用只读路径清单. 还支持部分 `diff-files`, `diff-index` 和 `--no-optional-locks diff` 组合. |
 | `fastgit --no-optional-locks diff --name-only -z <完整提交 ID> -- <路径>...` | 比较单个 SHA-1 或 SHA-256 提交与工作树. 缓存键保留提交和每个路径参数. 首次查询仍由 Git 比较. |
 | `fastgit add`, `commit`, `push`, `lfs` 等 | 由 Git 实际执行, 继承调用者的工作目录, 环境和标准流. |
@@ -57,17 +60,19 @@ fastgit self --help
 ### 文件变化如何变为可见
 
 - `self start` 只启动服务. 同一工作树既要全仓状态又要完整未跟踪清单时, 先查 `--no-optional-locks status --porcelain=v2 -z -uall`. 已核验的完整状态可直接回答无路径的 `ls-files --others --exclude-standard`. 反过来只得到文件名, 首次状态查询仍要检查已跟踪文件. 只需要状态时直接查即可.
-- 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 空闲 30 分钟后释放快照, 索引和目录监控, 保留服务进程. 下次查询按需重建缓存.
+- 每个用户的每个工作树独立运行一个后台服务, 包括 linked worktree. 首次加速查询自动启动服务, 透传命令如 `fastgit log` 不会启动它. 默认空闲 30 分钟后释放快照, 索引和目录监控, 保留服务进程. 索引超过 4096 项时为 2 小时. 下次查询按需重建缓存.
 - 大型索引的常用机器状态由 FastGit 直接扫描. Git 确认 HEAD 与暂存区一致后, FastGit 枚举所有含已跟踪文件的目录, 匹配索引 stat, 复核内容和缺失项. 对未跟踪子树, 交给 Git 应用忽略规则并列出文件, 保留 normal 折叠语义. `-uno` 使用已跟踪文件属性扫描.
+- 两种扫描和普通文件增量复核都允许最多 `max(512, ceil(索引条目数 / 100))` 个已跟踪候选. 例如 517244 项允许 5173 个. 缺失, 大小变化或仅时间戳变化都可能占用名额. 这个数不限制首次扫描访问的文件总量. ReFS 每个工作树的并行扫描最多使用 4 个线程. 超过 4096 项时, ReFS 上的 status 没有完整刷新计划就跳过可选写回, 避免为此再扫一遍.
 - 对较小的索引, 暂存变化, 特殊标志, 目录歧义和超出增量预算的输入, 使用原生 Git 重新计算. 内部 Git 只读 `status` 继承 `core.fscache`, 同时关闭 `core.fsmonitor` 和 `core.untrackedCache`. 自研扫描不受此选项影响. 索引写回前的核验和 `verify` 的独立磁盘对照仍关闭三项缓存. 透传命令保留用户配置.
 - 启用 `core.fscache` 后, 通过另一硬链接写入可能使目录中的文件信息过期, 导致漏报. 即使别名在工作树内, 已被忽略或已删除, 也有此风险. 可用 `git --no-optional-locks -c core.fscache=false status --porcelain=v2 -uall` 单次禁用, 或用 `git fastgit verify --full` 独立核对. 经常通过别名写入时, 建议在仓库中关闭 `core.fscache`.
 - 常见 porcelain 和短格式复用同一模式的记录. 首次机器快照中的工作区删除还会核对文件直接打开结果和父目录清单. 无法确认时返回错误. 长格式和特殊选项缓存对应的 Git 输出. 热查询在可信状态下不再启动 Git.
+- 已有完整的工作树检查结果时, 无 revision 和路径的 `--no-optional-locks diff --name-only` 或 `diff-files` 可只复查候选项, 包括仅 stat 变化的文件. Git 仍负责 diffcore 和重命名检测. 比较 HEAD, 暂存区或指定提交时保留完整比较范围.
 - Windows `ReadDirectoryChangesW` watches the worktree and Git metadata.
   The daemon collects notifications, merges duplicate edits and checks
   ordinary file metadata while it waits. The next request checks file
   types, timestamps, new events and the USN journal when available.
   Lost events and ambiguous paths can require a fresh baseline.
-- 普通文件内容变化按路径检查. 文件属性由 Git 解释, 涉及 CRLF, LFS 或 clean filter 时交给 Git 复核. 纯未跟踪子树由 Git 重新列举, 替换旧结果. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
+- 普通文件内容变化按路径检查. 文件属性由 Git 解释, CRLF 和标准 LFS 等转换交给 Git 分批核对. 每批最多 512 项和 64 MiB 工作树数据, 单个更大的文件单独处理. 自定义 clean filter 可能读取私有参数, 涉及这类转换的索引刷新由调用方的 Git 执行. 纯未跟踪子树由 Git 重新列举. 规则改变, 涉及已跟踪目录的移动或复杂重命名会重新扫描.
 - Notifications can arrive late. A query retries once if its inputs
   change during the scan. Continuing activity falls back to Git.
   Watch-only snapshots expire after 30 seconds. On ReFS a reader can
@@ -159,7 +164,7 @@ fastgit self restart
 fastgit self stop
 ```
 
-- `stats --full --json` 中 `nativeScans` 是 FastGit 独立建立状态的次数, `scanFallback` 记录转为完整核验的原因. `incrementalScans` 表示按路径更新, `indexWrites` 仅统计 FastGit 自主写入.
+- `stats --full --json` 中 `candidateLimit` 是已加载索引的候选上限. `fullScans` 包含 FastGit 独立建立状态的次数 `nativeScans`. `failedDiscoveries` 统计独立扫描未能建立状态的次数, `scanFallback` 记录原因. `incrementalScans` 表示按路径更新, `indexWrites` 仅统计 FastGit 自主写入.
 - `index plan` 只读预览当前索引的自主刷新条件. 大型索引通过 Windows 文件属性扫描筛选待核对项, 不信任 Git 的 FSMonitor 有效位. `index verify` 与 Git 的 `ls-files --stage -z` 做字节比较.
 - `verify` 另查默认状态. 与禁用缓存的 Git 不一致时清除快照并返回非零码. `verify --full` 强制 all 模式, 同时与当前配置的 Git 比较. 仅当前配置的 Git 与磁盘基线不同时, 打印警告和两边各自独有的前 10 行, 验收仍以磁盘基线为准.
 - `check -- <文件>` 只读比对指定文件的索引对象, Windows 文件打开, 父目录枚举以及两种 Git 状态. 输出当前工作树的完整路径, 便于辨别同名仓库. 有分歧时退出 1. 它不自动还原文件, 不改变索引或配置.

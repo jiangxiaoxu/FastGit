@@ -225,30 +225,49 @@ copy checked against the expected SHA-256 before publication.
   request and compares the service report to Windows CPU sets and
   process properties. The small upstream launchers stay unchanged.
 - `git.c` calls `compat/win32/fastgit.c` after global options and before
-  Git changes the process environment. The DLL comes from the same
-  distribution as the running program. A missing client, an unsupported
-  invocation or a nonempty `FASTGIT_BYPASS` leaves Git on its original path.
-- `builtin/commit.c` tries the prepared status query after option and
-  pathspec validation. Other eligible builtins use the hook in
-  `run_builtin()`. The management entry is `git fastgit`.
+  repository setup. Direct `git-<command>.exe` invocations and builtins
+  reached through ordinary Git aliases use the same client. Only
+  normalize an alias's exec directory when it belongs to this Git.
+  Load the DLL from the running Git distribution. A missing client,
+  an unsupported invocation or a nonempty `FASTGIT_BYPASS` leaves Git on
+  its original path.
+- `builtin/commit.c` sends the final format, untracked mode and header
+  options for whole-tree porcelain and short status after option and
+  pathspec validation. Other status forms keep the original arguments.
+  The private `--internal-status-headers` reader prints a NUL-delimited
+  HEAD and Git's porcelain v2 headers. An unborn HEAD or replacement
+  refs prevent reuse across ref changes. Publish a combined reply only
+  after the final watch check. `builtin/checkout-index.c` decides whether
+  to join the writer queue after resolving its index, prefix and
+  temporary-file options. The management entry is `git fastgit`.
 - `builtin/diff.c` skips the final optional index refresh for the
   packaged service reader. Stock Git can refresh even with
   `--no-optional-locks`, so the standalone backend runs worktree diffs
   against a private index with the original bytes and modification time.
-  Both paths keep diffcore's filtering of stat-only changes.
+  Both paths keep diffcore's filtering of stat-only changes. For a
+  verified worktree-only comparison, `builtin/diff.c` and
+  `builtin/diff-files.c` use the same literal stdin list as status.
+  Set `use_ce_matched` on the preload pathspec and the separate
+  `run_diff_files` pathspec. Never split a diff into several batches.
 - `src/FastGit/NativeClient.cs` exports the NativeAOT entry points for
   preparation, execution, writer rechecks and exit notification.
   `fastgit_prepare_v2` distinguishes readers from native writers.
-  `fastgit_execute_v4` checks Git's worktree root and default index
-  after setup, including linked worktrees and subdirectory writers.
+  `fastgit_execute_v5` receives the optional normalized status arguments
+  and checks Git's worktree root and default index after setup,
+  including linked worktrees and subdirectory writers.
   `Commands/Route.cs` parses the status, diff and untracked listing
-  requests on both ends of the pipe. Keep global options and the original
-  argument order in the exact key. A literal status flag belongs to the
-  request, never to the daemon environment. `Commands/DiffRequest.cs`
+  requests on both ends of the pipe. Keep global options and the
+  arguments sent to Git in the exact key. A literal status flag belongs
+  to the request, never to the daemon environment. `Commands/DiffRequest.cs`
   separates revisions from pathspecs. A worktree diff with a revision
   verifies the commit on a miss. Changes to objects and references
   invalidate exact replies. The separate writer allowlist leaves
   configuration and editors in the foreground process.
+- `object-name.c` tries `fastgit_lookup_index_v1` after resolving a single
+  index path and stage. `IndexLookup.cs` returns the mode and object ID
+  from a current index. A declined probe preserves pending changes and
+  leaves the builtin's normal lookup and diagnostics intact. Batch and
+  range expressions keep one native index snapshot.
 - `Service.cs` manages the per-user, per-distribution worktree service.
   It compares release fingerprints and loaded assembly versions before
   a new active request can execute. This detects an old daemon image
@@ -292,7 +311,11 @@ copy checked against the expected SHA-256 before publication.
   from settings immaterial to a local read at a known worktree root.
   `Service.cs` still includes the latter in the full caller digest.
   Custom clean filters, including LFS extensions, require an exact
-  match. `GitlinkStatus.cs` lets a compatible read-only caller use an
+  match. A private `-c` or `--literal-pathspecs` can change their output.
+  Use the original Git for a refresh that needs a custom filter.
+  Read-only status can omit the extra settings when there is no
+  configured FSMonitor and no UNTR or FSMN extension.
+  `GitlinkStatus.cs` lets a compatible read-only caller use an
   existing status result when all gitlinks are still empty directories.
   Check the identities of the directories and their ancestors, the
   watch and the snapshot age. Only the original environment can build
@@ -421,6 +444,23 @@ copy checked against the expected SHA-256 before publication.
 - `Index/TreeScan.cs` reads batches of `FILE_ID_EXTD_DIR_INFO` and
   checks individual tracked files through `Index/StatScan.cs`.
   Directory metadata alone can be stale after hard-link edits.
+  For a tracked-only scan, verify the volume and 128-bit root ID before
+  using [GetFileInformationByName](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyname)
+  to collect IDs and stat in one lookup. Use the original attribute
+  check if the information class is unavailable. Worktree diff needs
+  file ID tracking to cache a reply or limit the comparison to the
+  verified plan. Include pending stat-only changes in that plan.
+  Check index eligibility before the walk and stop either scan when
+  the candidate count exceeds `max(512, ceil(index entries / 100))`
+  or the baseline becomes invalid. Ordinary incremental edits use the
+  same limit. On ReFS, use up to four workers for stat and directory
+  scans. With more than 4096 entries, skip a second scan solely for
+  optional stat updates. Group content checks by at most 512 paths and
+  64 MiB of worktree data. Larger files run alone. Standalone clients
+  also split to fit the Windows command line. Read the worktree column
+  of porcelain v2 with renames disabled. The bundled Git reads the paths
+  from stdin and uses `--internal-worktree-only` to skip the global
+  staged comparison for these batches.
   `Monitoring/TrackedFileIds.cs` uses journal child IDs to add checks
   even when a write was reported through another name or parent.
   For up to 4096 entries, Git computes status and a separate pass
@@ -448,7 +488,9 @@ copy checked against the expected SHA-256 before publication.
   retain the watch and reconcile ordinary paths or compare against
   HEAD again on a bounded retry. Object changes alone can require longer
   abbreviations in raw diffs and status output. Invalidate those replies
-  separately from the tracked worktree records. When the repository
+  separately from the tracked worktree records. Losing a loose object
+  or a pack also invalidates the records. Recheck the staged comparison
+  on a possible in-place rewrite. When the repository
   has `objects/info/alternates`, the service cannot watch all object
   stores and does not cache exact replies.
   For a bundled index transition, `--internal-worktree-paths=<bytes>`
@@ -500,7 +542,11 @@ copy checked against the expected SHA-256 before publication.
   If Git discovers another source, confirm the parsed values after
   recording its version. Match writes to these IDs even under an
   unrelated journal parent.
-  `Commands/OtherListings.cs` can run just `ls-files --others` on a miss.
+  `Commands/WorktreeListing.cs` can run just `ls-files --others` on a miss.
+  Keep Git's ordering and duplicate records for mixed listings.
+  `--modified` must consume deferred edits before checking the cache.
+  `Commands/PathQuery.cs` accepts command-line paths for `check-ignore`
+  and `check-attr --cached`. Leave streaming stdin with the builtin.
   For both status and listings, the bundled Git reports the identity,
   change time and path of each exclude file from its open handle.
   Include SHA-256 of the original file bytes before Git appends a
@@ -585,8 +631,9 @@ copy checked against the expected SHA-256 before publication.
   A nonrecursive watch on the index directory wakes the client after
   changes. The client still checks the file on a timer and continues
   polling if the watch is lost.
-- `Index/IndexQueue.cs` orders ordinary `add`, `stage`, `rm` and `mv`
-  in the client, including cold worktrees. The index directory's volume
+- `Index/IndexQueue.cs` orders ordinary `add`, `stage`, `rm`, `mv` and
+  index-updating `checkout-index` in the client, even on a cold worktree.
+  The index directory's volume
   and file ID identify a session-local queue. A short mutex protects
   two shared counters. Each live ticket holds its own event. Waiters
   recheck the head after a signal or a timeout to skip exited clients.
@@ -629,8 +676,15 @@ against the official build, including binary streams, lock contention,
 metadata refreshes and aliases. `ClientReuse.ps1` rotates the first
 client among shells, IDEs and Codex, including Chinese UTF-8 locales.
 The `SubmoduleReuse.ps1` cases cover empty and initialized submodules.
+`StatusOptions.ps1` compares public options, combinations, reference
+changes and a batched stat refresh. `PortableIndex.ps1` separates the
+global staged comparison from worktree-only filter checks.
+`PortableIndexLookup.ps1` checks single-object lookups against Git.
+`PathQueries.ps1` covers rule changes and per-path diagnostics.
 `CommitDiff.ps1` covers SHA-1 and SHA-256 comparisons, object loss and
 replacement, pathspecs and stat-only refreshes.
+`WorktreeDiff.ps1` checks the narrowed comparison with Trace2 and
+edits made through a hard link outside the worktree.
 `Listings.ps1` checks independent untracked reads. Its optional
 `-Overflow` run stresses the metadata watch in a linked worktree.
 The packaged run also alternates launchers and checks a change to

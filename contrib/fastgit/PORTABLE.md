@@ -171,11 +171,21 @@ worktree data stays in process memory.
 
 Switching between a full `ls-files --stage -z` and a short path query
 can reuse both replies. Each worktree keeps up to 32 index listings
-with a combined output limit of 256 MiB. Formatted status and diff
-replies share a separate cache of up to 32 entries and 64 MiB, with a
+with a combined output limit of 256 MiB. Formatted status, diff and
+path queries share a separate cache of up to 32 entries and 64 MiB, with a
 16 MiB limit per reply. These caches grow on demand and evict the least
 recently used replies first. Index changes invalidate all listings.
 Keeping a reply longer does not extend the snapshot validation interval.
+
+Git resolves the options before requesting whole-tree porcelain or
+short status. For example, `--porcelain=2 -zb` and
+`--porcelain=v2 --null --branch` can use the same reply. Git computes
+the branch and stash headers, including the difference between
+`--ahead-behind` and `--no-ahead-behind`. If only the upstream or stash
+changes, a verified porcelain v2 view can keep the file records.
+From a subdirectory, read-only status without path arguments can reuse
+the root view when Git prints root-relative names, as in porcelain v1
+or `--porcelain=v2 -z`. Text paths relative to the caller stay with Git.
 
 For whole-tree reads, `git --no-optional-locks status` accepts explicit
 `--ignore-submodules` policies and `--ignored=no`. A global
@@ -187,7 +197,28 @@ the foreground so changes in a separate Git directory remain visible.
 Repeated `ls-files --others --exclude-standard` calls with relative
 paths, `:(glob)` or `:(top,glob)` can reuse Git's response for those
 arguments. A path-limited result never populates the whole-tree list.
-The same pathspecs can limit a redirected
+Index-only listings support `--no-replace-objects ls-files -sz` and
+path matching such as `ls-files -z -- ':(icase)*.md'`. Git handles
+pattern matching and formats that select index fields. Worktree
+listings such as `-dmz`, `--killed` and `-omz` preserve Git's ordering
+and duplicate records. `--modified` requires tracked file IDs and
+checks any pending content edits before reusing a reply. A repeated
+redirected `check-ignore` or `check-attr --cached` with paths on the
+command line can reuse the same answer while the rules and index
+remain valid. Git handles `--stdin` directly, including interactive use.
+
+A single `:path` or `:stage:path` passed to `show`, `cat-file` or
+`rev-parse` can use an already loaded index. Git still reads the object
+and prints the result. A cold or busy daemon, a missing entry, an
+alternate index or a batch request leaves the lookup with Git.
+
+With a complete status check, a redirected
+`git --no-optional-locks diff --name-only` or `git diff-files` can limit
+the worktree checks to changed paths and pending stat updates. Even a
+list too long for the command line can be sent to Git in one comparison.
+Git performs the comparison, rename detection and output filtering.
+Staged and commit comparisons keep their original scope.
+Relative paths and glob patterns can also limit a redirected
 `git --no-optional-locks diff --name-only -z <commit> -- <paths>`.
 Use a single full commit ID or `HEAD`. A different ID, path list or
 output format has its own cache entry. The first request can still
@@ -278,9 +309,12 @@ against a continuous USN journal. For indexes of up to 4,096 entries,
 FastGit also records file IDs when Git reads the tracked worktree.
 Independent listings skip this pass. For a stable set of links within
 one worktree, status can check all the names, even if the write used
-an ignored name. For larger indexes, a Git-built baseline or an initial
-`-uno` stat scan can miss external writes. The same applies to a watch
-without journal access. If another tool edits such a link, run the
+an ignored name. For larger indexes, a tracked-only `-uno` scan can
+collect file IDs with stat information on supported Windows versions.
+A Git-built baseline, a stat scan without file IDs or a watch without
+journal access can miss external writes. Without tracked file IDs,
+FastGit keeps the full requested worktree diff scope and skips caching
+the reply. If another tool edits such a link, run the
 disk check under [Diagnostics](#diagnostics). Clearing the snapshot
 alone cannot repair stale file information in a directory listing.
 
@@ -304,6 +338,28 @@ When the journal still covers these moves and each file can be
 verified through a live handle, FastGit can recognize their final
 closes without scanning again. This startup check covers up to 16
 files in the default LFS temporary directory.
+
+FastGit can recheck up to 1% of the index, rounded up, with a minimum
+of 512 tracked paths. A missing file or a timestamp change alone can
+count toward this limit. For 517,244 entries the limit is 5,173.
+It applies to both kinds of baseline scan and to incremental checks
+of ordinary tracked edits. A cold scan can still visit every file.
+Above the limit Git can supply the baseline for subsequent reads.
+
+On ReFS, FastGit uses at most four workers per worktree for parallel
+directory and stat scans. With more than 4,096 entries, ordinary
+status skips a second full scan solely for an optional index refresh.
+An existing complete plan can still update stat data. Explicit
+`update-index --refresh` keeps its full checks. A cold request or a
+monitoring gap can still require a full scan. With continuous journal
+coverage and tracked file IDs, a verified status with no stat updates
+can return without opening every modified file again.
+
+When conversions are needed, Git checks batches of up to 512 files
+and 64 MiB of worktree content. A larger file runs alone. A scan
+can stop between batches if its inputs change. A custom clean filter
+can observe command-line configuration, so Git handles an explicit
+refresh that would rely on such a filter in its original environment.
 
 On ReFS, a file can stay open after its name has been removed. Windows
 may report only a link change in the journal. On both NTFS and ReFS
@@ -449,6 +505,9 @@ Unless marked as current, counts accumulate for the life of the process.
 | `replyEvictions` | The daemon removed a reply to stay within a capacity limit. |
 | `incrementalScans` | A set of changes was checked locally. |
 | `fullScans` | A baseline or an unrestricted Git query was needed. |
+| `nativeScans` | FastGit built a baseline directly. These scans also count toward `fullScans`. |
+| `candidateLimit` | Current tracked path limit when an index is loaded. |
+| `failedDiscoveries` | FastGit could not build a baseline directly. See `scanFallback` for the reason until the next successful direct scan. |
 | `untrackedScans` | Git was asked for an unrestricted untracked list. |
 | `statScans` | A complete stat check was requested. |
 | `forwarded` | The daemon declined a request. See `lastFallback`. |
@@ -493,14 +552,15 @@ set `FASTGIT_LOCK_TIMEOUT_MS` to a positive millisecond count. A timeout
 returns 75 without changing the index. A value of `0` restores Git's
 original lock behavior for ordinary commands.
 
-Ordinary `add`, `stage`, `rm` and `mv` join a first-in, first-out (FIFO)
-queue when they reach the first lock attempt for the same default index
-in a Windows session. Only the head tries to acquire the lock. On a local
-fixed drive, directory notifications wake it to check again. The next
-writer gets a turn as soon as its predecessor takes the lock or leaves
-the queue. Waiters skip clients that exit. Queue time and lock retries
-share the same limit. Linked worktrees with separate indexes can proceed
-independently, even without a daemon.
+Ordinary `add`, `stage`, `rm`, `mv` and index-updating `checkout-index`
+join a first-in, first-out (FIFO) queue at the first lock attempt for
+the same default index in a Windows session. Only the head tries to
+acquire the lock. On a local fixed drive, directory notifications wake
+it to check again. The next writer gets a turn as soon as its
+predecessor takes the lock or leaves the queue. Waiters skip clients
+that exit. Queue time and lock retries share the same limit. Linked
+worktrees with separate indexes can proceed independently, even
+without a daemon.
 
 Registration order can differ from process start or completion order.
 Interactive add, other Git builds and commands using alternate indexes
@@ -512,8 +572,9 @@ report a late conflict. FastGit never replays a write to resolve one.
 
 Git still owns the lock, filters, object database, hooks, conflict
 resolution and publication. Commands including `add`, `stage`, `commit`,
-`checkout`, `switch`, `merge`, `rebase`, `pull`, `am`, `cherry-pick`, `revert`
-and `stash push` can consult a warm daemon from the root or a
+`checkout`, `switch`, `merge`, `rebase`, `pull`, `am`, `cherry-pick`,
+`revert`, `write-tree`, `stash create`, `stash push` and changes to
+`sparse-checkout` can consult a warm daemon from the root or a
 subdirectory. They do not start a daemon or populate an empty one.
 Common overrides such as `-c user.name=...`, `-c user.email=...` and
 `-c core.hooksPath=...` stay with the command. Explicit alternate indexes
@@ -564,8 +625,10 @@ Use `git fastgit stats --full --json` to see how much work was shared.
 For a status baseline or formatted output, the service honors
 `core.fscache` and disables `core.fsmonitor` and `core.untrackedCache`.
 Read-only porcelain status accepts these options together via `-c`,
-including `core.untrackedCache=keep`. FastGit's own tree scan is
-unchanged. Incremental content checks, index refresh checks and the
+including `core.untrackedCache=keep`. For custom filters, a read-only
+status can omit private overrides when no FSMonitor or untracked cache
+needs to be disabled. Otherwise Git handles the request directly.
+Incremental content checks, index refresh checks and the
 independent comparison in `git fastgit verify` disable all three caches.
 
 FSCache can speed up cold reads, but a write through another hard link
