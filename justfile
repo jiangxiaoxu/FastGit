@@ -80,6 +80,15 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/CommitDiff.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/WorktreeDiff.ps1 \
+        -Exe {{portable}}/cmd/git.exe \
+        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/StatusOptions.ps1 \
+        -Exe {{portable}}/cmd/git.exe \
+        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PathQueries.ps1 \
+        -Exe {{portable}}/cmd/git.exe \
+        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/Listings.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
@@ -94,6 +103,8 @@ test-portable:
         -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableIndex.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableIndexLookup.ps1 \
+        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/IndexChanges.ps1 \
         -Exe {{portable}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/IndexRenewal.ps1 \
@@ -102,6 +113,8 @@ test-portable:
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableWriterRoutes.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/PortableWriterModes.ps1 \
+        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableSequencer.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableLifetime.ps1 \

@@ -15,6 +15,9 @@ test: build
     pwsh -NoProfile -File tests/ClientReuse.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/SubmoduleReuse.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/CommitDiff.ps1; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/WorktreeDiff.ps1; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/StatusOptions.ps1; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/PathQueries.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/Listings.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/WarmStatus.ps1; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/IndexChanges.ps1; exit $LASTEXITCODE
@@ -40,6 +43,12 @@ test-publish: publish
     pwsh -NoProfile -File tests/SubmoduleReuse.ps1 \
         -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/CommitDiff.ps1 \
+        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/WorktreeDiff.ps1 \
+        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/StatusOptions.ps1 \
+        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File tests/PathQueries.ps1 \
         -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File tests/Listings.ps1 \
         -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
