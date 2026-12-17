@@ -9,6 +9,7 @@ internal enum StatusFormat { V1, V2, Short }
 internal sealed class StatusRecords
 {
     internal const int ByteLimit = 64 * 1024 * 1024;
+    private const int PathLimit = 128;
 
     // Prefix 包括路径前最后一个空格. v2 的模式, 对象 ID 和相似度按原文输出.
     private readonly record struct Change(string Prefix, string? Source);
@@ -23,7 +24,7 @@ internal sealed class StatusRecords
     private bool _hasWorktreeDestination;
     private int _hashWidth;
     private byte[]? _v2Z;
-    private string? names;
+    private (bool Computed, string? Names) _untrackedKey;
 
     public bool HasUntracked => _others.Count > 0;
     public IReadOnlyList<string> Untracked => _others;
@@ -31,9 +32,30 @@ internal sealed class StatusRecords
     // A path cannot contain NUL. No lossy hash or path normalization.
     // This identity stays in memory. Fits() separately bounds the
     // compacted pathspec that actually goes on Git's command line.
-    public string? UntrackedKey => names ??= _others.Count <= 4096 &&
-        _others.Sum(x => x.Length + 1) <= 256 * 1024
-        ? string.Join('\0', _others) : null;
+    public string? UntrackedKey
+    {
+        get
+        {
+            // Cache an over-budget result too. A large list can survive
+            // many requests without a single untracked change.
+            if (!_untrackedKey.Computed)
+                _untrackedKey = (true, BuildUntrackedKey());
+            return _untrackedKey.Names;
+        }
+    }
+
+    private string? BuildUntrackedKey()
+    {
+        // Reserve one UTF-16 code unit per terminator before joining.
+        int remaining = 256 * 1024 - _others.Count;
+        foreach (string path in _others)
+        {
+            if (path.Length > remaining) return null;
+            remaining -= path.Length;
+        }
+        return string.Join('\0', _others);
+    }
+
     public bool CanExpand => !HasDirectoryReplacements &&
         _changes.Values.All(c => c.Prefix[0] != 'u' &&
             c.Prefix[5] == 'N' && c.Prefix[3] is '.' or 'M');
@@ -75,7 +97,7 @@ internal sealed class StatusRecords
             return null;
         if (_changes.Count + _others.Count == 0)
             return index.Entries.Length == 0 ? null : [index.Entries[0].Path];
-        return Compact(TrackedPaths().Concat(_others));
+        return Compact(TrackedPaths().Concat(_others), maxRoots: 512);
 
         // TrackedPaths includes both sides of a staged rename. Do not
         // narrow copies, conflicts or worktree rename candidates.
@@ -84,8 +106,10 @@ internal sealed class StatusRecords
              || c.Prefix.StartsWith("2 R. ", StringComparison.Ordinal));
     }
 
-    internal static bool Fits(HashSet<string> paths) =>
-        paths.Count <= 128 && paths.Sum(x => x.Length + 3) <= 16000;
+    internal static bool Fits(HashSet<string> paths) => Fits(paths, PathLimit);
+
+    private static bool Fits(HashSet<string> paths, int maxPaths) =>
+        paths.Count <= maxPaths && paths.Sum(x => x.Length + 3) <= 16000;
 
     // Passing both a directory and a descendant makes Git descend
     // into a directory that normal status would otherwise fold.
@@ -107,32 +131,39 @@ internal sealed class StatusRecords
 
     // An explicit directory pathspec covers all its descendants. Retain
     // every root file and never expand an over-budget set to ".".
-    internal static string[]? Compact(IEnumerable<string> source)
+    internal static string[]? Compact(IEnumerable<string> source) => Compact(source, PathLimit);
+
+    private static string[]? Compact(IEnumerable<string> source, int maxRoots)
     {
         var paths = new HashSet<string>(source, StringComparer.Ordinal);
         RemoveDescendants(paths);
         if (Fits(paths)) return [.. paths];
+        // Git matches pathspecs linearly for each index entry. Prefer
+        // fewer scopes, but keep literal names if widening saves none.
+        var literals = paths.Count > PathLimit && paths.Count <= maxRoots ? paths : null;
         var parents = new HashSet<string>(StringComparer.Ordinal);
         foreach (string path in paths)
         {
             int slash = path.LastIndexOf('/');
             parents.Add(slash > 0 ? path[..slash] : path);
         }
-        paths = parents;
-        RemoveDescendants(paths);
-        if (Fits(paths)) return [.. paths];
+        RemoveDescendants(parents);
+        if (Fits(parents)) return [.. parents];
         var roots = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string path in paths)
+        foreach (string path in parents)
         {
             int slash = path.IndexOf('/');
             roots.Add(slash > 0 ? path[..slash] : path);
         }
-        paths = roots;
-        return Fits(paths) ? [.. paths] : null;
+        if (literals != null && literals.Count == roots.Count && Fits(literals, maxRoots))
+            return [.. literals];
+        if (parents.Count > PathLimit && parents.Count == roots.Count && Fits(parents, maxRoots))
+            return [.. parents];
+        return Fits(roots, maxRoots) ? [.. roots] : null;
     }
 
     // Keep each mode's own directory folding. A later event can mutate
-    // either snapshot, so only share the read-only porcelain bytes.
+    // either snapshot, so only share immutable names and read-only bytes.
     public StatusRecords WithTracked(byte[] porcelain)
     {
         var next = Parse(porcelain);
@@ -141,6 +172,7 @@ internal sealed class StatusRecords
         if (HasUntracked)
         {
             next._others.AddRange(_others);
+            next._untrackedKey = _untrackedKey;
             next._v2Z = null;
         }
         next.Native = true;
@@ -428,7 +460,7 @@ internal sealed class StatusRecords
             _others.AddRange(found);
             _others.Sort(PathOrder);
             _v2Z = null;
-            names = null;
+            _untrackedKey = default;
             return true;
         }
 
@@ -447,7 +479,7 @@ internal sealed class StatusRecords
         _others.AddRange(found);
         _others.Sort(PathOrder);
         _v2Z = null;
-        names = null;
+        _untrackedKey = default;
         return true;
     }
 

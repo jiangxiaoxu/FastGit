@@ -108,9 +108,8 @@ internal sealed partial class Repository
         var result = git.Query(null, null, [.. Git.DiskOptions, route.Command, .. route.Args],
             checkNames: ignore);
         if (result.Error.Length != 0 || result.Code != 0 && !(ignore && result.Code == 1) ||
-            result.Output.Length > 256 * 1024 * 1024) return null;
-        if (result.Output.Length <= 16 * 1024 * 1024)
-            cacheKey = (key, null);
+            result.Output.Length > Service.ReplyLimit) return null;
+        if (exact.CanStore(result)) cacheKey = (key, null);
         return result;
     }
 }

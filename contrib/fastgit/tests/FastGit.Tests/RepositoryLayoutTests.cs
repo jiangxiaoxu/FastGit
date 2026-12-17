@@ -44,6 +44,32 @@ public sealed class RepositoryLayoutTests : IDisposable
     }
 
     [Fact]
+    public void InputParentsCheckEveryDirectoryByNameAndPhysicalIdentity()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string other = root.CreateSubdirectory("other").FullName;
+        string local = Path.Combine(root.FullName, "local");
+        string file = Path.Combine(local, "config");
+        var first = (other, FileIdentity.At(other)!.Value);
+        // A missing input still matches its parent by name.
+        Assert.True(RepositoryLayout.HasInputIn([file],
+            [first, (local.ToUpperInvariant(), default)]));
+        Assert.False(RepositoryLayout.HasInputIn([file],
+            [first, (root.FullName, default)]));
+
+        Directory.CreateDirectory(local);
+        var id = FileIdentity.At(local)!.Value;
+        string[] aliases = [@"\\?\" + file, @"\\?\" + Path.Combine(local, "exclude")];
+        Assert.True(RepositoryLayout.HasInputIn(aliases, [first, (local, id)]));
+        Assert.False(RepositoryLayout.HasInputIn(aliases,
+            [first, (local, id with { Volume = id.Volume ^ 1 })]));
+        // A subsequent batch must resolve the input parents again.
+        string moved = Path.Combine(root.FullName, "moved");
+        Directory.Move(local, moved);
+        Assert.False(RepositoryLayout.HasInputIn(aliases, [first, (moved, id)]));
+    }
+
+    [Fact]
     public void AnAliasMatchesOnlyBelowTheSamePhysicalParent()
     {
         if (!OperatingSystem.IsWindows()) return;

@@ -495,14 +495,15 @@ public sealed class DeferredDeletesTests
         int offset = 0;
         for (int first = 0; first <= limit; first += batch)
         {
-            var births = History[..^1].SelectMany(entry => Enumerable.Range(first, batch)
+            int count = first == limit ? 1 : batch;
+            var births = History[..^1].SelectMany(entry => Enumerable.Range(first, count)
                 .Select(i => entry with { Child = Id(i) })).ToArray();
             var page = Page(offset, births);
             long start = Usn(offset), end = Usn(offset += births.Length);
             if (pending != null) Assert.True(pending.Continue(page, start, end, null));
             pending = RememberPage(page, start, end, pending);
             Assert.NotNull(pending);
-            Assert.Equal(Math.Min(first + batch, limit), pending.Count);
+            Assert.Equal(Math.Min(first + count, limit), pending.Count);
         }
         var filler = Page(offset, new Entry(7, 8, 1));
         long before = Usn(offset);
@@ -571,7 +572,10 @@ public sealed class DeferredDeletesTests
     [InlineData(65, 1, true)]
     [InlineData(128, 1, true)]
     [InlineData(128, 64, true)]
-    [InlineData(65, 65, false)]
+    [InlineData(65, 65, true)]
+    [InlineData(512, 1, true)]
+    [InlineData(512, 128, true)]
+    [InlineData(129, 129, false)]
     public void ReopenedAndOrdinaryUnlinksShareASeparateParentLimit(
         int count, int directories, bool accepted)
     {
@@ -584,7 +588,8 @@ public sealed class DeferredDeletesTests
             births.AddRange(birth.Select(e => e with { Child = id, Parent = parent }));
             terminals.Add(History[^1] with { Child = id });
         }
-        var pending = Remember([.. births]);
+        var pages = births.Chunk((JournalFence.PageSize - 8) / Size).ToArray();
+        var pending = Assert.IsType<DeferredDeletes>(RememberPrefix(pages));
         var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
         long start = Usn(births.Count), end = Usn(births.Count + terminals.Count);
         var page = Page(births.Count, [.. terminals]);
@@ -600,7 +605,13 @@ public sealed class DeferredDeletesTests
 
             close.Rewind();
             long position = Usn(0);
-            Assert.True(close.Replay(Page(0, [.. births, .. terminals]), ref position, end));
+            int offset = 0;
+            foreach (var records in pages)
+            {
+                Assert.True(close.Replay(Page(offset, records), ref position, end));
+                offset += records.Length;
+            }
+            Assert.True(close.Replay(page, ref position, end));
             CheckParents(close);
         }
 
@@ -781,11 +792,12 @@ public sealed class DeferredDeletesTests
         Assert.True(deletes.Add(Child, Usn(0)));
         Assert.False(deletes.Add(Child, Usn(1)));
         deletes = new DeferredDeletes();
-        for (int i = 0; i < 128; i++)
+        const int limit = DeferredDeletes.Limit;
+        for (int i = 0; i < limit; i++)
             Assert.True(deletes.Add(Child + (uint)i, Usn(i)));
-        Assert.False(deletes.Add(Child, Usn(128)));
+        Assert.False(deletes.Add(Child, Usn(limit)));
         Assert.False(deletes.FileLimitExceeded);
-        Assert.False(deletes.Add(Child + 128, Usn(128)));
+        Assert.False(deletes.Add(Child + limit, Usn(limit)));
         Assert.True(deletes.FileLimitExceeded);
     }
 

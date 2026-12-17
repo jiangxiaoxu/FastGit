@@ -40,6 +40,28 @@ public sealed partial class IgnoreInputsTests
     }
 
     [Fact]
+    public void RetainsLongRuleNamesBeyondTheOldMapping()
+    {
+        using var map = MemoryMappedFile.CreateNew(null, IgnoreInputs.Capacity);
+        using var view = map.CreateViewAccessor();
+        int offset = sizeof(int);
+        string component = new('文', 190);
+        for (int i = 0; i < 256; i++)
+        {
+            var record = Record(First with { Id = First.Id + (uint)i },
+                $"{i}/{component}/.gitignore");
+            view.WriteArray(offset, record, 0, record.Length);
+            offset += record.Length;
+        }
+        Assert.True(offset > 128 * 1024);
+        view.Write(0, offset);
+        var inputs = new IgnoreInputs();
+        Assert.True(inputs.Read(map, Path.GetTempPath()));
+        view.Write(0, offset - 1);
+        Assert.False(new IgnoreInputs().Read(map, Path.GetTempPath()));
+    }
+
+    [Fact]
     public void RejectsAnIncompleteRecordEvenAfterAValidOne()
     {
         var bytes = Record(First, Name);

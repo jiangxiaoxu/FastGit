@@ -135,7 +135,7 @@ try {
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 	$before = Get-HotReadStats { Read-Status 'warmup' }
 
-	foreach ($case in 'batch', 'split', 'overflow', 'worktree', 'link') {
+	foreach ($case in 'batch', 'split', 'wide', 'overflow', 'worktree', 'link') {
 		$parent = if ($case -eq 'worktree') { $repo } else { $outside }
 		$held = [Collections.Generic.List[IDisposable]]::new()
 		try {
@@ -145,7 +145,8 @@ try {
 			$count = switch ($case) {
 				'batch' { 65 }
 				'split' { 128 }
-				'overflow' { 129 }
+				'wide' { 129 }
+				'overflow' { 513 }
 				default { 4 }
 			}
 			foreach ($i in 1..$count) {
@@ -156,11 +157,16 @@ try {
 				$held.Add([File]::OpenHandle($name, [FileMode]::Open,
 					[FileAccess]::Read, [FileShare]'ReadWrite, Delete'))
 				[File]::Delete($name)
+				# Drain the prefix while handles are open so the final
+				# closes hit the file limit before the busy-read deadline.
+				if ($case -eq 'overflow' -and $i % 256 -eq 0) {
+					$before = Read-Status "before closing $i files" $before -Hit
+				}
 			}
 			if ($case -eq 'split') {
 				$before = Read-Status 'before last close' $before -Hit
 			}
-			if ($case -in 'split', 'overflow') {
+			if ($case -in 'split', 'wide', 'overflow') {
 				[File]::WriteAllText($tracked, 'edit')
 			} elseif ($case -eq 'worktree') {
 				[File]::WriteAllText($tracked, 'in-tree edit')
@@ -175,7 +181,7 @@ try {
 		} finally {
 			foreach ($handle in $held) { $handle.Dispose() }
 		}
-		$recover = $case -in 'batch', 'split'
+		$recover = $case -in 'batch', 'split', 'wide'
 		$after = Read-Status $case $before -Hit:$recover -Modified:($case -ne 'batch')
 		$delta = $after.recoveredDeletes - $before.recoveredDeletes
 		if ($recover -and $delta -lt $count) {

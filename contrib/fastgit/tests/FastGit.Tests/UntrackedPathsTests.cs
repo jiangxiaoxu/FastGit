@@ -58,6 +58,78 @@ public sealed class UntrackedPathsTests
             Enumerable.Range(0, 300).Select(i => $"root-{i}")));
     }
 
+    [Theory]
+    [InlineData(513, 1)]
+    [InlineData(1024, 1)]
+    [InlineData(1025, 2)]
+    [InlineData(4096, 4)]
+    [InlineData(4097, 0)]
+    public void BoundsScopedCallsForShortDisjointRoots(int count, int calls)
+    {
+        var roots = Enumerable.Range(0, count).Select(i => $"root-{i:D4}")
+            .ToHashSet(StringComparer.Ordinal);
+        var groups = UntrackedPaths.Batches(roots);
+        if (calls == 0)
+        {
+            Assert.Null(groups);
+            return;
+        }
+        Assert.NotNull(groups);
+        Assert.Equal(calls, groups.Count);
+        Assert.All(groups, group => Assert.InRange(group.Count, 1, 1024));
+        Assert.Equal(count, groups.Sum(group => group.Count));
+        Assert.True(roots.SetEquals(groups.SelectMany(group => group)));
+    }
+
+    [Fact]
+    public void PrefersOneExactQueryThenCompactsBeforeSplitting()
+    {
+        var leaves = Enumerable.Range(0, 300).Select(i => $"Dir/Sub/{i}")
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Same(leaves, Assert.Single(UntrackedPaths.Batches(leaves)!));
+        leaves.UnionWith(Enumerable.Range(300, 725).Select(i => $"Dir/Sub/{i}"));
+        var compact = Assert.Single(UntrackedPaths.Batches(leaves)!);
+        Assert.Equal("Dir/Sub", Assert.Single(compact));
+    }
+
+    [Fact]
+    public void SplitsLongRootsAtTheUtf16CommandLineLimit()
+    {
+        // 125 names at 128 UTF-16 units each, including quotes and space.
+        string suffix = new string('x', 120) + "\U0001f4c2";
+        var roots = Enumerable.Range(0, 128).Select(i => $"{i:D3}{suffix}")
+            .ToHashSet(StringComparer.Ordinal);
+        var groups = UntrackedPaths.Batches(roots);
+        Assert.NotNull(groups);
+        Assert.Equal(new[] { 125, 3 }, groups.Select(group => group.Count));
+        Assert.Null(UntrackedPaths.Batches([new string('x', 15998)]));
+        Assert.Null(UntrackedPaths.Batches(Enumerable.Range(0, 5)
+            .Select(i => i + new string('x', 7997)).ToHashSet(StringComparer.Ordinal)));
+    }
+
+    [Fact]
+    public void SharesTheByteBudgetAcrossRepliesAndChargesForShortNames()
+    {
+        int remaining = 2 * 32 + 33 + 31;
+        Assert.Equal(new[] { "a", "dir/" }, UntrackedPaths.ReadOthers(
+            Result.Ok("a\0dir/\0"u8.ToArray()), ref remaining));
+        string path = new('\u00e9', 16);
+        Assert.Equal(new[] { path }, UntrackedPaths.ReadOthers(
+            Result.Ok(Encoding.UTF8.GetBytes(path + "\0")), ref remaining));
+        Assert.Equal(31, remaining);
+        Assert.Null(UntrackedPaths.ReadOthers(Result.Ok("b\0"u8.ToArray()), ref remaining));
+    }
+
+    [Fact]
+    public void RejectsFailedOrInvalidUntrackedReplies()
+    {
+        int remaining = StatusRecords.ByteLimit;
+        Assert.Null(UntrackedPaths.ReadOthers(new Result(1, [], []), ref remaining));
+        Assert.Null(UntrackedPaths.ReadOthers(new Result(0, [], [1]), ref remaining));
+        Assert.Throws<DecoderFallbackException>(() =>
+            UntrackedPaths.ReadOthers(Result.Ok([0xff, 0]), ref remaining));
+    }
+
     [Fact]
     public void ReplacesOnlySelectedSubtreesAndRegeneratesCachedBytes()
     {

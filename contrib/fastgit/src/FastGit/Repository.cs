@@ -24,7 +24,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private readonly Dictionary<string, StatusRecords> records = new();
     private readonly ResultCache<(string Request, string? Names)>
         exact = new(64 * 1024 * 1024);
-    private readonly ResultCache<string> listings = new(256 * 1024 * 1024);
+    private readonly ResultCache<string> listings = new(Service.ReplyLimit);
     private long hits, misses, fullScans, nativeScans, incrementalScans, overflows, indexWrites, generation, forwarded;
     private long indexTransitions;
     private bool scopedStatus;
@@ -122,7 +122,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (refreshed is { } updated)
                 {
                     result = updated.Reply;
-                    cacheKey = result.Output.Length <= 16 * 1024 * 1024 ? updated.Key : null;
+                    cacheKey = exact.CanStore(result) ? updated.Key : null;
                     misses++;
                 }
                 else result = Query(route, out cacheKey);
@@ -653,7 +653,7 @@ internal sealed partial class Repository(string root) : IDisposable
         if (index == null || layout.NeedsExactEnvironment || !MayReconcileWorktree)
             return false;
         var entries = new Dictionary<string, IndexEntry>(StringComparer.Ordinal);
-        int candidateLimit = StatScan.CandidateLimit(index.Entries.Length);
+        int candidateLimit = StatScan.MetadataLimit(index.Entries.Length);
         var scopes = new HashSet<string>(StringComparer.Ordinal);
         bool listAll = false;
         foreach (var item in changes)
@@ -702,8 +702,13 @@ internal sealed partial class Repository(string root) : IDisposable
             (ignored ??= new(layout)).Learn(git, scopes, Boundaries);
         if (entries.Count != 0) exact.Clear();
         else DropUnkeyed();
-        foreach (var (entry, state) in Files.Inspect(
-            entries.Values, false, previews))
+        if (!Files.TryInspect(entries.Values, false, Apply,
+            StatScan.CandidateLimit(index.Entries.Length), previews)) return false;
+        incrementalScans++;
+        observedAt = DateTime.UtcNow;
+        return true;
+
+        bool Apply(IndexEntry entry, WorktreeFiles.FileCheck state)
         {
             watch!.Tracked?.Update(root, entry.Path);
             foreach (var snapshot in records.Values)
@@ -713,10 +718,8 @@ internal sealed partial class Repository(string root) : IDisposable
             // on one file must not schedule another full index scan.
             if (state.Update.HasValue && Index.Entries.Length <= 4096)
                 scopedStatus = false;
+            return true;
         }
-        incrementalScans++;
-        observedAt = DateTime.UtcNow;
-        return true;
     }
 
     private void DropUnkeyed()
@@ -998,7 +1001,7 @@ internal sealed partial class Repository(string root) : IDisposable
         // Objects in alternate stores can change abbreviations without
         // generating a notification under either watched Git directory.
         if ((!worktreeDiff || watch!.Tracked != null) &&
-            result.Output.Length <= 16 * 1024 * 1024 &&
+            exact.CanStore(result) &&
             !File.Exists(Path.Combine(layout.CommonDir, "objects", "info",
                 "alternates")))
             cacheKey = (key, untrackedKey);

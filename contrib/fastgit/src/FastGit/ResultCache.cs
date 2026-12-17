@@ -12,6 +12,7 @@ internal sealed class ResultCache<TKey>(int byteLimit) where TKey : notnull
     public long Bytes { get; private set; }
     public long Evictions { get; private set; }
     public IReadOnlyList<(TKey Key, Result Value)> Entries => entries;
+    public bool CanStore(Result value) => Size(value) <= byteLimit;
 
     public bool TryGetValue(TKey key, out Result? result)
     {
@@ -35,8 +36,8 @@ internal sealed class ResultCache<TKey>(int byteLimit) where TKey : notnull
     {
         int prior = Find(key);
         if (prior >= 0) RemoveAt(prior);
+        if (!CanStore(value)) return;
         long size = Size(value);
-        if (size > byteLimit) return;
         while (entries.Count == Limit || Bytes + size > byteLimit)
         {
             RemoveAt(0);

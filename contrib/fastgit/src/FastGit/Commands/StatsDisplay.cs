@@ -151,6 +151,7 @@ internal static class StatsDisplay
                 s.LastRenewalBlocker, s.LastRenewalDetail));
             Line("Scan fallback", s.ScanFallback);
             if (s.CandidateLimit is { } limit) Line("Candidate limit", $"{limit:N0}");
+            if (s.MetadataCandidateLimit is { } total) Line("Total candidates", $"{total:N0}");
             lines.Add("");
             Line("Snapshots", $"generation {s.Generation:N0}   baselines {s.BaselineStarts:N0}" +
                 $"   shared reads {s.SharedReads:N0}");

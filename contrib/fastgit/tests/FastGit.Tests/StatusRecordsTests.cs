@@ -32,7 +32,7 @@ public sealed class StatusRecordsTests
     public void CachedNamesCanExceedTheCommandLineBudget()
     {
         var records = StatusRecords.Parse([]);
-        var names = Enumerable.Range(0, 4096).Select(i => $"dir/{i:D4}").ToArray();
+        var names = Enumerable.Range(0, 4097).Select(i => $"dir/{i:D4}").ToArray();
         Assert.True(records.ReplaceUntracked(null, names));
         Assert.Equal(string.Join('\0', names), records.UntrackedKey);
         Assert.False(StatusRecords.Fits([.. names]));
@@ -41,11 +41,85 @@ public sealed class StatusRecordsTests
         names[^1] = "dir/last";
         Assert.True(records.ReplaceUntracked(null, names));
         Assert.NotEqual(before, records.UntrackedKey);
+        Assert.Equal(string.Join('\0', names), records.UntrackedKey);
+    }
+
+    [Fact]
+    public void UntrackedKeyCountsUtf16TerminatorsAndRecoversAfterReplacement()
+    {
+        var names = Enumerable.Range(0, 8192)
+            .Select(i => $"{i:D4}/\U00010000".PadRight(31, 'a')).ToArray();
+        var key = string.Join('\0', names);
+        Assert.Equal(256 * 1024 - 1, key.Length);
+        var records = StatusRecords.Parse([]);
+        Assert.True(records.ReplaceUntracked(null, names));
+        Assert.Equal(key, records.UntrackedKey);
+        var prior = records.WithTracked(Bytes($"{Modified}tracked\0"));
+        Assert.True(records.ReplaceUntracked(["8191"], [names[^1] + "x"]));
+        Assert.Null(records.UntrackedKey);
+        Assert.Equal(key, prior.UntrackedKey);
+        Assert.Equal(string.Empty, prior.CopyTracked().UntrackedKey);
+
+        var oversized = records.WithTracked([]);
+        Assert.True(records.ReplaceUntracked(["8191"], [names[^1]]));
+        Assert.Equal(key, records.UntrackedKey);
+        Assert.Null(oversized.UntrackedKey);
+        Assert.True(oversized.ReplaceUntracked(["8191"], []));
+        Assert.Equal(string.Join('\0', names[..^1]), oversized.UntrackedKey);
+
         Assert.True(records.ReplaceUntracked(null, [.. names, "extra"]));
         Assert.Null(records.UntrackedKey);
-        var longNames = names.Select(x => x + new string('a', 64)).ToArray();
-        Assert.True(records.ReplaceUntracked(null, longNames));
-        Assert.Null(records.UntrackedKey);
+        Assert.True(records.ReplaceUntracked(null, []));
+        Assert.Equal(string.Empty, records.UntrackedKey);
+    }
+
+    [Fact]
+    public void OnlyFormattingAcceptsUpTo512RootNamesIncludingBothSidesOfARename()
+    {
+        var index = GitIndex.Parse(Create(2, [Entry("new")]));
+        var records = StatusRecords.Parse(Bytes($"{Rename}new\0old\0"));
+        var names = Enumerable.Range(0, 510).Select(i => $"root-{i:D3}").ToArray();
+        Assert.True(records.ReplaceUntracked(null, names));
+        var paths = records.FormattingPaths(index);
+        Assert.NotNull(paths);
+        Assert.True(paths.ToHashSet().SetEquals(["new", "old", .. names]));
+        Assert.False(StatusRecords.Fits([.. paths]));
+        Assert.Null(StatusRecords.Compact(paths));
+        Assert.True(records.ReplaceUntracked(["extra"], ["extra"]));
+        Assert.Null(records.FormattingPaths(index));
+    }
+
+    [Fact]
+    public void FormattingRetainsTheCommandLineBudget()
+    {
+        var index = GitIndex.Parse(Create(2, [Entry("tracked")]));
+        var records = StatusRecords.Parse([]);
+        var names = Enumerable.Range(0, 200)
+            .Select(i => $"root-{i:D3}".PadRight(77, 'a')).ToArray();
+        Assert.True(records.ReplaceUntracked(null, names));
+        Assert.NotNull(records.FormattingPaths(index));
+        names[^1] += "x";
+        Assert.True(records.ReplaceUntracked(null, names));
+        Assert.Null(records.FormattingPaths(index));
+    }
+
+    [Fact]
+    public void FormattingPrefersFewerScopesThenTheNarrowestNamesThatFit()
+    {
+        var index = GitIndex.Parse(Create(2, [Entry("tracked")]));
+        var records = StatusRecords.Parse([]);
+        var roots = Enumerable.Range(0, 129).Select(i => $"dir-{i:D3}").ToArray();
+        var parents = roots.Select(x => x + "/sub").ToArray();
+        var names = parents.Select(x => x + "/file").ToArray();
+        Assert.True(records.ReplaceUntracked(null, names));
+        Assert.True(records.FormattingPaths(index)!.ToHashSet().SetEquals(names));
+        Assert.True(records.ReplaceUntracked(null, names.Select(x => x.PadRight(128, 'a')).ToArray()));
+        Assert.True(records.FormattingPaths(index)!.ToHashSet().SetEquals(parents));
+        var deep = parents.Select(x => x.PadRight(128, 'a') + "/file").ToArray();
+        Assert.True(records.ReplaceUntracked(null, deep));
+        Assert.True(records.FormattingPaths(index)!.ToHashSet().SetEquals(roots));
+        Assert.True(records.ReplaceUntracked(null, roots.Select(x => "one/sub/" + x).ToArray()));
+        Assert.Equal("one/sub", Assert.Single(records.FormattingPaths(index)!));
     }
 
     [Fact]

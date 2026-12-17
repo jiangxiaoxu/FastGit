@@ -3,6 +3,23 @@ namespace FastGit;
 public sealed class ResultCacheTests
 {
     [Fact]
+    public void AdmissionUsesTheSameByteBudgetAsEviction()
+    {
+        var cache = new ResultCache<string>(5);
+        var complete = new Result(1, [1, 2, 3], [4, 5]);
+        var oversized = complete with { Error = [4, 5, 6] };
+        Assert.True(cache.CanStore(complete));
+        Assert.False(cache.CanStore(oversized));
+        cache.Add("first", Result.Ok([0]));
+        cache.Add("second", complete);
+        Assert.Equal(1, cache.Evictions);
+        Assert.Equal(5, cache.Bytes);
+        cache.Add("second", oversized);
+        Assert.False(cache.TryGetValue("second", out _));
+        Assert.Equal(0, cache.Bytes);
+    }
+
+    [Fact]
     public void AlternatingKeysKeepTheMostRecentlyReadBytes()
     {
         var cache = new ResultCache<string>(5);

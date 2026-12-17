@@ -102,15 +102,28 @@ internal sealed class RepositoryLayout
 
     // Check only immediate parents, but account for inputs configured
     // through a different drive letter for the same physical directory.
-    internal bool HasInputIn(string directory, FileIdentity identity)
+    internal bool HasInputIn(string directory, FileIdentity identity) =>
+        HasInputIn([(directory, identity)]);
+
+    internal bool HasInputIn(ReadOnlySpan<(string Location, FileIdentity Id)> directories) =>
+        HasInputIn(inputs.Keys, directories);
+
+    internal static bool HasInputIn(IEnumerable<string> paths,
+        ReadOnlySpan<(string Location, FileIdentity Id)> directories)
     {
-        foreach (string path in inputs.Keys)
+        // Resolve each spelling once per batch. Distinct spellings can
+        // point to distinct physical directories on case-sensitive paths.
+        HashSet<string>? seen = directories.Length > 1 ? new(StringComparer.Ordinal) : null;
+        foreach (string path in paths)
         {
             string? parent = Path.GetDirectoryName(path);
-            if (parent != null &&
-                (directory.Equals(parent, StringComparison.OrdinalIgnoreCase) ||
-                 FileIdentity.At(parent) == identity))
-                return true;
+            if (parent == null || seen?.Add(parent) == false) continue;
+            foreach (var directory in directories)
+                if (directory.Location.Equals(parent, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            if (FileIdentity.At(parent) is not { } id) continue;
+            foreach (var directory in directories)
+                if (directory.Id == id) return true;
         }
         return false;
     }

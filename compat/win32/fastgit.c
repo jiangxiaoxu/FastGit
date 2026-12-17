@@ -38,7 +38,8 @@ int fastgit_active;
 int fastgit_check_others;
 static char others_map[64];
 static struct strbuf exclude_files = STRBUF_INIT;
-#define EXCLUDE_MAP_SIZE (128 * 1024)
+/* Keep in sync with IgnoreInputs.Capacity. Each path uses UTF-8. */
+#define EXCLUDE_MAP_SIZE (4 * 1024 * 1024)
 /* The last byte stays zero even when the client fills its buffer. */
 char fastgit_dirty_paths[16384 + 1];
 

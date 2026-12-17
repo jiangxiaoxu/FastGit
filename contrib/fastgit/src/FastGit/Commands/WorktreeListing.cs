@@ -129,10 +129,9 @@ internal sealed partial class Repository
         var result = ScanWithNotifications(_ => request.Enumerate
             ? git.ListOthers(route.Args) : git.Worktree(["ls-files", .. route.Args]));
         if (result.Code != 0 || result.Error.Length != 0 ||
-            result.Output.Length > 256 * 1024 * 1024) return null;
+            result.Output.Length > Service.ReplyLimit) return null;
         if (request.Modified || request.Deleted) fullScans++;
-        if (result.Output.Length <= 16 * 1024 * 1024)
-            cacheKey = (key, null);
+        if (exact.CanStore(result)) cacheKey = (key, null);
         return result;
 
         Result Render(StatusRecords listing) => Result.Ok(listing.Others(

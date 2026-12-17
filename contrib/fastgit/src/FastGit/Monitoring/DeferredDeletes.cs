@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
@@ -9,9 +10,9 @@ namespace FastGit;
 // the complete history of a new, single-directory file, including its birth.
 internal sealed class DeferredDeletes
 {
-    internal const int Limit = 128;
-    internal const int ParentLimit = 64;
-    internal const int PendingLimit = 128;
+    internal const int Limit = 512;
+    internal const int ParentLimit = 128;
+    internal const int PendingLimit = Limit;
     internal static bool IsDetail(string? detail) => detail is
         "parentless directory" or "parentless data change" or
         "parentless link change" or "unclassified parentless record" or
@@ -323,6 +324,7 @@ internal sealed unsafe partial class JournalFence
         GapDetail = "delete history incomplete";
         if (VolumeFormat != "ReFS") return false;
         int maxHistory = budget.BeginHistory();
+        List<(string Location, FileIdentity Id)>? batch = deletes.Count > 1 ? [] : null;
         if (pending != null && deletes.Restore(pending, start, end, maxHistory))
         {
             if (!Confirm(pending.First)) return false;
@@ -354,6 +356,10 @@ internal sealed unsafe partial class JournalFence
                 if (deletes.ParentLimitExceeded) GapDetail = "delete parent limit";
                 return false;
             }
+            // Resolve every parent by ID first, then compare the entire
+            // batch with one reading of the Git and input directories.
+            if (batch is { Count: > 0 } && (!InBudget() ||
+                !OutsideDeleteScope(CollectionsMarshal.AsSpan(batch)))) return false;
 
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
@@ -388,7 +394,7 @@ internal sealed unsafe partial class JournalFence
                      FileIdentity.At(_layout.CommonDir) == parent))
                     return true;
             }
-            return OutsideWatch(id);
+            return ResolveDeleteParent(id, batch);
         }
 
         bool InBudget()
@@ -420,7 +426,10 @@ internal sealed unsafe partial class JournalFence
         }
     }
 
-    private bool OutsideWatch(UInt128 parent)
+    private bool OutsideWatch(UInt128 parent) => ResolveDeleteParent(parent, null);
+
+    private bool ResolveDeleteParent(UInt128 parent,
+        List<(string Location, FileIdentity Id)>? batch)
     {
         using var directory = OpenById(parent, true);
         Span<char> buffer = stackalloc char[4096];
@@ -438,27 +447,52 @@ internal sealed unsafe partial class JournalFence
             GapDetail = "delete parent unavailable";
             return false;
         }
-        if (!OutsideMetadata(_layout!.GitDir) ||
-            _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir))
-            return false;
-        if (Inside(location, _root) || _layout.HasInputIn(location[4..], identity))
-        {
-            GapDetail = "delete parent in scope";
-            return false;
-        }
+        if (batch == null) return OutsideDeleteScope([(location, identity)]);
+        batch.Add((location, identity));
         return true;
+    }
+
+    private bool OutsideDeleteScope(Span<(string Location, FileIdentity Id)> parents)
+    {
+        if (!OutsideMetadata(_layout!.GitDir, parents) ||
+            _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir, parents))
+            return false;
+        foreach (ref var parent in parents)
+        {
+            if (Inside(parent.Location, _root))
+            {
+                GapDetail = "delete parent in scope";
+                return false;
+            }
+            // Layout inputs use DOS paths without the extended prefix.
+            parent.Location = parent.Location[4..];
+        }
+        if (!_layout.HasInputIn(parents)) return true;
+        GapDetail = "delete parent in scope";
+        return false;
 
         // A linked worktree can refer to a Git directory via another
         // drive letter. Compare the same canonical paths as the watch.
-        bool OutsideMetadata(string root)
+        bool OutsideMetadata(string root,
+            ReadOnlySpan<(string Location, FileIdentity Id)> directories)
         {
             using var folder = CreateFileW(root, 0, ShareAll, 0,
                 FileMode.Open, BackupSemantics, 0);
             Span<char> name = stackalloc char[4096];
             int size = ReadPath(folder, name);
-            if (size > 0 && !Inside(location, name[..size].TrimEnd('\\'))) return true;
-            GapDetail = size == 0 ? "delete parent unavailable" : "delete in Git metadata";
-            return false;
+            if (size == 0)
+            {
+                GapDetail = "delete parent unavailable";
+                return false;
+            }
+            var path = name[..size].TrimEnd('\\');
+            foreach (var directory in directories)
+                if (Inside(directory.Location, path))
+                {
+                    GapDetail = "delete in Git metadata";
+                    return false;
+                }
+            return true;
         }
 
         static bool Inside(ReadOnlySpan<char> path, ReadOnlySpan<char> root) =>

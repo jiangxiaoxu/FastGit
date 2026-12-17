@@ -20,6 +20,42 @@ public sealed class StatScanTests : IDisposable
     public void CandidateLimitUsesOnePercentOrTheMinimum(int entries, int expected) =>
         Assert.Equal(expected, StatScan.CandidateLimit(entries));
 
+    [Theory]
+    [InlineData(4097, 4096)]
+    [InlineData(81920, 4096)]
+    [InlineData(81921, 4097)]
+    [InlineData(517244, 25863)]
+    [InlineData(int.MaxValue, 107374183)]
+    public void MetadataLimitUsesFivePercentOrTheMinimum(int entries, int expected) =>
+        Assert.Equal(expected, StatScan.MetadataLimit(entries));
+
+    [Fact]
+    public void OnlyConfirmedSizeChangesUseTheExtraSlots()
+    {
+        var small = new StatScan.CandidateBudget(4097);
+        for (int i = 0; i < 512; i++) Assert.Equal(i, small.Reserve(StatMatch.Recheck));
+        Assert.Equal(512, small.Reserve(StatMatch.SizeChanged));
+        Assert.False(small.Exceeded);
+        Assert.Equal(-1, small.Reserve(StatMatch.Missing));
+        Assert.True(small.Exceeded);
+        var large = new StatScan.CandidateBudget(517244);
+        for (int i = 0; i < large.Capacity; i++)
+            Assert.Equal(i, large.Reserve(i < 5173 ? StatMatch.Recheck : StatMatch.SizeChanged));
+        Assert.False(large.Exceeded);
+        Assert.Equal(-1, large.Reserve(StatMatch.SizeChanged));
+        Assert.True(large.Exceeded);
+    }
+
+    [Fact]
+    public void MetadataBudgetRequiresNonzeroGitSizeAndAccountsForWraparound()
+    {
+        var entry = default(IndexEntry) with { Size = 4 };
+        Assert.True(StatScan.SizeChanged(entry, 5));
+        Assert.False(StatScan.SizeChanged(entry, (1L << 32) + 4));
+        Assert.False(StatScan.SizeChanged(entry with { Size = 0x80000000 }, 1L << 32));
+        Assert.False(StatScan.SizeChanged(entry with { Size = 0 }, 1));
+    }
+
     [Fact]
     public void ConversionBatchesBoundBothFilterInputAndPathCount()
     {
@@ -229,6 +265,21 @@ public sealed class StatScanTests : IDisposable
         File.Delete(FilePath("file-001"));
         var candidates = StatScan.Candidates(scratch.FullName, index, true);
         Assert.Equal(new[] { "file-001", "file-512" }, candidates.Select(e => e.Path));
+
+        // Reuse the files above. Two missing names and 511 different
+        // sizes fit, but 513 potential content checks still do not.
+        foreach (var data in entries) WriteUInt32BigEndian(data.AsSpan(36), 5);
+        var sizes = GitIndex.Parse(Create(2, entries));
+        Assert.Equal(sizes.Entries, StatScan.Candidates(scratch.FullName, sizes, true));
+        Assert.Equal(sizes.Entries, TreeScan.Read(scratch.FullName, sizes, true, 1_800_000_000).Candidates);
+        foreach (var data in entries)
+        {
+            WriteUInt32BigEndian(data.AsSpan(36), 4);
+            data[8] ^= 1;
+        }
+        var touches = GitIndex.Parse(Create(2, entries));
+        Assert.Throws<NotSupportedException>(() => StatScan.Candidates(scratch.FullName, touches, true));
+        Assert.Throws<NotSupportedException>(() => TreeScan.Read(scratch.FullName, touches, true, 1_800_000_000));
 
         byte[][] missing = Enumerable.Range(0, 513).Select(i => Entry($"missing-{i:D3}")).ToArray();
         var limit = GitIndex.Parse(Create(2, missing[..512]));

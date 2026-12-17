@@ -1,8 +1,11 @@
+using System.Text;
+
 namespace FastGit;
 
 // 查找从根开始的第一个纯未跟踪子树. 两个层级之间的目录折叠由 Git 决定.
 internal sealed class UntrackedPaths
 {
+    private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly HashSet<string> tracked = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> parents = new(StringComparer.OrdinalIgnoreCase);
 
@@ -116,52 +119,85 @@ internal sealed class UntrackedPaths
 
     public static bool Refresh(Git git, StatusRecords snapshot, string mode, HashSet<string> scopes)
     {
-        if (mode == "no") return true;
-        StatusRecords.RemoveDescendants(scopes);
-        // Replace precisely the scope Git enumerated, including any
-        // unchanged siblings brought into a compacted pathspec.
-        if (StatusRecords.Fits(scopes))
-            return ListOthers(git, snapshot, mode, scopes);
-        var paths = StatusRecords.Compact(scopes);
-        if (paths != null)
-            return ListOthers(git, snapshot, mode,
-                paths.ToHashSet(StringComparer.Ordinal));
+        if (mode == "no" || scopes.Count == 0) return true;
+        var groups = Batches(scopes);
+        if (groups == null) return ListOthers(git, snapshot, mode, null);
+        // A compacted query can include unchanged siblings. Replace
+        // precisely the scope Git enumerated.
+        if (groups.Count == 1) return ListOthers(git, snapshot, mode, groups[0]);
 
-        // Disjoint roots can arrive together, including delayed ReFS
-        // directory notifications. Bound both the number of processes
-        // and the UTF-16 command line. Apply all replies atomically.
-        if (scopes.Count <= 512)
+        int remaining = StatusRecords.ByteLimit;
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var group in groups)
         {
-            var groups = scopes.Chunk(128).ToArray();
-            if (groups.All(group => group.Sum(x => x.Length + 3) <= 16000))
-            {
-                var found = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var group in groups)
-                {
-                    var batch = ReadOthers(git, mode,
-                        group.ToHashSet(StringComparer.Ordinal));
-                    if (batch == null) return false;
-                    found.UnionWith(batch);
-                }
-                return snapshot.ReplaceUntracked(scopes, [.. found]);
-            }
+            var batch = ReadOthers(git.ListOthers(mode == "normal", group), ref remaining);
+            if (batch == null) return false;
+            found.UnionWith(batch);
         }
-        return ListOthers(git, snapshot, mode, null);
+        return snapshot.ReplaceUntracked(scopes, [.. found]);
+    }
+
+    // Plan all calls before starting Git. Besides the UTF-16 command
+    // line, bound the linear pathspec checks in ls-files for short names.
+    internal static List<HashSet<string>>? Batches(HashSet<string> scopes)
+    {
+        const int maxPaths = 1024, maxLength = 16000, maxCalls = 4;
+        StatusRecords.RemoveDescendants(scopes);
+        if (scopes.Count <= maxPaths && scopes.Sum(x => (long)x.Length + 3) <= maxLength)
+            return [scopes];
+        if (StatusRecords.Compact(scopes) is { } paths)
+            return [paths.ToHashSet(StringComparer.Ordinal)];
+        if (scopes.Count > maxPaths * maxCalls) return null;
+
+        List<HashSet<string>> groups = [];
+        var group = new HashSet<string>(StringComparer.Ordinal);
+        int length = 0;
+        foreach (string path in scopes)
+        {
+            int cost = path.Length + 3;
+            if (cost > maxLength) return null;
+            if (group.Count == maxPaths || length + cost > maxLength)
+            {
+                groups.Add(group);
+                if (groups.Count == maxCalls) return null;
+                group = new(StringComparer.Ordinal);
+                length = 0;
+            }
+            group.Add(path);
+            length += cost;
+        }
+        groups.Add(group);
+        return groups;
     }
 
     internal static bool ListOthers(Git git, StatusRecords snapshot,
         string mode, HashSet<string>? scopes)
     {
-        var found = ReadOthers(git, mode, scopes);
+        int remaining = StatusRecords.ByteLimit;
+        var found = ReadOthers(git.ListOthers(mode == "normal", scopes), ref remaining);
         return found != null && snapshot.ReplaceUntracked(scopes, found);
     }
 
-    private static string[]? ReadOthers(Git git, string mode,
-        HashSet<string>? scopes)
+    internal static string[]? ReadOthers(Result response, ref int remaining)
     {
-        var response = git.ListOthers(mode == "normal", scopes);
         if (response.Code != 0 || response.Error.Length != 0 ||
-            response.Output.Length > 4 * 1024 * 1024) return null;
-        return response.Utf8.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            response.Output.Length > remaining) return null;
+
+        // Budget short names for the string and its reference, across
+        // all calls. Decode each field without a second full UTF-16 copy.
+        ReadOnlySpan<byte> data = response.Output;
+        int count = 0;
+        foreach (var part in data.Split((byte)0))
+        {
+            if (data[part].IsEmpty) continue;
+            remaining -= Math.Max(32, data[part].Length + 1);
+            if (remaining < 0) return null;
+            count++;
+        }
+        var paths = new string[count];
+        int index = 0;
+        foreach (var part in data.Split((byte)0))
+            if (!data[part].IsEmpty) paths[index++] = Utf8.GetString(data[part]);
+        return paths;
     }
 }

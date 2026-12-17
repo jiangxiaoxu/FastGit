@@ -90,8 +90,8 @@ function Test-Running([bool]$Watching) {
 		throw "Expected Git path only in the detailed output: $full"
 	}
 	if ($before.failedDiscoveries -ne 0 -or $full.Contains('Candidate limit') -ne $Watching -or
-		($Watching -and $before.candidateLimit -ne 512) -or
-		(!$Watching -and $null -ne $before.candidateLimit)) {
+		($Watching -and ($before.candidateLimit -ne 512 -or $before.metadataCandidateLimit -ne 4096)) -or
+		(!$Watching -and ($null -ne $before.candidateLimit -or $null -ne $before.metadataCandidateLimit))) {
 		throw "Unexpected scan budget or eager index read: $full"
 	}
 

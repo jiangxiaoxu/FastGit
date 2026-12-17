@@ -54,13 +54,13 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         private int[] queue = null!;
         private int queued = 1;
         private bool[] visited = null!;
-        private readonly byte[] state = new byte[index.Entries.Length];
+        private readonly StatMatch[] state = new StatMatch[index.Entries.Length];
         private readonly UInt128[] ids = new UInt128[index.Entries.Length];
-        private readonly int candidateLimit = StatScan.CandidateLimit(index.Entries.Length);
+        private readonly StatScan.CandidateBudget candidates = new(index.Entries.Length);
         private readonly List<string> others = [];
         private readonly List<string> folders = [];
         private readonly PathBudget budget = new();
-        private int otherCount, changed;
+        private int otherCount;
 
         private ReadOnlySpan<char> Name(int id)
         {
@@ -150,21 +150,22 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
         {
             Walk(idsOnly: false);
             // 先限制候选量, 批量删除无需为每项单独打开父目录后才回退.
-            var selected = new int[candidateLimit];
+            var selected = new int[candidates.Capacity];
             int count = 0;
             for (int i = 0; i < state.Length; ++i)
             {
-                if (state[i] == 1) continue;
-                if (count == selected.Length) throw new NotSupportedException("Too many tracked changes for tree scan.");
+                if (state[i] == StatMatch.Clean) continue;
+                if (state[i] == StatMatch.Missing && candidates.Reserve(state[i]) < 0)
+                    throw new NotSupportedException("Too many tracked changes for tree scan.");
                 selected[count++] = i;
             }
-            var candidates = new IndexEntry[count];
+            var entries = new IndexEntry[count];
             for (int i = 0; i < count; i++)
             {
                 stop.ThrowIfCancellationRequested();
                 int id = selected[i];
-                candidates[i] = index.Entries[id];
-                if (state[id] == 0) PathProbe.RequireMissing(Path.Combine(root, candidates[i].Path));
+                entries[i] = index.Entries[id];
+                if (state[id] == StatMatch.Missing) PathProbe.RequireMissing(Path.Combine(root, entries[i].Path));
             }
             if (queued != directories.Count)
             {
@@ -180,7 +181,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             // A wide untracked set can be enumerated by Git separately.
             // Keep the tracked scan and never expose a partial path list.
             if (otherCount != others.Count)
-                return new(candidates, [], queued, otherCount)
+                return new(entries, [], queued, otherCount)
                 {
                     FileIds = ids
                 };
@@ -188,7 +189,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
             if (new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase).Count != paths.Length)
                 throw new NotSupportedException("Ambiguous untracked paths in tree scan.");
             Array.Sort(paths, GitPath.Compare);
-            return new(candidates, paths, queued, otherCount)
+            return new(entries, paths, queued, otherCount)
             {
                 Root = root,
                 FileIds = ids,
@@ -279,7 +280,7 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                             ids[id] = fileId;
                         continue;
                     }
-                    if (state[id] != 0 || (folder && !link))
+                    if (state[id] != StatMatch.Missing || (folder && !link))
                         throw new NotSupportedException("Ambiguous tracked file.");
                     // Directory entries can retain the old size and
                     // timestamps after a write through another hard link.
@@ -289,12 +290,12 @@ internal sealed unsafe partial record TreeScan(IndexEntry[] Candidates,
                     disk[relative.Length] = '\0';
                     ref readonly var entry = ref index.Entries[id];
                     fixed (char* file = buffer)
-                        state[id] = !link && entry.Mode != 0xa000 &&
-                            StatScan.MatchesFile(index, entry, trustCTime,
-                                file, indexSeconds) ? (byte)1 : (byte)2;
+                        state[id] = !link && entry.Mode is 0x81a4 or 0x81ed
+                            ? StatScan.CompareFile(index, entry, trustCTime, file, indexSeconds)
+                            : StatMatch.Recheck;
                     // Count missing names after the walk. Stop early if
                     // known mismatches alone already exceed the limit.
-                    if (state[id] == 2 && Interlocked.Increment(ref changed) > candidateLimit)
+                    if (state[id] != StatMatch.Clean && candidates.Reserve(state[id]) < 0)
                         throw new NotSupportedException("Too many tracked changes for tree scan.");
                 }
             }

@@ -10,7 +10,9 @@ namespace FastGit;
 // every later write can be reported under that other name alone.
 internal sealed class IgnoreInputs
 {
-    internal const int Capacity = 128 * 1024;
+    // EXCLUDE_MAP_SIZE includes 64 bytes of identity and digest per
+    // NUL-terminated UTF-8 name. Only copy the part the reader filled.
+    internal const int Capacity = 4 * 1024 * 1024;
     private const int Limit = 4096;
     internal const long ReadLimit = 4 * 1024 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);

@@ -81,12 +81,10 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
 
         var next = StatScan.Current(entry, stamp.Length, stamp.Created.ToFileTimeUtc(), stamp.Modified.ToFileTimeUtc());
         bool same = StatScan.Matches(index, next, layout.TrustCTime);
-        uint size = next.Size;
-
         if (same && !IsRacy(entry.MTimeSeconds) &&
             !IsSmudged(index, entry))
             return new(stamp, false, null);
-        if (entry.Size != 0 && entry.Size != size)
+        if (StatScan.SizeChanged(entry, stamp.Length))
             return new(stamp, true, null);
         return new(stamp, null, same ? null : next);
     }
@@ -94,8 +92,9 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
     // Resolve size changes and clean stat hits before batching the
     // remaining attribute lookups. Re-read the file type and stamp for
     // every preview, even if no second notification has arrived.
-    public IEnumerable<(IndexEntry Entry, FileCheck State)> Inspect(
+    public bool TryInspect(
         IEnumerable<IndexEntry> entries, bool refreshing,
+        Func<IndexEntry, FileCheck, bool> apply, int checks,
         Dictionary<string, Probe>? previews = null, CancellationToken stop = default)
     {
         List<(IndexEntry Entry, Probe Stat)>? pending = null;
@@ -106,13 +105,18 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
             var stat = InspectStat(entry, refreshing,
                 previews != null && previews.TryGetValue(entry.Path,
                     out var preview) ? preview : null);
+            // A file can change again after discovery. Reapply the
+            // content budget before reading attributes or running Git.
+            if ((stat.Stamp == default || !StatScan.SizeChanged(entry, stat.Stamp.Length)) &&
+                --checks < 0) return false;
             if (stat.Dirty is { } dirty)
-                yield return (entry,
-                    new FileCheck(stat.Stamp, dirty, stat.Update));
+            {
+                if (!apply(entry, new(stat.Stamp, dirty, stat.Update))) return false;
+            }
             else
                 (pending ??= []).Add((entry, stat));
         }
-        if (pending == null) yield break;
+        if (pending == null) return true;
         stop.ThrowIfCancellationRequested();
         LoadAttributes(pending.Select(x => x.Entry.Path), stop);
         var modified = CheckConversions(pending, stop);
@@ -125,8 +129,9 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
             var result = new FileCheck(stat.Stamp, dirty,
                 dirty ? null : stat.Update);
             checkedPaths[entry.Path] = result;
-            yield return (entry, result);
+            if (!apply(entry, result)) return false;
         }
+        return true;
     }
 
     private void LoadAttributes(IEnumerable<string> paths, CancellationToken stop)
@@ -269,10 +274,15 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
             canScopeDiff &= IsRegular(e) && !IsSmudged(index, e);
         }
         var plan = new RefreshPlan(canScopeDiff);
+        bool Include(IndexEntry entry, FileCheck check)
+        {
+            plan.Set(entry, check);
+            return true;
+        }
         if (index.Entries.Length <= 4096)
         {
-            foreach (var (e, check) in Inspect(index.Entries, true, stop: stop))
-                plan.Set(e, check);
+            // A small explicit refresh can still check every entry.
+            TryInspect(index.Entries, true, Include, index.Entries.Length, stop: stop);
         }
         else
         {
@@ -295,8 +305,9 @@ internal sealed class WorktreeFiles(RepositoryLayout layout, GitIndex index, Git
                 if (check.Code != 0 || check.Output.Length != 0 || check.Error.Length != 0)
                     throw new NotSupportedException("special file requires Git");
             }
-            foreach (var (entry, state) in Inspect(
-                candidates.Where(IsRegular), true, stop: stop)) plan.Set(entry, state);
+            if (!TryInspect(candidates.Where(IsRegular), true, Include,
+                StatScan.CandidateLimit(index.Entries.Length) - special.Length, stop: stop))
+                throw new NotSupportedException("Too many stat candidates for an incremental refresh.");
             if (ids != null)
             {
                 // A confirmed deletion has no ID until the name returns.
