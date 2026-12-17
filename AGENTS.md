@@ -63,6 +63,15 @@ Rust component), pass `NO_RUST=1` to skip the cargo step:
 & C:\git-sdk-64\usr\bin\bash.exe -c "make -j15 NO_RUST=1"
 ```
 
+For FastGit work, prefer the workspace-scoped SDK prepared by
+`contrib/fastgit/scripts/Prepare-Portable.ps1`. It reuses or downloads the
+pinned toolchain under `artifacts/sdk/git-sdk-x86_64-minimal` and the matching
+PortableGit base under `artifacts/portable-base`. The script verifies SHA-256
+values and does not install tools globally or change the system `PATH`.
+Use `contrib/fastgit/scripts/Build-NativeGit.ps1` with those two directories
+for the `FASTGIT=1` native build. See `contrib/fastgit/BUILD.md` for the exact
+commands and the non-login shell requirements.
+
 ### Run Specific Tests
 
 ```bash

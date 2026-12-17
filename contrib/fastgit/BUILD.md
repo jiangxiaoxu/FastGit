@@ -26,6 +26,32 @@ assembler and `just setup`. Use `just portable` for the ZIP alone.
 `just setup` reads the verified ZIP, prepares the installer tree and
 builds both executables from the same binaries, notices and source.
 
+### Workspace Git SDK
+
+FastGit uses a workspace-scoped UCRT64 toolchain. Run
+`contrib/fastgit/scripts/Prepare-Portable.ps1` before the first native build.
+The script verifies pinned SHA-256 values and reuses these paths when they are
+already present.
+
+- `artifacts/sdk/git-sdk-x86_64-minimal` contains `bash`, `make`, `gcc` and
+  `strip`.
+- `artifacts/portable-base/PortableGit-2.56.1.2-64-bit` contains the matching
+  reference Git runtime.
+
+The preparation script does not install tools globally or modify the system
+`PATH`. For a direct native build, use the prepared trees explicitly.
+
+```powershell
+& ./contrib/fastgit/scripts/Prepare-Portable.ps1
+& ./contrib/fastgit/scripts/Build-NativeGit.ps1 `
+    -SdkRoot ./artifacts/sdk/git-sdk-x86_64-minimal `
+    -PortableRoot ./artifacts/portable-base/PortableGit-2.56.1.2-64-bit
+```
+
+The native script invokes a non-login SDK shell with `MSYSTEM=UCRT64`,
+`FASTGIT=1` and `NO_RUST=1`. Use `-NoStrip` when inspecting the unstripped
+build product.
+
 Build a release from a clean commit. Each package carries its source at
 `usr/share/fastgit/source.zip`. The same archive is available under
 `artifacts/source`. To rebuild unmodified extracted source, pass the
