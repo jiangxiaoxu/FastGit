@@ -18,7 +18,7 @@
 #  endif
 #endif
 
-int online_cpus(void)
+static int count_cpus(int physical MAYBE_UNUSED)
 {
 #ifdef NO_PTHREADS
 	return 1;
@@ -38,6 +38,11 @@ int online_cpus(void)
 				while (offset < len) {
 					PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (buf + offset);
 					offset += info->Size;
+					/* Each RelationProcessorCore record describes one physical core. */
+					if (physical) {
+						n_cores++;
+						continue;
+					}
 					/* The threads within a core always share a single group. We need to count the bits in the mask to get a thread count. */
 					for (KAFFINITY mask = info->Processor.GroupMask[0].Mask; mask; mask >>= 1)
 						n_cores += mask &1;
@@ -81,6 +86,18 @@ int online_cpus(void)
 	return 1;
 #endif
 }
+
+int online_cpus(void)
+{
+	return count_cpus(0);
+}
+
+#ifdef WITH_FASTGIT
+int online_cores(void)
+{
+	return count_cpus(1);
+}
+#endif
 
 int init_recursive_mutex(pthread_mutex_t *m)
 {

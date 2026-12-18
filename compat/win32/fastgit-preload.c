@@ -436,7 +436,7 @@ static void append_entry(struct fastgit_listing *scan, const struct tracked_entr
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload,
-					     unsigned int *pending, int *limit)
+					     unsigned int *pending)
 {
 	struct fastgit_listing *scan;
 	struct bitmap *matches = NULL;
@@ -473,7 +473,6 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		serial = scan;
 		return NULL;
 	}
-	*limit = !scan->ticket || scan->view.refs ? 4 : 16;
 	if (scan->use_fscache) {
 		/* Native workers own disjoint index slots. Refresh and diff
 		 * can keep using their merged FSCache as in ordinary Git. */

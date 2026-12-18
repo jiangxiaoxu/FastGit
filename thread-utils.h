@@ -67,6 +67,9 @@ int dummy_pthread_init(void *);
 #endif
 
 int online_cpus(void);
+#ifdef WITH_FASTGIT
+int online_cores(void);
+#endif
 int init_recursive_mutex(pthread_mutex_t*);
 
 

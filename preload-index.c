@@ -26,8 +26,7 @@
 static struct fscache *fscache;
 
 /*
- * Mostly randomly chosen maximum thread counts: we
- * cap the parallelism to 20 threads, and we want
+ * By default we cap the parallelism to 20 threads, and we want
  * to have at least 500 lstat's per thread for it to
  * be worth starting a thread.
  */
@@ -140,13 +139,12 @@ void preload_index(struct index_state *index,
 		   const struct pathspec *pathspec,
 		   unsigned int refresh_flags)
 {
-	int threads = 0, i, work, offset;
-	struct thread_data data[MAX_PARALLEL];
+	int threads = 0, i, offset;
+	struct thread_data stack[MAX_PARALLEL], *data = stack;
 	struct progress_data pd;
 	int t2_sum_lstat = 0;
 	int core_preload_index = 1;
 	unsigned int entries = index->cache_nr;
-	int max_parallel = MAX_PARALLEL;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan;
 #endif
@@ -159,7 +157,7 @@ void preload_index(struct index_state *index,
 			threads = 2;
 	}
 #ifdef WITH_FASTGIT
-	scan = fastgit_begin_preload(index, pathspec, threads >= 2, &entries, &max_parallel);
+	scan = fastgit_begin_preload(index, pathspec, threads >= 2, &entries);
 	if (scan && !fastgit_preload_uses_fscache(scan)) {
 		/* The queue contains only matching entries without a proof. */
 		pathspec = NULL;
@@ -179,11 +177,20 @@ void preload_index(struct index_state *index,
 	trace2_region_enter("index", "preload", NULL);
 
 	trace_performance_enter();
-	if (threads > max_parallel)
-		threads = max_parallel;
+#ifdef WITH_FASTGIT
+	if (scan) {
+		int cores = online_cores();
+
+		threads = min(threads, cores);
+		trace2_data_intmax("fastgit", index->repo, "tracked/workers", threads);
+	} else
+#endif
+	if (threads > MAX_PARALLEL)
+		threads = MAX_PARALLEL;
 	offset = 0;
-	work = DIV_ROUND_UP(entries, threads);
-	memset(&data, 0, sizeof(data));
+	if (threads > MAX_PARALLEL)
+		ALLOC_ARRAY(data, threads);
+	memset(data, 0, sizeof(*data) * threads);
 
 	memset(&pd, 0, sizeof(pd));
 	if (refresh_flags & REFRESH_PROGRESS && isatty(2)) {
@@ -204,10 +211,10 @@ void preload_index(struct index_state *index,
 		if (pathspec)
 			copy_pathspec(&p->pathspec, pathspec);
 		p->offset = offset;
-		p->nr = work;
+		p->nr = DIV_ROUND_UP(entries - offset, threads - i);
 		if (pd.progress)
 			p->progress = &pd;
-		offset += work;
+		offset += p->nr;
 		err = pthread_create(&p->pthread, NULL, preload_thread, p);
 
 		if (err)
@@ -231,6 +238,8 @@ void preload_index(struct index_state *index,
 			clear_pathspec(&data[i].pathspec);
 	}
 
+	if (data != stack)
+		free(data);
 	trace_performance_leave("preload index");
 
 	trace2_data_intmax("index", NULL, "preload/sum_lstat", t2_sum_lstat);

@@ -2722,6 +2722,15 @@ static int valid_cached_dir(struct dir_struct *dir,
 	if (untracked->check_only != !!check_only)
 		return 0;
 
+#ifdef WITH_FASTGIT
+	/* An already valid empty leaf has no names to match and no local
+	 * exclude file to refresh. Its parent has checked the path. */
+	if (dir->internal.fastgit_native_untracked && path->len && !check_only &&
+	    !untracked->dirs_nr && !untracked->untracked_nr &&
+	    is_null_oid(&untracked->exclude_oid))
+		return 1;
+#endif
+
 	/*
 	 * prep_exclude will be called eventually on this directory,
 	 * but it's called much later in last_matching_pattern(). We

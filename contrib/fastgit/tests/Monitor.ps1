@@ -94,13 +94,14 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
         if ($Shared -and $step -eq 'cold') {
             $journal = (Get-Stats).journal
             $count = Get-FastGitTraceValue $trace 'tracked/fscache'
+            $workers = Get-FastGitTraceValue $trace 'tracked/workers'
             $handoff = Get-FastGitTraceValue $trace 'directory/preload_fscache'
-            Write-Host "Shared preload. Journal=$journal, tracked=$count, directory=$handoff."
+            Write-Host "Shared preload. Journal=$journal, workers=$workers, tracked=$count, directory=$handoff."
         }
         if ($Shared -and !$journal) { continue }
         $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
         if ($Shared -and $step -eq 'cold') {
-            if ($count -ne 1026 -or $handoff -ne 1 -or $null -ne $attempted -or
+            if ($workers -notin 1, 2 -or $count -ne 1026 -or $handoff -ne 1 -or $null -ne $attempted -or
                 (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
                 throw "Expected one shared preload. Tracked $count, prefetched $attempted"
             }

@@ -10,7 +10,7 @@ void fastgit_before_filter(void);
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload,
-					     unsigned int *pending, int *limit);
+					     unsigned int *pending);
 int fastgit_preload_uses_fscache(const struct fastgit_listing *scan);
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 			    const unsigned char id[16]);
