@@ -7,7 +7,7 @@ namespace FastGit;
 // not the individual writes made before the move. The volume journal
 // still reports those parents at their new locations. This evidence is
 // only good for one continuous read and one verified destination tree.
-internal sealed class ImportedDirectories
+internal sealed partial class ImportedDirectories
 {
     private const int UntimedChildren = 256;
     private const uint Data = 0x7, Create = 0x100, Basic = 0x8000;
@@ -22,19 +22,22 @@ internal sealed class ImportedDirectories
     private JournalFence? source;
     private ReadBudget readBudget;
     private long batch;
-    private bool rejected;
+    private bool rejected, rotationUnavailable;
 
     internal void Begin()
     {
         source = null;
-        rejected = false;
+        rejected = rotationUnavailable = false;
         records.Clear();
         locations.Clear();
     }
 
+    internal void RejectRotation() => rotationUnavailable = true;
+
     internal void Record(ParentId parent, UInt128 child, uint reason,
-        FileAttributes attributes)
+        FileAttributes attributes, uint source = 0)
     {
+        if (rejected || source != 0 || !parent.Extended) rotationUnavailable = true;
         if (rejected) return;
         // Keep the complete evidence or reject it. Check memory only when
         // the backing array needs to grow.
@@ -43,7 +46,7 @@ internal sealed class ImportedDirectories
             !ReadBudget.CanGrow(
                 (long)records.Count * 2 * Unsafe.SizeOf<Entry>()))
         {
-            rejected = true;
+            rejected = rotationUnavailable = true;
             return;
         }
         records.Add(new(parent.Value, child, parent.Extended,

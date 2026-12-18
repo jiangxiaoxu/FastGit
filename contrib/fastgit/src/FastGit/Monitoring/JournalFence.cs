@@ -67,6 +67,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public HashSet<string>? LinkParents;
         public List<string>? StructuralParents;
         public bool UnsafeDirectory;
+        public DirectoryRotation? Rotation;
 
         internal void ObserveParent(ParentId id, string parent)
         {
@@ -679,6 +680,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ntfs = default;
         List<ParentId>? missing = null;
         UInt128 unlinkTarget = 0;
+        (string Path, UInt128 Id)? mixed = null, moving = null;
         int worktreeParents = 0;
         ambiguous = false;
         candidate = null;
@@ -751,9 +753,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     GapDetail = "directory casing";
                 else if (path[..length].TrimEnd('\\').Length == _root.Length)
                     GapDetail = "root deletion";
+                else if (!id.Edits.Unsafe) GapDetail = "incomplete deletion";
+                else if (mixed != null || !id.Extended || capture == null ||
+                    !id.DeletedSubtree || VolumeFormat != "ReFS")
+                    GapDetail = "mixed deletion";
                 else
-                    GapDetail = id.Edits.Unsafe ? "mixed deletion" : "incomplete deletion";
-                return DeletedDirectory;
+                {
+                    // A single affected survivor may be a staging area.
+                    // Resolve every other parent before checking the move.
+                    string area = path[(_root.Length + 1)..length]
+                        .TrimEnd('\\').ToString().Replace('\\', '/');
+                    mixed = (area, id.Value);
+                    changed.Add(area);
+                }
+                if (GapDetail != null) return DeletedDirectory;
             }
             capture?.Locate(id, changed.Count == before ? null : changed[^1]);
             if (changed.Count == before &&
@@ -768,6 +781,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
             if (parent.Equals(".git", cmp) || parent.StartsWith(".git/", cmp))
                 continue;
+            if (id.UnsafeDirectory)
+                moving = files.UnsafeDirectory || !id.Extended ? null : (parent, id.Value);
             files.ObserveParent(id, parent);
             if (++worktreeParents == 1)
             {
@@ -787,6 +802,21 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 return "USN parent open failed: 87";
             }
             transient = missing.Count;
+            capture = null;
+        }
+        if (mixed is { } failedArea)
+        {
+            budget.Extend(busy: true);
+            if (candidate != null || moving is not { } origin ||
+                ConfirmRotation(origin, failedArea, start, end, buffer, budget)
+                    is not { } rotation)
+            {
+                GapDetail = "mixed deletion";
+                return DeletedDirectory;
+            }
+            files.Rotation = rotation;
+            files.DataWrite = files.RuleWrite = null;
+            ambiguous = true;
             capture = null;
         }
         if (budget.Expired) return TimeLimit();
@@ -920,6 +950,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             return false;
         long next = ReadInt64LittleEndian(data);
         data = data[8..];
+        int firstLength = data.Length;
         long previous = position;
         while (!data.IsEmpty)
         {
@@ -930,6 +961,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
             }
             int size = RecordSize(data, previous, next, out long usn, out bool extended);
             if (size == 0) return false;
+            if (usn == previous && data.Length != firstLength ||
+                ReadUInt16LittleEndian(data[6..]) != 0)
+                source?.capture?.RejectRotation();
             previous = usn;
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
             var child = ReadId(data[8..], extended);
@@ -964,6 +998,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 observeFile?.Invoke(child.Value);
             if (id.Value == 0)
             {
+                source?.capture?.RejectRotation();
                 // Keep all earlier writes and link changes. Only the
                 // final close can be explained by a separate history read.
                 if (source == null || !extended || reason != 0x80000200 ||
@@ -1011,7 +1046,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             // directory swap. Keep that uncertainty across page breaks.
             const uint create = 0x100;
             const uint reparse = 0x100000;
-            source?.capture?.Record(id, child.Value, reason, attrs);
+            source?.capture?.Record(id, child.Value, reason, attrs,
+                ReadUInt32LittleEndian(data[(offset + 4)..]));
             source?.snapshots?.Observe(id.Value, child.Value, reason, attrs,
                 ReadUInt32LittleEndian(data[(offset + 4)..]));
             ref var current = ref parents[parent];

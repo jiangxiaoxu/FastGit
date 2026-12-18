@@ -194,6 +194,12 @@ internal sealed class Observation : IDisposable
             if (events.Exists(item => item.Path.Equals(name, cmp))) index = true;
         }
 
+        if (gap == null && edits.Rotation is { } rotation &&
+            !rotation.Match(paths, parents, ref rules, edits))
+        {
+            gap = JournalFence.DeletedDirectory;
+            detail = "unmatched deletion";
+        }
         rules |= ignoreInputs.Changed(layout.Root, HasJournal ? RootIdentity.Volume : null, paths);
         if (rules && parents.Count == 1 && edits.RuleWrite is { } rule &&
             parents.Contains(rule.Parent) && ignoreInputs.Matches(layout.Root, RootIdentity.Volume, rule))
