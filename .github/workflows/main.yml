@@ -68,10 +68,10 @@ jobs:
           "Test volume $([IO.DriveInfo]::new($temp).DriveFormat)"
 
       - name: Test the development backend against stock Git
-        run: just test
+        run: just test all
 
       - name: Test the standalone NativeAOT build
-        run: just test-publish
+        run: just test-publish all
 
       - name: Test the Git LFS protocol and snapshots
         run: just test-lfs
@@ -95,7 +95,7 @@ jobs:
           just test-hot-update $archive
 
       - name: Test the packaged Git, LFS and live upgrades
-        run: just test-portable
+        run: just test-portable all
 
       - name: Check LFS on the other filesystem when available
         run: |

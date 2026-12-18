@@ -60,7 +60,7 @@ function Read-Checked([string[]]$Command, [string]$Pattern, [switch]$Trace) {
 			throw "Expected exactly one native $builtin for $Command"
 		}
 	}
-	if ($bundled) { Get-Stats }
+	if ($bundled) { Get-Stats -Program $client }
 }
 
 function Test-DirectoryCache($Stats) {

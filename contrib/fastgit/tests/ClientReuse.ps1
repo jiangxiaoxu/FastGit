@@ -59,7 +59,7 @@ function Read-Client([string]$Caller, [string[]]$Command, [int]$ExpectedExit = 0
 		})
 		if ($prints.Count -ne 1) { throw "Expected one foreground status printer for $Caller $Command" }
 	}
-	Get-Stats
+	Get-Stats -Program $client
 }
 
 function Assert-Shared(

@@ -5,7 +5,7 @@ using namespace System.IO.Compression
 
 param(
 	[Parameter(Mandatory)][string]$Dist,
-	[string]$PreviousZip,
+	[string[]]$PreviousZip,
 	[string]$Payload = "$PSScriptRoot/../../../artifacts/managed/update/payload.zip"
 )
 
@@ -24,8 +24,15 @@ foreach ($file in $update, $portable) {
 	$hash = (Get-FileHash -LiteralPath $file).Hash
 	if ($sums -notcontains "$hash  $name") { throw "Invalid checksum for $name" }
 }
-if ($PreviousZip -and ![Path]::IsPathFullyQualified($PreviousZip)) {
-	throw 'Use an absolute path to a trusted previous FastGit Portable ZIP.'
+if (!$PreviousZip) {
+	$PreviousZip = @('')
+} else {
+	foreach ($archive in $PreviousZip) {
+		if (![Path]::IsPathFullyQualified($archive)) {
+			throw 'Use an absolute path to a trusted previous FastGit Portable ZIP.'
+		}
+		if (![File]::Exists($archive)) { throw "Missing previous FastGit ZIP: $archive" }
+	}
 }
 $digest = (Get-FileHash -LiteralPath $Payload).Hash
 $utf8 = [Text.Encoding]::UTF8
@@ -48,7 +55,7 @@ function Invoke-Probe([string]$Action, [string]$Version, [string]$Failure) {
 	}
 }
 
-function New-Installation {
+function New-Installation([string]$PreviousZip) {
 	# Start with the shipping binaries. Model the Inno layout and hard
 	# links without running an installer or reading the machine registry.
 	[ZipFile]::ExtractToDirectory(($PreviousZip ? $PreviousZip : $portable), $root)
@@ -104,8 +111,6 @@ function Assert-Clean {
 }
 
 function Test-Current {
-	Assert-Installation $current
-	Invoke-Probe '--check' $tag
 	# A no-op must succeed without replacing the fingerprint.
 	$hold = [File]::Open($build, 'Open', 'Read', 'ReadWrite')
 	try { Invoke-Probe '--apply' $tag } finally { $hold.Dispose() }
@@ -500,33 +505,55 @@ function Test-Live {
 	}
 }
 
+function New-UpdateEnvironment {
+	@{
+		SystemRoot = $env:SystemRoot
+		PATH = "$root\cmd;$([Environment]::SystemDirectory);$env:SystemRoot"
+		USERPROFILE = $sandbox
+		APPDATA = $sandbox
+		LOCALAPPDATA = $sandbox
+		HOME = $sandbox
+		TEMP = $sandbox
+		TMP = $sandbox
+		GIT_CONFIG_GLOBAL = "$sandbox/empty.config"
+		GIT_CONFIG_NOSYSTEM = '1'
+		GIT_TERMINAL_PROMPT = '0'
+		BASH_ENV = ''
+	}
+}
+
+function Test-HotUpdateArchive([string]$PreviousZip, [switch]$CheckSameVersion) {
+	$sandbox = New-TestSandbox
+	try {
+		$root = Join-Path $sandbox 'Git under test'
+		$repo = Join-Path $sandbox 'worktree'
+		$state = Join-Path $root '.fastgit-update'
+		$git = Join-Path $root 'cmd\git.exe'
+		$direct = Join-Path $root 'ucrt64\bin\git.exe'
+		$client = Join-Path $root 'ucrt64\bin\fastgit-client.dll'
+		$fingerprint = 'ucrt64/libexec/fastgit/fastgit-daemon.build'
+		$build = Join-Path $root $fingerprint
+		$manager = [Path]::ChangeExtension($build, 'exe')
+		$custom = Join-Path $root 'user-notes.txt'
+		$isolated = New-UpdateEnvironment
+		$current = New-Installation $PreviousZip
+		if ($PreviousZip) { Test-Live }
+		Assert-Installation $current
+		Invoke-Probe '--check' $tag
+		# Retry and tamper checks depend only on the resulting version.
+		if ($CheckSameVersion) { Test-Current }
+	} finally {
+		Remove-TestSandbox @()
+	}
+}
+
+# Share only the probe build. Each archive gets a fresh installation,
+# working tree, home and registration, including during recovery.
 $sandbox = New-TestSandbox
 $root = Join-Path $sandbox 'Git under test'
-$repo = Join-Path $sandbox 'worktree'
-$state = Join-Path $root '.fastgit-update'
-$git = Join-Path $root 'cmd\git.exe'
-$direct = Join-Path $root 'ucrt64\bin\git.exe'
-$client = Join-Path $root 'ucrt64\bin\fastgit-client.dll'
-$fingerprint = 'ucrt64/libexec/fastgit/fastgit-daemon.build'
-$build = Join-Path $root $fingerprint
-$manager = [Path]::ChangeExtension($build, 'exe')
-$custom = Join-Path $root 'user-notes.txt'
 $probe = Join-Path $sandbox 'probe\FastGit.Update.Probe.exe'
-$isolated = @{
-	SystemRoot = $env:SystemRoot
-	PATH = "$root\cmd;$([Environment]::SystemDirectory);$env:SystemRoot"
-	USERPROFILE = $sandbox
-	APPDATA = $sandbox
-	LOCALAPPDATA = $sandbox
-	HOME = $sandbox
-	TEMP = $sandbox
-	TMP = $sandbox
-	GIT_CONFIG_GLOBAL = "$sandbox/empty.config"
-	GIT_CONFIG_NOSYSTEM = '1'
-	GIT_TERMINAL_PROMPT = '0'
-	BASH_ENV = ''
-}
 try {
+	$isolated = New-UpdateEnvironment
 	# This is the only invocation of the production updater. --verify
 	# checks its embedded bytes without looking for a local installation.
 	$result = Invoke-Program $update @('--verify') $sandbox $isolated
@@ -545,9 +572,11 @@ try {
 		)
 		if ($LASTEXITCODE) { throw "HotUpdateProbe build failed ($LASTEXITCODE)" }
 	} finally { Pop-Location }
-	$current = New-Installation
-	if ($PreviousZip) { Test-Live }
-	Test-Current
+	for ($i = 0; $i -lt $PreviousZip.Count; $i++) {
+		$archive = $PreviousZip[$i]
+		if ($archive) { Write-Host "Testing live update from $archive" }
+		Test-HotUpdateArchive $archive -CheckSameVersion:($i -eq 0)
+	}
 } finally {
 	Remove-TestSandbox @()
 }

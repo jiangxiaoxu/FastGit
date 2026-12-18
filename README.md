@@ -96,23 +96,22 @@ verification can take as long as a fresh disk scan.
 ## Build a package
 
 The [build guide](contrib/fastgit/BUILD.md) lists the Windows SDK,
-.NET and compiler prerequisites. Run the following commands from a
-clean checkout with stock Git first on the test process's PATH.
+.NET and compiler prerequisites. Run this command at the root of a
+clean checkout.
 
 ```powershell
-just test
-just test-publish
-just test-lfs
 just package
-just test-setup
-just test-hot-update
-just test-portable
 ```
 
 The installer, Update EXE and portable ZIP are under `artifacts/dist`.
 Their names include the [FastGit version](contrib/fastgit/VERSION) and Git
 for Windows release. Verify downloads against the matching
 `FastGit-<version>-SHA256SUMS` file. Local builds are unsigned.
+
+During development, [test the affected area](contrib/fastgit/BUILD.md#validation).
+`just test` runs managed unit tests. For a built package, `just test-portable`
+runs a smoke test and `just test-portable list` shows the available groups
+and scripts.
 
 ## Origin and license
 

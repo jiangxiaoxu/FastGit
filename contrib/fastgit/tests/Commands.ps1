@@ -228,18 +228,18 @@ function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
 
 # Benchmarks can target older builds where --json already returned all counters.
 $statsQueries = @{}
-function Get-Stats([string]$Directory = $repo) {
-    if (!$statsQueries.ContainsKey($Exe)) {
-        $command = if ([IO.Path]::GetFileName($Exe) -eq 'git.exe') { 'fastgit' } else { 'self' }
+function Get-Stats([string]$Directory = $repo, [string]$Program = $Exe) {
+    if (!$statsQueries.ContainsKey($Program)) {
+        $command = if ([IO.Path]::GetFileName($Program) -eq 'git.exe') { 'fastgit' } else { 'self' }
         $query = $command, 'stats'
         # cmd/git.exe carries Git's version, e.g. 2.56.1.windows.2.
         if ($command -eq 'fastgit' -or
-            [version][Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).FileVersion -ge [version]'0.5.8') {
+            [version][Diagnostics.FileVersionInfo]::GetVersionInfo($Program).FileVersion -ge [version]'0.5.8') {
             $query += '--full'
         }
-        $statsQueries[$Exe] = $query + '--json'
+        $statsQueries[$Program] = $query + '--json'
     }
-    $result = Invoke-Program $Exe $statsQueries[$Exe] $Directory
+    $result = Invoke-Program $Program $statsQueries[$Program] $Directory
     [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }
 

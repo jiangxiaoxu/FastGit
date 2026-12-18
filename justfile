@@ -61,89 +61,31 @@ test-setup:
     pwsh -NoProfile -File {{backend}}/tests/SetupProcesses.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
 
-# Test the packaged command, LFS, extraction and a live upgrade.
-test-portable:
-    pwsh -NoProfile -File {{backend}}/tests/Portable.ps1 -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    foreach ($name in 'Integration', 'Stats', 'Formats', 'Discovery', 'Monitor', 'Refresh', 'Lock', 'Stress') { \
-        pwsh -NoProfile -File "{{backend}}/tests/$name.ps1" \
-            -Exe {{portable}}/cmd/git.exe -Git {{base}}/cmd/git.exe; \
-        if ($LASTEXITCODE) { exit $LASTEXITCODE } \
-    }
-    pwsh -NoProfile -File {{backend}}/tests/DeferredDeletes.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/DeferredNtfsDeletes.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/ClientReuse.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/SubmoduleReuse.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/CommitDiff.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/WorktreeDiff.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/LiteralDiffFiles.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/StatusOptions.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PathQueries.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/Listings.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/WarmStatus.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableLockScope.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableIndexQueue.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableLogs.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableIndex.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableIndexLookup.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/IndexChanges.ps1 \
-        -Exe {{portable}}/cmd/git.exe -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/IndexRenewal.ps1 \
-        -Exe {{portable}}/cmd/git.exe -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableWriter.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableWriterRoutes.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableWriterModes.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableSequencer.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableLifetime.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortablePriority.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableLfs.ps1 -Root {{portable}}; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableLfsCow.ps1 \
-        -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/PortableUpgrade.ps1 \
-        -Dist artifacts/dist; exit $LASTEXITCODE
+# Run the packaged smoke test, named groups or scripts, list, or all.
+test-portable $suite="smoke":
+    pwsh -NoProfile -File {{backend}}/tests/Run-Portable.ps1 \
+        -Root {{portable}} -Git {{base}}/cmd/git.exe -Suite $env:suite; exit $LASTEXITCODE
 
-# Test registered installation updates in disposable installation layouts.
-test-hot-update $previous="":
-    pwsh -NoProfile -File {{backend}}/tests/HotUpdate.ps1 \
-        -Dist artifacts/dist -PreviousZip ([string]$env:previous); exit $LASTEXITCODE
+# Test one or more previous ZIPs with one NativeAOT probe build.
+[extension(".ps1")]
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+test-hot-update *previous:
+    $ErrorActionPreference = 'Stop'
+    & "{{backend}}/tests/HotUpdate.ps1" -Dist artifacts/dist -PreviousZip $args
 
-# Check the managed cache and the standalone Git entry point.
-test:
-    just --justfile {{backend}}/justfile test; exit $LASTEXITCODE
+# Run managed unit tests, optionally filtered. Use all to include CLI comparisons.
+test $filter="":
+    if ($env:filter) { just --justfile {{backend}}/justfile test $env:filter } \
+    else { just --justfile {{backend}}/justfile test }; exit $LASTEXITCODE
 
-# Compare the standalone NativeAOT entry point with stock Git.
-test-publish:
-    just --justfile {{backend}}/justfile test-publish; exit $LASTEXITCODE
+# Compare selected development CLI tests with stock Git.
+test-cli $selector="Integration":
+    just --justfile {{backend}}/justfile test-cli $env:selector; exit $LASTEXITCODE
+
+# Compare selected standalone NativeAOT tests with stock Git.
+test-publish $selector="Integration":
+    just --justfile {{backend}}/justfile test-publish $env:selector; exit $LASTEXITCODE
 
 # Measure successive edits and native stat refreshes in temporary worktrees.
 benchmark-edit $iterations="30" $files="2000":

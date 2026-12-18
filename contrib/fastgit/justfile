@@ -1,5 +1,7 @@
 set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 
+cli_tests := "Integration,Formats,PathQueries,CommitDiff,StatusOptions,WorktreeDiff,Listings,Refresh"
+
 default:
     @just --list
 
@@ -7,18 +9,37 @@ default:
 build:
     dotnet build FastGit.slnx -c Release --nologo; exit $LASTEXITCODE
 
-# 运行单元测试, 并用官方 Git 验证独立入口
-test: build _units (_entry "src/FastGit/bin/Release/net10.0/fastgit.exe")
+# 运行单元测试, 可传 .NET 过滤条件, all 另跑全部开发版 CLI 测试
+test $filter="": build
+    @$options = @(); \
+    if ($env:filter -and $env:filter -ne 'all') { $options = '--filter', $env:filter }; \
+    dotnet test FastGit.slnx -c Release --no-build --nologo @options -- RunConfiguration.TreatNoTestsAsError=true; \
+    if ($LASTEXITCODE -or $env:filter -ne 'all') { exit $LASTEXITCODE }; \
+    just _entry all; exit $LASTEXITCODE
 
-_units:
-    dotnet test FastGit.slnx -c Release --no-build --nologo; exit $LASTEXITCODE
+# 用官方 Git 对照开发版 CLI, 可传逗号分隔的测试名或 all
+test-cli selector="Integration": (_check-cli selector) build (_entry selector)
 
-_entry exe:
-    $names = & ./scripts/Get-PackageNames.ps1; \
+_check-cli $selector:
+    @if ($env:selector -eq 'all') { exit 0 }; \
+    $available = '{{cli_tests}}'.Split(','); \
+    $seen = @{}; \
+    foreach ($item in ([string]$env:selector -split ',')) { \
+        $name = $item.Trim(); \
+        if ($name -notin $available) { throw "Unknown CLI test '$name'. Choose {{cli_tests}} or all." }; \
+        if ($seen.ContainsKey($name)) { throw "Duplicate CLI test '$name'." }; \
+        $seen[$name] = $true \
+    }
+
+_entry $selector $exe="src/FastGit/bin/Release/net10.0/fastgit.exe":
+    @$names = & ./scripts/Get-PackageNames.ps1; \
     $git = "../../artifacts/portable-base/Portable$($names.SourceRoot)/cmd/git.exe"; \
     if (!(Test-Path -LiteralPath $git)) { $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }; \
-    foreach ($name in 'Integration', 'Formats', 'PathQueries', 'CommitDiff', 'StatusOptions', 'WorktreeDiff', 'Listings', 'Refresh') { \
-        pwsh -NoProfile -File "tests/$name.ps1" -Exe '{{exe}}' -Git $git; \
+    $selected = if ($env:selector -eq 'all') { '{{cli_tests}}' } else { $env:selector }; \
+    foreach ($item in $selected -split ',') { \
+        $name = $item.Trim(); \
+        Write-Host "CLI test $name"; \
+        pwsh -NoProfile -File "tests/$name.ps1" -Exe $env:exe -Git $git; \
         if ($LASTEXITCODE) { exit $LASTEXITCODE } \
     }
 
@@ -26,8 +47,8 @@ _entry exe:
 publish:
     dotnet publish src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -o artifacts/publish --nologo; exit $LASTEXITCODE
 
-# 验收独立发布版
-test-publish: publish (_entry "artifacts/publish/fastgit.exe")
+# 用官方 Git 对照独立 NativeAOT 版, 与 test-cli 共用测试名
+test-publish selector="Integration": (_check-cli selector) publish (_entry selector "artifacts/publish/fastgit.exe")
 
 # 安装到当前用户目录并加入用户 PATH
 install: publish

@@ -111,9 +111,6 @@ fastgit self index inspect --json
 
 ```powershell
 Set-Location contrib/fastgit
-just build
-just test
-just test-publish
 just install
 ```
 
@@ -121,14 +118,20 @@ just install
 
 ## 集成版构建与验收
 
-在 Git 源码根目录执行. 工具链准备和安装包构建见[构建指南](BUILD.md).
+在 Git 源码根目录按改动范围选用[验收命令](BUILD.md#validation). 同一构建已通过的项目无需重复. 只改文档或版本号时跳过测试和升级矩阵. 重新打包后核对来源提交, 版本和 SHA-256. 实际升级后用安装目录的 `cmd\git.exe --version` 核对版本.
+
+- `just test` 只跑开发版单元测试. 可传 .NET 筛选条件, 如 `just test 'FullyQualifiedName~IndexQueueTests'`.
+- `just test-cli` 和 `just test-publish` 分别检查开发版和 NativeAOT 独立版, 默认只跑 `Integration`. 可指定脚本名, 如 `just test-cli Formats,Listings`.
+- `just portable` 构建集成版. 对已有构建, `just test-portable` 只跑冒烟测试. 用 `just test-portable list` 查看分组和脚本, 按需选用, 如 `just test-portable status,watch` 或 `just test-portable WarmStatus`.
+
+需要完整回归时显式传 `all`. `just test all` 包括单元测试和开发版 CLI 全套对照. 手动触发的 CI 保留完整覆盖.
+
+性能测试也从根目录按需执行.
 
 ```powershell
-just portable
-just test-portable
 just benchmark-edit 30 2000
 just benchmark-refresh 30 20000
 just benchmark D:\Repos\Example 30
 ```
 
-根目录的 `just test` 和 `just test-publish` 分别验收开发构建和独立版 NativeAOT 入口. `just test-portable` 验收集成版. `benchmark-edit` 和 `benchmark-refresh` 在临时仓库测量编辑后查询和显式索引刷新. `benchmark` 对指定工作树执行只读查询, 比较集成版与同版本官方 Git 的 stdout, stderr, 退出码和索引前后摘要, 并在计时前后以关闭缓存的 Git 核对状态. 结果不一致时不计算加速比. 报告保存在 `contrib/fastgit/artifacts/`. 详见[本机验证记录](docs/Validation.md).
+`benchmark-edit` 和 `benchmark-refresh` 在临时仓库测量编辑后查询和显式索引刷新. `benchmark` 对指定工作树执行只读查询, 比较集成版与同版本官方 Git 的 stdout, stderr, 退出码和索引前后摘要, 并在计时前后以关闭缓存的 Git 核对状态. 结果不一致时不计算加速比. 报告保存在 `contrib/fastgit/artifacts/`. 详见[本机验证记录](docs/Validation.md).
