@@ -48,6 +48,36 @@ public sealed class CacheFillsTests
     }
 
     [Fact]
+    public void ReclaimingRulesCancelsOnlyHitsOnTheEvictedDirectoryView()
+    {
+        var log = new CacheFills();
+        var hit = log.Begin(1, CacheKind.Directory, "all", true);
+        var cold = log.Begin(2, CacheKind.Directory, "all", false);
+        var added = new PathChange("docs/a", ChangeKind.Added);
+        log.Observe(17u);
+        log.Observe([added]);
+        var other = log.Begin(3, CacheKind.Directory, "normal", true);
+        var tracked = log.Begin(3, CacheKind.Tracked, "all", true);
+        var laterHit = log.Begin(4, CacheKind.Directory, "all", true);
+
+        log.DropDirectoryHits("all");
+        Assert.False(log.Owns(1, hit));
+        Assert.False(log.Owns(4, laterHit));
+        var removed = new PathChange("docs/b", ChangeKind.Removed);
+        log.Observe(18u);
+        log.Observe([removed]);
+        Assert.NotNull(log.Take(2, cold, out var ids, out var delta));
+        Assert.True(ids.SetEquals([17u, 18u]));
+        Assert.Equal([added, removed], delta);
+        foreach (var token in new[] { other, tracked })
+        {
+            Assert.NotNull(log.Take(3, token, out ids, out delta));
+            Assert.True(ids.SetEquals([18u]));
+            Assert.Equal([removed], delta);
+        }
+    }
+
+    [Fact]
     public void HotReadersDoNotEvictAColdWalkOrRepublishAnOlderDirectoryView()
     {
         var log = new CacheFills();
@@ -68,36 +98,95 @@ public sealed class CacheFillsTests
         Assert.Equal("Generated/new", Assert.Single(delta).Path);
     }
 
-    [Fact]
-    public void HistoryPressureKeepsARecentFillAndRebasesBothOffsets()
+    [Theory]
+    [InlineData(128 * 1024, 4)]
+    [InlineData(64 * 1024, 128)] // 16 MiB of UTF-16 names
+    public void LargePathHistoriesKeepEveryEventInOrder(int count, int length)
     {
         var log = new CacheFills();
-        var expired = log.Begin(1, CacheKind.Tracked, "a", true);
-        for (int i = 0; i < 256 * 1024 - 1; i++) log.Observe((UInt128)i);
-        log.Observe([new("old", ChangeKind.Modified)]);
-        var fresh = log.Begin(2, CacheKind.Directory, "b", false);
-        log.Observe(24u);
-        log.Observe([new("new", ChangeKind.Added)]);
-        log.Observe(25u);
-        Assert.False(log.Owns(1, expired));
-        Assert.NotNull(log.Take(2, fresh, out var ids, out var delta));
-        Assert.True(ids.SetEquals([24u, 25u]));
-        Assert.Equal("new", Assert.Single(delta).Path);
+        var first = log.Begin(1, CacheKind.Directory, "a", false);
+        var change = new PathChange(new string('a', length), ChangeKind.Modified);
+        var prefix = Enumerable.Repeat(change, count).ToList();
+        log.Observe(prefix);
+        var later = log.Begin(2, CacheKind.Directory, "b", false);
+        List<PathChange> tail = [new("Docs/A", ChangeKind.RenamedFrom),
+            new("Docs/a", ChangeKind.RenamedTo), change, change];
+        log.Observe(tail);
+        Assert.NotNull(log.Take(2, later, out _, out var delta));
+        Assert.Equal(tail, delta);
+        Assert.NotNull(log.Take(1, first, out _, out delta));
+        Assert.Equal(prefix.Concat(tail), delta);
     }
 
     [Fact]
-    public void LosingEitherHistoryRejectsTheEntireOutstandingFill()
+    public void LargeFileHistoriesDeduplicateIdsWithinEachFill()
     {
+        const int count = 256 * 1024;
         var log = new CacheFills();
+        var first = log.Begin(1, CacheKind.Tracked, "a", false);
+        for (int i = 0; i < count; i++) log.Observe((UInt128)i);
+        var later = log.Begin(2, CacheKind.Tracked, "b", false);
+        log.Observe(17u);
+        log.Observe((UInt128)count);
+        log.Observe(17u);
+        Assert.NotNull(log.Take(1, first, out var ids, out _));
+        Assert.True(ids.SetEquals(Enumerable.Range(0, count + 1).Select(i => (UInt128)i)));
+        Assert.NotNull(log.Take(2, later, out ids, out _));
+        Assert.True(ids.SetEquals([17u, (UInt128)count]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HistoryPressurePreservesPathsAndIdsForARecentFill(bool returnFirst)
+    {
+        var log = new CacheFills(historyBudget: 4096);
+        var first = log.Begin(1, CacheKind.Tracked, "a", false);
+        for (int i = 0; i < 30; i++) log.Observe((UInt128)i);
+        log.Observe([new("old", ChangeKind.Modified)]);
+        var fresh = log.Begin(2, CacheKind.Directory, "b", false);
+        var added = new PathChange("new", ChangeKind.Added);
+        log.Observe(24u);
+        log.Observe([added]);
+        if (returnFirst) Assert.NotNull(log.Take(1, first, out _, out _));
+        else Assert.True(log.Owns(1, first));
+        var modified = new PathChange(new string('b', 1400), ChangeKind.Modified);
+        log.Observe([modified]);
+        log.Observe(25u);
+        Assert.False(log.Owns(1, first));
+        Assert.NotNull(log.Take(2, fresh, out var ids, out var delta));
+        Assert.True(ids.SetEquals([24u, 25u]));
+        Assert.Equal([added, modified], delta);
+    }
+
+    [Fact]
+    public void NewFileIdsCanDisplaceAnOlderPathHistory()
+    {
+        var log = new CacheFills(historyBudget: 2048);
+        var first = log.Begin(1, CacheKind.Directory, "a", false);
+        log.Observe([new(new string('x', 600), ChangeKind.Removed)]);
+        var fresh = log.Begin(2, CacheKind.Tracked, "b", false);
+        Assert.True(log.Owns(1, first));
+        for (int i = 0; i < 10; i++) log.Observe((UInt128)i);
+        Assert.False(log.Owns(1, first));
+        Assert.NotNull(log.Take(2, fresh, out var ids, out var delta));
+        Assert.True(ids.SetEquals(Enumerable.Range(0, 10).Select(i => (UInt128)i)));
+        Assert.Empty(delta);
+    }
+
+    [Fact]
+    public void OversizedChangeRejectsTheEntireFillWithoutLeakingItsTail()
+    {
+        var log = new CacheFills(historyBudget: 2048);
         var token = log.Begin(1, CacheKind.Tracked, "a", false);
-        for (int i = 0; i <= 256 * 1024; i++) log.Observe((UInt128)i);
-        Assert.False(log.Owns(1, token));
+        log.Observe(17u);
+        log.Observe([new("before", ChangeKind.Added),
+            new(new string('x', 1100), ChangeKind.Modified), new("after", ChangeKind.Removed)]);
+        Assert.Null(log.Take(1, token, out var ids, out var delta));
+        Assert.Empty(ids);
+        Assert.Empty(delta);
         token = log.Begin(2, CacheKind.Directory, "b", false);
-        log.Observe(Enumerable.Repeat(new PathChange("file", ChangeKind.Added),
-            Repository.PendingPathLimit + 1).ToList());
-        Assert.False(log.Owns(2, token));
-        token = log.Begin(3, CacheKind.Tracked, "a", false);
-        Assert.NotNull(log.Take(3, token, out var ids, out var delta));
+        Assert.NotNull(log.Take(2, token, out ids, out delta));
         Assert.Empty(ids);
         Assert.Empty(delta);
     }

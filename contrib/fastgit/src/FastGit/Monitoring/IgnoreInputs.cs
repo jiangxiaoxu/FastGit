@@ -15,7 +15,16 @@ internal sealed class IgnoreInputs
     internal const long ReadLimit = 4 * 1024 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     private readonly record struct Rule(FileIdentity Id, long ChangeTime, UInt128 Low, UInt128 High);
-    private readonly Dictionary<string, Rule> files = new(StringComparer.Ordinal);
+    private readonly record struct Input(Rule Version, ulong Owners)
+    {
+        internal FileIdentity Id => Version.Id;
+    }
+
+    private readonly Dictionary<string, Input> files =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ulong> views =
+        new(StringComparer.Ordinal);
+    private ulong used;
     private readonly HashSet<UInt128> ids = [];
     private HashSet<UInt128>? touched;
     private ulong volume;
@@ -25,6 +34,8 @@ internal sealed class IgnoreInputs
     internal void Clear()
     {
         files.Clear();
+        views.Clear();
+        used = 0;
         ids.Clear();
         touched = null;
         volume = 0;
@@ -74,20 +85,26 @@ internal sealed class IgnoreInputs
     private static string Name(string root, string path) =>
         RepositoryLayout.WorktreeInput(root, path) ?? path;
 
-    private bool Add(string path, Rule version)
+    private bool Add(string path, Rule version, ulong owner = 0)
     {
         if (version.Id.Id == 0 || version.ChangeTime <= 0) return false;
         // A scoped read cannot replace the version used to produce the
         // rest of the view. Retry even if the file changes back again.
         if (files.TryGetValue(path, out var prior))
         {
-            if (prior != version) conflicting = true;
-            return prior == version;
+            if (prior.Version != version)
+            {
+                conflicting = true;
+                return false;
+            }
+            if ((prior.Owners & owner) != owner)
+                files[path] = new(version, prior.Owners | owner);
+            return true;
         }
         int size = Size(path);
         if (size > AggregateLimit - bytes) return false;
         bytes += size;
-        files.Add(path, version);
+        files.Add(path, new(version, owner));
         Track(version.Id);
         return true;
     }
@@ -103,11 +120,72 @@ internal sealed class IgnoreInputs
         ids.Add(file.Id);
     }
 
-    internal bool Merge(IgnoreInputs other)
+    internal enum MergeResult { Merged, Full, Conflict }
+
+    internal MergeResult Merge(string key, IgnoreInputs other)
     {
         conflicting |= other.conflicting;
-        foreach (var (path, version) in other.files)
-            if (!Add(path, version)) return false;
+        if (conflicting) return MergeResult.Conflict;
+        if (other.files.Count == 0) return MergeResult.Merged;
+
+        // Only preflight when the union might overflow. A later conflict
+        // invalidates the old views even if the new one cannot fit.
+        bool full = !views.TryGetValue(key, out var owner) &&
+            used == ulong.MaxValue;
+        int remaining = AggregateLimit - bytes;
+        if (full || other.bytes > remaining)
+        {
+            foreach (var (path, input) in other.files)
+            {
+                if (!files.TryGetValue(path, out var prior))
+                    remaining -= Size(path);
+                else if (prior.Version != input.Version)
+                {
+                    conflicting = true;
+                    return MergeResult.Conflict;
+                }
+            }
+            if (full || remaining < 0) return MergeResult.Full;
+        }
+
+        if (owner == 0)
+        {
+            // Use the lowest free bit, including holes left by evictions.
+            owner = ~used & (used + 1);
+            used |= owner;
+            views.Add(key, owner);
+        }
+        foreach (var (path, input) in other.files)
+            if (!Add(path, input.Version, owner)) return MergeResult.Conflict;
+        return MergeResult.Merged;
+    }
+
+    // A cold walk can reuse an evicted key. Reserve the old bit until
+    // RemoveViews clears it from every rule.
+    internal bool Detach(string key) => views.Remove(key);
+
+    // Reclaim evicted views only under pressure. A partial walk can still
+    // depend on earlier rules for the same key, including shared rules.
+    internal bool RemoveViews(Predicate<string> remove)
+    {
+        ulong dropped = used;
+        foreach (var (key, bit) in views)
+        {
+            if (remove(key)) views.Remove(key);
+            else dropped &= ~bit;
+        }
+        if (dropped == 0) return false;
+        used &= ~dropped;
+
+        int before = files.Count;
+        foreach (var (path, input) in files)
+        {
+            if ((input.Owners & dropped) == 0) continue;
+            ulong owners = input.Owners & ~dropped;
+            if (owners == 0) Remove(path);
+            else files[path] = new(input.Version, owners);
+        }
+        if (before != files.Count) RebuildIds();
         return true;
     }
 
@@ -176,8 +254,9 @@ internal sealed class IgnoreInputs
         if (volume != 0 && journalVolume == volume)
             return seen != null && ids.Overlaps(seen);
         long remaining = ReadLimit;
-        foreach (var (path, version) in files)
+        foreach (var (path, input) in files)
         {
+            var version = input.Version;
             if (journalVolume == version.Id.Volume)
             {
                 if (seen?.Contains(version.Id.Id) == true) return true;
@@ -209,13 +288,21 @@ internal sealed class IgnoreInputs
             for (int end = name.Length; end > 0; end = name[..end].LastIndexOf('/'))
             {
                 if (!names.Contains(name[..end])) continue;
-                files.Remove(path);
-                bytes -= Size(path);
+                Remove(path);
                 break;
             }
         }
-        if (before == files.Count) return;
+        if (before != files.Count) RebuildIds();
+    }
 
+    private void Remove(string path)
+    {
+        files.Remove(path);
+        bytes -= Size(path);
+    }
+
+    private void RebuildIds()
+    {
         // A different rule may still refer to the same file. Keep its
         // journal evidence even when the edit also touched a local name.
         ids.Clear();

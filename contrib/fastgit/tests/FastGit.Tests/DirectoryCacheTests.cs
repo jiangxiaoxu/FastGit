@@ -26,6 +26,71 @@ public sealed class DirectoryCacheTests
     }
 
     [Fact]
+    public void CompactsLargeInvalidationsAndConcurrentChangesWithoutLosingLaterEvents()
+    {
+        const int limit = 100;
+        var cache = new DirectoryCache(limit);
+        var batch = Enumerable.Range(0, 100)
+            .Select(i => new PathChange($"甲/目录/{i}", ChangeKind.Removed)).ToArray();
+        Assert.True(cache.Put("warm", [1], []));
+        cache.Invalidate(batch);
+        Assert.True(cache.Put("fresh", [2], batch));
+
+        PathChange[] later = [new("甲/new/file", ChangeKind.Added), new("甲乙/a", ChangeKind.Modified)];
+        cache.Invalidate(later);
+        PathChange[] changes = [.. batch, .. later];
+        static bool Covers(string path, PathChange change) =>
+            path == change.Path || change.Path.StartsWith(path + "/", StringComparison.Ordinal);
+
+        foreach (string key in new[] { "warm", "fresh" })
+        {
+            Assert.NotNull(cache.Get(key, out var dirty));
+            Assert.InRange(dirty.Length, 1, limit);
+            Assert.Equal(0, dirty[^1]);
+            var paths = Encoding.UTF8.GetString(dirty.AsSpan(..^1)).Split('\0');
+            Assert.All(changes, change => Assert.Contains(paths, path => Covers(path, change)));
+            Assert.All(paths, path => Assert.Contains(changes, change => Covers(path, change)));
+        }
+    }
+
+    [Fact]
+    public void RepeatedCompactionPreservesDistinctRootsUntilTheViewIsReplaced()
+    {
+        var cache = new DirectoryCache(12);
+        Assert.True(cache.Put("all", [1], [new("a/0/0/0/a", ChangeKind.Removed)]));
+        cache.Invalidate([new("aa/1/1/1/b", ChangeKind.Added)]);
+        cache.Invalidate([new("A/2/2/2/c", ChangeKind.Modified), new("root", ChangeKind.Added)]);
+        Assert.NotNull(cache.Get("all", out var dirty));
+        Assert.Equal(12, dirty.Length);
+        Assert.Equal(new[] { "A", "a", "aa", "root" },
+            Encoding.UTF8.GetString(dirty.AsSpan(..^1)).Split('\0').Order(StringComparer.Ordinal));
+
+        Assert.True(cache.Put("all", [2], [new("aa/file", ChangeKind.Modified)]));
+        Assert.NotNull(cache.Get("all", out dirty));
+        Assert.Equal("aa/file\0", Encoding.UTF8.GetString(dirty));
+    }
+
+    [Fact]
+    public void UnmergeableRootPathsRespectTheUtf8BudgetAndOnlyRejectTheAffectedView()
+    {
+        var cache = new DirectoryCache(8);
+        PathChange[] roots = [new("甲", ChangeKind.Added), new("乙", ChangeKind.Removed)];
+        var extra = new PathChange("x", ChangeKind.Modified);
+        Assert.True(cache.Put("full", [1], roots));
+        var original = cache.Get("full", out var before);
+        Assert.Equal(8, before.Length);
+        Assert.False(cache.Put("full", [2], [.. roots, extra]));
+        Assert.Same(original, cache.Get("full", out var after));
+        Assert.Equal(before, after);
+
+        Assert.True(cache.Put("other", [3], []));
+        cache.Invalidate([extra]);
+        Assert.Null(cache.Get("full", out _));
+        Assert.Equal(new byte[] { 3 }, cache.Get("other", out var dirty));
+        Assert.Equal("x\0", Encoding.UTF8.GetString(dirty));
+    }
+
+    [Fact]
     public void EvictsLeastRecentlyUsedAndNeverPublishesIncompleteData()
     {
         var cache = new DirectoryCache();

@@ -1,3 +1,4 @@
+using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.IndexFixture;
 
@@ -425,12 +426,12 @@ public sealed class IndexDeltaTests : IDisposable
     }
 
     [Fact]
-    public void DirectoryBudgetCountsStructuralChangesEvenInALargerStatRefresh()
+    public void KeepsAllStructuralChangesPastTheFormerPathLimitAndSkipsStatRefreshes()
     {
-        const int limit = Repository.PendingPathLimit;
+        const int limit = 128 * 1024;
         static byte[] Image(bool updated)
         {
-            // Repeat one fixed-width entry to keep the real budget boundary cheap.
+            // Repeat one fixed-width entry to keep the boundary test cheap.
             int count = updated ? limit + 1 : limit;
             byte[] entry = Entry("a00000000");
             int name = entry.AsSpan().IndexOf("a00000000"u8);
@@ -466,6 +467,21 @@ public sealed class IndexDeltaTests : IDisposable
         var all = old.Entries.Select(e => e.Path).ToHashSet(StringComparer.Ordinal);
         Assert.Equal(limit, empty.DirectoryChanges(old, all)!.Count);
         changed.Remove(removed);
+        var added = empty.DirectoryChanges(next, changed);
+        Assert.NotNull(added);
+        Assert.Equal(limit + 1, added.Count);
+        Assert.DoesNotContain(added, item => item.Kind != ChangeKind.Added);
+
+        var cache = new DirectoryCache();
+        Assert.True(cache.Put("all", [1], []));
+        cache.Invalidate(added);
+        Assert.Equal(new byte[] { 1 }, cache.Get("all", out var dirty));
+        var paths = Encoding.UTF8.GetString(dirty).Split('\0');
+        Assert.Equal(added.Count + 1, paths.Length);
+        Assert.Empty(paths[^1]);
+        Assert.True(changed.SetEquals(paths.SkipLast(1)));
+
+        changed.Remove(next.Entries[^1].Path);
         Assert.Null(empty.DirectoryChanges(next, changed));
     }
 }

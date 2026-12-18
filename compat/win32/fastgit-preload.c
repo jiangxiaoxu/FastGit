@@ -527,24 +527,10 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 
 /* A pathspec can exclude a notified file. Git may still save its newer
  * FSMonitor token, so withdraw that proof without stat'ing the file. */
-static void revoke_skipped(struct fastgit_listing *scan)
+static void revoke_skipped(struct fastgit_listing *scan, unsigned int skipped)
 {
-	unsigned int src = scan->nr, dst = src;
+	unsigned int src = scan->nr, dst = src + skipped;
 
-	if (!scan->view.hit || notified.entries != scan->index->cache ||
-	    notified.nr != scan->full_nr)
-		return;
-	for (unsigned int i = 0; i < src; i++) {
-		unsigned int pos = scan->entries[i].pos;
-		notified.bits[pos / 8] &= ~(1u << (pos % 8));
-	}
-	for (size_t i = 0; i < scan->view.len; i++) {
-		unsigned int bits = notified.bits[i] &= scan->view.data[i];
-		for (; bits; bits &= bits - 1)
-			dst++;
-	}
-	if (src == dst)
-		return;
 	/* Merge backwards so the publication stays in index order. */
 	ALLOC_GROW(scan->entries, dst, scan->alloc);
 	scan->nr = dst;
@@ -558,32 +544,74 @@ static void revoke_skipped(struct fastgit_listing *scan)
 	}
 }
 
-/* Keep all revocations ahead of optional additions in the frame budget,
- * preserving index order. Later calls can fill the remaining positions. */
-static unsigned int fit_frame(struct fastgit_listing *scan)
+/* Return the number of revocations sent separately from the records. */
+static unsigned int fit_frame(struct fastgit_listing *scan,
+			      unsigned char **revoked)
 {
 	const unsigned int limit = (64u * 1024 * 1024) / sizeof(*scan->entries);
-	unsigned int room = limit, nr = 0;
+	unsigned int nr = scan->nr > limit ? limit : scan->nr;
+	unsigned int removed = 0, skipped = 0;
+	unsigned char *bits = NULL;
 
-	if (scan->nr <= limit)
-		return scan->nr;
+	/* Cold scans can only add entries. Later calls fill the rest. */
+	if (!scan->view.hit) {
+		scan->nr = nr;
+		return 0;
+	}
+	if (notified.entries == scan->index->cache &&
+	    notified.nr == scan->full_nr)
+		bits = notified.bits;
 	for (unsigned int i = 0; i < scan->nr; i++) {
-		if (has_id(scan->entries + i))
-			continue;
-		/* An empty publication clears the entire bitmap. */
-		if (!room)
-			return 0;
-		room--;
-	}
-	for (unsigned int i = 0; i < scan->nr && nr < limit; i++) {
-		if (has_id(scan->entries + i)) {
-			if (!room)
-				continue;
-			room--;
+		const struct tracked_entry *entry = scan->entries + i;
+		unsigned int pos = entry->pos;
+
+		if (bits)
+			bits[pos / 8] &= ~(1u << (pos % 8));
+		if (!has_id(entry)) {
+			removed++;
+			if (i < nr)
+				nr = i;
 		}
-		scan->entries[nr++] = scan->entries[i];
 	}
-	return nr;
+	if (bits) {
+		for (size_t i = 0; i < scan->view.len; i++) {
+			unsigned int byte = bits[i] &= scan->view.data[i];
+
+			for (; byte; byte &= byte - 1)
+				skipped++;
+		}
+	}
+	if (scan->nr + skipped <= limit &&
+	    removed + skipped <= scan->view.len / sizeof(*scan->entries)) {
+		if (skipped)
+			revoke_skipped(scan, skipped);
+		return 0;
+	}
+
+	/* The first nr records are already positive and fit. Compact the
+	 * rest in place, reusing the notification bitmap when available. */
+	for (unsigned int i = nr; i < scan->nr; i++) {
+		const struct tracked_entry *entry = scan->entries + i;
+		unsigned int pos = entry->pos;
+
+		if (has_id(entry)) {
+			if (nr < limit) {
+				scan->entries[nr++] = *entry;
+				continue;
+			}
+			/* The replacement ID won't reach the cache. */
+			if (!bit_set(scan, pos))
+				continue;
+			removed++;
+		}
+		if (!bits)
+			CALLOC_ARRAY(bits, scan->view.len);
+		bits[pos / 8] |= 1u << (pos % 8);
+	}
+	scan->nr = nr;
+	if (removed || skipped)
+		*revoked = bits;
+	return removed + skipped;
 }
 
 void fastgit_end_listing(struct fastgit_listing *scan)
@@ -597,15 +625,25 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 	trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
 	trace2_data_intmax("fastgit", scan->index->repo, "tracked/checked", scan->checked);
 	if (scan->ticket) {
-		revoke_skipped(scan);
-		if (scan->nr) {
-			unsigned int nr = fit_frame(scan);
-			size_t len = st_mult(nr, sizeof(*scan->entries));
-			int ok = fastgit_cache_publish(&scan->view, scan->entries, len, NULL, 0);
+		unsigned char *bits = NULL;
+		unsigned int revoked = fit_frame(scan, &bits);
 
-			trace2_data_intmax("fastgit", scan->index->repo, "tracked/published",
-					   ok ? nr : 0);
+		if (scan->nr || revoked) {
+			size_t len = st_mult(scan->nr, sizeof(*scan->entries));
+			size_t extra = bits ? scan->view.len : 0;
+			int ok = fastgit_cache_publish(&scan->view,
+					scan->entries, len, bits, extra);
+
+			trace2_data_intmax("fastgit", scan->index->repo,
+					   "tracked/published",
+					   ok ? scan->nr + revoked : 0);
+			if (extra)
+				trace2_data_intmax("fastgit", scan->index->repo,
+						   "tracked/revoked_bytes",
+						   extra);
 		}
+		if (bits != notified.bits)
+			free(bits);
 		fastgit_cache_release(&scan->view);
 	}
 	cache_def_clear(&scan->leading);

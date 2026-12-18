@@ -50,6 +50,90 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
+    public void DenseRevocationsClearOnlyTheSelectedPositionsAndIds()
+    {
+        var cache = Verified(Index("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"));
+        Assert.True(cache.Apply([], [], revoked: [0x81, 1]));
+        Assert.Equal(new byte[] { 0x7e, 2 }, cache.Bitmap());
+        Assert.Equal(7, cache.Count);
+        Assert.Equal(new[] { "a", "h", "i" }, cache.UnverifiedPaths());
+        Assert.Equal((UInt128)10, cache.VerifiedId("j"));
+        cache.Invalidate((UInt128)2);
+        Assert.Equal(new byte[] { 0x7c, 2 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void DenseRevocationsAllowIdMovesButCannotRestoreConcurrentWrites()
+    {
+        var cache = Verified(Index("a", "b", "c", "d", "e", "f", "g", "h"));
+        PathChange[] changes = [new("b", ChangeKind.Modified)];
+        cache.Invalidate(changes);
+        cache.Invalidate((UInt128)3);
+
+        Assert.True(cache.Apply(Records((0, 8u), (1, 2u), (2, 3u)),
+            [3u], changes, revoked: [0x80]));
+        Assert.Equal(new byte[] { 0x79 }, cache.Bitmap());
+        Assert.Equal((UInt128)8, cache.VerifiedId("a"));
+        cache.Invalidate((UInt128)8);
+        Assert.Equal(new byte[] { 0x78 }, cache.Bitmap());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RevokingHalfOrMorePreservesSurvivingAndMovedIds(bool alreadyDirty)
+    {
+        var cache = Verified(Index("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"));
+        // The same mask withdraws five or six live proofs. Move a's ID to e.
+        if (alreadyDirty) cache.Invalidate((UInt128)3);
+        Assert.True(cache.Apply(Records((4, 1u)), [], revoked: [0x6d, 1]));
+        cache.Invalidate((UInt128)5);
+        Assert.Equal(4, cache.Count);
+        Assert.Equal(new byte[] { 0x92, 2 }, cache.Bitmap());
+        Assert.Equal(new[] { "a", "c", "d", "f", "g", "i" }, cache.UnverifiedPaths());
+        Assert.Equal((UInt128)1, cache.VerifiedId("e"));
+        Assert.Equal((UInt128)10, cache.VerifiedId("j"));
+        cache.Invalidate((UInt128)1);
+        cache.Invalidate((UInt128)10);
+        Assert.Equal(new byte[] { 0x82, 0 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void RevokingEveryPositionClearsAllIdsIncludingThePartialByte()
+    {
+        var index = Index("a", "b", "c", "d", "e", "f", "g", "h", "i");
+        var cache = Verified(index);
+        Assert.True(cache.Apply([], [], revoked: [0xff, 1]));
+        Assert.Equal(0, cache.Count);
+        Assert.Equal(new byte[] { 0, 0 }, cache.Bitmap());
+        Assert.Equal(index.Entries.Select(entry => entry.Path), cache.UnverifiedPaths());
+        Assert.True(cache.Apply(Records((0, 9u)), []));
+        Assert.Equal((UInt128)9, cache.VerifiedId("a"));
+    }
+
+    [Fact]
+    public void MalformedDenseRevocationsLeaveEveryBitAndIdIntact()
+    {
+        var index = Index("a", "b", "c", "d", "e", "f", "g", "h", "i");
+        var cache = Verified(index);
+        Reject([], [1]);
+        Reject([], [1, 0, 0]);
+        Reject([], [1, 2]);
+        Reject(Records((1, 10u), (2, 0u)), [1, 0]);
+        Reject(Records((1, 10u), (8, 11u)), [0xfd, 1]);
+        Reject(Records((1, 10u), (9, 11u)), [1, 0]);
+
+        void Reject(byte[] data, byte[] revoked)
+        {
+            Assert.False(cache.Apply(data, [], revoked: revoked));
+            Assert.Equal(new byte[] { 0xff, 1 }, cache.Bitmap());
+            Assert.Equal(index.Entries.Length, cache.Count);
+            for (int i = 0; i < index.Entries.Length; i++)
+                Assert.Equal((UInt128)(i + 1), cache.VerifiedId(index.Entries[i].Path));
+        }
+    }
+
+    [Fact]
     public void RejectsMalformedBatchesWithoutChangingAnyBitOrId()
     {
         var cache = Verified(Index("a", "b", "c"));

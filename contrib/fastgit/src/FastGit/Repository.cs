@@ -7,7 +7,6 @@ namespace FastGit;
 // writer runs here. The foreground Git can always finish without a reply.
 internal sealed partial class Repository(string root) : IDisposable
 {
-    internal const int PendingPathLimit = 128 * 1024;
     private readonly CacheFills fills = new();
     private readonly DirectoryCache directories = new();
     private readonly IgnoreInputs rules = new();
@@ -32,9 +31,8 @@ internal sealed partial class Repository(string root) : IDisposable
             var target = new RepositoryLayout(root, request.GitDir, request.CommonDir,
                 request.IndexPath, request.Version.HashLength);
             bool probe = request.Kind == CacheKind.Lookup;
-            // A 50 ms single-object probe must not consume a bulk change
-            // under its short journal budget and invalidate all readers.
-            if (probe && (layout != target || !CanLookup(request) || watch!.QueuedPaths > 512))
+            // Drain can defer a short probe without consuming the batch.
+            if (probe && (layout != target || !CanLookup(request)))
                 return null;
             if (layout != target)
             {
@@ -123,7 +121,7 @@ internal sealed partial class Repository(string root) : IDisposable
         try
         {
             if (watch == null || layout == null || !fills.Owns(pid, token) ||
-                data.Length > CacheProtocol.DataLimit || extra.Length > IgnoreInputs.Capacity)
+                data.Length > CacheProtocol.DataLimit || extra.Length > CacheProtocol.ExtraLimit)
                 return false;
             // Do not allow a concurrent Begin or a writer probe to consume
             // changes needed to verify this fill, including outside aliases.
@@ -133,15 +131,10 @@ internal sealed partial class Repository(string root) : IDisposable
                 return false;
             if (ticket.Kind == CacheKind.Tracked)
             {
-                if (extra.Length != 0 || tracked == null || statKey != ticket.Key) return false;
-                // An empty frame revokes every position when the list of
-                // individual revocations would exceed the transfer limit.
-                if (data.Length == 0)
-                {
-                    tracked = new(index!);
-                    fills.Drop(CacheKind.Tracked);
-                }
-                else if (!tracked.Apply(data, changed, delta)) return false;
+                // Dense revocations refer to the bitmap returned by Begin.
+                if (tracked == null || statKey != ticket.Key ||
+                    (extra.Length == 0 ? data.Length == 0 : !ticket.Hit) ||
+                    !tracked.Apply(data, changed, delta, extra)) return false;
                 trackedPublishes++;
             }
             else
@@ -152,9 +145,18 @@ internal sealed partial class Repository(string root) : IDisposable
                 if (!inputs.Read(extra, root) || inputs.Intersects(changed) ||
                     inputs.Changed(root, watch!.HasJournal ? watch.RootIdentity.Volume : null, delta))
                     return false;
-                if (!rules.Merge(inputs))
+                // A cold walk can reuse an evicted key without revisiting
+                // the old paths. Its rules belong to a separate view.
+                if (!ticket.Hit && !directories.Contains(ticket.Key) && rules.Detach(ticket.Key))
+                    fills.DropDirectoryHits(ticket.Key);
+                var merge = rules.Merge(ticket.Key, inputs);
+                if (merge == IgnoreInputs.MergeResult.Full && ReclaimRules(ticket))
+                    merge = rules.Merge(ticket.Key, inputs);
+                if (merge != IgnoreInputs.MergeResult.Merged)
                 {
-                    DropDirectories();
+                    // A full table rejects this walk but leaves the evidence
+                    // for previously published views intact.
+                    if (merge == IgnoreInputs.MergeResult.Conflict) DropDirectories();
                     return false;
                 }
                 if (!directories.Put(ticket.Key, data, delta)) return false;
@@ -177,6 +179,18 @@ internal sealed partial class Repository(string root) : IDisposable
             if (!accepted) rejectedPublishes++;
         }
     }
+
+    // A partial walk can reuse rules without sending them back. Keep
+    // the current hit even if its view was evicted after Begin. Other
+    // hits on evicted views must expire before we forget their rules.
+    private bool ReclaimRules(CacheFills.Ticket current) =>
+        rules.RemoveViews(key =>
+        {
+            if (directories.Contains(key) || current.Hit && current.Key == key)
+                return false;
+            fills.DropDirectoryHits(key);
+            return true;
+        });
 
     private void DropDirectories()
     {

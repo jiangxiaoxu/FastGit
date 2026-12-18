@@ -12,6 +12,7 @@
 #include "fastgit.h"
 
 #define DIRECTORY_LIMIT (64 * 1024 * 1024)
+#define CHECKED_LIMIT (96 * 1024 * 1024)
 #define INPUT_LIMIT (4 * 1024 * 1024)
 #define DIRECTORY_FORMAT 4
 #define WALKED_EMPTY (path_untracked + 1)
@@ -299,8 +300,16 @@ static int prepare_dirty(struct fastgit_directory *cache)
 		cache->dirty[cache->dirty_nr++] = wide;
 	}
 
+	/* Git often sends index changes in order. Check with the same
+	 * case folding as the sort, since Git orders the original bytes. */
+	for (size_t i = 1; i < cache->dirty_nr; i++) {
+		if (compare_dirty(&cache->dirty[i - 1], &cache->dirty[i]) <= 0)
+			continue;
+		QSORT(cache->dirty, cache->dirty_nr, compare_dirty);
+		break;
+	}
+
 	/* Remove overlaps so the prefix comparison is monotonic for bsearch. */
-	QSORT(cache->dirty, cache->dirty_nr, compare_dirty);
 	for (size_t i = 0; i < cache->dirty_nr; i++) {
 		if (nr && !compare_scope(cache->dirty[nr - 1], cache->dirty[i]))
 			free(cache->dirty[i]);
@@ -373,12 +382,12 @@ static unsigned char decision(const char *name)
 static void record_walk(struct fastgit_directory *cache, const char *prefix,
 			unsigned char result)
 {
-	size_t bytes = strlen(prefix) + 2;
+	size_t bytes = sizeof(*cache->checked.items) + strlen(prefix) + 1;
 
 	/* These records are optional. Crossing their budget must not evict
 	 * an otherwise usable full-tree result. */
-	if (!fastgit_check_others || bytes > DIRECTORY_LIMIT - cache->checked_bytes ||
-	    cache->checked.nr >= DIRECTORY_LIMIT / 32)
+	if (!fastgit_check_others ||
+	    bytes > CHECKED_LIMIT - cache->checked_bytes)
 		return;
 	string_list_append(&cache->checked, prefix)->util = (void *)(intptr_t)result;
 	cache->checked_bytes += bytes;
@@ -573,6 +582,13 @@ static int visit_untracked(struct untracked_records *records,
 	return same;
 }
 
+/* The shortest name is "a\0". A decision also needs a state and a slash. */
+static uint64_t minimum_record_bytes(uint64_t names, uint64_t decisions,
+				     uint64_t digests)
+{
+	return 2 * names + 4 * decisions + GIT_SHA256_RAWSZ * digests;
+}
+
 /* Same-build Windows payload: format plus five uint32 counts, optional
  * sorted UNTR digests, two sorted arrays of NUL-terminated names, then
  * nested and walk decisions as sorted (result byte, directory) pairs.
@@ -583,15 +599,16 @@ static int restore_directory(struct dir_struct *dir, int partial)
 	uint32_t header[6];
 	const char *cursor = (const char *)cache->view.data, *end;
 	const char *previous = NULL;
-	size_t total;
+	uint64_t total, decisions;
 
 	if (cache->view.len < sizeof(header) || cache->view.len > DIRECTORY_LIMIT)
 		return 0;
 	memcpy(header, cursor, sizeof(header));
-	total = (size_t)header[1] + header[2];
-	if (header[0] != DIRECTORY_FORMAT ||
-	    total + header[3] + header[4] > DIRECTORY_LIMIT / 32 ||
-	    (partial && header[2]))
+	total = (uint64_t)header[1] + header[2];
+	decisions = (uint64_t)header[3] + header[4];
+	if (header[0] != DIRECTORY_FORMAT || (partial && header[2]) ||
+	    minimum_record_bytes(total, decisions, header[5]) >
+		    cache->view.len - sizeof(header))
 		return 0;
 	end = cursor + cache->view.len;
 	cursor += sizeof(header);
@@ -603,7 +620,7 @@ static int restore_directory(struct dir_struct *dir, int partial)
 		};
 		struct untracked_cache_dir *root = dir->untracked->root;
 
-		if (!records.nr || records.nr > (size_t)(end - cursor) / GIT_SHA256_RAWSZ)
+		if (!records.nr)
 			return 0;
 		if (!visit_untracked(&records, root) || !root->valid)
 			partial = 1;
@@ -826,8 +843,7 @@ static void store_checks(struct fastgit_directory *cache, struct strbuf *data,
 				stopped = name;
 		}
 		len = strlen(name) + 1;
-		if (len + 1 > DIRECTORY_LIMIT - data->len ||
-		    header[1] + header[2] + header[3] + header[4] >= DIRECTORY_LIMIT / 32)
+		if (len + 1 > DIRECTORY_LIMIT - data->len)
 			break;
 		strbuf_addch(data, state);
 		strbuf_add(data, name, len);
@@ -840,6 +856,7 @@ void fastgit_store_directory(struct dir_struct *dir)
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	struct strbuf data = STRBUF_INIT;
 	uint32_t header[6];
+	uint64_t total;
 	int published;
 
 	if (!cache || !cache->begun)
@@ -848,7 +865,11 @@ void fastgit_store_directory(struct dir_struct *dir)
 	trace2_data_intmax("fastgit", NULL, "directory/reused", cache->reused);
 	trace2_data_intmax("fastgit", NULL, "directory/checks", cache->reused_checks);
 	if (cache->unsafe || !dir->internal.visited_directories ||
-	    (size_t)dir->nr + dir->ignored_nr + cache->nested.nr > DIRECTORY_LIMIT / 32)
+	    dir->nr < 0 || dir->ignored_nr < 0 || cache->nested.nr > UINT32_MAX)
+		return;
+	total = (uint64_t)dir->nr + dir->ignored_nr;
+	if (minimum_record_bytes(total, cache->nested.nr, 0) >
+	    DIRECTORY_LIMIT - sizeof(header))
 		return;
 
 	header[0] = DIRECTORY_FORMAT;
@@ -872,10 +893,10 @@ void fastgit_store_directory(struct dir_struct *dir)
 		header[5] = records.nr;
 		qsort(data.buf + sizeof(header), records.nr, GIT_SHA256_RAWSZ, compare_record);
 	}
-	for (int i = 0; i < dir->nr + dir->ignored_nr; i++) {
-		const struct dir_entry *ent = i < dir->nr ?
-			dir->entries[i] : dir->ignored[i - dir->nr];
-		if (ent->len + 1 > DIRECTORY_LIMIT - data.len)
+	for (size_t i = 0; i < total; i++) {
+		const struct dir_entry *ent = i < header[1] ?
+			dir->entries[i] : dir->ignored[i - header[1]];
+		if (ent->len >= DIRECTORY_LIMIT - data.len)
 			goto out;
 		strbuf_add(&data, ent->name, ent->len + 1);
 	}

@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
+using MergeResult = FastGit.IgnoreInputs.MergeResult;
 
 namespace FastGit;
 
@@ -66,15 +67,18 @@ public sealed partial class IgnoreInputsTests
     {
         string root = Path.GetTempPath();
         string tree = string.Join("/", Enumerable.Repeat(new string('文', 200), 14));
-        IgnoreInputs Frame(int group)
+        IgnoreInputs Frame(int group, HashSet<UInt128>? ids = null)
         {
             using var stream = new MemoryStream();
             for (int i = 0; ; i++)
             {
-                string path = $"{group}/{tree}/{i:D4}/.gitignore";
-                var bytes = Record(First with { Id = First.Id + (uint)(group * 1024 + i) }, path);
+                // The short first rule still fits after four nearly full frames.
+                string path = i == 0 ? $"{group}/.gitignore" : $"{group}/{tree}/{i:D4}/.gitignore";
+                var id = First with { Id = First.Id + (uint)(group * 1024 + i) };
+                var bytes = Record(id, path);
                 if (stream.Length + bytes.Length > IgnoreInputs.Capacity) break;
                 stream.Write(bytes);
+                ids?.Add(id.Id);
             }
             var frame = new IgnoreInputs();
             Assert.True(frame.Read(stream.ToArray(), root));
@@ -82,15 +86,88 @@ public sealed partial class IgnoreInputsTests
         }
 
         var inputs = new IgnoreInputs();
-        for (int group = 0; group < 4; group++)
-        {
-            var frame = Frame(group);
-            Assert.True(inputs.Merge(frame));
-            Assert.True(inputs.Merge(frame));
-        }
-        Assert.False(inputs.Changed(root, 7, [new("0", ChangeKind.Removed)]));
-        Assert.True(inputs.Merge(Frame(4)));
-        Assert.False(inputs.Merge(Frame(5)));
+        HashSet<UInt128> retained = [];
+        var frames = Enumerable.Range(0, 4).Select(i => ($"{i}", Frame(i, retained))).ToArray();
+        foreach (var (key, frame) in frames)
+            Assert.Equal(MergeResult.Merged, inputs.Merge(key, frame));
+
+        HashSet<UInt128> added = [];
+        var fifth = Frame(4, added);
+        Assert.Equal(MergeResult.Full, inputs.Merge("4", fifth));
+        Assert.All(retained, id => Assert.True(inputs.Intersects([id])));
+        Assert.False(inputs.Intersects(added));
+        Assert.False(inputs.RemoveViews(key => key == "4"));
+        foreach (var (key, frame) in frames)
+            Assert.Equal(MergeResult.Merged, inputs.Merge(key, frame));
+
+        Assert.True(inputs.RemoveViews(key => key == "1"));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("4", fifth));
+        Assert.All(added, id => Assert.True(inputs.Intersects([id])));
+        Assert.False(inputs.Changed(root, 7, [new("4", ChangeKind.Removed)]));
+        Assert.False(inputs.Intersects(added));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("4", fifth));
+
+        // A version mismatch beyond the byte limit must still invalidate the view.
+        var sixth = Frame(5);
+        Assert.True(sixth.Read(Record(First, "0/.gitignore", contents: "changed"), root));
+        Assert.Equal(MergeResult.Conflict, inputs.Merge("5", sixth));
+        Assert.True(inputs.Changed(root, 7, []));
+    }
+
+    [Fact]
+    public void ReusingAViewSlotDoesNotKeepItsFormerRulesAlive()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        var shared = new IgnoreInputs();
+        var replacement = new IgnoreInputs();
+        Assert.True(shared.Read([.. Record(First, Name), .. Record(Second, ".gitignore")], root));
+        Assert.True(replacement.Read(Record(Second, "books/.gitignore"), root));
+        for (int i = 0; i < 64; i++)
+            Assert.Equal(MergeResult.Merged, inputs.Merge($"{i}", shared));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("63", shared));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("empty", new IgnoreInputs()));
+        Assert.Equal(MergeResult.Full, inputs.Merge("new", replacement));
+
+        Assert.True(inputs.RemoveViews(key => key == "0"));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("new", replacement));
+        Assert.True(inputs.RemoveViews(key => key != "new" && key != "63"));
+        Assert.True(inputs.Intersects([First.Id]));
+        Assert.True(inputs.RemoveViews(key => key == "63"));
+        Assert.False(inputs.Intersects([First.Id]));
+
+        // A different name of the second file still belongs to the new view.
+        inputs.Observe(Second.Id);
+        Assert.True(inputs.Changed(root, 7, [new(".gitignore", ChangeKind.Removed)]));
+        Assert.True(inputs.RemoveViews(key => key == "new"));
+        Assert.False(inputs.Intersects([Second.Id]));
+    }
+
+    [Fact]
+    public void AColdRefillOfTheSameKeyLeavesOnlyItsOldRulesForReclamation()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        var old = new IgnoreInputs();
+        var shared = new IgnoreInputs();
+        var fresh = new IgnoreInputs();
+        var third = First with { Id = First.Id + 1 };
+        Assert.True(old.Read([.. Record(First, Name), .. Record(Second, ".gitignore")], root));
+        Assert.True(shared.Read(Record(Second, ".gitignore"), root));
+        Assert.True(fresh.Read(Record(third, "books/.gitignore"), root));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("all", old));
+        for (int i = 0; i < 62; i++)
+            Assert.Equal(MergeResult.Merged, inputs.Merge($"{i}", shared));
+
+        Assert.True(inputs.Detach("all"));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("all", fresh));
+        Assert.True(inputs.Intersects([First.Id]));
+        Assert.Equal(MergeResult.Full, inputs.Merge("next", shared));
+        Assert.True(inputs.RemoveViews(_ => false));
+        Assert.False(inputs.Intersects([First.Id]));
+        Assert.True(inputs.Intersects([Second.Id]));
+        Assert.True(inputs.Intersects([third.Id]));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("next", shared));
     }
 
     [Fact]
@@ -117,7 +194,7 @@ public sealed partial class IgnoreInputsTests
         inputs.Observe(Second.Id);
         Assert.False(inputs.Changed(root, 7, []));
         Assert.True(reader.Read(Record(Second, ".gitignore"), root));
-        Assert.True(inputs.Merge(reader));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("reader", reader));
         inputs.Observe(Second.Id);
         Assert.True(inputs.Changed(root, 7, []));
         inputs.Observe(First.Id);
@@ -174,19 +251,24 @@ public sealed partial class IgnoreInputsTests
         finally { dir.Delete(recursive: true); }
     }
 
-    [Fact]
-    public void RejectsAConflictingScopedReadUntilTheViewIsDiscarded()
+    [Theory]
+    [InlineData(1)]
+    [InlineData(64)]
+    public void RejectsAConflictingScopedReadUntilTheViewIsDiscarded(int views)
     {
         string root = Path.GetTempPath();
         var inputs = new IgnoreInputs();
+        var original = new IgnoreInputs();
         var conflict = new IgnoreInputs();
-        Assert.True(inputs.Read(Record(First, Name), root));
+        Assert.True(original.Read(Record(First, Name), root));
+        for (int i = 0; i < views; i++)
+            Assert.Equal(MergeResult.Merged, inputs.Merge($"{i}", original));
         Assert.True(conflict.Read(Record(Second, Name), root));
-        Assert.False(inputs.Merge(conflict));
+        Assert.Equal(MergeResult.Conflict, inputs.Merge("scoped", conflict));
         Assert.True(inputs.Read(Record(First, Name), root));
         Assert.True(inputs.Changed(root, 7, []));
         inputs.Clear();
-        Assert.True(inputs.Merge(conflict));
+        Assert.Equal(MergeResult.Merged, inputs.Merge("scoped", conflict));
         Assert.False(inputs.Changed(root, 7, []));
     }
 
@@ -251,7 +333,7 @@ public sealed partial class IgnoreInputsTests
         // A late fill still contributes its unaffected rules.
         var refreshed = new IgnoreInputs();
         Assert.True(refreshed.Read([.. Record(First, next), .. Record(Second, Name)], root));
-        Assert.True(refreshed.Merge(inputs));
+        Assert.Equal(MergeResult.Merged, refreshed.Merge("late", inputs));
         Assert.True(refreshed.Intersects([other.Id]));
         Assert.False(refreshed.Changed(root, 7, [new("BOOKS/示例/.GITIGNORE", ChangeKind.Modified)]));
         Assert.False(refreshed.Intersects([First.Id]));

@@ -251,14 +251,14 @@ internal sealed class GitIndex
         return Data.Slice(entry.Offset, length);
     }
 
-    // A large stat refresh may also stage a few names. Charge the
-    // directory budget only for changes that can affect Git's walk.
+    // The two indexes bound this delta and already own the names.
+    // Skip stat-only edits even when Git also staged structural changes.
     internal IReadOnlyList<PathChange>? DirectoryChanges(GitIndex next, HashSet<string> changed)
     {
         if (HashLength != next.HashLength) return null;
-        List<PathChange> dirty = [];
         int before = 0, after = 0;
         int delta = next.Entries.Length - Entries.Length;
+        var dirty = new List<PathChange>(Math.Min(changed.Count, Math.Abs(delta)));
         foreach (string path in changed)
         {
             var old = FindStages(Entries, path, ref before);
@@ -267,7 +267,6 @@ internal sealed class GitIndex
             delta -= current.Length - old.Length;
             if (old.Length == current.Length && SameDirectoryInput(old, next, current))
                 continue;
-            if (dirty.Count == Repository.PendingPathLimit) return null;
             dirty.Add(new(path, old.IsEmpty ? ChangeKind.Added :
                 current.IsEmpty ? ChangeKind.Removed : ChangeKind.Modified));
         }

@@ -81,6 +81,8 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     $null = [IO.Directory]::CreateDirectory("$repo/.git/hooks")
     [IO.File]::WriteAllText("$repo/.git/hooks/frozen", $Hook)
+    $notify = $Hook + "printf 'Assets/Models/Group-%s/\0' 1 2 3 4`n"
+    [IO.File]::WriteAllText("$repo/.git/hooks/notify", $notify)
     $null = Invoke-Native @('config', 'core.fsmonitor', '.git/hooks/frozen')
     $null = Invoke-Native @('config', 'core.fsmonitorHookVersion', '2')
     foreach ($pass in 1, 2) { $null = Invoke-Native @('status', '--short', '-uno') }
@@ -89,6 +91,34 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $initial = [IO.File]::ReadAllBytes($index)
     $null = Invoke-Program $client $query
     $before = Get-Stats
+    if ($before.journal) {
+        # Eight skipped entries cost 160 bytes as records, but only
+        # 129 bytes as a bitmap over the full 1026-entry index.
+        $limited = '-c', 'core.fsmonitor=.git/hooks/notify',
+            '--no-optional-locks', 'ls-files', '-cmz', '--', 'Assets/Models/Group-5/'
+        $tracing = @{ GIT_TRACE2_EVENT = $trace }
+        [IO.File]::WriteAllText($trace, '')
+        $actual = Invoke-Program $client $limited -Environment $tracing
+        Assert-ProgramEqual $actual (Invoke-Native $limited) 'skipped groups'
+        if ($before.cleanEntries -ne 1026 -or
+            (Get-Stats).cleanEntries -ne 1018 -or
+            (Get-FastGitTraceValue $trace 'tracked/hits') -ne 2 -or
+            (Get-FastGitTraceValue $trace 'tracked/checked') -ne 0 -or
+            (Get-FastGitTraceValue $trace 'tracked/published') -ne 8 -or
+            (Get-FastGitTraceValue $trace 'tracked/revoked_bytes') -ne 129) {
+            throw 'Expected a bitmap revoking only the four notified groups'
+        }
+        [IO.File]::WriteAllText($trace, '')
+        $actual = Invoke-Program $client $query -Environment $tracing
+        Assert-ProgramEqual $actual (Invoke-Native $query) 'refill groups'
+        if ((Get-Stats).cleanEntries -ne 1026 -or
+            (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1018 -or
+            (Get-FastGitTraceValue $trace 'tracked/checked') -ne 8 -or
+            (Get-FastGitTraceValue $trace 'tracked/published') -ne 8 -or
+            $null -ne (Get-FastGitTraceValue $trace 'tracked/revoked_bytes')) {
+            throw 'Expected to refill only the eight revoked entries'
+        }
+    }
     foreach ($dir in $folders) { [IO.File]::WriteAllText("$dir/edited.uasset", 'new data') }
     [IO.File]::WriteAllText($trace, '')
     $actual = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }

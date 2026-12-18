@@ -1,3 +1,4 @@
+using System.Numerics;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
@@ -77,22 +78,45 @@ internal sealed class TrackedCache
     }
 
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
-        IReadOnlyList<PathChange>? concurrent = null)
+        IReadOnlyList<PathChange>? concurrent = null,
+        ReadOnlySpan<byte> revoked = default)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
         if (data.Length % RecordSize != 0) return false;
+        if (!revoked.IsEmpty)
+        {
+            int tail = ids.Length & 7;
+            if (revoked.Length != clean.Length ||
+                (tail != 0 && (revoked[^1] >> tail) != 0))
+                return false;
+        }
         int previous = -1;
         for (int i = 0; i < data.Length; i += RecordSize)
         {
             int position = ReadInt32LittleEndian(data[i..]);
             if (position <= previous || position >= ids.Length) return false;
+            // With a bitmap, records must certify disjoint positions.
+            if (!revoked.IsEmpty &&
+                ((revoked[position >> 3] & (1 << (position & 7))) != 0 ||
+                ReadUInt128LittleEndian(data[(i + 4)..]) == 0))
+                return false;
             ref readonly var entry = ref index.Entries[position];
             if ((entry.Stage != 0 || entry.Mode is not (0x81a4 or 0x81ed) ||
                 entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd) &&
                 ReadUInt128LittleEndian(data[(i + 4)..]) != 0)
                 return false;
             previous = position;
+        }
+        if (!revoked.IsEmpty && TryRebuild(revoked)) revoked = default;
+        for (int b = 0; b < revoked.Length; b++)
+        {
+            uint bits = (uint)(revoked[b] & clean[b]);
+            while (bits != 0)
+            {
+                Clear(b * 8 + BitOperations.TrailingZeroCount(bits));
+                bits &= bits - 1;
+            }
         }
         if (data.IsEmpty) return true;
 
@@ -103,9 +127,11 @@ internal sealed class TrackedCache
         byte[]? blocked = null;
         if (concurrent is { Count: > 0 })
         {
-            blocked = new byte[clean.Length];
-            if (!VisitChanges(concurrent, pos => blocked[pos >> 3] |= (byte)(1 << (pos & 7))))
-                Array.Fill(blocked, byte.MaxValue);
+            var mask = new byte[clean.Length];
+            if (!VisitChanges(concurrent,
+                pos => mask[pos >> 3] |= (byte)(1 << (pos & 7))))
+                Array.Fill(mask, byte.MaxValue);
+            blocked = mask;
         }
         for (int i = 0; i < data.Length; i += RecordSize)
         {
@@ -140,6 +166,39 @@ internal sealed class TrackedCache
         return true;
 
         bool Blocked(int pos) => blocked != null && (blocked[pos >> 3] & (1 << (pos & 7))) != 0;
+    }
+
+    // When most entries lose their certification, rebuild the reverse
+    // map from surviving bits and clear the ID ranges between them.
+    private bool TryRebuild(ReadOnlySpan<byte> revoked)
+    {
+        int threshold = ids.Length / 2;
+        if (Count <= threshold) return false;
+        int removed = 0;
+        for (int b = 0; b < revoked.Length; b++)
+        {
+            removed += BitOperations.PopCount((uint)(clean[b] & revoked[b]));
+            if (removed > threshold) break;
+        }
+        if (removed <= threshold) return false;
+
+        verified.Clear();
+        int start = 0;
+        for (int b = 0; b < revoked.Length; b++)
+        {
+            uint bits = (uint)(clean[b] & ~revoked[b]);
+            clean[b] = (byte)bits;
+            while (bits != 0)
+            {
+                int pos = b * 8 + BitOperations.TrailingZeroCount(bits);
+                if (start < pos) ids.AsSpan(start, pos - start).Clear();
+                verified.Add(ids[pos], pos);
+                start = pos + 1;
+                bits &= bits - 1;
+            }
+        }
+        ids.AsSpan(start).Clear();
+        return true;
     }
 
     private void Mark(int position, UInt128 id)
