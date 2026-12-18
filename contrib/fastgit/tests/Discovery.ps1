@@ -190,9 +190,11 @@ function Assert-ToolsStatus([string]$Step, [string]$Marker, $Before) {
     $after
 }
 
-function Assert-GeneratedStatus([string[]]$Options = @()) {
+function Assert-GeneratedStatus([string[]]$Options = @(), [switch]$Direct) {
     $status = @('status', '-uall', '--porcelain=v2', '-z') + $Options
-    $actual = Read-Status $status
+    $actual = if ($Direct) {
+        Read-Status ($scan[1..($scan.Length - 1)] + $status)
+    } else { Read-Status $status }
     $expected = Invoke-Native ($scan + $status)
     Assert-ProgramEqual $actual $expected "generated files $Options"
     [Text.Encoding]::UTF8.GetString($expected.Stdout)
@@ -253,16 +255,33 @@ function Test-LinkedWrites {
     if ($format -notin 'NTFS', 'ReFS') { return }
     $path = 'Script/Group-2/file-5.dat'
     $alias = "$repo/Generated/Cache/second.dat"
+    # NTFS can leave the original directory entry stale. Give both
+    # FSCache readers a fresh alias write before either opens that name.
+    $cached = @('-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=true',
+        '-c', 'core.fscache=true', '-c', 'status.showUntrackedFiles=all',
+        'status', '-uall', '--porcelain=v2', '-z')
+    $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
+    foreach ($reader in 'FastGit', 'Git') {
+        $null = New-Item -ItemType HardLink -Path $alias -Target "$repo/$path"
+        [IO.File]::AppendAllText($alias, 'cold update')
+        if ($reader -eq 'FastGit') { $actual = Read-Status $cached }
+        else { $expected = Invoke-Native (@('--no-optional-locks') + $cached) }
+        [IO.File]::Delete($alias)
+        Set-FixtureFiles @{ $path = 'shared' }
+    }
+    Assert-ProgramEqual $actual $expected 'Cold hard-link write with FSCache'
+
+    # Direct stat must see every write and avoid certifying aliases.
     $null = New-Item -ItemType HardLink -Path $alias -Target "$repo/$path"
     $null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
     # Query before the reference. Opening the original name can
     # refresh stale metadata in its directory entry on NTFS.
     [IO.File]::AppendAllText($alias, 'cold update')
-    if (!(Assert-GeneratedStatus).Contains(" $path`0")) {
+    if (!(Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Cold scan missed a write through another link'
     }
     Set-FixtureFiles @{ 'Generated/Cache/second.dat' = 'shared' }
-    if ((Assert-GeneratedStatus).Contains(" $path`0")) {
+    if ((Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Restoring content through a second link left the path dirty'
     }
     $restored = Get-Stats
@@ -271,22 +290,22 @@ function Test-LinkedWrites {
         throw 'A file with multiple names must not be certified clean'
     }
     [IO.File]::AppendAllText($alias, 'warm update')
-    if (!(Assert-GeneratedStatus).Contains(" $path`0")) {
+    if (!(Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Warm status missed a write through another link'
     }
     [IO.File]::WriteAllText($alias, 'shared')
     [IO.File]::Delete($alias)
-    if ((Assert-GeneratedStatus).Contains(" $path`0")) {
+    if ((Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Removing the alias hid a restore'
     }
     $null = New-Item -ItemType HardLink -Path $alias -Target "$repo/$path"
     [IO.File]::AppendAllText($alias, 'short-lived link')
     [IO.File]::Delete($alias)
-    if (!(Assert-GeneratedStatus).Contains(" $path`0")) {
+    if (!(Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Missed a write through a short-lived link'
     }
     Set-FixtureFiles @{ $path = 'shared' }
-    $null = Assert-GeneratedStatus
+    $null = Assert-GeneratedStatus -Direct
 }
 
 function Assert-ColdUntrackedRead([string[]]$Command, $Expected, [switch]$Writable, [switch]$Override) {
