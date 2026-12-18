@@ -2,10 +2,13 @@
 
 #include "../../git-compat-util.h"
 #include "../../environment.h"
+#include "../../ewah/ewok.h"
 #include "../../fsmonitor.h"
 #include "../../preload-index.h"
 #include "../../read-cache.h"
 #include "../../repository.h"
+#include "../../revision.h"
+#include "../../strbuf.h"
 #include "../../symlinks.h"
 #include "../../trace2.h"
 #include "../win32.h"
@@ -52,6 +55,11 @@ static const struct index_state *direct;
 static struct cache_entry **direct_entries;
 static struct fastgit_listing *serial;
 static struct {
+	const struct rev_info *revs;
+	struct bitmap *matches;
+	unsigned int nr;
+} literal;
+static struct {
 	struct cache_entry **entries;
 	unsigned int nr;
 	unsigned char *bits;
@@ -61,6 +69,111 @@ void fastgit_enable_preload(struct repository *repo)
 {
 	if (fastgit_active)
 		requested = repo;
+}
+
+void fastgit_enable_diff_files(const struct rev_info *revs)
+{
+	fastgit_enable_preload(revs->repo);
+	/* setup_revisions() copies prune_data for preload unless --full-diff. */
+	if (fastgit_active && !revs->full_diff && !revs->ps_matched)
+		literal.revs = revs;
+}
+
+/* A negative insertion point can be the first unmerged stage. */
+static unsigned int lower_bound_pos(struct index_state *istate,
+				    const char *name, int len)
+{
+	int pos = index_name_pos_sparse(istate, name, len);
+
+	return pos < 0 ? -(pos + 1) : pos;
+}
+
+/* Literal matches are the union of exact names and directory prefixes.
+ * "a.txt" sorts between "a" and "a/", so look up both independently.
+ * Keep original index positions, including every unmerged stage. */
+struct bitmap *fastgit_literal_matches(struct index_state *istate,
+				       const struct pathspec *ps)
+{
+	struct strbuf dir = STRBUF_INIT;
+	unsigned int *ends = NULL, nr = istate->cache_nr;
+	struct bitmap *matches;
+
+	if (!fastgit_active || !nr || istate->sparse_index ||
+	    ps->nr < 2 || ps->magic != PATHSPEC_LITERAL)
+		return NULL;
+	/* Aggregate magic alone would accept a mixture with plain globs. */
+	for (int i = 0; i < ps->nr; i++) {
+		const struct pathspec_item *item = ps->items + i;
+
+		if (item->magic != PATHSPEC_LITERAL ||
+		    item->len <= 0 || item->len == INT_MAX)
+			return NULL;
+	}
+
+	matches = bitmap_word_alloc(DIV_ROUND_UP((size_t)nr, BITS_IN_EWORD));
+	for (int i = 0; i < ps->nr; i++) {
+		const struct pathspec_item *item = ps->items + i;
+		int len = item->len - (item->match[item->len - 1] == '/');
+		unsigned int pos = lower_bound_pos(istate, item->match, len);
+
+		for (; pos < nr; pos++) {
+			const struct cache_entry *ce = istate->cache[pos];
+
+			if (ce_namelen(ce) != (unsigned int)len ||
+			    memcmp(ce->name, item->match, len))
+				break;
+			if (len == item->len || S_ISDIR(ce->ce_mode) ||
+			    S_ISGITLINK(ce->ce_mode))
+				bitmap_set(matches, pos);
+		}
+
+		strbuf_reset(&dir);
+		strbuf_add(&dir, item->match, len);
+		strbuf_addch(&dir, '/');
+		pos = lower_bound_pos(istate, dir.buf, len + 1);
+		if (pos < nr && starts_with(istate->cache[pos]->name, dir.buf)) {
+			unsigned int end;
+
+			/* One past this prefix in the bytewise index order. */
+			dir.buf[len]++;
+			end = lower_bound_pos(istate, dir.buf, len + 1);
+			if (!ends)
+				CALLOC_ARRAY(ends, nr);
+			if (ends[pos] < end)
+				ends[pos] = end;
+		}
+	}
+	strbuf_release(&dir);
+	/* Sweep overlapping or repeated subtrees only once. */
+	if (ends) {
+		unsigned int end = 0;
+
+		for (unsigned int i = 0; i < nr; i++) {
+			if (ends[i] > end)
+				end = ends[i];
+			if (i < end)
+				bitmap_set(matches, i);
+		}
+		free(ends);
+	}
+	trace2_data_intmax("fastgit", istate->repo, "pathspec/literals", ps->nr);
+	return matches;
+}
+
+struct bitmap *fastgit_take_diff_files_matches(const struct rev_info *revs)
+{
+	struct index_state *istate = revs->diffopt.repo->index;
+	struct bitmap *matches;
+
+	if (revs != literal.revs)
+		return NULL;
+	matches = literal.matches;
+	if (!fastgit_direct_stat(istate) || literal.nr != istate->cache_nr) {
+		bitmap_free(matches);
+		matches = NULL;
+	}
+	memset(&literal, 0, sizeof(literal));
+	return matches;
 }
 
 int fastgit_direct_stat(const struct index_state *istate)
@@ -216,6 +329,7 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     unsigned int *pending, int *limit)
 {
 	struct fastgit_listing *scan;
+	struct bitmap *matches = NULL;
 
 	if (direct == istate)
 		direct = NULL;
@@ -232,6 +346,11 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 	 * and order, including --quiet early exits, to the native traversal. */
 	if (pathspec && (pathspec->magic & PATHSPEC_ATTR))
 		return NULL;
+	if (literal.revs && pathspec == &literal.revs->diffopt.pathspec &&
+	    fastgit_direct_stat(istate)) {
+		literal.nr = istate->cache_nr;
+		literal.matches = matches = fastgit_literal_matches(istate, pathspec);
+	}
 	scan = begin_scan(istate);
 	if (!preload) {
 		/* Preserve Git's ordering and early exits when it would not
@@ -248,7 +367,8 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		struct tracked_entry entry = { .pos = i };
 
 		if (!regular_entry(ce) || ce_uptodate(ce) ||
-		    (pathspec && pathspec->nr && !ce_path_match(istate, ce, pathspec, NULL)))
+		    (matches ? !bitmap_get(matches, i) :
+		     pathspec && pathspec->nr && !ce_path_match(istate, ce, pathspec, NULL)))
 			continue;
 		if (clean_hit(scan, i, ce)) {
 			ce_mark_uptodate(ce);

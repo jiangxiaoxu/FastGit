@@ -26,6 +26,7 @@
 #include "fsmonitor.h"
 #include "commit-reach.h"
 #ifdef WITH_FASTGIT
+#include "ewah/ewok.h"
 #include "preload-index.h"
 #endif
 
@@ -123,6 +124,9 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 			      ? CE_MATCH_RACY_IS_DIRTY : 0);
 	uint64_t start = getnanotime();
 	struct index_state *istate = revs->diffopt.repo->index;
+#ifdef WITH_FASTGIT
+	struct bitmap *matches;
+#endif
 
 	if (revs->diffopt.max_depth_valid)
 		die(_("max-depth is not supported for worktree diffs"));
@@ -131,6 +135,7 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 
 	refresh_fsmonitor(istate);
 #ifdef WITH_FASTGIT
+	matches = fastgit_take_diff_files_matches(revs);
 	if (fastgit_direct_stat(istate))
 		ce_option |= CE_MATCH_IGNORE_FSMONITOR;
 #endif
@@ -157,6 +162,12 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 		 * the handling of ps_matched[] here may become problematic
 		 * if/when we add the "--error-unmatch" option to "git diff".
 		 */
+#ifdef WITH_FASTGIT
+		if (matches) {
+			if (!bitmap_get(matches, i))
+				continue;
+		} else
+#endif
 		if (!ce_path_match(istate, ce, &revs->prune_data, revs->ps_matched))
 			continue;
 
@@ -310,6 +321,7 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 
 	}
 #ifdef WITH_FASTGIT
+	bitmap_free(matches);
 	fastgit_end_serial(istate);
 #endif
 	diffcore_std(&revs->diffopt);

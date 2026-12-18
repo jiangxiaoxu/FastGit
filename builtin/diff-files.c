@@ -85,7 +85,7 @@ int cmd_diff_files(int argc,
 		diff_merges_set_dense_combined_if_unset(&rev);
 
 #ifdef WITH_FASTGIT
-	fastgit_enable_preload(the_repository);
+	fastgit_enable_diff_files(&rev);
 #endif
 	if (repo_read_index_preload(the_repository, &rev.diffopt.pathspec, 0) < 0)
 		die_errno("repo_read_index_preload");

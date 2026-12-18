@@ -85,6 +85,9 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/WorktreeDiff.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    pwsh -NoProfile -File {{backend}}/tests/LiteralDiffFiles.ps1 \
+        -Exe {{portable}}/cmd/git.exe \
+        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/StatusOptions.ps1 \
         -Exe {{portable}}/cmd/git.exe \
         -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE

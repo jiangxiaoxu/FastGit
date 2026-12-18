@@ -30,6 +30,7 @@
 #include "hex.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
+#include "ewah/ewok.h"
 #include "preload-index.h"
 #endif
 
@@ -326,7 +327,7 @@ static void show_ce_fmt(struct repository *repo, const struct cache_entry *ce,
 
 static void show_ce(struct repository *repo, struct dir_struct *dir,
 		    const struct cache_entry *ce, const char *fullname,
-		    const char *tag)
+		    const char *tag, int preselected)
 {
 	if (max_prefix_len > strlen(fullname))
 		die("git ls-files: internal error - cache entry not superset of prefix");
@@ -334,10 +335,10 @@ static void show_ce(struct repository *repo, struct dir_struct *dir,
 	if (recurse_submodules && S_ISGITLINK(ce->ce_mode) &&
 	    is_submodule_active(repo, ce->name)) {
 		show_submodule(repo, dir, ce->name);
-	} else if (match_pathspec(repo->index, &pathspec, fullname, strlen(fullname),
+	} else if (preselected ||
+		   match_pathspec(repo->index, &pathspec, fullname, strlen(fullname),
 				  max_prefix_len, ps_matched,
-				  S_ISDIR(ce->ce_mode) ||
-				  S_ISGITLINK(ce->ce_mode))) {
+				  S_ISDIR(ce->ce_mode) || S_ISGITLINK(ce->ce_mode))) {
 		if (format) {
 			show_ce_fmt(repo, ce, format, fullname);
 			print_debug(ce);
@@ -408,8 +409,11 @@ static void construct_fullname(struct strbuf *out, const struct repository *repo
 
 static void show_files(struct repository *repo, struct dir_struct *dir)
 {
-	int i, match_flags = 0;
+	int i, match_flags = 0, preselected = 0;
 	struct strbuf fullname = STRBUF_INIT;
+#ifdef WITH_FASTGIT
+	struct bitmap *matches = NULL;
+#endif
 
 	/* For cached/deleted files we don't need to even do the readdir */
 	if (show_others || show_killed) {
@@ -434,6 +438,17 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 #ifdef WITH_FASTGIT
 	if (listing)
 		match_flags = CE_MATCH_IGNORE_FSMONITOR;
+	/* prune_index() leaves full names in a shorter, sorted index. Use
+	 * those positions only for a plain staged listing, never a worktree
+	 * scan or a mode that records individual pathspec matches. */
+	if (show_stage && show_valid_bit && !line_terminator &&
+	    !show_modified && !show_deleted && !show_others && !show_killed &&
+	    !show_unmerged && !show_resolve_undo && !show_fsmonitor_bit &&
+	    !show_eol && !show_sparse_dirs && !debug_mode && !ps_matched &&
+	    !with_tree && !recurse_submodules && !(dir->flags & DIR_SHOW_IGNORED)) {
+		matches = fastgit_literal_matches(repo->index, &pathspec);
+		preselected = !!matches;
+	}
 #endif
 
 	for (i = 0; i < repo->index->cache_nr; i++) {
@@ -441,6 +456,10 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 		struct stat st;
 		int stat_err;
 
+#ifdef WITH_FASTGIT
+		if (matches && !bitmap_get(matches, i))
+			continue;
+#endif
 		if (S_ISSPARSEDIR(ce->ce_mode) && !show_sparse_dirs) {
 			/*
 			 * This is the first time we've hit a sparse dir,
@@ -463,7 +482,7 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 			show_ce(repo, dir, ce, fullname.buf,
 				ce_stage(ce) ? tag_unmerged :
 				(ce_skip_worktree(ce) ? tag_skip_worktree :
-				 tag_cached));
+				 tag_cached), preselected);
 			if (skipping_duplicates)
 				goto skip_to_next_name;
 		}
@@ -493,13 +512,13 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 		if (stat_err && (errno != ENOENT && errno != ENOTDIR))
 			error_errno("cannot lstat '%s'", fullname.buf);
 		if (stat_err && show_deleted) {
-			show_ce(repo, dir, ce, fullname.buf, tag_removed);
+			show_ce(repo, dir, ce, fullname.buf, tag_removed, 0);
 			if (skipping_duplicates)
 				goto skip_to_next_name;
 		}
 		if (show_modified &&
 		    (stat_err || ie_modified(repo->index, ce, &st, match_flags))) {
-			show_ce(repo, dir, ce, fullname.buf, tag_modified);
+			show_ce(repo, dir, ce, fullname.buf, tag_modified, 0);
 			if (skipping_duplicates)
 				goto skip_to_next_name;
 		}
@@ -516,6 +535,9 @@ skip_to_next_name:
 		}
 	}
 
+#ifdef WITH_FASTGIT
+	bitmap_free(matches);
+#endif
 	strbuf_release(&fullname);
 }
 

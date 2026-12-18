@@ -13,10 +13,16 @@ int repo_read_index_preload(struct repository *,
 			    unsigned refresh_flags);
 
 #ifdef WITH_FASTGIT
+struct bitmap;
 struct cache_entry;
+struct rev_info;
 
 /* Opt in just the next worktree preload, never a later writer's read. */
 void fastgit_enable_preload(struct repository *repo);
+void fastgit_enable_diff_files(const struct rev_info *revs);
+struct bitmap *fastgit_take_diff_files_matches(const struct rev_info *revs);
+struct bitmap *fastgit_literal_matches(struct index_state *istate,
+				       const struct pathspec *ps);
 int fastgit_direct_stat(const struct index_state *istate);
 void fastgit_check_serial(struct index_state *istate, const struct cache_entry *ce,
 			  int pos);
