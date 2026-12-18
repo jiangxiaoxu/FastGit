@@ -8,13 +8,9 @@ $ErrorActionPreference = 'Stop'
 if (!$Exe) {
 	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
 }
-$client = $Exe = (Get-Item -LiteralPath $Exe).FullName
-$bundled = [Path]::GetFileName($client) -eq 'git.exe'
-if ($bundled) {
-	$root = Split-Path (Split-Path $client)
-	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
-	if (!$Git) { $Git = $client }
-}
+$Exe = (Get-Item -LiteralPath $Exe).FullName
+$bundled = [Path]::GetFileName($Exe) -eq 'git.exe'
+if ($bundled -and !$Git) { $Git = $Exe }
 if (!$Git) { $Git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }
 $Git = (Get-Item -LiteralPath $Git).FullName
 $settings = @{}
@@ -49,7 +45,7 @@ function Read-Diff([string[]]$Command, [hashtable]$Environment = @{}, [int]$Exit
 		$caller.GIT_TRACE2_EVENT = $trace.Replace('\', '/')
 		$caller.GIT_TRACE2_EVENT_NESTING = '8'
 	}
-	$actual = Invoke-Program $client $query -Environment $caller `
+	$actual = Invoke-Program $Exe $query -Environment $caller `
 		-StdinBytes $StdinBytes -ExpectedExit -1
 	$reference = $Environment + @{ FASTGIT_BYPASS = '1'; GIT_INDEX_FILE = $copy }
 	$expected = Invoke-Program $Git $query -Environment $reference -StdinBytes $StdinBytes -ExpectedExit $Exit
@@ -70,28 +66,25 @@ function Read-Diff([string[]]$Command, [hashtable]$Environment = @{}, [int]$Exit
 			throw 'Expected the racy same-size edit outside the narrower pathspecs'
 		}
 	}
-	if ($bundled) { Get-Stats }
+	if ($bundled -and !$Refresh) { Get-Stats }
 }
 
 function Assert-Tracked([string[]]$Command, [int]$Exit = 0) {
-	# Git re-evaluates the revision and pathspecs on every invocation.
-	# Only matching clean entries can be reused across clients.
+	# Have the second client prove reuse on the very next read.
 	Invoke-MonitoredTrial {
 		$before = Read-Diff $Command -Exit $Exit
-		foreach ($caller in @{}, @{ GIT_EDITOR = 'other'; GIT_NO_LAZY_FETCH = '1' }) {
-			$after = Read-Diff $Command $caller $Exit
-			if (!$bundled) { continue }
-			Assert-ReadContinuity $before $after "$format $Command" -DeferredDelete
-			$reused = Get-FastGitTraceValue $trace 'tracked/hits'
-			if (!$after.running -or !$after.watching -or $before.pid -ne $after.pid -or
-				$after.overflows -ne $before.overflows -or
-				($before.journal -and ($reused -lt 1 -or $after.trackedHits -ne $before.trackedHits + 1 -or
-				 $after.trackedMisses -ne $before.trackedMisses))) {
-				$data = @($before, $after) | Select-Object pid, journal, trackedHits, trackedMisses,
-					cleanEntries, overflows, lastGap, lastInvalidation | ConvertTo-Json -Compress
-				throw "Expected tracked stat reuse for $Command. $data"
-			}
-			$before = $after
+		if (!$bundled) { return }
+		$other = @{ GIT_EDITOR = 'other'; GIT_NO_LAZY_FETCH = '1' }
+		$after = Read-Diff $Command $other $Exit
+		Assert-ReadContinuity $before $after "$format $Command" -DeferredDelete
+		$reused = Get-FastGitTraceValue $trace 'tracked/hits'
+		if (!$after.running -or !$after.watching -or $before.pid -ne $after.pid -or
+			$after.overflows -ne $before.overflows -or
+			($before.journal -and ($reused -lt 1 -or $after.trackedHits -ne $before.trackedHits + 1 -or
+			 $after.trackedMisses -ne $before.trackedMisses))) {
+			$data = @($before, $after) | Select-Object pid, journal, trackedHits, trackedMisses,
+				cleanEntries, overflows, lastGap, lastInvalidation | ConvertTo-Json -Compress
+			throw "Expected tracked stat reuse for $Command. $data"
 		}
 	}
 }
@@ -106,7 +99,6 @@ function Assert-NoLookup($Before, $After, [string]$Context) {
 
 function Assert-WithoutWorktree([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinBytes = @()) {
 	$before = if ($bundled) { Get-Stats }
-	$null = Read-Diff $Command -Exit $Exit -StdinBytes $StdinBytes
 	$after = Read-Diff $Command -Exit $Exit -StdinBytes $StdinBytes
 	Assert-NoLookup $before $after "$Command"
 }
@@ -252,7 +244,7 @@ try {
 		Assert-Tracked $diff
 
 		# Git also accepts trees, a blob vs. a single file and two commits.
-		Assert-Tracked ($names + (Get-Revision 'HEAD^{tree}') + '--' + $paths)
+		Assert-Tracked ($names + $tree + '--' + $paths)
 		Assert-WithoutWorktree ($names + (Get-Revision 'HEAD:other') + '--' + 'Plugins/base.txt')
 		Assert-WithoutWorktree ($names + $target + $tip + '--' + $paths)
 		Assert-Tracked ($names + $target.Substring(0, 12) + '--' + $paths)

@@ -74,17 +74,17 @@ test-hot-update *previous:
     $ErrorActionPreference = 'Stop'
     & "{{backend}}/tests/HotUpdate.ps1" -Dist artifacts/dist -PreviousZip $args
 
-# Run managed unit tests, optionally filtered. Use all to include CLI comparisons.
+# Run fast managed tests or a filter. Use unit for all managed tests, all to include CLI.
 test $filter="":
     if ($env:filter) { just --justfile {{backend}}/justfile test $env:filter } \
     else { just --justfile {{backend}}/justfile test }; exit $LASTEXITCODE
 
-# Compare selected development CLI tests with stock Git.
-test-cli $selector="Integration":
+# Smoke-test the development CLI, or select comparisons by name.
+test-cli $selector="smoke":
     just --justfile {{backend}}/justfile test-cli $env:selector; exit $LASTEXITCODE
 
-# Compare selected standalone NativeAOT tests with stock Git.
-test-publish $selector="Integration":
+# Smoke-test the standalone NativeAOT build, or select comparisons by name.
+test-publish $selector="smoke":
     just --justfile {{backend}}/justfile test-publish $env:selector; exit $LASTEXITCODE
 
 # Measure successive edits and native stat refreshes in temporary worktrees.

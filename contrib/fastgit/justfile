@@ -1,7 +1,5 @@
 set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 
-cli_tests := "Integration,Formats,PathQueries,CommitDiff,StatusOptions,WorktreeDiff,Listings,Refresh"
-
 default:
     @just --list
 
@@ -9,46 +7,34 @@ default:
 build:
     dotnet build FastGit.slnx -c Release --nologo; exit $LASTEXITCODE
 
-# 运行单元测试, 可传 .NET 过滤条件, all 另跑全部开发版 CLI 测试
-test $filter="": build
+# 默认跳过慢测, 可传 .NET 过滤条件, unit 跑所有单测, all 附加 CLI
+test $filter="":
     @$options = @(); \
-    if ($env:filter -and $env:filter -ne 'all') { $options = '--filter', $env:filter }; \
-    dotnet test FastGit.slnx -c Release --no-build --nologo @options -- RunConfiguration.TreatNoTestsAsError=true; \
+    if (!$env:filter) { $options = '--filter', 'Category!=Slow' } \
+    elseif ($env:filter -notin 'unit', 'all') { $options = '--filter', $env:filter }; \
+    dotnet test FastGit.slnx -c Release --nologo @options -- RunConfiguration.TreatNoTestsAsError=true; \
     if ($LASTEXITCODE -or $env:filter -ne 'all') { exit $LASTEXITCODE }; \
     just _entry all; exit $LASTEXITCODE
 
-# 用官方 Git 对照开发版 CLI, 可传逗号分隔的测试名或 all
-test-cli selector="Integration": (_check-cli selector) build (_entry selector)
+# 快验开发版 CLI, 可传逗号分隔的测试名或 all
+test-cli selector="smoke": (_check-cli selector) _build-cli (_entry selector)
+
+_build-cli:
+    dotnet build src/FastGit/FastGit.csproj -c Release --nologo; exit $LASTEXITCODE
 
 _check-cli $selector:
-    @if ($env:selector -eq 'all') { exit 0 }; \
-    $available = '{{cli_tests}}'.Split(','); \
-    $seen = @{}; \
-    foreach ($item in ([string]$env:selector -split ',')) { \
-        $name = $item.Trim(); \
-        if ($name -notin $available) { throw "Unknown CLI test '$name'. Choose {{cli_tests}} or all." }; \
-        if ($seen.ContainsKey($name)) { throw "Duplicate CLI test '$name'." }; \
-        $seen[$name] = $true \
-    }
+    @& ./tests/Run-Cli.ps1 -Selector $env:selector -CheckOnly
 
 _entry $selector $exe="src/FastGit/bin/Release/net10.0/fastgit.exe":
-    @$names = & ./scripts/Get-PackageNames.ps1; \
-    $git = "../../artifacts/portable-base/Portable$($names.SourceRoot)/cmd/git.exe"; \
-    if (!(Test-Path -LiteralPath $git)) { $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }; \
-    $selected = if ($env:selector -eq 'all') { '{{cli_tests}}' } else { $env:selector }; \
-    foreach ($item in $selected -split ',') { \
-        $name = $item.Trim(); \
-        Write-Host "CLI test $name"; \
-        pwsh -NoProfile -File "tests/$name.ps1" -Exe $env:exe -Git $git; \
-        if ($LASTEXITCODE) { exit $LASTEXITCODE } \
-    }
+    @$ErrorActionPreference = 'Stop'; \
+    & ./tests/Run-Cli.ps1 -Selector $env:selector -Exe $env:exe; exit $LASTEXITCODE
 
 # 发布独立 Windows x64 NativeAOT 可执行文件
 publish:
     dotnet publish src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -o artifacts/publish --nologo; exit $LASTEXITCODE
 
 # 用官方 Git 对照独立 NativeAOT 版, 与 test-cli 共用测试名
-test-publish selector="Integration": (_check-cli selector) publish (_entry selector "artifacts/publish/fastgit.exe")
+test-publish selector="smoke": (_check-cli selector) publish (_entry selector "artifacts/publish/fastgit.exe")
 
 # 安装到当前用户目录并加入用户 PATH
 install: publish

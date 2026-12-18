@@ -103,8 +103,8 @@ function Assert-Diff([string[]]$Command, [int]$Checked, [int]$Matched = $count,
 	[int]$Exit = 0, $Output = $null, [int]$FirstChecked = -1, [switch]$Cached) {
 	$before = if ($bundled) { Get-Stats }
 	$cold = Read-Checked $Command $Exit $Output $FirstChecked $Matched $before -Cached:$Cached
-	$hot = Read-Checked $Command $Exit $Output $Checked $Matched $cold -Cached:$Cached
 	if (!$bundled -or $Cached) { return }
+	$hot = Read-Checked $Command $Exit $Output $Checked $Matched $cold -Cached:$Cached
 	if ($cold.pid -ne $hot.pid -or $hot.overflows -ne $cold.overflows -or
 		($cold.journal -and $Checked -lt $Matched -and
 		 ($hot.trackedHits -ne $cold.trackedHits + 1 -or $hot.trackedMisses -ne $cold.trackedMisses))) {

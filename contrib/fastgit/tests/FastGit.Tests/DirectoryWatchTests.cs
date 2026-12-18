@@ -267,6 +267,7 @@ public sealed class DirectoryWatchTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Slow")]
     public void SixteenMiBWatchKeepsElevenMiBThenReportsRealOverflow()
     {
         string dir = _root;

@@ -107,6 +107,7 @@ public sealed class UpdateTransactionTests : IDisposable
     }
 
     [Theory]
+    [Trait("Category", "Slow")]
     [InlineData(Git)]
     [InlineData(Copy)]
     [InlineData(Marker)]
@@ -172,6 +173,7 @@ public sealed class UpdateTransactionTests : IDisposable
     }
 
     [Theory]
+    [Trait("Category", "Slow")]
     [InlineData(true)]
     [InlineData(false)]
     public void BlockedRollbackStillRestoresOtherFilesAndCanRetry(bool locked)

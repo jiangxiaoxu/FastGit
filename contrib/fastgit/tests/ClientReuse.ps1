@@ -59,7 +59,7 @@ function Read-Client([string]$Caller, [string[]]$Command, [int]$ExpectedExit = 0
 		})
 		if ($prints.Count -ne 1) { throw "Expected one foreground status printer for $Caller $Command" }
 	}
-	Get-Stats -Program $client
+	Get-Stats -Program $direct
 }
 
 function Assert-Shared(
@@ -286,7 +286,11 @@ try {
 	# Reverse who seeds the daemon. Every query uses redirected streams.
 	$seeds = 'PowerShell', 'IDE', 'Codex', 'CnIDE', 'Direct'
 	$clients.Direct = $shell
+	$previous = $null
 	foreach ($first in $seeds) {
+		# Exercise every format once. Each seed must still share the same
+		# data across locales and refresh it on creation and deletion.
+		$full = $first -eq 'PowerShell'
 		$seed = $porcelain
 		if ($first -eq 'CnIDE') { $seed = $long }
 		Invoke-MonitoredTrial {
@@ -301,55 +305,59 @@ try {
 			$script:last = Get-HotReadStats {
 				Read-Client $first $seed
 			}
+			if ($previous -and $last.pid -eq $previous.pid -and
+				$last.startedAt -eq $previous.startedAt) {
+				throw "$first reused the previous daemon instead of starting its own"
+			}
 			if (!$last.directoryHits -or !$last.directoryPublishes -or
 				($last.journal -and (!$last.trackedHits -or !$last.trackedPublishes -or !$last.cleanEntries))) {
 				throw "No warm data for $first. $($last | ConvertTo-Json -Compress)"
 			}
 			$warm = $last
-			Assert-Shared Direct $porcelain
-			Assert-Shared PowerShell $porcelain
-			Assert-Shared IDE $editor
-			Assert-Shared PowerShell $short
-			Assert-Shared Codex $branch
-			Assert-Shared IDE $branch
-			Assert-Shared PowerShell $tracked
-			Assert-Shared Codex $tracked
-			Assert-Shared IDE $others
-			Assert-Shared PowerShell $normal -NewDirectory
+			if ($first -ne 'Direct') { Assert-Shared Direct $porcelain }
+			if ($full) {
+				Assert-Shared PowerShell $porcelain
+				Assert-Shared IDE $editor
+				Assert-Shared PowerShell $short
+				Assert-Shared Codex $branch
+				Assert-Shared IDE $branch
+				Assert-Shared PowerShell $tracked
+				Assert-Shared Codex $tracked
+				Assert-Shared IDE $others
+				Assert-Shared PowerShell $normal -NewDirectory
+			}
 			# Git renders each locale and column width from the same data.
 			$views = 'PowerShell', 'Codex', 'IDE',
 				'CnShell', 'CnIDE', 'TwShell'
 			foreach ($caller in $views) { Assert-Shared $caller $long }
-			if ($first -eq 'PowerShell') {
+			if ($full) {
 				Test-MixedReads
 				Test-DisplayOverrides
 				Assert-Shared PowerShell $expanded
 				[File]::WriteAllText("$repo/loose/1.txt", 'same name')
 				Assert-Shared PowerShell $expanded -Edit
-			}
-			foreach ($caller in $views) {
-				Assert-Shared $caller $long
+				foreach ($caller in $views) { Assert-Shared $caller $long }
 			}
 
 			[File]::WriteAllText($loose, 'new')
 			Assert-Shared IDE $editor -Edit
-			Assert-Shared Codex $normal -Edit
-			Assert-Shared PowerShell $others
-			Assert-Shared Codex $branch
-			Assert-Shared PowerShell $short
-			Assert-Shared Codex $porcelain
-			if ($first -eq 'PowerShell') {
+			if ($full) {
+				Assert-Shared Codex $normal -Edit
+				Assert-Shared PowerShell $others
+				Assert-Shared Codex $branch
+				Assert-Shared PowerShell $short
+				Assert-Shared Codex $porcelain
 				Assert-Shared PowerShell $expanded
 			}
 
 			[File]::Delete($loose)
 			Assert-Shared Codex $others -Edit
-			if ($first -eq 'PowerShell') {
+			if ($full) {
 				Assert-Shared PowerShell $expanded
+				Assert-Shared IDE $normal -Edit
+				Assert-Shared PowerShell $short
+				Assert-Shared IDE $tracked
 			}
-			Assert-Shared IDE $normal -Edit
-			Assert-Shared PowerShell $short
-			Assert-Shared IDE $tracked
 			$other = if ($first -eq 'Codex') { 'IDE' } else { 'Codex' }
 			$verify = Invoke-Program $client @('fastgit', 'verify', '--full') `
 				-Environment $clients[$other]
@@ -361,7 +369,8 @@ try {
 				"$($last.trackedHits - $warm.trackedHits) tracked hits," `
 				"$($last.directoryHits - $warm.directoryHits) directory hits."
 		}
-		if ($first -eq 'PowerShell') {
+		$previous = $last
+		if ($full) {
 			# The first listing binds the new index. The next two use its
 			# identity even though different clients ask for different fields.
 			$null = Invoke-Reference @('add', '--', 'untracked-1.txt')

@@ -66,19 +66,21 @@ function Compare-Command([string[]]$Command, [hashtable]$Variables = @{}) {
     Assert-ProgramEqual $actual $expected "$Command"
 }
 
-function Assert-LayoutStatus([bool]$Dirty) {
+function Assert-LayoutStatus([bool]$Dirty, [switch]$GitMonitor) {
     $disk = @('-c', 'core.fsmonitor=false') + $status
     $expected = Invoke-Reference $disk $environment
     if (($expected.Stdout.Length -ne 0) -ne $Dirty) {
         throw "Unexpected reference status for dirty=$Dirty"
     }
-    foreach ($attempt in 1, 2) {
+    # Standalone forwarding has no warm read unless Git's FSMonitor is enabled.
+    $attempts = if ($bundled -or $GitMonitor) { 2 } else { 1 }
+    foreach ($attempt in 1..$attempts) {
         $actual = Invoke-Checked $status $environment
         Assert-ProgramEqual $actual $expected "layout dirty=$Dirty attempt=$attempt"
     }
 }
 
-function Assert-Refresh([hashtable]$Variables = @{}) {
+function Assert-Refresh($Entries, [hashtable]$Variables = @{}) {
     # Compare Git's actual stat update against an independent copy of the
     # same index. FSMonitor tokens in the two files can legitimately differ.
     $index = "$repo/.git/index"
@@ -87,7 +89,6 @@ function Assert-Refresh([hashtable]$Variables = @{}) {
     $reference = $Variables + @{ GIT_INDEX_FILE = $copy }
     $debug = '-c', 'core.fsmonitor=false', 'ls-files', '--debug'
     $before = Invoke-Reference $debug $Variables
-    $entries = Invoke-Reference $staged $Variables
     $refresh = 'update-index', '--refresh'
     $expected = Invoke-Reference $refresh $reference
     $updated = Invoke-Reference $debug $reference
@@ -96,7 +97,7 @@ function Assert-Refresh([hashtable]$Variables = @{}) {
     }
     Assert-ProgramEqual (Invoke-Checked $refresh $Variables) $expected 'update-index --refresh'
     Assert-ProgramEqual (Invoke-Reference $debug $Variables) $updated 'refreshed stat data'
-    Assert-ProgramEqual (Invoke-Reference $staged $Variables) $entries 'unchanged staged objects'
+    Assert-ProgramEqual (Invoke-Reference $staged $Variables) $Entries 'unchanged staged objects'
 }
 
 function Test-ConfigOptions {
@@ -107,9 +108,8 @@ function Test-ConfigOptions {
     $options = "[core]`n autocrlf = InPuT`n fsmonitor"
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Reference @('init', '-q', '-b', 'main')
-    $null = Invoke-Reference @('config', 'core.filemode', 'false')
-    $null = Invoke-Reference @('config', 'core.autocrlf', 'false')
-    $null = Invoke-Reference @('config', 'include.path', '~/layout options')
+    [IO.File]::AppendAllText("$repo/.git/config",
+        "`n[core]`nfilemode=false`nautocrlf=false`n[include]`npath=~/layout options`n")
 
     # Stage LF, keep CRLF on disk. A raw content check would report dirty.
     [IO.File]::WriteAllText($file, "first`r`n")
@@ -141,18 +141,20 @@ function Test-ConfigOptions {
     [IO.File]::WriteAllText($include, "[core]`n autocrlf = false`n")
     Assert-LayoutStatus $true
     [IO.File]::WriteAllText($include, "$options = yEs`n")
-    Assert-LayoutStatus $false
+    Assert-LayoutStatus $false -GitMonitor
     [IO.File]::Delete($include)
     Assert-LayoutStatus $true
 
     # A bare key is true, an explicit empty value is false.
+    # Each refresh must preserve the same staged objects.
+    $entries = Invoke-Reference $staged $environment
     $stamp = $time.AddMinutes(4)
     foreach ($alias in '= On', '= oFf', '= yEs', '= No', '= 0', '= 1',
         '', '=') {
         [IO.File]::WriteAllText($include, "$options$alias`n")
         [IO.File]::SetLastWriteTimeUtc($include, $stamp)
         [IO.File]::SetLastWriteTimeUtc($file, $stamp)
-        Assert-Refresh $environment
+        Assert-Refresh $entries $environment
         $stamp = $stamp.AddMinutes(1)
     }
 
@@ -190,12 +192,9 @@ try {
     Test-ConfigOptions
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Reference @('init', '-q', '--object-format=sha256', '-b', 'main')
-    foreach ($pair in @{
-        'core.autocrlf'='false'; 'core.filemode'='false'; 'core.longpaths'='true'
-        'user.name'='Test'; 'user.email'='test@example.invalid'; 'index.version'='4'
-    }.GetEnumerator()) {
-        $null = Invoke-Reference @('config', $pair.Key, $pair.Value)
-    }
+    [IO.File]::AppendAllText("$repo/.git/config",
+        "`n[core]`nautocrlf=false`nfilemode=false`nlongpaths=true`n" +
+        "[user]`nname=Test`nemail=test@example.invalid`n[index]`nversion=4`n")
 
     # 覆盖超过 MAX_PATH 的路径, 以及单独的大小写变化.
     $sub = (1..6 | ForEach-Object { 'long-folder-' + 'x' * 36 }) -join '/'
@@ -213,7 +212,7 @@ try {
     Compare-Command $staged
     Compare-Command $status
     [IO.File]::SetLastWriteTimeUtc($long, $time.AddMinutes(10))
-    Assert-Refresh
+    Assert-Refresh (Invoke-Reference $staged)
     $null = Invoke-Program $Exe @('self', 'verify', '--full')
     [IO.File]::WriteAllText($long, 'modified')
     Compare-Command $status

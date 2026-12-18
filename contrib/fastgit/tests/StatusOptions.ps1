@@ -58,21 +58,22 @@ function Assert-Status([string[]]$Options, [string[]]$Config = @(), [string]$Pat
 		throw "Unexpected Git fixture for $query. Expected /$Pattern/"
 	}
 	Assert-NativeStatus $query $expected
-	Assert-NativeStatus $query $expected
+	# Only the bundled client can serve a second read from FastGit.
+	if ($bundled) { Assert-NativeStatus $query $expected }
 }
 
-function Assert-ReusedData([string[]]$Seed, [string[]]$Query, [switch]$Different, [switch]$NoUntracked) {
-	$first = Invoke-Native $Seed
+function Assert-ReusedData([string[]]$Seed, [string[]]$Query, [switch]$Different, [switch]$NoUntracked,
+	$First = (Invoke-Native $Seed)) {
 	$expected = Invoke-Native $Query
 	if ($Different) {
-		if ([Linq.Enumerable]::SequenceEqual($first.Stdout, $expected.Stdout)) {
+		if ([Linq.Enumerable]::SequenceEqual($First.Stdout, $expected.Stdout)) {
 			throw "Git did not change the display for $Query"
 		}
 	} else {
-		Assert-ProgramEqual $expected $first "Git options $Query"
+		Assert-ProgramEqual $expected $First "Git options $Query"
 	}
 	Invoke-MonitoredTrial {
-		Assert-NativeStatus $Seed $first
+		Assert-NativeStatus $Seed $First
 		if ($bundled) { $before = Get-Stats }
 		$trace = Assert-NativeStatus $Query $expected -PassThru
 		if (!$bundled) { return }
@@ -98,15 +99,16 @@ function Test-ObjectLoss {
 	# A warm worktree cannot hide a missing object under an unchanged HEAD.
 	$records = '--porcelain=v2', '-z'
 	Assert-Status $records
+	$oids = Invoke-Native @('rev-parse', 'HEAD', 'HEAD^{tree}')
+	$commit, $tree = $utf8.GetString($oids.Stdout).Trim() -split '\s+'
 	foreach ($case in 'tree', 'commit', 'overwrite') {
 		$options = $records
-		$revision = 'HEAD'
+		$oid = $commit
 		if ($case -ne 'commit') {
 			$options += '--branch'
-			$revision = 'HEAD^{tree}'
+			$oid = $tree
 			Assert-Status $options
 		}
-		$oid = $utf8.GetString((Invoke-Native @('rev-parse', $revision)).Stdout).Trim()
 		$object = "$repo/.git/objects/$($oid.Substring(0, 2))/$($oid.Substring(2))"
 		$saved = "$sandbox/saved-object"
 		if ($case -eq 'overwrite') { [File]::Copy($object, $saved) }
@@ -165,8 +167,7 @@ $index = "$repo/.git/index"
 try {
 	foreach ($dir in 'src', 'loose', 'ignored') { [void][Directory]::CreateDirectory("$repo/$dir") }
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
-	$null = Invoke-Native @('config', 'user.name', 'Test')
-	$null = Invoke-Native @('config', 'user.email', 'test@example.invalid')
+	[File]::AppendAllText("$repo/.git/config", "`n[user]`nname=Test`nemail=test@example.invalid`n")
 	$stamp = [DateTime]::UtcNow.Date.AddDays(-1)
 	[File]::WriteAllText("$repo/.gitignore", "ignored/`n*.tmp`n")
 	[File]::WriteAllText("$repo/src/tracked", "base`n")
@@ -248,20 +249,22 @@ try {
 	# metadata across both equivalent spellings and distinct printers.
 	$read = '--no-optional-locks', 'status'
 	$plain = $read + @('--porcelain=v2', '-zuall')
-	Assert-ReusedData $plain ($plain + '--ignored=no')
+	# The fixture stays read-only. Run every seed, but obtain its Git baseline once.
+	$baseline = Invoke-Native $plain
+	Assert-ReusedData $plain ($plain + '--ignored=no') -First $baseline
 	Assert-ReusedData $plain (@('-c', 'status.showUntrackedFiles=all',
 		'-c', 'status.branch=true', '--literal-pathspecs', '--no-optional-locks',
-		'status', '--porcelain=2', '--null'))
-	Assert-ReusedData $plain (@('-c', 'core.quotePath=false') + $plain)
+		'status', '--porcelain=2', '--null')) -First $baseline
+	Assert-ReusedData $plain (@('-c', 'core.quotePath=false') + $plain) -First $baseline
 	Assert-ReusedData $plain ($read + @('--porc=2', '--untr=all',
-		'--no-bra', '--null', '--no-show-stash'))
+		'--no-bra', '--null', '--no-show-stash')) -First $baseline
 	Assert-ReusedData ($plain + @('-b', '--no-ahead-behind')) ($read +
 		@('-zbuall', '--porc=v2', '--ahead-behind', '--no-ahead'))
 	Assert-ReusedData ($read + @('--porcelain=2', '-unormal')) ($read +
 		@('--porc=2', '--untr=2'))
 	Assert-ReusedData ($read + @('-sb', '-uall')) ($read +
 		@('--shor', '--no-bra', '--bran', '-u'))
-	Assert-ReusedData $plain ($read + @('-vv', '--long', '-uall')) -Different
+	Assert-ReusedData $plain ($read + @('-vv', '--long', '-uall')) -Different -First $baseline
 	Assert-ReusedData ($plain + '-uno') ($read + @('-sb', '-uno')) -Different -NoUntracked
 	Assert-Status @('--sho') -Exit 129
 

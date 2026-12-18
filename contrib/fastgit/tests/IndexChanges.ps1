@@ -101,10 +101,10 @@ function Test-FsCache {
 	[void][IO.Directory]::CreateDirectory($repo)
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
 	$null = Invoke-Native @('config', 'core.filemode', 'false')
-	$null = Invoke-Native @('config', 'core.fscache', 'true')
 	# The filter sees the effective setting on every foreground command.
-	$null = Invoke-Native @('config', 'filter.probe.clean',
-		'cat >/dev/null && git config --get core.fscache')
+	[IO.File]::AppendAllText("$repo/.git/config",
+		"[core]`nfscache = true`n[filter `"probe`"]`n" +
+		"clean = cat >/dev/null && git config --get core.fscache`n")
 	[IO.File]::WriteAllText("$repo/.git/info/attributes", 'z.txt filter=probe')
 	$old = [DateTimeOffset]::FromUnixTimeSeconds(1600000000).UtcDateTime
 	foreach ($file in 'a.txt', 'z.txt', 'anchor') {
@@ -335,9 +335,10 @@ function Test-LinkedInputs([string]$Repo, [string]$Common) {
 	[IO.File]::WriteAllText($exclude, "loose-a`n")
 	[IO.File]::WriteAllText($include, "[status]`nshowUntrackedFiles = all`n")
 	[IO.File]::WriteAllText($order, "stable/3.txt`nstable/2.txt`n")
-	$null = Invoke-Native @('config', 'core.excludesFile', $exclude)
-	$null = Invoke-Native @('config', 'include.path', $include)
-	$null = Invoke-Native @('config', 'diff.orderFile', $order)
+	[IO.File]::AppendAllText("$Common/config",
+		"[core]`nexcludesFile = `"$exclude`"`n" +
+		"[include]`npath = `"$include`"`n" +
+		"[diff]`norderFile = `"$order`"`n")
 	[IO.File]::SetLastWriteTimeUtc("$repo/stable/1.txt", $oldTime)
 	$null = Invoke-Native @('update-index', '--refresh')
 
@@ -425,9 +426,9 @@ try {
 	}
 	$null = Invoke-Native @('init', '-q', '-b', 'main',
 		'--object-format=sha1')
-	$null = Invoke-Native @('config', 'user.name', 'Test')
-	$null = Invoke-Native @('config', 'user.email', 'test@example.invalid')
-	$null = Invoke-Native @('config', 'core.autocrlf', 'false')
+	[IO.File]::AppendAllText("$repo/.git/config",
+		"[user]`nname = Test`nemail = test@example.invalid`n" +
+		"[core]`nautocrlf = false`n")
 	$null = Invoke-Native @('config', 'core.ignorecase', 'true')
 	$null = Invoke-Native @('config', 'core.symlinks', 'false')
 	[IO.File]::WriteAllText($tracked, "base`n")

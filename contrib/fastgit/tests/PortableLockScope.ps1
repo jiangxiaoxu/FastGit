@@ -358,8 +358,17 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 				$commit.Kill($true)
 				return
 			}
-			if ($Recover) { Assert-IndependentRecovery $Label }
-			if ($EarlierWaiter) {
+			# Check other repos while this lock stays held.
+			$wait = 'fastgit', 'lock', 'wait'
+			$budget = 3000
+			$limit = @{ FASTGIT_LOCK_TIMEOUT_MS = "$budget" }
+			$timer.Restart()
+			$check = Invoke-Program $portable $wait $Target $limit `
+				-ExpectedExit 75 -OnStarted {
+				if ($Recover) {
+					Assert-IndependentRecovery $Label
+				}
+				if (!$EarlierWaiter) { return }
 				if (!$EarlierWaiter.WaitForExit(8500)) {
 					throw 'New Git blocked prior recovery'
 				}
@@ -367,16 +376,12 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 				if ($code) { throw "Waiter exited $code" }
 				Assert-ProbeRelease
 			}
-
-			# Wait past the stable-file observation period.
-			$wait = 'fastgit', 'lock', 'wait'
-			$limit = @{ FASTGIT_LOCK_TIMEOUT_MS = '3000' }
-			$timer.Restart()
-			$check = Invoke-Program $portable $wait $Target $limit `
-				-ExpectedExit 75
-			if ($timer.ElapsedMilliseconds -lt 3000 -or
+			# The callback can outlast the child. Check both timers.
+			$errorText = $utf8.GetString($check.Stderr)
+			if ($timer.ElapsedMilliseconds -lt $budget -or
 				$check.Stdout.Length -or
-				!$check.Stderr.Length) {
+				$errorText -cnotmatch $timeout -or
+				[long]$Matches[1] -lt $budget) {
 				throw "Invalid lock timeout for $Label"
 			}
 			$after = (Get-FileHash -LiteralPath $lock).Hash

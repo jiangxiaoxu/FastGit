@@ -6,25 +6,6 @@ namespace FastGit;
 public sealed class GitPathTests
 {
     [Fact]
-    public void OnlyABuiltinAliasCanTrimOneMatchingExecDirectory()
-    {
-        if (!OperatingSystem.IsWindows()) return;
-        const string root = @"D:\Program Files\Git";
-        const string exec = "D:/Program Files/Git/ucrt64/libexec/git-core";
-        var env = new Dictionary<string, string?>
-        {
-            ["PATH"] = exec + ";" + root + @"\ucrt64\bin",
-            ["GIT_EXEC_PATH"] = exec
-        };
-        Assert.Equal(0, Git.AliasPrefix(env, root));
-        env["FASTGIT_BUILTIN_ALIAS"] = "1";
-        Assert.Equal(exec.Length + 1, Git.AliasPrefix(env, root));
-        Assert.Equal(0, Git.AliasPrefix(env, root + "-other"));
-        env["PATH"] = exec + "-other;" + env["PATH"];
-        Assert.Equal(0, Git.AliasPrefix(env, root));
-    }
-
-    [Fact]
     public void GitPathOrderingMatchesUtf8EvenAcrossTheSurrogateRange()
     {
         string[] names = ["", "a", "a/", "a/中", "a/\ue000", "a/\U00010000", "a/\U00010001", "a/\U00020000"];

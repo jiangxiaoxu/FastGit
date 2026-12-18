@@ -30,18 +30,16 @@ function Assert-PathQuery([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinByte
 	$bytes = [File]::ReadAllBytes($index)
 	$time = [File]::GetLastWriteTimeUtc($index)
 	$expected = Invoke-Native $Command $Exit $StdinBytes $Environment
-	# Exercise the ordinary environment first. A second invocation must
-	# still reach the Git builtin with its original arguments.
+	# The interactive probes cover untraced calls. Inspect each remaining
+	# invocation in place instead of issuing it again to collect a trace.
 	[File]::WriteAllText($trace, '')
 	$tracing = @{ GIT_TRACE2_EVENT = $trace; GIT_TRACE2_EVENT_NESTING = '8' }
-	foreach ($variables in $Environment, ($Environment + $tracing)) {
-		$actual = Invoke-Program $client $Command -ExpectedExit -1 -StdinBytes $StdinBytes `
-			-Environment $variables
-		Assert-ProgramEqual $actual $expected "$Command"
-		if ([File]::Exists("$index.lock") -or $time -ne [File]::GetLastWriteTimeUtc($index) -or
-			![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
-			throw "Read changed the index for $Command"
-		}
+	$actual = Invoke-Program $client $Command -ExpectedExit -1 -StdinBytes $StdinBytes `
+		-Environment ($Environment + $tracing)
+	Assert-ProgramEqual $actual $expected "$Command"
+	if ([File]::Exists("$index.lock") -or $time -ne [File]::GetLastWriteTimeUtc($index) -or
+		![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
+		throw "Read changed the index for $Command"
 	}
 	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
 	$names = @($events | Where-Object event -eq cmd_name)
@@ -56,7 +54,9 @@ function Assert-PathQuery([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinByte
 		!($events | Where-Object { $_.event -eq 'data' -and $_.key -eq 'read/cache_nr' })) {
 		throw "Git skipped reading the index for $Command"
 	}
-	if ((Get-Stats).running) { throw "Path query started a daemon for $Command" }
+	if ($events | Where-Object { $_.event -eq 'data' -and $_.category -eq 'fastgit' }) {
+		throw "Unexpected FastGit cache access for $Command"
+	}
 }
 
 # Require a reply to each line before closing stdin. A bulk reader would
@@ -221,6 +221,7 @@ try {
 	$null = Invoke-Native @('update-index', '--add', '--cacheinfo', "160000,$head,sub")
 	Assert-PathQuery $ignore
 	Assert-PathQuery @('check-ignore', 'sub/file') 128
+	if ((Get-Stats).running) { throw 'Path queries started a daemon' }
 	Write-Host 'Native path queries, streaming stdin, rule changes and index safety passed.'
 } finally {
 	try { Remove-TestSandbox @($repo) }

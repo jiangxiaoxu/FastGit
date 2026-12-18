@@ -464,35 +464,26 @@ try {
         if ($bundled) { $directories += $repo }
         [void][IO.Directory]::CreateDirectory($repo)
         $null = Invoke-Program $git @('init', '-q', '--object-format=sha1', '-b', 'main')
-        $config = @{
-            'user.name' = 'FastGit Test'
-            'user.email' = 'test@example.invalid'
-            'core.autocrlf' = 'false'
-            'core.filemode' = 'false'
-            'core.fsmonitor' = 'false'
-            'core.untrackedCache' = 'false'
-        }
+        # Replace the value written by init. The other settings are new.
+        $null = Invoke-Program $git @('config', 'core.filemode', 'false')
+        $config = @(
+            '[user]', 'name=FastGit Test', 'email=test@example.invalid'
+            '[core]', 'autocrlf=false'
+            "fsmonitor=$($variant -eq 'extensions')"
+            "untrackedCache=$($variant -in 'extensions', 'untracked')"
+        )
         if ($variant -eq 'clean') {
-            $config['core.ignoreStat'] = 'false'
-            $config['core.preloadIndex'] = 'false'
+            $config += 'ignoreStat=false', 'preloadIndex=false'
         } elseif ($variant -eq 'extensions') {
-            $config['index.version'] = '4'
-            $config['index.skipHash'] = 'true'
-            $config['index.threads'] = '2'
-            $config['index.recordEndOfIndexEntries'] = 'true'
-            $config['core.untrackedCache'] = 'true'
-            $config['core.fsmonitor'] = 'true'
+            $config += '[index]', 'version=4', 'skipHash=true', 'threads=2', 'recordEndOfIndexEntries=true'
         } elseif ($variant -eq 'untracked') {
-            $config['core.untrackedCache'] = 'true'
-            $config['status.showUntrackedFiles'] = 'all'
+            $config += '[status]', 'showUntrackedFiles=all'
             [void][IO.Directory]::CreateDirectory("$repo/.git/info")
             [void][IO.Directory]::CreateDirectory("$repo/sub")
             Write-FixtureFile .git/info/exclude '*.ignored'
             Write-FixtureFile sub/.gitignore '*.tmp'
         }
-        foreach ($item in $config.GetEnumerator()) {
-            $null = Invoke-Program $git @('config', $item.Key, $item.Value)
-        }
+        [IO.File]::AppendAllText("$repo/.git/config", ($config -join "`n") + "`n")
         if ($variant -eq 'lfs') {
             if ((Invoke-Program $git @('lfs', 'version') -ExpectedExit -1).ExitCode -ne 0) {
                 Write-Warning 'Git LFS not available, skipping LFS refresh checks.'
