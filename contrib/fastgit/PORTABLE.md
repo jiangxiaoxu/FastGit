@@ -117,19 +117,28 @@ in the same invocation.
 - **Tracked files.** `status`, worktree comparisons in `diff`,
   `diff-files` and `diff-index`, and `ls-files -m` or `-d` can skip
   repeated metadata checks for ordinary files that still match the
-  index. Git rechecks affected entries and handles uncertain timestamps,
-  conflicts and submodules itself.
+  index. On supported Windows versions, Git can check a file's
+  metadata and ID in one lookup relative to the worktree root.
+  Git handles uncertain timestamps, conflicts and submodules itself.
 - **Directories.** Git can reuse records from its own directory walks
   for `status` and `ls-files --others --exclude-standard`. Changes to
   ignore rules, pathspecs or traversal options can require a new walk.
   After an edit, Git can reuse unaffected subtrees in a full walk
   or in repeated queries such as `git status -- Source Plugins`.
-  Asking for all untracked files with `-uall` can require a different
-  walk from the default `status`. If Git maintains its own untracked
-  cache, a writable status tracks updates separately from read-only
-  queries so it can still refresh that part of the index.
-  On a cold read, `git --no-optional-locks status` can also read
-  directories in parallel when FSCache and index preload are enabled.
+  On a cold cache, a whole-worktree `status` that shows untracked files
+  and omits ignored files can fill the daemon cache from Git's own
+  parallel index preload. This requires `core.fscache=true` and
+  `core.fsmonitor=false`. Git carries the same FSCache into the
+  directory walk and can reuse valid nodes in the index's untracked
+  cache (UNTR) when `core.untrackedCache` is enabled. If monitoring
+  lapses during preload, Git keeps the data local to this command.
+  It does not repeat the scan to populate the daemon.
+  A read-only `git --no-optional-locks status` can also borrow a complete,
+  up-to-date view from a writable `status`. Asking for `-uall` can still
+  require opening directories that the default view collapsed.
+  When neither the preload nor UNTR can be reused, a read-only query
+  with FSCache and index preload enabled can prefetch directories in
+  parallel.
   A worktree change stops the prefetch. Git continues the walk.
 - **Index entries.** An index listing such as `ls-files --stage` can
   load the index into the service. A later `git show :README.md`,
@@ -145,10 +154,15 @@ these read requests. Split and sparse indexes can also limit reuse.
 
 The daemon collects Windows directory notifications and checks the
 volume's USN change journal where available. Reusing tracked file
-metadata requires journal coverage and file IDs. This lets the daemon
-notice writes through names outside the worktree. Without the journal,
+metadata requires journal coverage and file IDs. Without the journal,
 FastGit also skips directory reuse on ReFS. A monitoring gap discards
 the cache. Git may need to scan again on the next request.
+
+The initial preload uses the same directory metadata as Git's FSCache.
+On NTFS, writing through another hard link can leave that metadata
+stale. To check a suspected discrepancy without either cache, use
+`git -c core.fscache=false -c core.untrackedCache=false -c core.fsmonitor=false --no-optional-locks status`
+with `FASTGIT_BYPASS=1` set for that command.
 
 After a large checkout, FastGit can match deleted directories and newly
 created siblings in the same batch. When a list of changed paths grows
@@ -487,10 +501,23 @@ try {
 ```
 
 `tracked/hits` counts entries Git could skip and `tracked/checked`
-counts entries selected for checking. `directory/hit` indicates a
-complete set of directory records was reused. For a partial walk,
-`directory/reused` counts subtrees Git could skip. The subset in
-`directory/checks` needed only a decision about a directory's contents.
+counts entries selected for checking. `tracked/by_name` counts checks
+that used a worktree-relative lookup. `tracked/workers` reports the
+number of preload threads, limited by the amount of work and the
+number of physical CPU cores. `tracked/fscache` counts `lstat` calls
+in Git's native FSCache preload.
+
+`directory/preload_fscache` marks a directory request the daemon
+accepted for preload reuse. `directory/preload_local` means only the
+current Git process can use it. `directory/untracked_nodes` counts
+UNTR nodes Git reused directly. `directory/untracked_candidates` and
+`directory/untracked_cache` count candidate and reused leaves.
+
+`directory/hit` indicates a complete view was reused.
+`directory/borrowed` marks a view borrowed from a writable query.
+For a partial walk, `directory/reused` counts subtrees Git could skip.
+The subset in `directory/checks` needed only a decision about a
+directory's contents.
 Fields appear only when the corresponding code runs. Unlike the
 activity log, a Git trace can include paths and command arguments.
 

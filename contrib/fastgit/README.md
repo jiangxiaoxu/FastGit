@@ -28,11 +28,15 @@ git fastgit stats --full --json
 
 | 数据 | 示例 | 复用条件 |
 | --- | --- | --- |
-| 已跟踪文件 | `git status`, `git diff`, `git ls-files -md` | 对于已核实与索引一致的普通文件, Git 可跳过重复的 stat 检查. 有变化或时间戳存在歧义的条目仍需检查. |
+| 已跟踪文件 | `git status`, `git diff`, `git ls-files -md` | Git 可跳过已核实普通文件的重复 stat 检查. 需要复查时, 在支持的 Windows 系统上可按相对路径一次取得文件属性和文件 ID. 时间戳存在歧义的条目仍需核验. |
 | 目录记录 | `git status -uall`, `git ls-files --others --exclude-standard` | Git 按路径范围和忽略规则等条件复用自己遍历得到的结构化记录. 局部变化时可复用未受影响的子树. |
 | 索引条目 | `git ls-files --stage`, `git show :README.md` | Git 可用前者建立索引缓存. 后者可从已有缓存查找单个路径的 mode 和对象 ID, 对象内容由 Git 读取. |
 
 `-uno` 跳过未跟踪文件, `-unormal` 可折叠新目录, `-uall` 列出其中的文件. 即使切换长短格式或使用 `--porcelain=v2 -z`, Git 每次都按当前参数生成结果. `-z` 输出以 NUL 分隔, 脚本应按二进制读取.
+
+启用 `core.fscache` 并关闭 `core.fsmonitor` 时, FastGit 可直接用 Git 的并行索引预加载填充服务缓存. 这适用于查询整棵工作树, 显示未跟踪文件且不列出忽略项的 `status`. Git 遍历目录时沿用预加载的 FSCache, 启用 `core.untrackedCache` 时还可复用索引中有效的未跟踪缓存 (UNTR). 监控中断时, 服务拒收失效的记录, Git 不为填充缓存重复扫描.
+
+无锁 `status` 还可借用可写查询留下的完整有效记录, 切换到 `-uall` 时按需展开折叠目录.
 
 同一用户在同一安装目录下为每个工作树单独运行服务, 包括 linked worktree. Git 根据实际打开的索引核对版本, 服务用 Windows 目录通知和可用的 USN 日志跟踪变化. 复用已跟踪文件的 stat 信息需要连续的 USN 记录和文件 ID. 缺少 USN 时, NTFS 目录记录最多复用 30 秒, ReFS 只复用索引数据. 监控有缺口, 使用替代索引, 数据不匹配或服务不可用时, Git 在本次调用中自行检查所需数据. 详见[工作树缓存](PORTABLE.md#worktree-cache).
 
@@ -59,7 +63,7 @@ try {
 jq -r --arg category fastgit 'select(.category == $category) | [.sid, .key, .value] | @tsv' $trace
 ```
 
-同一 `sid` 下, `tracked/hits` 和 `tracked/checked` 分别统计直接复用和需检查的已跟踪条目. `directory/hit=1` 表示 Git 直接采用目录记录. 重新遍历时, `directory/reused` 和 `directory/checks` 显示复用的子树和目录检查结果数量. 只有经过相应代码路径时才会出现这些字段.
+同一 `sid` 下, `tracked/hits` 和 `tracked/checked` 分别统计直接复用和需检查的已跟踪条目. `tracked/workers` 表示预加载线程数, 上限为物理核心数. `tracked/fscache` 统计 Git 原生预加载的 `lstat` 次数. `directory/preload_fscache=1` 表示目录查询获准沿用预加载结果, `directory/preload_local=1` 表示仅供本次 Git 使用. `directory/untracked_nodes` 统计直接复用的 UNTR 节点. 其他字段见 [Trace2 说明](PORTABLE.md#trace-a-git-command).
 
 ## 写入与锁
 

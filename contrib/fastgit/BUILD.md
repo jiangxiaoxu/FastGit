@@ -259,7 +259,9 @@ Git command line and never runs Git or stores formatted command output.
 for `index.skipHash`. `IndexChanges.cs` matches the file identity, times,
 size, entry count, object ID width and digest against the service's
 index. On replacement it carries forward clean bits only for unchanged
-entries. Split and sparse indexes bypass this cache.
+entries. A temporary index read failure blocks reuse and cancels pending
+fills. The service keeps watching the worktree and rereads the index
+before serving data again. Split and sparse indexes bypass this cache.
 
 Keep the x64 layouts in `compat/win32/fastgit.c`, `NativeCache.cs` and
 `CacheProtocol.cs` in sync. The index version occupies 88 bytes and the
@@ -299,10 +301,23 @@ the new fill. Conflicting versions invalidate all directory views.
   `status`, worktree comparisons in `diff`, `diff-files` and `diff-index`,
   `ls-files -m`, `ls-files -d` and eligible `update-index --refresh` calls.
   `Index/TrackedCache.cs` stores a bitmap by index position and Git's
-  stat settings. Only a successful Git stat comparison on an eligible
-  single-link regular file can establish a clean bit. Racy timestamps,
-  explicit FSMonitor notifications and possible 8.3 directory aliases
-  require fresh checks.
+  stat settings. A clean bit requires an eligible regular file, a file ID
+  and a successful Git stat comparison. For individual checks, supported
+  Windows versions can return stat data, link count and the full file ID
+  in one worktree-relative lookup. Racy timestamps, explicit FSMonitor
+  notifications and possible 8.3 directory aliases require fresh checks.
+- For a cold, unscoped `status` with untracked files, FSCache and threaded
+  preload enabled and Git FSMonitor disabled, `preload-index.c` uses Git's
+  normal worker loop. FastGit keeps Git's threshold of 500 entries
+  per worker and limits the pool to one worker per physical CPU core.
+  FSCache asks for `FileIdExtdDirectoryInformation` to obtain file IDs
+  with each listing. Git merges the workers' caches for the rest of
+  the command. The ninth byte of the tracked key identifies a preload
+  request. With `core.ignoreCase=false`, the tenth byte keeps exact
+  FSCache results separate from case-insensitive Win32 lookups. Only
+  unresolved names require a fresh check. Directory entries do
+  not include link counts. The daemon withdraws colliding IDs and skips
+  the batch shortcut that depends on known single links.
 - For multiple literal pathspecs, eligible `diff-files` and
   `ls-files -v --stage -z` queries search the sorted index for exact
   names and directory ranges. A bitmap preserves the index order and
@@ -322,10 +337,28 @@ the new fill. Conflicting versions invalidate all directory views.
   nested repositories before reuse. With an active UNTR extension,
   only a status holding the optional index lock with Git's write
   policy enabled can consume changes from the forced-update view.
-  A new UNTR root must be filled even on a directory hit.
+  A new UNTR root must be filled even on a directory hit. An unscoped
+  read-only status may send a second 32-byte key to borrow a clean
+  writable view. A borrowed reply has no publication ticket. In
+  `-uall` mode Git expands any folders collapsed by a normal walk.
+- After a cold preload, `status` appends its 16-byte tracked ticket
+  to the directory keys. Only the same process can use
+  it once, after a successful tracked publication, with the same index
+  generation and uninterrupted observation of a quiet worktree.
+  Git can then fill the directory view directly from its own FSCache
+  and valid UNTR nodes. A rejected handoff leaves them available to
+  the command and skips publication. Neither case starts a second scan.
+  Without a tracked ticket Git keeps its regular preload. NTFS can
+  still support a separate directory fill without journal coverage.
+  That fill starts a new observation and can reread listings. Git can
+  still check an empty tracked leaf against the exact name and times
+  in its current parent listing.
+  UNTR does not record every option used by a previous writer. As with
+  stock Git, a cache built under different case rules can be stale.
 - A cold, unscoped `git --no-optional-locks status` can prefetch
-  directories from the sorted index when FSCache and index preload
-  are enabled. Up to four workers enumerate directories after the
+  directories from the sorted index when no preload data or usable
+  UNTR nodes are available. With FSCache and index preload enabled,
+  up to four workers enumerate directories after the
   service issues a ticket. Git accepts only complete, exact-name
   listings that fit in one buffer and contain no `.gitignore`. A
   temporary watch cancels unused predictions on any change or error.
@@ -342,8 +375,8 @@ USN journal. Tracked reuse requires journal coverage on the same volume
 as the index. ReFS also requires a journal for directory reuse. With
 notifications alone, eligible snapshots expire after 30 seconds. A
 monitoring gap discards outstanding tickets and cached data. For a batch
-of tracked edits, an exact directory notification and the previously
-verified file ID can account for a single child's USN writes without
+of tracked edits, an exact directory notification and a previously
+verified single-link file ID can account for a child's USN writes without
 opening its parent. The file itself still loses its clean bit. Mixed
 edits and ambiguous names keep the normal parent checks.
 
@@ -360,9 +393,17 @@ publisher stages a replacement, moves the old directory aside and
 removes the temporary tree. The service matches the journal's ordered
 file IDs against the watch, checks the surviving files and verifies
 that the exchange stayed below a single, stable, non-root directory.
-It invalidates that entire subtree, including pending fills. A change
-to a repository input, an incomplete sequence or an unverified move
-keeps the original fallback.
+It invalidates that entire subtree, including pending fills. This can
+also cover an ignore file removed with the original directory.
+An incomplete sequence or an unverified move still requires a new
+baseline.
+
+For a file rewritten and removed with its top-level directory, a
+matching notification sequence and journal history can preserve other
+tracked files. ReFS can report a link change instead of the final file
+deletion. In that case the daemon withdraws the file ID and the removed
+subtree, then drops the directory views. It never infers a final unlink
+from a link change alone.
 
 The single-object lookup and writer probes have a 50 ms IPC deadline.
 If only the short USN read budget expires, the caller gets no reusable
@@ -407,8 +448,10 @@ for coverage and limits.
   the entire subtree. Root files keep their names. If complete coverage
   still cannot fit, the writer requests a full recheck.
   For a scoped `add`, Git limits these extra directory checks to the
-  pathspec. When the writer receives hints, Git checks directory
-  timestamps before reusing its untracked cache. Only file metadata
+  pathspec. Even an empty tracked hint list requires Git to check
+  directory timestamps before reusing UNTR. An eligible `add` without
+  FSCache can skip its second preload of the same pathspec. Attribute
+  pathspecs retain both passes for diagnostics. Only file metadata
   reads can run in parallel. The main thread applies the results.
   Explicit FSMonitor flag edits bypass hints.
 - `sequencer.c` rechecks after an external command or a todo editor.
