@@ -43,6 +43,7 @@
 #include "object-file.h"
 #include "object-name.h"
 #ifdef WITH_FASTGIT
+#include "compat/win32/fastgit-lfs.h"
 #include "preload-index.h"
 #endif
 #include "read-cache-ll.h"
@@ -4501,7 +4502,7 @@ int diff_populate_filespec(struct repository *r,
 	    reuse_worktree_file(r->index, s->path, &s->oid, 0)) {
 		struct strbuf buf = STRBUF_INIT;
 		struct stat st;
-		int fd;
+		int fd, converted;
 
 		if (lstat(s->path, &st) < 0) {
 		err_empty:
@@ -4549,17 +4550,23 @@ int diff_populate_filespec(struct repository *r,
 			s->is_binary = 1;
 			return 0;
 		}
-		fd = open(s->path, O_RDONLY);
+		fd = git_open(s->path);
 		if (fd < 0)
 			goto err_empty;
 		s->data = xmmap(NULL, s->size, PROT_READ, MAP_PRIVATE, fd, 0);
-		close(fd);
 		s->should_munmap = 1;
 
 		/*
 		 * Convert from working tree format to canonical git format
 		 */
-		if (convert_to_git(r->index, s->path, s->data, s->size, &buf, conv_flags)) {
+#ifdef WITH_FASTGIT
+		converted = fastgit_convert_mapped(r->index, s->path, s->data,
+						   s->size, fd, &buf, conv_flags);
+#else
+		close(fd);
+		converted = convert_to_git(r->index, s->path, s->data, s->size, &buf, conv_flags);
+#endif
+		if (converted) {
 			size_t size = 0;
 			munmap(s->data, s->size);
 			s->should_munmap = 0;

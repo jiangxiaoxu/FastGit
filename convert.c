@@ -898,7 +898,8 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 #ifdef WITH_FASTGIT
 	if (entry->supported_capabilities & CAP_FASTGIT_FILE) {
 		lfs_file = meta ? meta->lfs_file : NULL;
-		lfs_request = fastgit_lfs_flush_headers(process, &fd, lfs_file);
+		lfs_request = fastgit_lfs_flush_headers(process, &fd,
+							src ? &len : NULL, lfs_file);
 		err = lfs_request < 0;
 	} else
 #endif
@@ -906,7 +907,8 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 	if (err)
 		goto done;
 
-	if (fd >= 0)
+	/* A mapping's fd is only an offer. On refusal send the original bytes. */
+	if (fd >= 0 && !src)
 		err = write_packetized_from_fd_no_flush(fd, process->in);
 	else
 		err = write_packetized_from_buf_no_flush(src, len, process->in);
@@ -1465,39 +1467,67 @@ const char *get_convert_attr_ascii(struct index_state *istate, const char *path)
 	return "";
 }
 
-int convert_to_git(struct index_state *istate,
-		   const char *path, const char *src, size_t len,
-		   struct strbuf *dst, int conv_flags)
+static int convert_to_git_ca(struct index_state *istate, const struct conv_attrs *ca,
+			     const char *path, const char *src, size_t len,
+			     int fd, struct strbuf *dst, int conv_flags)
 {
 	int ret = 0;
-	struct conv_attrs ca;
 
-	convert_attrs(istate, &ca, path);
-
-	ret |= apply_filter(path, src, len, -1, dst, ca.drv, CAP_CLEAN, NULL, NULL);
-	if (!ret && ca.drv && ca.drv->required)
-		die(_("%s: clean filter '%s' failed"), path, ca.drv->name);
+	ret |= apply_filter(path, src, len, fd, dst, ca->drv, CAP_CLEAN, NULL, NULL);
+	if (!ret && ca->drv && ca->drv->required)
+		die(_("%s: clean filter '%s' failed"), path, ca->drv->name);
 
 	if (ret && dst) {
 		src = dst->buf;
 		len = dst->len;
 	}
 
-	ret |= encode_to_git(path, src, len, dst, ca.working_tree_encoding, conv_flags);
+	ret |= encode_to_git(path, src, len, dst, ca->working_tree_encoding, conv_flags);
 	if (ret && dst) {
 		src = dst->buf;
 		len = dst->len;
 	}
 
 	if (!(conv_flags & CONV_EOL_KEEP_CRLF)) {
-		ret |= crlf_to_git(istate, path, src, len, dst, ca.crlf_action, conv_flags);
+		ret |= crlf_to_git(istate, path, src, len, dst, ca->crlf_action, conv_flags);
 		if (ret && dst) {
 			src = dst->buf;
 			len = dst->len;
 		}
 	}
-	return ret | ident_to_git(src, len, dst, ca.ident);
+	return ret | ident_to_git(src, len, dst, ca->ident);
 }
+
+int convert_to_git(struct index_state *istate,
+		   const char *path, const char *src, size_t len,
+		   struct strbuf *dst, int conv_flags)
+{
+	struct conv_attrs ca;
+
+	convert_attrs(istate, &ca, path);
+	return convert_to_git_ca(istate, &ca, path, src, len, -1, dst, conv_flags);
+}
+
+#ifdef WITH_FASTGIT
+int fastgit_convert_mapped(struct index_state *istate, const char *path,
+			   const char *src, size_t len, int fd,
+			   struct strbuf *dst, int conv_flags)
+{
+	struct conv_attrs ca;
+	int ret;
+
+	convert_attrs(istate, &ca, path);
+	if (len < FASTGIT_LFS_MIN_SIZE || !ca.drv || !ca.drv->required ||
+	    !ca.drv->process || !fastgit_lfs_capability(ca.drv->process)) {
+		close(fd);
+		fd = -1;
+	}
+	ret = convert_to_git_ca(istate, &ca, path, src, len, fd, dst, conv_flags);
+	if (fd >= 0)
+		close(fd);
+	return ret;
+}
+#endif
 
 void convert_to_git_filter_fd(struct index_state *istate,
 			      const char *path, int fd, struct strbuf *dst,

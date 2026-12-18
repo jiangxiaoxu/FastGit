@@ -38,7 +38,7 @@ static int64_t file_token(HANDLE file, char *token)
 	if (GetFileType(file) != FILE_TYPE_DISK ||
 	    !GetFileInformationByHandleEx(file, FileStandardInfo, &info,
 					  sizeof(info)) ||
-	    info.Directory || info.EndOfFile.QuadPart < 65536 ||
+	    info.Directory || info.EndOfFile.QuadPart < FASTGIT_LFS_MIN_SIZE ||
 	    !GetVolumeInformationByHandleW(file, NULL, 0, NULL, NULL, NULL,
 					   fs, ARRAY_SIZE(fs)) ||
 	    _wcsicmp(fs, L"ReFS") ||
@@ -102,12 +102,14 @@ int fastgit_lfs_read_status(int fd, struct strbuf *status)
 }
 
 int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
+			      size_t *mapped_len,
 			      const struct fastgit_lfs_file *dest)
 {
 	struct strbuf status = STRBUF_INIT;
 	LARGE_INTEGER pos, zero = { 0 };
 	char token[TOKEN_SIZE];
 	HANDLE src;
+	int64_t size;
 	int err;
 
 	if (dest) {
@@ -122,7 +124,8 @@ int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
 	if (*fd <= STDIN_FILENO)
 		return packet_flush_gently(process->in);
 	src = (HANDLE)_get_osfhandle(*fd);
-	if (!file_token(src, token) ||
+	size = file_token(src, token);
+	if (!size || (mapped_len && (uint64_t)size != *mapped_len) ||
 	    !SetFilePointerEx(src, zero, &pos, FILE_CURRENT) || pos.QuadPart ||
 	    !unnamed_stream(src))
 		return packet_flush_gently(process->in);
@@ -134,9 +137,11 @@ int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
 		return -1;
 	err = fastgit_lfs_read_status(process->out, &status);
 	if (!err) {
-		if (!strcmp(status.buf, "fastgit-file"))
+		if (!strcmp(status.buf, "fastgit-file")) {
 			*fd = -1; /* Send the empty body. The caller owns fd. */
-		else if (strcmp(status.buf, "fastgit-stream"))
+			if (mapped_len)
+				*mapped_len = 0;
+		} else if (strcmp(status.buf, "fastgit-stream"))
 			err = -1;
 		if (!err)
 			trace_printf("fastgit-lfs: clean %s\n",

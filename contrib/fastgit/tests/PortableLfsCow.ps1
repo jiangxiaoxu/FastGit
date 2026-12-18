@@ -74,7 +74,7 @@ function New-LfsSample([string]$Name, [int]$Size, [string]$Store = 'lfs') {
 	}
 }
 
-function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone) {
+function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone, [switch]$BeforeAdd) {
 	$work = $Sample.Work
 	$media = $Sample.Media
 	$oid = $Sample.Oid
@@ -93,6 +93,9 @@ function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone) {
 			$failures.Add("$label shared $shared of $expected")
 		}
 	}
+
+	# Defer writes until after add so they do not split the shared blocks.
+	if ($BeforeAdd) { return }
 
 	# Change each file in place. Restore both original hashes before Git
 	# sees the disposable object again, including in the non-ReFS tests.
@@ -160,6 +163,60 @@ function Test-LfsInputs {
 	}
 	[File]::Delete($source.Work)
 	[File]::Delete($other.Work)
+}
+
+function Test-DiffClean {
+	$random = [Random]::new(219)
+	$base = New-LfsSample 'preview.bin' 64KB
+	$add = 'add', '--', $base.Name
+	$blob = 'cat-file', 'blob', ":$($base.Name)"
+	$diff = 'diff', '--no-color', '--no-ext-diff', '--full-index', '--patch',
+		'--ignore-cr-at-eol', '--unified=4', '--', $base.Name
+	$null = Invoke-LfsGit $add
+	$modes = 'default', 'disabled'
+	if ($refs) { $modes += 'declined' }
+	foreach ($mode in $modes) {
+		$extra = @{}
+		$preview = $diff
+		$clone = $mode -eq 'default'
+		if ($mode -eq 'disabled') { $extra.FASTGIT_LFS_COW = '0' }
+		if ($mode -eq 'declined') {
+			# An identity extension makes LFS decline the file offer.
+			$preview = @('-c', 'lfs.extension.identity.clean=cat') + $diff
+			$extra.GIT_TRACE = "$sandbox/lfs-preview.log"
+		}
+		# SourceGit's preview can publish the new object before staging it.
+		# Change the size so a stat check cannot clean the file first.
+		$edit = New-LfsSample $base.Name ($base.Size + 137)
+		$actual = Invoke-LfsGit $preview $extra -PassThru
+		if ($mode -eq 'declined') {
+			if (![File]::ReadAllText($extra.GIT_TRACE).Contains('fastgit-lfs: clean stream')) {
+				throw 'Expected LFS to request the original diff bytes'
+			}
+			$extra.Remove('GIT_TRACE')
+		}
+		Assert-LfsPair $edit "$mode diff" $clone -BeforeAdd
+		$patch = [Text.Encoding]::UTF8.GetString($actual.Stdout)
+		if (!$patch.Contains("-oid sha256:$($base.Oid)") -or
+			!$patch.Contains("+oid sha256:$($edit.Oid)")) {
+			throw 'Diff did not show the changed LFS pointer'
+		}
+		if ($Git) {
+			$expected = Invoke-LfsGit $preview @{} $Git -PassThru
+			Assert-ProgramEqual $actual $expected "LFS diff ($mode)"
+		}
+		if ((Invoke-LfsGit $blob) -cne $base.Pointer) {
+			throw 'Diff replaced the staged pointer'
+		}
+		$null = Invoke-LfsGit $add $extra
+		Assert-LfsPair $edit "$mode add after diff" $clone
+		if ((Invoke-LfsGit $blob) -cne $edit.Pointer) {
+			throw 'Add after diff staged the wrong pointer'
+		}
+		$base = $edit
+	}
+	$null = Invoke-LfsGit @('restore', '--staged', '--', $base.Name)
+	[File]::Delete($base.Work)
 }
 
 function Test-StatusClean {
@@ -291,6 +348,7 @@ try {
 		}
 		if ($enabled) { Test-StatusClean }
 	}
+	Test-DiffClean
 	$store = 'local store'
 	$null = Invoke-LfsGit @('config', 'lfs.storage', $store)
 	$custom = New-LfsSample 'sample.bin' (64KB + 19) $store
