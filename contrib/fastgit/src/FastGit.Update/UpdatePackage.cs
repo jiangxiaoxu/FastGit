@@ -16,7 +16,7 @@ internal sealed class UpdatePackage : IDisposable
     private const string Core = "ucrt64/libexec/git-core/";
     private const string Share = "usr/share/fastgit/";
 
-    // Fingerprint order is shared with Package-Portable.ps1. Only these
+    // Fingerprint order is shared with Build-Runtime.ps1. Only these
     // fixed entries can be installed. Publish the daemon key last.
     private static readonly string[] Components = [Git, Client, Daemon, Lfs];
     private static readonly string[] Entries =

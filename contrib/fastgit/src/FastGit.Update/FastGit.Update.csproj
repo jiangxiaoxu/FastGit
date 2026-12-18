@@ -12,7 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="FastGit.Tests" />
-    <InternalsVisibleTo Include="FastGit.Update.Probe" />
     <LinkerArg Include="/PDBALTPATH:$(AssemblyName).pdb" Condition="'$(PublishAot)' == 'true'" />
   </ItemGroup>
   <ItemGroup Condition="'$(UpdatePayload)' != ''">

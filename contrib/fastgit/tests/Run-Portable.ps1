@@ -12,7 +12,6 @@ $PSNativeCommandUseErrorActionPreference = $false
 $exe = '-Exe', "$Root/cmd/git.exe", '-Git', $Git
 $pair = '-Root', $Root, '-Git', $Git
 $bundle = '-Root', $Root
-$dist = '-Dist', (Split-Path -Parent $Root)
 
 # Keep the full run in its original order. Smoke is a short alternative.
 $cases = [ordered]@{
@@ -52,7 +51,6 @@ $cases = [ordered]@{
 	PortablePriority    = 'service', $bundle
 	PortableLfs         = 'lfs',     $bundle
 	PortableLfsCow      = 'lfs',     $pair
-	PortableUpgrade     = 'upgrade', $dist
 }
 $groups = [ordered]@{}
 foreach ($name in $cases.Keys) {

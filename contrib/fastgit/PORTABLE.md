@@ -2,16 +2,16 @@
 
 This independent Windows x64 build by jiangxiaoxu includes Git for
 Windows, the FastGit accelerator and Git LFS.
-Git runs directly from the installed or extracted directory. It needs
-neither a separate Git installation nor a .NET runtime.
+It needs neither a separate Git installation nor a .NET runtime.
 
-## Choose a package
+## Install FastGit
 
 The [GitHub release](https://github.com/jiangxiaoxu/FastGit/releases/latest)
-provides the standard installer for both new installations and hot
-updates. Local builds also produce a standalone updater and a portable ZIP.
+provides one installer for both new installations and hot updates.
+Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
 
-- **Installer**. Run `FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
+- **[Full setup](#full-setup)**. Use this for a new installation or a
+  change of Git for Windows base.
   The FastGit wizard keeps Git's upgrade identity, Git Bash and Git CMD.
   With a previous installation, **Only show new options** starts checked.
   Clear it to review all settings. On a first install the wizard shows
@@ -21,16 +21,10 @@ updates. Local builds also produce a standalone updater and a portable ZIP.
   unattended installation. Setup can upgrade a registered Git
   installation. It omits Explorer context menu commands and does not
   schedule the upstream updater.
-- **[Hot update](#hot-update)**. For a registered FastGit installation on
-  the same Git for Windows base, use the smaller
-  `FastGit-<version>-Update-Git-2.56.1.2-64-bit.exe` or choose
-  **Hot update** in the installer.
-- **Portable ZIP**. Extract
-  `FastGit-<version>-PortableGit-2.56.1.2-64-bit.zip` into its own
-  directory and keep the layout intact. This does not register an
-  application or change PATH. Point clients at `cmd\git.exe`.
+- **[Hot update](#hot-update)**. Choose this when offered to upgrade a
+  registered FastGit installation on the same Git for Windows base.
 
-In PowerShell, from the installation or extracted root, check the version
+In PowerShell, from the installation directory, check the version
 and run a read-only query in a local working tree. Skip `lfs version` if
 you deselected Git LFS during setup.
 
@@ -41,14 +35,12 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.18)`.
-Use `git version --build-options` for build details. To use portable Git
-by name in just the current shell, run
-`$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
+The first command reports `git version 2.56.1.windows.2 (FastGit <version>)`.
+Use `git version --build-options` for build details.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.18`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/<version>`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add`, working-tree diff previews and ordinary
 checkouts can share data blocks with the local LFS object on the same
@@ -357,11 +349,9 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.18 can update registered copies of FastGit 0.5.6 through 0.5.17
-on Git for Windows `2.56.1.windows.2`. Choose **Hot update** when the
-installer offers it. If you have the standalone Update EXE, double-click
-it and confirm the installation path. Both use the same offline updater.
-It keeps your settings, selected components and uninstaller. If you
+The installer can hot update registered copies starting with FastGit
+0.5.6 on Git for Windows `2.56.1.windows.2`. Choose **Hot update** when
+offered. It keeps your settings, selected components and uninstaller. If you
 deselected Git LFS during setup, it stays uninstalled.
 
 Running commands can finish with their loaded code. Files switch one at
@@ -381,31 +371,19 @@ Once a query starts or reloads the cache service, the second report
 should show matching versions.
 Use `git fastgit restart` to switch immediately without a scan.
 
-Run the standalone updater from PowerShell. Use an elevated terminal
-to change an all-users installation. `--check` inspects
-the installation without changing it. `--apply` runs without a prompt.
-
-```powershell
-$update = '.\FastGit-0.5.18-Update-Git-2.56.1.2-64-bit.exe'
-& $update --check
-if ($LASTEXITCODE -eq 0) { & $update --apply }
-```
-
-If multiple installations are registered, select one by appending
-`--dir 'C:\Program Files\Git'` to each action, using its actual path.
-`--verify` alone checks the embedded package without opening an
-installation. The full installer's `/HOTUPDATE` switch applies the
-update directly. Use `/DIR="C:\Program Files\Git"` to select the
-registered copy. Silent setup defaults to full setup.
+For a direct hot update, pass `/HOTUPDATE` to the installer. Use
+`/DIR="C:\Program Files\Git"` to select the registered copy. Silent
+setup defaults to full setup without `/HOTUPDATE`. Use an elevated
+terminal for silent updates of all-users installations. Hot updates
+reject downgrades and same-version builds with different files.
 
 If a replacement fails, the updater tries to roll back. If interrupted,
 leave `.fastgit-update` intact, resolve any reported file lock or
-permission error and run `& $update --recover` to restore the previous
-version. Retrying `--apply` also recovers a pending update first.
-Recovery only handles unfinished updates.
+permission error and retry the hot update. The installer restores the
+previous version before retrying an interrupted update.
 
-If old commands still hold backups, run `& $update --cleanup` after they
-exit or let the next update retry cleanup. Before reinstalling or
+If old commands still hold backups, let them exit and retry
+`/HOTUPDATE` to clean up. Before reinstalling or
 uninstalling, finish any update or recovery and clear remaining backups.
 The 0.5.6 uninstaller cannot detect a hot update or clean up its backups.
 
@@ -420,16 +398,6 @@ shutdown of both services and ends remaining listed Git commands from
 this installation. Busy cache services can finish their current request.
 Interrupting a Git command can leave a lock or unfinished work. Silent
 setup does not force an active Git command to exit.
-
-### Portable ZIP
-
-The hot updater requires a registered installation. Extract the portable
-ZIP into a new directory and verify its version. Point clients at the
-new `cmd\git.exe` or update PATH to use the new `cmd` directory.
-Keep local configuration outside the distribution. Let old commands
-and shells exit before removing the previous directory. To stop Git's
-FSMonitor, run `git fsmonitor--daemon stop` in its worktree using the
-old Git.
 
 ## Activity logs
 
@@ -615,7 +583,7 @@ try {
 }
 ```
 
-The installed and portable trees include the corresponding Git and
+The installation includes the corresponding Git and
 accelerator sources, build scripts and notices under `usr/share/fastgit`.
 See `source.zip`, `COPYING`, the Git LFS source and license in `lfs`,
 the .NET notices in `dotnet` and Git's included licenses.

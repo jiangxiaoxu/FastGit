@@ -9,7 +9,7 @@ FastGit 在 Windows x64 上为 Git for Windows 提供工作树和索引数据缓
 
 ## 快速开始
 
-集成版包含 Git for Windows, 无需另装 Git 或 .NET 运行时. 使用[标准安装包](https://github.com/jiangxiaoxu/FastGit/releases/latest)安装或更新后打开新终端. 本地构建的便携版直接使用解压目录的 `cmd\git.exe`, 保持目录结构完整. 安装选项, 热更新和 [Git LFS 的 ReFS 优化](PORTABLE.md#git-lfs-on-refs)见[发行版手册](PORTABLE.md).
+集成版包含 Git for Windows, 无需另装 Git 或 .NET 运行时. 新装和升级使用同一个[安装包](https://github.com/jiangxiaoxu/FastGit/releases/latest). 如果安装向导提供 [Hot update](PORTABLE.md#hot-update), 可保留设置并让正在运行的 Git 命令继续执行. 安装完成后打开新终端. 安装选项和 [Git LFS 的 ReFS 优化](PORTABLE.md#git-lfs-on-refs)见[发行版手册](PORTABLE.md).
 
 在目标工作树根目录运行以下命令. 如果有多个 Git, 先确认 `git --version` 显示 FastGit 标记. 从其他目录调用时, 在 `git` 后加 `-C D:\Repos\Example`.
 
@@ -127,12 +127,12 @@ just install
 
 ## 集成版构建与验收
 
-在 Git 源码根目录按改动范围选用[验收命令](BUILD.md#validation). 同一构建已通过的项目无需重复. 只改文档或版本号时跳过测试和升级矩阵. 重新打包后核对来源提交, 版本和 SHA-256. 实际升级后用安装目录的 `cmd\git.exe --version` 核对版本.
+在 Git 源码根目录按改动范围选用[验收命令](BUILD.md#validation). 同一构建已通过的项目无需重复. 只改文档或版本号时跳过测试. 重新打包后核对来源提交, 版本和 SHA-256. 实际升级后用安装目录的 `cmd\git.exe --version` 核对版本.
 
 - 缓存改动先[审计已有日志](#怎样确认缓存命中), 按数据类型核对复用, 失效和发布. 行为边界用小型临时仓与同版本官方 Git 做差分.
-- `just test` 运行托管单测, 默认仅排除 `Category=Slow`. 指定 .NET 筛选条件会替换默认条件. `just test 'Category=Slow'` 单独检查批量重命名引发的监控溢出和更新时删除被拒后的重试. `just test unit` 运行全部托管单测.
+- `just test` 运行托管单测, 默认仅排除 `Category=Slow`. 指定 .NET 筛选条件会替换默认条件. `just test 'Category=Slow'` 单独检查批量重命名引发的监控溢出. `just test unit` 运行全部托管单测.
 - 日常用 `just test-cli` 检查独立版. `just test-publish` 还需发布 NativeAOT 可执行文件. 两者默认跑 `smoke`, 抽查命令转发和 `self` 管理命令. 需要更广的对照时指定 `Integration`. 一次选多组只构建一次, 最多用两个独立的 `pwsh` 进程并行执行, 如 `just test-cli Formats,Listings`.
-- `just portable` 构建集成版. 对已有构建, `just test-portable` 只跑冒烟测试. 用 `just test-portable list` 查看分组和脚本, 按需选用, 如 `just test-portable status,watch` 或 `just test-portable WarmStatus`.
+- `just package` 在 `artifacts/dist/<版本>/` 生成一个安装包并输出 SHA-256. `just test-portable` 默认对同次构建的本地运行目录做冒烟测试. 用 `just test-portable list` 查看分组和脚本, 如 `just test-portable status,watch` 或 `just test-portable WarmStatus`.
 
 需要完整回归时显式传 `all`. `just test all` 包括全部托管单测和开发版 CLI 全套对照. 手动触发的 CI 保留完整覆盖.
 

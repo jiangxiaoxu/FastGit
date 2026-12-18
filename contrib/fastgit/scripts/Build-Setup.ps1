@@ -1,11 +1,11 @@
 #Requires -Version 7.0
 using namespace System.IO
-using namespace System.IO.Compression
 using namespace System.Diagnostics
 
 [CmdletBinding()]
 param(
-	[string] $Dist = "$PSScriptRoot/../../../artifacts/dist",
+	[string] $SourceArchive,
+	[string] $Dist,
 	[string] $CacheRoot = "$PSScriptRoot/../../../artifacts/gfw-installer"
 )
 
@@ -14,21 +14,11 @@ if (!$IsWindows) { throw 'Use PowerShell 7 on Windows.' }
 $names = & "$PSScriptRoot/Get-PackageNames.ps1"
 $gitVersion = $names.GitVersion
 $version = $names.FileVersion
+$artifacts = [Path]::GetFullPath("$PSScriptRoot/../../../artifacts")
+if (!$Dist) { $Dist = "$artifacts/dist/$($names.Tag)" }
 $Dist = [Path]::GetFullPath($Dist, $PWD.ProviderPath)
 $CacheRoot = [Path]::GetFullPath($CacheRoot, $PWD.ProviderPath)
-$archive = $names.Portable
 $installer = $names.Installer
-$manifest = Join-Path $Dist $names.Checksums
-$lines = [File]::ReadAllLines($manifest)
-$record = '^[a-fA-F0-9]{64}  ' + [regex]::Escape($archive) + '$'
-$entry = @($lines -cmatch $record)
-if ($entry.Count -ne 1) {
-	throw "Expected one SHA256 entry for $archive in $manifest"
-}
-$zip = Join-Path $Dist $archive
-if ((Get-FileHash -LiteralPath $zip).Hash -ne $entry[0].Substring(0, 64)) {
-	throw "SHA256 mismatch for $zip"
-}
 
 # Query the packaged Git without importing the builder's Git configuration.
 function Invoke-ReleaseGit([string[]] $Arguments) {
@@ -56,7 +46,7 @@ function Invoke-ReleaseGit([string[]] $Arguments) {
 }
 
 function Copy-ReleasePayload {
-	# The fingerprint order is shared with Package-Portable.ps1.
+	# The fingerprint order is shared with Build-Runtime.ps1.
 	$daemon = 'ucrt64/libexec/fastgit/fastgit-daemon'
 	$components = 'ucrt64/bin/git.exe', 'ucrt64/bin/fastgit-client.dll',
 		"$daemon.exe", 'ucrt64/bin/git-lfs.exe'
@@ -77,7 +67,7 @@ function Copy-ReleasePayload {
 		$bytes = [File]::ReadAllBytes("$portable/$file")
 		$text = [Text.Encoding]::UTF8.GetString($bytes)
 		if (!$guide.Text.Equals($text)) {
-			throw "Unexpected update command in $archive at $file"
+			throw "Unexpected update command at $portable/$file"
 		}
 	}
 	$files += $guide.Paths
@@ -97,7 +87,7 @@ function Copy-ReleasePayload {
 	}
 	$actual = (Get-FileHash -LiteralPath $paths).Hash
 	if (($expected -join ',') -ne ($actual -join ',')) {
-		throw "Mismatched binaries in $archive"
+		throw "Mismatched binaries in $tree"
 	}
 	# The updater recreates Git's aliases from the verified primary.
 	$files + 'usr/share/fastgit/README.md'
@@ -153,7 +143,7 @@ function Write-ReleaseConfig {
 	$tag = $names.Tag
 	if ($build[0] -cne "git version $gitVersion (FastGit $tag)" -or
 	    $build -cnotcontains 'feature: worktree-accelerator') {
-		throw "Unexpected Git build in $archive. Found $($build[0])"
+		throw "Unexpected Git build in $portable. Found $($build[0])"
 	}
 	$branch = Invoke-ReleaseGit @('var', 'GIT_DEFAULT_BRANCH')
 	$config = Invoke-ReleaseGit @(
@@ -212,76 +202,56 @@ function Write-ReleaseConfig {
 }
 
 function Publish-Setup {
-	$files = [ordered]@{
-		(Join-Path $Dist $installer) = $exe
-		(Join-Path $Dist $names.Update) = "$iss/fastgit-update.exe"
-	}
-	$updated = $lines
-	$records = foreach ($target in $files.Keys) {
-		$name = [Path]::GetFileName($target)
-		$hash = (Get-FileHash -LiteralPath $files[$target]).Hash
-		$record = '  ' + [regex]::Escape($name) + '$'
-		$updated = @($updated -cnotmatch $record)
-		"$($hash.ToLowerInvariant())  $name"
-	}
-	[File]::WriteAllText($sums, (($updated + $records) -join "`n") + "`n")
-	# Keep a verified copy for the isolated installation tests only.
-	$probe = [Directory]::CreateDirectory(
-		"$PSScriptRoot/../../../artifacts/managed/update").FullName
-	$files["$probe/payload.zip"] = "$root/payload.zip"
-	$files[$manifest] = $sums
-
-	# Replace each file on the same volume, publishing the manifest last.
-	# Keep the old files until all replacements have succeeded.
-	$published = @()
+	# Keep the development runtime separate from the installer.
+	[void][Directory]::CreateDirectory($Dist)
+	[void][Directory]::CreateDirectory("$artifacts/runtime")
+	$runtime = Join-Path "$artifacts/runtime" $names.Runtime
+	$target = Join-Path $Dist $installer
 	$suffix = '.' + [Path]::GetFileName($stage)
+	$temp = "$target$suffix.tmp"
+	$oldRuntime = "$runtime$suffix.bak"
+	$runtimePublished = $false
 	try {
-		foreach ($target in $files.Keys) {
-			[File]::Move($files[$target], "$target$suffix.tmp")
+		[File]::Move($exe, $temp)
+		$hash = (Get-FileHash -LiteralPath $temp).Hash.ToLowerInvariant()
+		if ([Directory]::Exists($runtime)) {
+			[Directory]::Move($runtime, $oldRuntime)
 		}
-		foreach ($target in $files.Keys) {
-			if ([File]::Exists($target)) {
-				[File]::Replace("$target$suffix.tmp", $target,
-					"$target$suffix.bak")
-			} else {
-				[File]::Move("$target$suffix.tmp", $target)
-			}
-			$published += $target
-		}
+		[Directory]::Move($portable, $runtime)
+		$runtimePublished = $true
+		[File]::Move($temp, $target, $true)
 	} catch {
-		foreach ($target in $published) {
-			if ([File]::Exists("$target$suffix.bak")) {
-				[File]::Move("$target$suffix.bak", $target, $true)
-			} else {
-				[File]::Delete($target)
-			}
+		if ($runtimePublished) { [Directory]::Move($runtime, $portable) }
+		if ([Directory]::Exists($oldRuntime)) {
+			[Directory]::Move($oldRuntime, $runtime)
 		}
 		throw
 	} finally {
-		foreach ($target in $files.Keys) { [File]::Delete("$target$suffix.tmp") }
+		[File]::Delete($temp)
 	}
-	foreach ($target in $published) { [File]::Delete("$target$suffix.bak") }
-	$records
+	if ([Directory]::Exists($oldRuntime)) {
+		[Directory]::Delete($oldRuntime, $true)
+	}
+	"Installer: $target"
+	"$hash  $installer"
 }
 
-# Use a clean extraction of the published ZIP, never its unpacked test tree.
-$parent = [Directory]::CreateDirectory(
-	"$PSScriptRoot/../../../artifacts/setup-build").FullName
+# Build from a fresh runtime, never a tree used by previous tests.
+$parent = [Directory]::CreateDirectory("$artifacts/setup-build").FullName
 $stage = Join-Path $parent ([Path]::GetRandomFileName())
 if ([Path]::GetDirectoryName($stage) -ne $parent -or
     [Directory]::Exists($stage)) {
 	throw "Unexpected setup build path $stage"
 }
-$portable = Join-Path $stage 'portable'
+$portable = Join-Path $stage 'runtime'
 $root = Join-Path $stage 'build'
 $tree = Join-Path $root 'tree'
 $iss = Join-Path $root 'installer'
 $exe = Join-Path $stage "Git-$version-64-bit.exe"
-$sums = Join-Path $stage 'SHA256SUMS'
 [void][Directory]::CreateDirectory($stage)
 try {
-	[ZipFile]::ExtractToDirectory($zip, $portable)
-	[File]::SetAttributes("$portable/etc/mtab", 'System')
+	& "$PSScriptRoot/Build-Runtime.ps1" -OutputRoot $portable `
+		-SourceArchive $SourceArchive
 	[void][Directory]::CreateDirectory($root)
 	& (Join-Path $PSScriptRoot 'Prepare-Setup.ps1') `
 		-CacheRoot $CacheRoot -PortableRoot $portable -OutputRoot $root

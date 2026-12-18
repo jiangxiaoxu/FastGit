@@ -71,13 +71,9 @@ try {
 }
 
 $exe = Join-Path $publish 'fastgit-update.exe'
-$label = & $exe --version
-if ($LASTEXITCODE -or ($label -join "`n") -cne "FastGit Update $tag") {
-	throw "Unexpected updater version. $label"
-}
 $verified = & $exe --verify
 if ($LASTEXITCODE -or ($verified -join "`n") -cne
 	"FastGit Update $tag`nPayload SHA256: $digest") {
 	throw "Embedded update payload verification failed. $verified"
 }
-[File]::Copy($exe, "$iss/fastgit-update.exe")
+[File]::Move($exe, "$iss/fastgit-update.exe")

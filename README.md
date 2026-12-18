@@ -21,9 +21,14 @@ requirements and fallback behavior.
 
 ## Try it in one repository
 
-To try FastGit alongside an existing installation, extract the entire
-portable ZIP into its own directory. Open PowerShell in that directory
-and substitute the path of a local worktree.
+Use the same [installer][releases] for a new installation and for
+upgrades. Close active Git commands before full setup. For a registered
+FastGit installation on the same Git for Windows base, choose
+**[Hot update](contrib/fastgit/PORTABLE.md#hot-update)** when offered.
+Running commands can finish while you update.
+
+Open PowerShell in the installation directory and substitute the path
+of a local worktree.
 
 ```powershell
 $git = (Resolve-Path .\cmd\git.exe).Path
@@ -39,13 +44,6 @@ The version string includes `(FastGit <version>)`. The first eligible
 query starts a daemon and builds a baseline. In a quiet worktree,
 `hits` should increase even though the second command changes the
 output format. A cold query may take several seconds on a large checkout.
-
-For a new installation or a change of Git for Windows base, use the
-full installer. Close active Git operations first. To upgrade a
-registered FastGit installation on the same base, choose
-**[Hot update](contrib/fastgit/PORTABLE.md#hot-update)** in the installer
-or run the smaller Update EXE. Active commands can finish. For a
-portable upgrade, extract the new ZIP into a separate directory.
 
 Run `git update` to see the installed FastGit version, the
 [latest release][releases] URL and manual upgrade instructions. It works
@@ -103,10 +101,10 @@ clean checkout.
 just package
 ```
 
-The installer, Update EXE and portable ZIP are under `artifacts/dist`.
-Their names include the [FastGit version](contrib/fastgit/VERSION) and Git
-for Windows release. Verify downloads against the matching
-`FastGit-<version>-SHA256SUMS` file. Local builds are unsigned.
+The build writes one installer to `artifacts/dist/<version>/` and
+prints its SHA-256 digest. The file name includes the
+[FastGit version](contrib/fastgit/VERSION) and Git for Windows release.
+Local builds are unsigned.
 
 During development, [test the affected area](contrib/fastgit/BUILD.md#validation).
 Use `just audit-trace <file>` to check cache activity in an existing
@@ -126,7 +124,7 @@ Git see [CodingGuidelines](Documentation/CodingGuidelines) and
 
 Git is distributed under the GNU General Public License version 2.
 See [COPYING](COPYING) and the notices supplied with each component.
-The Windows packages include matching source and runtime notices under
+The installer includes matching source and runtime notices under
 `usr/share/fastgit`.
 
 [upstream]: https://github.com/git-for-windows/git

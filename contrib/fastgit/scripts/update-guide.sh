@@ -6,14 +6,12 @@ show_guide () {
 		'FastGit @VERSION@' \
 		'Manual updates only. No online version check was made.' \
 		'Nothing was downloaded or installed.' \
-		'Read the release notes and download a package here' \
+		'Read the release notes and download the installer here' \
 		'https://github.com/jiangxiaoxu/FastGit/releases/latest' \
-		'Verify the SHA-256 hash of the new FastGit package.' \
+		'Verify the SHA-256 hash of the FastGit installer.' \
 		'For a registered FastGit installation on the same Git for Windows base,' \
-		'run the Update EXE or choose Hot update in the installer.' \
-		'Use full setup to change the Git base or installation options.' \
-		'Extract the portable ZIP into a new directory, then point clients' \
-		'at its cmd\git.exe.'
+		'choose Hot update in the installer or run it with /HOTUPDATE.' \
+		'Use full setup to change the Git base or installation options.'
 }
 
 case "$#:${1-}" in

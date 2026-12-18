@@ -113,7 +113,7 @@ begin
         Problem := 'Wait for the FastGit update to finish.'
     else if FileExists(Info.Root + '\.fastgit-update\pending') then
         Problem := 'An interrupted FastGit update needs recovery. ' +
-            'Retry the hot update or run the updater with --recover.';
+            'Run the FastGit installer with /HOTUPDATE to retry.';
     if Problem = '' then Exit;
     Problem := Problem + #13#10 + Info.Root;
     Log(Problem);
@@ -191,8 +191,7 @@ begin
         if Info.Machine and not IsAdmin then Shield := IDOK;
         Result := TaskDialogMsgBox('Finish updating to FastGit {#FASTGIT_VERSION}?',
             'FastGit ' + Info.Version + ' is registered in ' + Info.Root +
-            '.'#13#10#13#10'Full setup requires recovery first. To restore ' +
-            'the previous version only, run the updater with --recover.',
+            '.'#13#10#13#10'Full setup requires recovery first.',
             mbConfirmation, MB_OKCANCEL, [
             '&Recover and update'#13#10'Restore the previous version, then apply this update.'],
             Shield);

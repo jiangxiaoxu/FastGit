@@ -1,8 +1,8 @@
 #Requires -Version 7.0
 using namespace System.IO
 
-# Prefix published artifacts only. The installer retains Git's upgrade
-# identity and the source directory inside the archive stays stable.
+# The installer retains Git's upgrade identity and the source directory
+# inside the archive stays stable.
 $tag = [File]::ReadAllText("$PSScriptRoot/../VERSION").Trim()
 if ($tag -cnotmatch '^\d+\.\d+\.\d+$') {
 	throw 'Expected a FastGit version in major.minor.patch form.'
@@ -17,8 +17,5 @@ $gitName = "Git-$version-64-bit"
 	FileVersion = $version
 	SourceRoot = $gitName
 	Installer = "$prefix-$gitName.exe"
-	Update = "$prefix-Update-$gitName.exe"
-	Portable = "$prefix-Portable$gitName.zip"
-	Source = "$prefix-$gitName-source.zip"
-	Checksums = "$prefix-SHA256SUMS"
+	Runtime = "$prefix-Portable$gitName"
 }

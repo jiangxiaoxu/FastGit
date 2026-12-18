@@ -103,7 +103,7 @@ to review recent status scans. Idle snapshots are released after
 30 minutes by default. Use **git fastgit stop** to stop the daemon.
 
 For compatible FastGit installations on the same Git for Windows base,
-choose **Hot update** or use the standalone Update EXE. Run **git update**
+choose **Hot update** or run this installer with **/HOTUPDATE**. Run **git update**
 for manual update instructions. This installer adds
 no scheduled updater or Explorer context menu commands. See the
 [user guide](usr/share/fastgit/README.md) for details.

@@ -35,7 +35,7 @@ internal static partial class UpdateTransaction
             {
                 throw new IOException($"Update failed: {failure.Message} " +
                     $"Rollback is incomplete: {rollback.Message} " +
-                    "Resolve the problem and run --recover.", rollback);
+                    "Resolve the problem and retry the installer with /HOTUPDATE.", rollback);
             }
             throw;
         }

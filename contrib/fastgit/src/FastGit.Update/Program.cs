@@ -103,7 +103,7 @@ internal static partial class Program
             message += "\n" + target.Root;
             if (result.PendingCleanup > 0)
                 message += $"\n{result.PendingCleanup} old files remain. " +
-                    "Run --cleanup after the old commands exit, or let the next update retry.";
+                    "Retry /HOTUPDATE after the old commands exit, or let the next update retry.";
             if (dialog) MessageBoxW(0, message, Title, 0x40);
             else Print(message);
             return 0;

@@ -16,12 +16,16 @@ NativeAOT. Run this command at the Git fork root.
 just package
 ```
 
-`just package` builds the portable ZIP, full installer and standalone
-[hot updater](#hot-update-packaging). It runs
-`just prepare`, `just native`, `just accelerator`, `just lfs`, the ZIP
-assembler and `just setup`. Use `just portable` for the ZIP alone.
-`just setup` reads the verified ZIP, prepares the installer tree and
-builds both executables from the same binaries, notices and source.
+`just package` builds one installer for full setup and
+[hot updates](#hot-update-packaging). It prepares the SDK, builds Git,
+the accelerator and Git LFS, then runs `scripts/Build-Setup.ps1`.
+The installer is `artifacts/dist/<version>/FastGit-<version>-Git-2.56.1.2-64-bit.exe`.
+The build reads the FastGit version from `VERSION` and prints the
+installer's SHA-256 digest. Local builds are unsigned.
+
+`scripts/Build-Runtime.ps1` assembles the files directly. Tests and
+benchmarks reuse the local tree at
+`artifacts/runtime/FastGit-<version>-PortableGit-2.56.1.2-64-bit`.
 Choose [validation checks](#validation) for the code you changed.
 
 ### Workspace Git SDK
@@ -50,23 +54,10 @@ The native script invokes a non-login SDK shell with `MSYSTEM=UCRT64`,
 `FASTGIT=1` and `NO_RUST=1`. Use `-NoStrip` when inspecting the unstripped
 build product.
 
-Build a release from a clean commit. Each package carries its source at
-`usr/share/fastgit/source.zip`. The same archive is available under
-`artifacts/source`. To rebuild unmodified extracted source, pass the
+Build a release from a clean commit. The installer includes the source at
+`usr/share/fastgit/source.zip`. To rebuild unmodified extracted source, pass the
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
-
-The FastGit prefix comes from `VERSION`. For example, a 0.5.18 build
-produces these files under `artifacts/dist`:
-
-- `FastGit-0.5.18-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.18-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.18-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.18-SHA256SUMS` with all three hashes
-
-The matching archive in `artifacts/source` is named
-`FastGit-0.5.18-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
-not change the installed Git identity. The local build is unsigned.
 
 ## GitHub release
 
@@ -77,7 +68,8 @@ identify the standard installer and compute its SHA-256 digest.
 ```powershell
 $names = & ./contrib/fastgit/scripts/Get-PackageNames.ps1
 $tag = "v$($names.Tag)"
-Get-FileHash -Algorithm SHA256 -LiteralPath "artifacts/dist/$($names.Installer)" |
+$installer = "artifacts/dist/$($names.Tag)/$($names.Installer)"
+Get-FileHash -Algorithm SHA256 -LiteralPath $installer |
     Format-List Path, Hash
 ```
 
@@ -110,10 +102,8 @@ The job puts the pinned reference Git first on PATH. Native builds use
 
 The job logs the test volume type. If both ReFS and NTFS are available,
 the LFS checkout checks run on both. Only ReFS exercises physical
-block sharing. The job keeps the verified installer, updater, ZIP and
-SHA-256 list as a workflow artifact for three days. It also verifies
-the SHA-256 of the first compatible FastGit release ZIP and uses it
-to exercise a live upgrade in a temporary installation.
+block sharing. The job keeps the verified installer as a workflow
+artifact for three days.
 
 ## Build inputs
 
@@ -132,8 +122,7 @@ Keep these inputs in the corresponding directories for offline builds.
 - `artifacts/gfw-installer`, populated by `scripts/Prepare-Setup.ps1`.
   The [build-extra archive][extra] supplies the Git installer sources,
   resources and Inno Setup 7 compiler. Other inputs include 7zr,
-  WinToast, Markdown and the release package list. The setup test also
-  caches a pinned copy of innounp here.
+  WinToast, Markdown and the release package list.
 
 [sdk]: https://github.com/git-for-windows/git-sdk-64/releases/tag/ci-artifacts
 [release]: https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2
@@ -523,7 +512,7 @@ for coverage and limits.
 - `unpack-trees.c` checks for leftover files before an aggressive
   three-way worktree update hands a directory replacement to
   `git-merge-one-file`. The helper also protects incoming paths that
-  appeared during the merge. All three packages ship the generated helper
+  appeared during the merge. The installer ships the generated helper
   from this checkout alongside the built Git executable.
 - `merge --abort` lets `builtin/reset.c` check incoming-only conflicts
   before discarding their stages. `builtin/merge.c` retains the autostash
@@ -550,9 +539,9 @@ for coverage and limits.
 
 Run only the checks affected by a change. Reuse results for the same
 build and scope. Documentation edits and version bumps alone need no
-test run or upgrade matrix. After repackaging, check the source commit,
-versions and SHA-256 digests against the release inputs and checksum
-file. After an actual upgrade, run `cmd\git.exe --version` from the
+test run. After repackaging, check the source commit,
+versions and installer SHA-256 digest against the release inputs and
+build output. After an actual upgrade, run `cmd\git.exe --version` from the
 installation directory to confirm the version without opening the UI.
 
 For cache changes, [audit existing traces](#inspecting-cache-reuse)
@@ -590,7 +579,7 @@ $env:Path = "$stock\cmd;$env:Path"
 `just test unit` runs all managed tests without CLI comparisons. An
 explicit .NET filter replaces the default exclusion. Use
 `just test 'Category=Slow'` for the rename burst that overflows the
-directory watcher and the updater's retries when Windows denies deletion.
+directory watcher.
 
 Use `just test-cli` during development. `just test-publish` publishes
 the NativeAOT executable first. Both default to `smoke`, which
@@ -604,8 +593,7 @@ Use `just test-portable list` to see groups and script names. Combine
 them with commas, as in `just test-portable diff,WarmStatus`. Overlapping
 selections run each script once. The default `smoke` checks versions,
 `status` before and after edits, staging and daemon shutdown in a
-disposable worktree. Use a current `just portable` or `just package`
-build. Setup and updater checks need `just package`.
+disposable worktree. Use a current `just package` build.
 
 For full coverage, `just test all` runs all managed tests and all eight
 development CLI comparisons. `just test-cli all` runs those comparisons
@@ -627,7 +615,7 @@ NTFS exercises the normal stream and content checks. Run Git's
 `t0021-conversion.sh` when changing the packet protocol.
 
 Run the Git test harness against the packaged command for native stash
-changes. Set `GIT_TEST_INSTALLED` to the extracted `cmd` directory and
+changes. Set `GIT_TEST_INSTALLED` to the runtime tree's `cmd` directory and
 use a short, isolated `TEST_OUTPUT_DIRECTORY` in the SDK shell. Cover
 `t2500-untracked-overwriting.sh`, `t3420-rebase-autostash.sh`,
 `t3903-stash.sh`, `t3904-stash-patch.sh` and
@@ -640,36 +628,6 @@ For directory replacements in the resolve strategy, run
 `t6415-merge-dir-to-symlink.sh`, `t7605-merge-resolve.sh` and
 `t7611-merge-abort.sh`. Check that the installed exec path resolves the
 packaged helper. The portable tests also call `git merge-one-file` directly.
-
-`just test-setup` verifies all three checksums and extracts the real
-installer with innounp. It compares the embedded and standalone updaters,
-other executable files, DLLs, notices and sources, checks the compiled
-script for Explorer commands and runs the extracted Git. Unregistered
-Inno test programs exercise the process controls and hot update routing,
-including cancellation, elevation and failure handling. The release
-installer itself uses Git's registered application identity. A custom
-`/DIR` alone cannot isolate an upgrade from an existing installation.
-If testing an interactive install and uninstall, use a disposable Windows VM.
-
-`just test-hot-update` checks the updater's embedded payload against
-`artifacts/managed/update/payload.zip`. A NativeAOT test executable runs
-the update code with simulated registration in a temporary installation.
-It checks unregistered directories, same-version retries, altered files
-and broken links. Without arguments it uses only the current build.
-
-To check specific upgrade paths, pass one or more absolute paths to
-verified older FastGit portable ZIPs on the same Git base. Each batch
-builds the NativeAOT probe once. Each ZIP gets a fresh temporary
-installation to check rollback, interruption, recovery, daemon replacement
-and cleanup while Git commands are running. This PowerShell example
-checks two upgrade paths in one batch.
-
-```powershell
-$zips = '0.5.6', '0.5.17' | ForEach-Object {
-    "D:\Releases\FastGit-$_-PortableGit-2.56.1.2-64-bit.zip"
-}
-just test-hot-update @zips
-```
 
 ### Inspecting cache reuse
 
@@ -761,9 +719,9 @@ on separate indexes and compares staged entries and stat fields.
 and a two-parent merge, plus the next two read-only status requests.
 It compares the same Git with `FASTGIT_BYPASS=1` and with the client
 enabled. Pass `-SkipHash` to `benchmarks/Writers.ps1` with
-`-Root <portable directory>` to exercise zero-checksum indexes.
+`-Root <runtime directory>` to exercise zero-checksum indexes.
 
-For intermittent changes, reserve a dedicated portable copy and run
+For intermittent changes, reserve the local runtime tree and run
 `just observe D:\Repos\Example 10 60 5`. This samples read-only status
 ten times at 60-second intervals. Every fifth round and the final
 round bracket a stock disk check with packaged queries. A full disk
@@ -781,17 +739,16 @@ For each compatible FastGit release, bump `VERSION` and rebuild with
 `just package`. Select [checks](#validation) for the affected components.
 Keep the file list in `Build-Setup.ps1`, the count in `Build-Update.ps1`,
 the entries and aliases in `UpdatePackage.cs` and the fingerprint order
-in `Package-Portable.ps1` in sync. Check that changes to Git LFS or the
+in `Build-Runtime.ps1` in sync. Check that changes to Git LFS or the
 client and daemon protocol remain compatible with running processes.
 Require full setup for a new Git base or incompatible layout. Update
 the base and minimum FastGit versions in `Installation.cs` and
-`setup/HotUpdate.iss` together. Repin the upgrade fixture in
-`.github/workflows/main.yml` when the oldest supported build changes.
+`setup/HotUpdate.iss` together.
 
 Fetch the next Git for Windows release tag from `upstream`. Merge it on
 a development branch, resolve changes around the entry points above,
 and refresh the matching PortableGit URL, digests, build version and
 archive names. Review changes to the installer template, process APIs
-and file list before repinning their digests. Verify all three packages and
+and file list before repinning their digests. Verify the installer and
 the original Git test scripts before distributing. Preserve the stock
 launchers and LFS protocol tests when updating those components.

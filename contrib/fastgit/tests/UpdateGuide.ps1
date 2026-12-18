@@ -11,7 +11,7 @@ $guide = & "$PSScriptRoot/../scripts/Get-UpdateGuide.ps1"
 $tag = (& "$PSScriptRoot/../scripts/Get-PackageNames.ps1").Tag
 $utf8 = [Text.Encoding]::UTF8
 
-# Never execute an upstream updater, even if both packages shipped it.
+# Never execute an upstream updater.
 foreach ($name in $guide.Paths) {
 	$bytes = [File]::ReadAllBytes("$Root/$name")
 	if (!$guide.Text.Equals($utf8.GetString($bytes))) {
@@ -62,9 +62,8 @@ try {
 			!$text.Contains('Manual updates only.') -or
 			!$text.Contains('registered FastGit installation') -or
 			!$text.Contains('same Git for Windows base') -or
-			!$text.Contains('Update EXE or choose Hot update in the installer') -or
-			!$text.Contains('portable ZIP into a new directory') -or
-			!$text.Contains('cmd\git.exe')) {
+			!$text.Contains('choose Hot update in the installer') -or
+			!$text.Contains('/HOTUPDATE') -or !$text.Contains('full setup')) {
 			throw "Missing offline instructions from git $cmd"
 		}
 		$help = Invoke-Program @run -Arguments @($cmd, '-h')

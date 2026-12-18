@@ -3,7 +3,7 @@ set windows-shell := ["pwsh", "-NoLogo", "-NoProfile", "-Command"]
 backend := "contrib/fastgit"
 tag := trim(read(backend / "VERSION"))
 stock := "PortableGit-2.56.1.2-64-bit"
-portable := "artifacts/dist/FastGit-" + tag + "-" + stock
+portable := "artifacts/runtime/FastGit-" + tag + "-" + stock
 base := "artifacts/portable-base/" + stock
 managed := "artifacts/managed"
 
@@ -37,29 +37,10 @@ accelerator:
         -r win-x64 -p:PublishAot=true -p:FastGitClient=true \
         -o ../../{{managed}}/client --nologo; exit $LASTEXITCODE
 
-# Build the Windows installer, hot update and portable ZIP.
-package source="": (portable source) setup
-
-# Create the portable distribution with matching source.
-portable $source="": native accelerator lfs
-    pwsh -NoProfile -File {{backend}}/scripts/Package-Portable.ps1 \
-        -GitExe artifacts/native/git.exe \
-        -ClientDll {{managed}}/client/fastgit-client.dll \
-        -FastGitExe {{managed}}/host/fastgit-daemon.exe \
-        -LfsDirectory artifacts/lfs \
+# Build one Windows installer for fresh installs and hot updates.
+package $source="": native accelerator lfs
+    pwsh -NoProfile -File {{backend}}/scripts/Build-Setup.ps1 \
         -SourceArchive ([string]$env:source); exit $LASTEXITCODE
-
-# Compile the installer from the verified portable ZIP.
-setup:
-    pwsh -NoProfile -File {{backend}}/scripts/Build-Setup.ps1; \
-        exit $LASTEXITCODE
-
-# Inspect the real EXE offline and exercise setup's process controls.
-test-setup:
-    pwsh -NoProfile -File {{backend}}/tests/Setup.ps1 \
-        -Dist artifacts/dist; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/SetupProcesses.ps1 \
-        -Root {{portable}}; exit $LASTEXITCODE
 
 # Run the packaged smoke test, named groups or scripts, list, or all.
 test-portable $suite="smoke":
@@ -70,14 +51,6 @@ test-portable $suite="smoke":
 audit-trace $trace_file:
     @$ErrorActionPreference = 'Stop'; \
     & ./{{backend}}/tests/Audit-Trace.ps1 -Path $env:trace_file; exit $LASTEXITCODE
-
-# Test one or more previous ZIPs with one NativeAOT probe build.
-[extension(".ps1")]
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-test-hot-update *previous:
-    $ErrorActionPreference = 'Stop'
-    & "{{backend}}/tests/HotUpdate.ps1" -Dist artifacts/dist -PreviousZip $args
 
 # Run fast managed tests or a filter. Use unit for all managed tests, all to include CLI.
 test $filter="":
