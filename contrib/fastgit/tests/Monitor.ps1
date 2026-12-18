@@ -132,6 +132,35 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
     $null = Invoke-Program $client @('fastgit', 'stop')
 }
 
+function Test-CaseOnlyRename([string]$Repo) {
+    # Git's FSCache compares the spelling even when Windows can open either name.
+    $query = @('-c', 'core.ignoreCase=false', '-c', 'core.fscache=true',
+        '-c', 'core.preloadIndex=true', '-c', 'core.fsmonitor=false',
+        '-c', 'core.untrackedCache=true', '-c', 'status.showUntrackedFiles=all') + $readOnly
+    $index = "$repo/.git/index"
+    $initial = [IO.File]::ReadAllBytes($index)
+    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
+    $dir = "$repo/Assets/Models/Group-1"
+    $original = "$dir/clean.uasset"
+    $renamed = "$dir/CLEAN.uasset"
+    [IO.File]::Move($original, "$original.tmp")
+    try {
+        [IO.File]::Move("$original.tmp", $renamed)
+        $want = Invoke-Native $query
+        foreach ($step in 'cold', 'hot') {
+            Assert-ProgramEqual (Invoke-Program $client $query) $want "case-only rename $step"
+            if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+                ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
+                throw "Index changed during $step case-only rename check"
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($renamed)) { [IO.File]::Move($renamed, "$original.tmp") }
+        [IO.File]::Move("$original.tmp", $original)
+        $null = Invoke-Program $client @('fastgit', 'stop')
+    }
+}
+
 function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $null = [IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Native @('init', '-q', '-b', 'main')
@@ -150,6 +179,7 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     Test-DirectoryPrefetch $repo -Shared
     Test-DirectoryPrefetch $repo
+    Test-CaseOnlyRename $repo
     $null = [IO.Directory]::CreateDirectory("$repo/.git/hooks")
     [IO.File]::WriteAllText("$repo/.git/hooks/frozen", $Hook)
     $notify = $Hook + "printf 'Assets/Models/Group-%s/\0' 1 2 3 4`n"

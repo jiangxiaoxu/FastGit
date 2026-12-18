@@ -278,7 +278,9 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	unsigned char key[32] = {
 		1, !!cfg->check_stat, !!cfg->trust_ctime, !!cfg->trust_executable_bit,
 		!!cfg->ignore_case, !!cfg->has_symlinks, !!are_long_paths_enabled(),
-		!!are_wsl_compatible_mode_bits_enabled(), !!use_fscache
+		!!are_wsl_compatible_mode_bits_enabled(), !!use_fscache,
+		/* An insensitive Win32 lookup cannot prove an exact FSCache name. */
+		use_fscache && !cfg->ignore_case
 	};
 	struct fastgit_listing *scan;
 
@@ -304,7 +306,7 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	}
 	if (!scan->ticket)
 		scan->view.hit = 0;
-	scan->use_fscache = use_fscache && scan->ticket && !scan->view.hit;
+	scan->use_fscache = use_fscache && (!scan->view.hit || !cfg->ignore_case);
 	/* No leading-path result from before the ticket can certify a file. */
 	flush_fscache();
 	invalidate_lstat_cache();
@@ -477,8 +479,28 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		/* Native workers own disjoint index slots. Refresh and diff
 		 * can keep using their merged FSCache as in ordinary Git. */
 		direct = NULL;
+		if (!scan->ticket) {
+			/* Let Git preload without collecting IDs. The directory
+			 * cache may still have independent coverage on NTFS. */
+			fastgit_end_listing(scan);
+			return NULL;
+		}
 		scan->nr = scan->alloc = istate->cache_nr;
 		CALLOC_ARRAY(scan->entries, scan->nr);
+		if (scan->view.hit) {
+			/* With core.ignoreCase=false, use Git's exact lookup for
+			 * misses even on a warm cache. Leave clean slots alone. */
+			for (unsigned int i = 0; i < scan->nr; i++) {
+				struct cache_entry *ce = istate->cache[i];
+
+				if (regular_entry(ce) && clean_hit(scan, i, ce)) {
+					ce_mark_uptodate(ce);
+					scan->entries[i].pos = UINT_MAX;
+				} else {
+					scan->entries[i].pos = i;
+				}
+			}
+		}
 		return scan;
 	}
 	if (!scan->view.hit && (!pathspec || !pathspec->nr)) {
@@ -623,14 +645,18 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat)
 	}
 
 	if (scan->use_fscache) {
-		preloaded.index = scan->index;
-		preloaded.entries = scan->index->cache;
+		if (!scan->view.hit) {
+			preloaded.index = scan->index;
+			preloaded.entries = scan->index->cache;
+		}
 		trace2_data_intmax("fastgit", scan->index->repo, "tracked/fscache", nr_lstat);
 	}
 	scan->checked = scan->use_fscache ? nr_lstat : scan->nr;
 	for (unsigned int i = 0; i < scan->nr; i++) {
 		struct tracked_entry *entry = scan->entries + i;
 
+		if (entry->pos == UINT_MAX)
+			continue;
 		/* Native preload is enabled only with FSMN disabled. */
 		if (!scan->use_fscache)
 			update_monitor(scan, scan->index->cache[entry->pos]);
