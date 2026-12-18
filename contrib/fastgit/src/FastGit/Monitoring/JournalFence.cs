@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using static System.Buffers.Binary.BinaryPrimitives;
@@ -51,7 +52,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private const string ReadTimeout = "USN time limit";
     internal enum RewriteStage : byte { None, Closed, FileRemoved, TreeRemoved }
     internal readonly record struct DeletedTree(string Parent, int Count,
-        int Roots = 1, int Created = 0)
+        int Roots = 1, int Created = 0, int DirectCreated = 0)
     {
         public bool Rewritten { get; init; }
         public string? KnownPath { get; init; }
@@ -64,6 +65,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public FileWrite? DataWrite;
         public FileWrite? RuleWrite;
         public HashSet<string>? LinkParents;
+        public List<string>? StructuralParents;
+        public bool UnsafeDirectory;
+
+        internal void ObserveParent(ParentId id, string parent)
+        {
+            if (id.LinkChanged)
+                (LinkParents ??= new(StringComparer.Ordinal)).Add(parent);
+            if (id.NameChanged)
+                (StructuralParents ??= []).Add(parent);
+            UnsafeDirectory |= id.UnsafeDirectory;
+        }
     }
 
     // One continuous batch, for large edits spread over many directories.
@@ -115,12 +127,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
     // Keep the original small batch even on slow volumes. A large
     // foreground read can spend longer on a busy volume to avoid a full
     // scan. Leave room for the rest of a 50 ms writer probe otherwise.
-    internal struct ReadBudget(TimeProvider clock, bool largeRead = false)
+    internal struct ReadBudget(TimeProvider clock, bool largeRead = false, int worktreeChanges = 0)
     {
-        private const int LargeReadMs = 40;
+        internal const int MaxHistoryBytes = 16 * 1024 * 1024;
+        private const int ProbeMs = 12, LargeReadMs = 40, MaxReadMs = 1_000;
         private readonly long started = clock.GetTimestamp();
+        // Opening hundreds of surviving ReFS parents can take longer
+        // than the journal read. Size the allowance once from the local
+        // queue. More traffic on the volume cannot renew the deadline.
+        private readonly int foregroundMs = Math.Min(MaxReadMs,
+            LargeReadMs + Math.Max(0, worktreeChanges - InlineParents) / 8);
         private int pages, limitMs;
 
+        public readonly int ReplayPages => Math.Max(BasePages, pages);
         public readonly bool Extended => limitMs != 0;
         public readonly bool Expired => Extended &&
             clock.GetElapsedTime(started) >= TimeSpan.FromMilliseconds(limitMs);
@@ -135,13 +154,43 @@ internal sealed unsafe partial class JournalFence : IDisposable
         // restart or lengthen a deadline already in effect.
         public void Extend(bool busy = false)
         {
-            if (!Extended) limitMs = busy && largeRead ? LargeReadMs : 12;
+            if (!Extended) limitMs = busy && largeRead ? foregroundMs : ProbeMs;
         }
+
+        // An imported tree may have one notification for hundreds of
+        // physical ID lookups. Allow 1 ms per distinct local child, once,
+        // from the original start. Never widen a probe or a deletion race.
+        internal readonly ReadBudget ForImport(int children)
+        {
+            var result = this;
+            if (limitMs >= LargeReadMs)
+                result.limitMs = Math.Max(limitMs,
+                    LargeReadMs + Math.Min(children, MaxReadMs - LargeReadMs));
+            return result;
+        }
+
+        internal readonly bool CanProbeImport(int children) =>
+            children < ProbeMs && clock.GetElapsedTime(started) <
+                TimeSpan.FromMilliseconds(ProbeMs - children);
 
         public int BeginHistory()
         {
             Extend(busy: true);
-            return (limitMs == LargeReadMs ? 16 : 8) * 1024 * 1024;
+            return limitMs >= LargeReadMs ? MaxHistoryBytes : MaxHistoryBytes / 2;
+        }
+
+        // The deadline bounds ordinary growth. For larger arrays, leave
+        // room for the ID maps and old buffers during a resize. Query
+        // memory pressure only when growing beyond one history window.
+        internal static bool CanGrow(long bytes)
+        {
+            if (bytes <= MaxHistoryBytes) return true;
+            var memory = GC.GetGCMemoryInfo();
+            long available = memory.TotalAvailableMemoryBytes - GC.GetTotalMemory(false);
+            if (memory.MemoryLoadBytes > 0)
+                available = Math.Min(available,
+                    memory.HighMemoryLoadThresholdBytes - memory.MemoryLoadBytes);
+            return bytes <= available / 4;
         }
     }
 
@@ -166,6 +215,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public int Removed { get; init; }
         public int Direct { get; init; }
         public int Created { get; init; }
+        public int DirectCreated { get; init; }
         public UInt128 Pending { get; init; }
         public bool Unsafe { get; init; }
 
@@ -176,7 +226,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const uint data = 0x7; // overwrite, extend, truncate
             if (Unsafe) return this;
             if (child != 0 &&
-                (attributes & FileAttributes.ReparsePoint) == 0)
+                (attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0)
             {
                 if (reason == (delete | close) && Pending == 0)
                     return this with
@@ -190,16 +240,23 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     (reason & ~(create | data | close)) == 0)
                     return (reason & close) == 0
                         ? this with { Pending = child }
-                        : this with { Pending = 0, Created = Created + 1 };
+                        : this with
+                        {
+                            Pending = 0, Created = Created + 1,
+                            DirectCreated = DirectCreated + 1
+                        };
             }
             return this with { Unsafe = true };
         }
 
+        // A vanished directory cannot have surviving children. Only
+        // creations directly under the final parent can outlive a delete.
         public TreeEdits Merge(TreeEdits nested) => this with
         {
             Removed = Removed + nested.Removed,
             Created = Created + nested.Created,
-            Unsafe = Unsafe || nested.Unsafe || nested.Pending != 0
+            Unsafe = Unsafe || nested.Unsafe || nested.Pending != 0 ||
+                nested.DirectCreated > nested.Direct
         };
     }
 
@@ -213,6 +270,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public bool DataWrite { get; init; }
         public bool RuleWrite { get; init; }
         public bool LinkChanged { get; init; }
+        public bool NameChanged { get; init; }
+        public bool UnsafeDirectory { get; init; }
         public RewriteStage Rewrite { get; init; }
 
         public bool SameFile(UInt128 child, FileAttributes attributes)
@@ -270,7 +329,6 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal ref struct ParentBatch(Span<ParentId> initial)
     {
         private const int ShortestRecord = 64;
-        internal const int Limit = 64 * 1024;
         private Span<ParentId> storage = initial;
         private ParentId[]? rented;
         private Dictionary<(UInt128, bool), int>? positions;
@@ -297,14 +355,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
             JournalFence? source = null, Action<UInt128>? observeFile = null)
         {
             int possible = count + (page.Length - 8) / ShortestRecord;
-            int capacity = Math.Min(possible, Limit);
-            if (capacity > storage.Length)
+            // Even under pressure repeated IDs may fit the current table.
+            if (possible > storage.Length && ReadBudget.CanGrow(
+                (long)BitOperations.RoundUpToPowerOf2((uint)possible) * sizeof(ParentId)))
             {
-                var next = ArrayPool<ParentId>.Shared.Rent(capacity);
+                var next = ArrayPool<ParentId>.Shared.Rent(possible);
                 Items.CopyTo(next);
                 ReleaseStorage();
                 rented = next;
-                storage = next.AsSpan(0, Math.Min(next.Length, Limit));
+                storage = next;
             }
             // Index only batches that can outgrow the inline table. A page
             // can repeat one parent many times, so size by actual IDs.
@@ -396,16 +455,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ImportedDirectories? imports = null,
         Action<UInt128>? observeFile = null,
         LfsSnapshots? lfs = null, bool largeRead = false, TrackedWrites? trackedWrites = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, int worktreeChanges = 0)
     {
         // A writer or :path probe has less time than a foreground scan.
-        // One timeout may decline that probe without consuming any part
-        // of the interval. A later read must cover the original cursor.
+        // Decline a probe without consuming any part of the interval.
+        // A later read must cover the original cursor.
         var saved = (_cursor, pendingDeletes, pendingNtfs, ntfsDestination);
         Deferred = RetryLater = false;
         var gap = ReadChanges(directories, out ambiguous, out deleted, out edits,
-            imports, observeFile, lfs, largeRead, trackedWrites, clock ?? TimeProvider.System);
-        if (!largeRead && gap == ReadTimeout && GapDetail == null)
+            imports, observeFile, lfs, largeRead, trackedWrites, clock ?? TimeProvider.System,
+            worktreeChanges);
+        if (!largeRead && (Deferred || ProbeTimedOut(gap, GapDetail)))
         {
             (_cursor, pendingDeletes, pendingNtfs, ntfsDestination) = saved;
             RetryLater = false;
@@ -414,10 +474,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
         return gap;
     }
 
+    internal static bool ProbeTimedOut(string? gap, string? detail) =>
+        (gap, detail) is (ReadTimeout, null) or
+            ("USN missing parent", "delete history time limit") or
+            ("USN parent open failed: 87", "transient time limit");
+
     private string? ReadChanges(HashSet<string> directories, out bool ambiguous,
         out List<DeletedTree>? deleted, out FileEdits edits, ImportedDirectories? imports,
         Action<UInt128>? observeFile, LfsSnapshots? lfs, bool largeRead,
-        TrackedWrites? trackedWrites, TimeProvider clock)
+        TrackedWrites? trackedWrites, TimeProvider clock, int worktreeChanges)
     {
         Batch++;
         using var preview = TakeJournalCache();
@@ -450,9 +515,6 @@ internal sealed unsafe partial class JournalFence : IDisposable
             return null;
         }
 
-        // Continue mutates a pending ReFS history. The NTFS verifier
-        // already constructs a new result from the previous evidence.
-        if (!largeRead) pending = pending?.CopyExcept();
         writes = trackedWrites;
         var parents = new ParentBatch(stackalloc ParentId[InlineParents]);
         var prefix = new DeferredDeletes.Prefix();
@@ -462,7 +524,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             capture = imports;
             snapshots = lfs;
-            var budget = new ReadBudget(clock, largeRead);
+            var budget = new ReadBudget(clock, largeRead, worktreeChanges);
+            // Continue mutates ReFS history. Charge a short probe for
+            // preserving the original evidence in case it must defer.
+            if (!largeRead && pending != null)
+            {
+                budget.Extend();
+                pending = pending.CopyExcept();
+            }
             var changed = new List<string>();
             long position = start.Next;
             while (true)
@@ -533,6 +602,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         RecoveredDeletes += deferred.Count;
                         pending = pending?.CopyExcept(deferred);
                     }
+                    // Leave a costly import for a foreground reader before
+                    // either the journal cursor or the watch is consumed.
+                    else if (!largeRead && files.UnsafeDirectory && !LinksChanged &&
+                        capture?.NeedsFullRead(budget) == true)
+                    {
+                        Deferred = true;
+                        return null;
+                    }
                     _cursor = consumed;
                     if (pending != null && pending.First >= consumed.First)
                         pendingDeletes = pending;
@@ -540,7 +617,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     deleted = candidate;
                     edits = files;
                     directories.UnionWith(changed);
-                    capture?.Complete(this);
+                    capture?.Complete(this, budget);
                     OutsideParentHits += outsideHits;
                     MatchedWriteParents += matchedWrites;
                     TransientDirectories += transient;
@@ -639,16 +716,18 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     // Keep the first access error if a later parent
                     // includes the same unlink in a deleted subtree.
                     budget.Extend();
-                    if (ConfirmNtfsDeletes(id.Value, start, end, buffer, budget, out ntfs))
+                    if (ConfirmNtfsDeletes(id.Value, start, end, buffer, budget,
+                        out ntfs, out bool timedOut))
                     {
                         unlinkTarget = id.Value;
                         capture = null;
                         continue;
                     }
+                    if (timedOut) return TimeLimit();
                 }
                 if (error == invalidParameter)
                 {
-                    GapDetail = TransientBlocker(id, missing?.Count ?? 0);
+                    GapDetail = TransientBlocker(id);
                     if (GapDetail == null)
                     {
                         // The file may have been created before this read.
@@ -689,8 +768,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
             if (parent.Equals(".git", cmp) || parent.StartsWith(".git/", cmp))
                 continue;
-            if (id.LinkChanged)
-                (files.LinkParents ??= new(StringComparer.Ordinal)).Add(parent);
+            files.ObserveParent(id, parent);
             if (++worktreeParents == 1)
             {
                 if (id.RuleWrite)
@@ -705,7 +783,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (!ConfirmTransientDirectories(missing, start, end, buffer, budget,
                 out var failed))
             {
-                vanished = failed;
+                if (GapDetail != "transient time limit") vanished = failed;
                 return "USN parent open failed: 87";
             }
             transient = missing.Count;
@@ -716,13 +794,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
         return null;
     }
 
-    internal static string? TransientBlocker(ParentId id, int count)
+    internal static string? TransientBlocker(ParentId id)
     {
         if (!id.Extended) return "transient unsupported ID";
         if (id.DeletedSubtree || id.Ambiguous || id.Edits.Pending != 0 ||
             id.Edits is not { Unsafe: false, Created: 0 or 1, Removed: 1 })
             return "transient mixed edits";
-        return count >= TransientLimit ? "transient directory limit" : null;
+        return null;
     }
 
     private string TimeLimit()
@@ -745,13 +823,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
         return first >= 0 && next >= first ? new Watermark(ReadUInt64LittleEndian(data), first, next) : null;
     }
 
-    private static bool ReadPage(SafeFileHandle volume, ulong journal, long start, Span<byte> buffer, out int size)
+    private static bool ReadPage(SafeFileHandle volume, ulong journal, long start, Span<byte> buffer,
+        out int size, uint reasons = uint.MaxValue)
     {
-        // READ_USN_JOURNAL_DATA_V1. 全部原因, 不等待关闭或更多记录.
+        // READ_USN_JOURNAL_DATA_V1. 不等待关闭或更多记录.
         Span<byte> request = stackalloc byte[48];
         request.Clear();
         WriteInt64LittleEndian(request, start);
-        WriteUInt32LittleEndian(request[8..], uint.MaxValue);
+        WriteUInt32LittleEndian(request[8..], reasons);
         WriteUInt64LittleEndian(request[32..], journal);
         WriteUInt16LittleEndian(request[40..], 2);
         WriteUInt16LittleEndian(request[42..], 3);
@@ -786,17 +865,27 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
         private int pages;
 
+        internal int RecordBytes { get; private set; }
+        internal bool TimedOut { get; private set; }
         internal bool Exceeded(int limit) => pages > limit;
 
         internal bool Replay(ref long position, long through, Accept accept,
-            int limit = BasePages)
+            int limit = BasePages, bool filtered = false)
         {
+            TimedOut = false;
             while (position < through)
             {
-                if (++pages > limit || budget.Expired) return false;
+                if (++pages > limit) return false;
+                if (budget.Expired)
+                {
+                    TimedOut = true;
+                    return false;
+                }
                 var page = read(position).Span;
-                if (page.Length is <= 8 or > PageSize) return false;
+                if (page.Length is < 8 or > PageSize) return false;
                 long next = ReadInt64LittleEndian(page);
+                // A reason filter may skip a whole range of records.
+                if (page.Length == 8 && (!filtered || next <= position)) return false;
                 long minimum = position;
                 for (var data = page[8..]; !data.IsEmpty;)
                 {
@@ -805,6 +894,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     if (size == 0 || !extended ||
                         ReadUInt16LittleEndian(data[6..]) != 0) return false;
                     if (usn >= through) break;
+                    RecordBytes = size;
                     if (!accept(usn, ReadUInt128LittleEndian(data[8..]),
                         ReadUInt128LittleEndian(data[24..]),
                         ReadUInt32LittleEndian(data[56..]),
@@ -885,8 +975,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         source.GapDetail = directory ? "parentless directory" :
                             (reason & hardLink) != 0 ? "parentless link change" :
                             (reason & dataWrite) != 0 ? "parentless data change" :
-                            source.deferred?.FileLimitExceeded == true
-                                ? "delete file limit" : "unclassified parentless record";
+                            "unclassified parentless record";
                     error = PageError.MissingParent;
                     return false;
                 }
@@ -944,6 +1033,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 RuleWrite = same && (reason & ~(write | close)) == 0 &&
                     (first ? (reason & write) != 0 : current.RuleWrite),
                 LinkChanged = current.LinkChanged || (reason & hardLink) != 0,
+                NameChanged = current.NameChanged || (reason & (create | delete | rename)) != 0,
+                UnsafeDirectory = current.UnsafeDirectory || directory &&
+                    (reason & (rename | reparse | hardLink | security)) != 0,
                 Rewrite = pureWrite && (reason & close) != 0
                     ? RewriteStage.Closed
                     : current.Rewrite == RewriteStage.Closed && removed &&
@@ -1113,9 +1205,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 if (edits.Unsafe || edits.Pending != 0 || edits.Removed < 2 ||
                     edits.Direct == 0 || edits.Direct >= edits.Removed ||
-                    edits.Created > edits.Removed) return false;
+                    edits.Created - edits.DirectCreated > edits.Removed - edits.Direct)
+                    return false;
                 (candidate ??= []).Add(new(parent, edits.Removed,
-                    edits.Direct, edits.Created)
+                    edits.Direct, edits.Created, edits.DirectCreated)
                 {
                     KnownPath = edits.Direct == 1 && edits.Created == 0
                         ? locations?.RemovedName(id) : null

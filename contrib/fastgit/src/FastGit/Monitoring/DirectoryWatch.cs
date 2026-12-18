@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using static System.Buffers.Binary.BinaryPrimitives;
@@ -16,7 +17,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     private const int DefaultBufferSize = 64 * 1024;
     private const int LowMemoryBufferSize = 1024 * 1024;
     private const int WorktreeBufferSize = 16 * LowMemoryBufferSize;
-    private const int BatchLimit = 32;
+    private const int BatchesPerTurn = 32;
     private const int ErrorNotifyEnumDir = 1022;
     private const int ErrorOperationAborted = 995;
     private const NotifyFilters Filter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
@@ -199,12 +200,28 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         return false;
     }
 
+    // The background collector yields after one turn. A foreground
+    // drain must finish or invalidate. Give it at least the same turn
+    // and let short completions share a 12 ms budget under steady writes.
+    internal string? BatchLoss(int size, int remaining, int completed,
+        TimeSpan elapsed)
+    {
+        if (size == 0) return "watcher overflow";
+        if (size < 0 || size > BufferBytes) return "invalid notification";
+        if (size > remaining) return "watcher byte limit";
+        if (completed >= BatchesPerTurn &&
+            elapsed >= TimeSpan.FromMilliseconds(12))
+            return "watcher batch limit";
+        return null;
+    }
+
     private bool ReadAvailable(List<PathChange> changes, bool collecting)
     {
         if (!_pending)
             throw new IOException("Directory watch is no longer active.");
 
         int remaining = ByteLimit;
+        long started = Stopwatch.GetTimestamp();
         try
         {
             fixed (NativeOverlapped* op = _operation)
@@ -220,17 +237,9 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
                         size = 0;
                     }
 
-                    // 成功但字节数为零同样表示溢出. 持续写入时限制本次消费量.
                     PeakBatchBytes = Math.Max(PeakBatchBytes, size);
-                    string? loss = null;
-                    if (size == 0)
-                        loss = "watcher overflow";
-                    else if (size < 0 || size > BufferBytes)
-                        loss = "invalid notification";
-                    else if (batch >= BatchLimit)
-                        loss = "watcher batch limit";
-                    else if (size > remaining)
-                        loss = "watcher byte limit";
+                    string? loss = BatchLoss(size, remaining, batch,
+                        Stopwatch.GetElapsedTime(started));
                     if (loss == null)
                         loss = AppendBatch(size, changes);
                     else
@@ -245,7 +254,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
                     {
                         _queuedBytes += size;
                         PeakQueueBytes = Math.Max(PeakQueueBytes, _queuedBytes);
-                        if (!CanCollect || batch + 1 == BatchLimit) break;
+                        if (!CanCollect || batch + 1 == BatchesPerTurn) break;
                     }
                 }
             }

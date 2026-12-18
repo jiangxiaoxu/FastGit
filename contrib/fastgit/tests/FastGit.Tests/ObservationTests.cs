@@ -40,18 +40,23 @@ public sealed class ObservationTests
         else Assert.Equal(5, paths.Count);
     }
 
-    [Fact]
-    public void LargeDeletionsKeepOnlyTheRemovedRootAndTheSurvivingParent()
+    [Theory]
+    [InlineData(8192, 0)]
+    [InlineData(1, 65537)]
+    public void LargeBatchesCompactOnlyTheRemovedSubtree(int deleted, int created)
     {
-        const int count = 8192;
-        var paths = new List<PathChange>();
-        for (int i = 0; i < count; i++)
+        var paths = new List<PathChange>(deleted + created + 3);
+        for (int i = 0; i < deleted; i++)
             paths.Add(new($"Cache/Output/{i}", ChangeKind.Removed));
         paths.Add(new("Cache/Output", ChangeKind.Removed));
         paths.Add(new("Code/edited", ChangeKind.Modified));
-        Assert.True(Scope(paths, new JournalFence.DeletedTree("Cache", count + 1)));
-        Assert.Equal([new("Cache/Output", ChangeKind.Removed),
-            new("Code/edited", ChangeKind.Modified), new("Cache", ChangeKind.Modified)], paths);
+        for (int i = 0; i < created; i++)
+            paths.Add(new($"Cache/New{i}", ChangeKind.Added));
+        var expected = paths.Skip(deleted).ToList();
+        expected.Add(new("Cache", ChangeKind.Modified));
+        Assert.True(Scope(paths, new JournalFence.DeletedTree(
+            "Cache", deleted + 1, Created: created, DirectCreated: created)));
+        Assert.Equal(expected, paths);
     }
 
     [Theory]
@@ -109,7 +114,7 @@ public sealed class ObservationTests
                 Assert.Contains("Scratch", parents);
                 Assert.Contains("", parents);
                 Assert.Equal(new JournalFence.DeletedTree("Scratch", 2,
-                    Created: 2), Assert.Single(trees!));
+                    Created: 2, DirectCreated: 1), Assert.Single(trees!));
 
                 List<PathChange> changes = [];
                 Assert.True(SpinWait.SpinUntil(() =>
@@ -145,13 +150,153 @@ public sealed class ObservationTests
             new("Code/file", ChangeKind.Modified),
             new("Logs/active.log", ChangeKind.Modified)
         ]);
-        var tree = new JournalFence.DeletedTree("Tools", 3, Created: 3);
+        var tree = new JournalFence.DeletedTree("Tools", 3, Created: 3, DirectCreated: 1);
         Assert.False(Scope([.. changes], tree with { Created = 2 }));
         Assert.False(Scope([.. changes, new("Tools/Generated", ChangeKind.Added)], tree));
         Assert.True(Scope(changes, tree));
         Assert.Equal(4, changes.Count);
         Assert.Contains(new("Tools/Generated", ChangeKind.Removed), changes);
         Assert.Contains(new("Tools", ChangeKind.Modified), changes);
+    }
+
+    [Fact]
+    public void NewSiblingsAndTemporaryFilesMustMatchTheirOwnParent()
+    {
+        var changes = Removal("Tools");
+        changes.Insert(0, new("Tools/Generated/group/file", ChangeKind.Added));
+        changes.AddRange(Removal("Scratch"));
+        List<PathChange> kept =
+        [
+            new("Tools/Generated2", ChangeKind.Added),
+            new("Tools/Generated2", ChangeKind.Modified),
+            new("Scratch/New", ChangeKind.Added),
+            new("Code/old", ChangeKind.Removed),
+            new("Code/file", ChangeKind.Removed),
+            new("Code/file", ChangeKind.Added),
+            new("Code/file", ChangeKind.Modified)
+        ];
+        changes.AddRange(kept);
+        var first = new JournalFence.DeletedTree("Tools", 3, Created: 2, DirectCreated: 1);
+        var second = new JournalFence.DeletedTree("Scratch", 3, Created: 1, DirectCreated: 1);
+        Assert.False(Scope([.. changes], first with { Created = 1 }, second with { Created = 2 }));
+        Assert.False(Scope([.. changes], first with { DirectCreated = 2 },
+            second with { DirectCreated = 0 }));
+        Assert.True(Scope(changes, first, second));
+        Assert.Equal([new("Tools/Generated", ChangeKind.Removed),
+            new("Scratch/Generated", ChangeKind.Removed), .. kept,
+            new("Tools", ChangeKind.Modified), new("Scratch", ChangeKind.Modified)], changes);
+    }
+
+    [Fact]
+    public void AWriteToASiblingCannotBeExplainedByALaterCreation()
+    {
+        var changes = Removal("Tools");
+        changes.Add(new("Tools/New", ChangeKind.Modified));
+        changes.Add(new("Tools/New", ChangeKind.Added));
+        Assert.False(Scope(changes, new JournalFence.DeletedTree("Tools", 3,
+            Created: 1, DirectCreated: 1)));
+    }
+
+    [Theory]
+    [InlineData("Tools/Keep", "Tools/Keep/file", true)]
+    [InlineData("Tools/Keep", "Tools/Keep/file", true, (int)ChangeKind.Added)]
+    [InlineData(null, "Tools/Keep/file", false)]
+    [InlineData("Tools/keep", "Tools/Keep/file", false)]
+    [InlineData("Tools/Keep", null, false)]
+    [InlineData("Tools/Keep", "Tools/keep/file", false)]
+    [InlineData("Tools/Keep", "Tools/Keep/sub/file", false)]
+    [InlineData("Tools/Keep", "Tools/Other/file", false)]
+    [InlineData("Tools/Keep", "Tools/Keep/file", false, (int)ChangeKind.Modified)]
+    public void AModifiedSiblingNeedsItsExactJournalParentAndADirectChildChange(
+        string? parent, string? child, bool accepted, int kind = (int)ChangeKind.Removed)
+    {
+        var tree = new JournalFence.DeletedTree("Tools", 2, Created: 1, DirectCreated: 1);
+        JournalFence.FileEdits edits = default;
+        if (parent != null) edits.StructuralParents = [parent];
+        List<PathChange> paths =
+            [new("Tools/Old/file", ChangeKind.Removed), new("Tools/Old", ChangeKind.Removed),
+             new("Tools/New", ChangeKind.Added)];
+        if (child != null) paths.Add(new(child, (ChangeKind)kind));
+        paths.Add(new("Tools/Keep", ChangeKind.Modified));
+
+        bool rules = false;
+        var expected = paths.Skip(1).ToList();
+        expected.Add(new("Tools", ChangeKind.Modified));
+        if (accepted)
+        {
+            var wrong = (ChangeKind)kind == ChangeKind.Removed
+                ? tree with { Count = 3 } : tree with { Created = 2 };
+            Assert.False(ScopeDeletions([wrong], [.. paths], ref rules, edits));
+        }
+        Assert.Equal(accepted, ScopeDeletions([tree], paths, ref rules, edits));
+        Assert.False(rules);
+        if (accepted) Assert.Equal(expected, paths);
+    }
+
+    [Fact]
+    public void InterleavedSiblingRemovalsCannotShareEvidence()
+    {
+        var tree = new JournalFence.DeletedTree("Tools", 2, Created: 1, DirectCreated: 1);
+        List<string> parents = ["Tools/A", "Tools/B", "Tools/C"];
+        var edits = new JournalFence.FileEdits { StructuralParents = parents };
+        List<PathChange> paths =
+        [
+            new("Tools/A/file", ChangeKind.Removed), new("Tools/B/file", ChangeKind.Removed),
+            new("Tools/A", ChangeKind.Modified), new("Tools/C/file", ChangeKind.Removed),
+            new("Tools/B", ChangeKind.Modified), new("Tools/Old/file", ChangeKind.Removed),
+            new("Tools/C", ChangeKind.Modified), new("Tools/Old", ChangeKind.Removed),
+            new("Tools", ChangeKind.Modified), new("Tools/New", ChangeKind.Added)
+        ];
+        bool rules = false;
+        foreach (string parent in parents)
+        {
+            var missing = edits with { StructuralParents = parents.FindAll(p => p != parent) };
+            Assert.False(ScopeDeletions([tree], [.. paths], ref rules, missing));
+            var incomplete = paths.ToList();
+            Assert.True(incomplete.Remove(new(parent + "/file", ChangeKind.Removed)));
+            Assert.False(ScopeDeletions([tree], incomplete, ref rules, edits));
+        }
+
+        var expected = paths.FindAll(p => p.Path is not ("Tools/Old/file" or "Tools"));
+        expected.Add(new("Tools", ChangeKind.Modified));
+        Assert.True(ScopeDeletions([tree], paths, ref rules, edits));
+        Assert.False(rules);
+        Assert.Equal(expected, paths);
+    }
+
+    [Theory]
+    [InlineData("Tools/Generated", 2)]
+    [InlineData("Tools/generated", 2)]
+    [InlineData("Tools/Fresh", 2)]
+    [InlineData("Tools/fresh", 2)]
+    [InlineData("tools/Other", 2)]
+    [InlineData("Code/Other", 2)]
+    [InlineData("Tools/.GITATTRIBUTES", 2)]
+    [InlineData("Tools/Fresh/.gitignore", 1)]
+    [InlineData("Tools/Generated/other", 1)]
+    [InlineData("Tools/generated/other", 1)]
+    public void AddedNamesMustBeDistinctAndOutsideTheDeletedTree(string path, int direct)
+    {
+        var changes = Removal("Tools");
+        changes.Add(new("Tools/Fresh", ChangeKind.Added));
+        changes.Add(new(path, ChangeKind.Added));
+        Assert.False(Scope(changes, new JournalFence.DeletedTree("Tools", 3,
+            Created: direct, DirectCreated: direct)));
+    }
+
+    [Theory]
+    [InlineData("Assets")]
+    [InlineData("assets")]
+    [InlineData("Assets/Tools")]
+    [InlineData("Assets/tools")]
+    public void ReplacingASurvivingParentOrAncestorBreaksTheMatch(string path)
+    {
+        var changes = Removal("Assets/Tools");
+        changes.Add(new("Assets/Tools/New", ChangeKind.Added));
+        changes.Add(new(path, ChangeKind.Removed));
+        changes.Add(new(path, ChangeKind.Added));
+        Assert.False(Scope(changes, new JournalFence.DeletedTree("Assets/Tools", 3,
+            Created: 1, DirectCreated: 1)));
     }
 
     [Fact]
@@ -190,13 +335,41 @@ public sealed class ObservationTests
     }
 
     [Fact]
+    public void AStructuralChangeAtTheRootRelistsAllDirectoriesWithoutAnEmptyPath()
+    {
+        var changes = Removal("Tools");
+        changes.Add(new("other", ChangeKind.Added));
+        var edits = new JournalFence.FileEdits { StructuralParents = [""] };
+        bool rules = false;
+        Assert.True(ScopeDeletions([new("Tools", 3)], changes, ref rules, edits));
+        Assert.True(rules);
+        Assert.Equal([new("Tools/Generated", ChangeKind.Removed),
+            new("other", ChangeKind.Added), new("Tools", ChangeKind.Modified)], changes);
+    }
+
+    [Fact]
     public void AReportedSiblingCannotHideAnUnlinkedRuleOrDirectory()
     {
         List<PathChange> changes = [new("Code/anchor", ChangeKind.Modified)];
-        Assert.False(InvalidateLinkedParents(changes, ["Code"]));
+        Assert.False(RelistParents(changes, ["Code"]));
         Assert.Contains(new PathChange("Code", ChangeKind.Modified), changes);
-        Assert.True(InvalidateLinkedParents(changes, ["", "Other"]));
+        Assert.True(RelistParents(changes, ["", "Other"]));
         Assert.DoesNotContain(changes, change => change.Path.Length == 0);
+    }
+
+    [Fact]
+    public void TheReadBudgetExcludesOnlyTopLevelGitMetadata()
+    {
+        PathChange[] queued =
+        [
+            new(".git", ChangeKind.Modified), new(".GIT", ChangeKind.Modified),
+            new(".git/index.lock", ChangeKind.Added), new(".Git/refs/main", ChangeKind.Removed),
+            new(".github/workflow", ChangeKind.Added), new(".gitignore", ChangeKind.Modified),
+            new("Nested/.git", ChangeKind.Modified),
+            new("Code/file", ChangeKind.Removed), new("Code/file", ChangeKind.Added)
+        ];
+        Assert.Equal(0, WorktreeChanges(queued.AsSpan(0, 4)));
+        Assert.Equal(5, WorktreeChanges(queued));
     }
 
     private sealed class ProbeClock(int elapsed) : TimeProvider
@@ -222,8 +395,8 @@ public sealed class ObservationTests
             File.WriteAllText(Path.Combine(root.FullName, ".git"), $"gitdir: {git}");
             File.WriteAllText(index, "original");
             var layout = new RepositoryLayout(root.FullName, git, git, index, 20);
-            // Only the writes should trigger the 129th distinct parent.
-            var files = Enumerable.Range(0, 130).Select(i =>
+            // 136 queued writes give a busy foreground read its first extra millisecond.
+            var files = Enumerable.Range(0, 136).Select(i =>
             {
                 string file = Path.Combine(root.CreateSubdirectory($"d{i}").FullName, "file");
                 File.WriteAllText(file, "before");
@@ -289,7 +462,7 @@ public sealed class ObservationTests
 
                 if (moveIndexDirectory) Directory.Move(git, git + "-moved");
                 var next = watch.Drain(Observe, !moveIndexDirectory,
-                    clock: new ProbeClock(expire ? 40 : 0));
+                    clock: new ProbeClock(expire ? 1000 : 40));
                 Assert.False(next.Deferred);
                 if (!moveIndexDirectory && Retry(next)) continue;
                 if (expire || moveIndexDirectory)

@@ -9,47 +9,80 @@ namespace FastGit;
 // watch. A link change by itself does not prove the last name is gone.
 internal sealed class InitialUnlinks
 {
-    internal const int Limit = 16;
     private readonly Dictionary<UInt128, (UInt128 Parent, long Usn)> files = [];
+    private readonly FileIdentity git;
+    private readonly FileIdentity? common;
     private Watermark verified;
-    internal ulong Volume { get; }
+    internal ulong Volume => git.Volume;
 
-    private InitialUnlinks(ulong volume) => Volume = volume;
+    private InitialUnlinks(FileIdentity git, FileIdentity? common) =>
+        (this.git, this.common) = (git, common);
+
+    internal bool IsParent(UInt128 parent) =>
+        parent == git.Id || common == new FileIdentity(Volume, parent);
 
     internal static InitialUnlinks? Capture(FileIdentity git, FileIdentity? common,
-        Watermark start, ReadBudget budget, Func<long, ReadOnlyMemory<byte>> read,
+        Watermark start, ReadBudget budget, Func<long, bool, ReadOnlyMemory<byte>> read,
         Func<UInt128, UInt128, long, bool> confirm, Func<Watermark?> query)
     {
         if (git.Id == 0 || start.First < 0 || start.Next <= start.First) return null;
         budget.Extend();
-        long position = Math.Max(start.First, (start.Next - 2 * PageSize) & ~4095L);
-        var result = new InitialUnlinks(git.Volume);
-        var files = result.files;
-        if (!new HistoryReader(budget, read).Replay(ref position, start.Next, Collect))
-            return null;
-        foreach (var (child, link) in files)
-        {
-            if (budget.Expired) return null;
-            if (!confirm(child, link.Parent, link.Usn)) files.Remove(child);
-        }
-        if (files.Count == 0 || budget.Expired || query() is not { } mark ||
-            !mark.Covers(start) || budget.Expired ||
-            files.Values.Any(link => link.Usn < mark.First))
-            return null;
-        result.verified = mark;
-        return result;
+        long recent = Math.Max(start.First, (start.Next - 2 * PageSize) & ~4095L);
+        var result = new InitialUnlinks(git, common);
+        if (!Verify(result, recent, start)) return null;
 
-        bool Collect(long usn, UInt128 child, UInt128 parent, uint reason,
+        // A busy volume may have pushed the unlink out of the recent
+        // window. Filter only to find an earlier starting point. A new
+        // proof still needs every record through the original watermark.
+        long from = Math.Max(start.First, (start.Next - budget.BeginHistory()) & ~4095L);
+        long oldest = recent;
+        if (from < recent && !budget.Expired &&
+            new HistoryReader(budget, p => read(p, true)).Replay(ref from, recent,
+                Locate, int.MaxValue, filtered: true) && oldest < recent && !budget.Expired)
+        {
+            var extended = new InitialUnlinks(git, common);
+            var previous = result.files.Count == 0 ? start : result.verified;
+            if (Verify(extended, oldest, previous) && extended.files.Count != 0) result = extended;
+        }
+        return result.files.Count == 0 ? null : result;
+
+        bool Eligible(UInt128 child, UInt128 parent, uint reason, uint source, FileAttributes attributes) =>
+            reason == 0x80010000 && source == 0 && attributes == FileAttributes.Archive &&
+            child != 0 && parent != 0 && child != parent && result.IsParent(parent);
+
+        bool Locate(long usn, UInt128 child, UInt128 parent, uint reason,
             uint source, FileAttributes attributes)
         {
-            files.Remove(child);
-            if (reason != 0x80010000 || source != 0 || attributes != FileAttributes.Archive ||
-                child == 0 || parent == 0 || child == parent ||
-                parent != git.Id && common != new FileIdentity(git.Volume, parent))
-                return true;
-            if (files.Count == Limit) return false;
-            files.Add(child, (parent, usn));
+            if (oldest == recent && Eligible(child, parent, reason, source, attributes)) oldest = usn;
             return true;
+        }
+
+        bool Verify(InitialUnlinks proof, long position, Watermark previous)
+        {
+            var files = proof.files;
+            if (!new HistoryReader(budget, p => read(p, false)).Replay(ref position,
+                start.Next, Collect, int.MaxValue)) return false;
+            foreach (var (child, link) in files)
+            {
+                if (budget.Expired) return false;
+                if (!confirm(child, link.Parent, link.Usn)) files.Remove(child);
+            }
+            if (files.Count == 0) return true;
+            if (budget.Expired || query() is not { } mark ||
+                !mark.Covers(previous) || budget.Expired ||
+                files.Values.Any(link => link.Usn < mark.First))
+                return false;
+            proof.verified = mark;
+            return true;
+
+            bool Collect(long usn, UInt128 child, UInt128 parent, uint reason,
+                uint source, FileAttributes attributes)
+            {
+                files.Remove(child);
+                if (Eligible(child, parent, reason, source, attributes))
+                    files.Add(child, (parent, usn));
+                return true;
+            }
         }
     }
 
@@ -80,8 +113,8 @@ internal sealed unsafe partial class JournalFence
             try
             {
                 return InitialUnlinks.Capture(git, common, start, new(TimeProvider.System),
-                    position => ReadPage(probe._volume, start.Journal, position,
-                        buffer.AsSpan(0, PageSize), out int size)
+                    (position, links) => ReadPage(probe._volume, start.Journal, position,
+                        buffer.AsSpan(0, PageSize), out int size, links ? 0x10000u : uint.MaxValue)
                         ? buffer.AsMemory(0, size) : default,
                     (child, directory, usn) =>
                     {

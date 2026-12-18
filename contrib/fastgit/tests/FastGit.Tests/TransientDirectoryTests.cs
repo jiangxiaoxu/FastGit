@@ -30,8 +30,8 @@ public sealed class TransientDirectoryTests
         public override long GetTimestamp() => Now;
     }
 
-    private static long Usn(int i) => (1L << 36) + i * Size;
-    private static Watermark Mark(int i) => new(5, Usn(0), Usn(i));
+    private static long Usn(int i, int size = Size) => (1L << 36) + i * size;
+    private static Watermark Mark(int i, int size = Size) => new(5, Usn(0), Usn(i, size));
 
     private static ParentId Pair(int i)
     {
@@ -44,22 +44,25 @@ public sealed class TransientDirectoryTests
             ? item with { Child = id.Value, Parent = outer }
             : item with { Child = id.FirstChild, Parent = id.Value }).ToArray();
 
-    private static byte[] Page(int first, ReadOnlySpan<Entry> records)
+    private static byte[] Page(int first, ReadOnlySpan<Entry> records, int size = Size)
     {
-        var page = new byte[8 + Size * records.Length];
-        WriteInt64LittleEndian(page, Usn(first + records.Length));
+        var page = new byte[8 + size * records.Length];
+        WriteInt64LittleEndian(page, Usn(first + records.Length, size));
         var data = page.AsSpan(8);
         foreach (var record in records)
         {
-            WriteInt32LittleEndian(data, Size);
+            WriteInt32LittleEndian(data, size);
             WriteUInt16LittleEndian(data[4..], 3);
             WriteUInt128LittleEndian(data[8..], record.Child);
             WriteUInt128LittleEndian(data[24..], record.Parent);
-            WriteInt64LittleEndian(data[40..], Usn(first++));
+            WriteInt64LittleEndian(data[40..], Usn(first++, size));
             WriteUInt32LittleEndian(data[56..], record.Reason);
             WriteUInt32LittleEndian(data[60..], record.Source);
             WriteUInt32LittleEndian(data[68..], record.Attributes);
-            data = data[Size..];
+            WriteUInt16LittleEndian(data[72..], (ushort)(size - 76));
+            WriteUInt16LittleEndian(data[74..], 76);
+            for (int offset = 76; offset < size; offset += 2) data[offset] = (byte)'x';
+            data = data[size..];
         }
         return page;
     }
@@ -69,17 +72,19 @@ public sealed class TransientDirectoryTests
         Func<UInt128, bool>? outside = null, Clock? clock = null,
         int start = 0, int first = 0, ParentId[]? candidates = null,
         HashSet<UInt128>? anchors = null, Action<ParentId>? failure = null,
-        string? expectedDetail = null)
+        string? expectedDetail = null, int pagesRead = 0, int size = Size)
     {
-        bool result = VerifyTransientDirectories(candidates ?? [Candidate], Mark(start),
-            Mark(end ?? records.Length) with { First = Usn(first) },
-            new ReadBudget(clock ?? new Clock()), anchors ?? [],
+        var budget = new ReadBudget(clock ?? new Clock());
+        for (int i = 0; i < pagesRead; i++) Assert.True(budget.TryBeginPage());
+        bool result = VerifyTransientDirectories(candidates ?? [Candidate], Mark(start, size),
+            Mark(end ?? records.Length, size) with { First = Usn(first, size) },
+            budget, anchors ?? [],
             position =>
             {
-                int i = (int)((position - Usn(0)) / Size);
-                Assert.Equal(Usn(i), position);
-                return Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)));
-            }, outside ?? (id => id == Outer), query ?? (() => Mark(records.Length)),
+                int i = (int)((position - Usn(0)) / size);
+                Assert.Equal(Usn(i, size), position);
+                return Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)), size);
+            }, outside ?? (id => id == Outer), query ?? (() => Mark(records.Length, size)),
             out var failed, out var detail);
         if (result) Assert.Null(detail);
         else
@@ -186,7 +191,7 @@ public sealed class TransientDirectoryTests
     }
 
     [Fact]
-    public void IdsAreExclusiveAcrossTheBoundedGroup()
+    public void IdsAreExclusiveAcrossTheGroup()
     {
         foreach (var bad in new ParentId[]
         {
@@ -196,13 +201,36 @@ public sealed class TransientDirectoryTests
             Pair(1) with { FirstChild = Folder }
         })
             Assert.False(Accepts(Batch, candidates: [Candidate, bad]));
+    }
 
-        var candidates = Enumerable.Range(0, TransientLimit).Select(Pair).ToArray();
+    [Theory]
+    [InlineData(64, 128)]
+    [InlineData(65, 128)]
+    [InlineData(65, 100)]
+    [InlineData(1024, 128)]
+    public void SiblingsShareOneLookupAndReplayDrainedPages(
+        int count, int perPage)
+    {
+        var candidates = Enumerable.Range(0, count).Select(Pair).ToArray();
         var records = candidates.SelectMany(id => Sequence(id, Outer)).ToArray();
-        Assert.True(Accepts(records, perPage: 128, candidates: candidates));
-        var extra = Pair(TransientLimit);
-        Assert.False(Accepts([.. records, .. Sequence(extra, Outer)],
-            perPage: 128, candidates: [.. candidates, extra]));
+        int pages = (records.Length + perPage - 1) / perPage;
+        int lookups = 0;
+        Assert.True(Accepts(records, perPage: perPage, pagesRead: pages,
+            candidates: candidates,
+            outside: id => id == Outer && ++lookups == 1));
+        Assert.Equal(1, lookups);
+        if (pages > 4)
+            Assert.False(Accepts(records, perPage: perPage,
+                pagesRead: pages - 1, candidates: candidates,
+                expectedDetail: "transient history window"));
+        Assert.False(Accepts(records, perPage: perPage, pagesRead: pages,
+            candidates: [.. candidates, candidates[0]],
+            expectedDetail: "transient history mismatch"));
+        records[^1] = records[^1] with { Parent = 9 };
+        Assert.False(Accepts(records, perPage: perPage, pagesRead: pages,
+            candidates: candidates,
+            failure: id => Assert.Equal(candidates[^1], id),
+            expectedDetail: "transient history mismatch"));
     }
 
     [Fact]
@@ -301,25 +329,110 @@ public sealed class TransientDirectoryTests
         Assert.False(Verify(duplicate));
 
         Assert.False(Accepts(Batch, perPage: 1, expectedDetail: "transient history window"));
-        Assert.False(Accepts([.. Batch, new(7, 8, 1)], end: 7, perPage: 2,
-            expectedDetail: "transient history window"));
+        Assert.True(Accepts([.. Batch, new(7, 8, 1)], end: 7, perPage: 2));
+        Assert.False(Accepts(Batch, query: () => Mark(7) with
+            { Next = Usn(7) + 8 * 1024 * 1024 + 8 }, expectedDetail: "transient history window"));
         var clock = new Clock();
         Assert.False(Accepts(Batch, outside: _ => { clock.Now = 100; return true; },
             clock: clock, expectedDetail: "transient time limit"));
     }
 
     [Fact]
-    public void ALookbackStillCountsTheFirstAttemptAndTheLookupSuffix()
+    public void CompletingAReadAtTheDeadlinePreservesTheFailure()
     {
-        Entry[] history = [.. Batch[..5], .. Enumerable.Repeat(new Entry(8, 9, 1), 8),
-            .. Batch[5..]];
-        Assert.True(Accepts(history, start: 13, perPage: 1));
-        Assert.False(Accepts([.. history, new(8, 9, 1)], start: 13,
-            end: history.Length, perPage: 1, expectedDetail: "transient history window"));
+        void Reject(int end, string expected, params byte[][] pages)
+        {
+            var clock = new Clock();
+            int reads = 0;
+            Assert.False(VerifyTransientDirectories([Candidate], Mark(0),
+                Mark(end), new ReadBudget(clock), [], _ =>
+                {
+                    if (++reads == pages.Length) clock.Now = 12;
+                    return pages[reads - 1];
+                }, _ => true, () => Mark(8), out _, out var detail));
+            Assert.Equal(pages.Length, reads);
+            Assert.Equal(expected, detail);
+        }
+
+        Reject(7, "transient input unavailable", Page(0, Batch)[..^1]);
+        var partial = Page(0, Batch[..^1]);
+        Reject(6, "transient history mismatch", partial);
+        Reject(7, "transient time limit", partial);
+        Reject(7, "transient suffix changed", Page(0, Batch),
+            Page(7, [new(Outer, 8, 0x200, 0x10)]));
+        Reject(7, "transient input unavailable", Page(0, Batch), Page(7, [new(8, 9, 1)])[..^1]);
+        Reject(7, "transient time limit", Page(0, Batch), Page(7, [new(8, 9, 1)]));
+
+        var lookupClock = new Clock();
+        Assert.False(Accepts(Batch, clock: lookupClock,
+            outside: _ => { lookupClock.Now = 12; return false; },
+            expectedDetail: "delete parent unavailable"));
+    }
+
+    [Theory]
+    [InlineData(0, "transient time limit")]
+    [InlineData(5, "transient history window")]
+    public void OnlyAnAvailableLookbackCanTimeOut(int first, string reason)
+    {
         var clock = new Clock();
-        Assert.False(Accepts(history, start: 13, perPage: 1, clock: clock,
+        var end = Mark(7) with { First = Usn(first) };
+        Assert.False(VerifyTransientDirectories([Candidate], Mark(5), end,
+            new ReadBudget(clock), [], position =>
+            {
+                Assert.Equal(Usn(5), position);
+                clock.Now = 12;
+                return Page(5, Batch[5..]);
+            }, _ => true, () => end, out _, out var detail));
+        Assert.Equal(reason, detail);
+    }
+
+    [Theory]
+    [InlineData(8, 2)] // 1 initial page + 15 replayed pages.
+    [InlineData(7, 5)] // 4 initial pages + 14 replayed pages.
+    [InlineData(22, 20)] // 19 initial pages + 29 replayed pages.
+    public void ALookbackCountsTheFirstAttemptButLeavesRoomForTheLookupSuffix(
+        int padding, int pages)
+    {
+        var other = new Entry(8, 9, 1);
+        Entry[] history = [.. Batch[..5],
+            .. Enumerable.Repeat(other, padding), .. Batch[5..]];
+        int start = history.Length - pages;
+        Assert.True(Accepts(history, start: start, perPage: 1,
+            pagesRead: pages));
+        Assert.False(Accepts([other, .. history], start: start + 1, perPage: 1, pagesRead: pages,
+            expectedDetail: "transient history window"));
+        Entry[] extended = [.. history, .. Enumerable.Repeat(other, 5)];
+        Assert.True(Accepts(extended, start: start, end: history.Length, perPage: 1, pagesRead: pages));
+        extended[^1] = new(8, Folder, 1);
+        Assert.False(Accepts(extended, start: start, end: history.Length, perPage: 1, pagesRead: pages,
+            expectedDetail: "transient suffix changed"));
+        var clock = new Clock();
+        Assert.False(Accepts(history, start: start, perPage: 1,
+            pagesRead: pages, clock: clock,
             outside: _ => { clock.Now = 12; return true; },
             expectedDetail: "transient time limit"));
+    }
+
+    [Theory]
+    [InlineData(80, 6553)]
+    [InlineData(88, 5953)]
+    public void ALookbackAccountsForPageHeadersAndWholeRecords(int size, int start)
+    {
+        // The prefix exceeds eight pages by one record. With five full
+        // pages in the drain, only the final record is on page fourteen.
+        int perPage = (PageSize - sizeof(long)) / size;
+        int padding = start + 5 * perPage - Batch.Length;
+        Entry[] history = [.. Batch[..5],
+            .. Enumerable.Repeat(new Entry(8, 9, 1), padding), .. Batch[5..]];
+        bool Verify(Entry[] records, string? detail = null) =>
+            Accepts(records, start: start, perPage: perPage, pagesRead: 5, size: size,
+                expectedDetail: detail);
+
+        Assert.True(Verify(history));
+        Assert.False(Verify(history[..^1], "transient history mismatch"));
+        Assert.False(Verify([.. history[..^2], history[^1]], "transient history mismatch"));
+        history[^1] = history[^1] with { Parent = 9 };
+        Assert.False(Verify(history, "transient history mismatch"));
     }
 
     [Theory]

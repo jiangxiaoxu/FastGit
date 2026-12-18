@@ -135,7 +135,7 @@ public sealed class ImportedDirectoriesTests
     }
 
     [Fact]
-    public void InvalidIdsAndOverBudgetBatchesAreNeverSampled()
+    public void InvalidChildIdsRejectTheBatch()
     {
         foreach (UInt128 id in new UInt128[] { 0, Leaf.Value })
         {
@@ -144,16 +144,206 @@ public sealed class ImportedDirectoriesTests
             Assert.False(invalid.Matches(Events, [Moved, Nested], SameDirectory,
                 Resolve));
         }
-        var children = Import();
-        var records = Import();
-        for (uint i = 0; i < ImportedDirectories.ChildLimit; i++)
-            children.Record(Leaf, i + 10, 2, 0);
-        for (int i = 0; i < ImportedDirectories.RecordLimit; i++)
-            records.Record(Leaf, 5, 2, 0);
-        Assert.False(children.Matches(Events, [Moved, Nested], SameDirectory,
-            Resolve));
-        Assert.False(records.Matches(Events, [Moved, Nested], SameDirectory,
-            Resolve));
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        public long Now { get; set; }
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Now;
+    }
+
+    private static ReadBudget Budget(Clock? clock = null, bool largeRead = false)
+    {
+        var budget = new ReadBudget(clock ?? new Clock(), largeRead);
+        budget.Extend(busy: true);
+        return budget;
+    }
+
+    private static ImportedDirectories MoveWithWrites(int children, int records)
+    {
+        var batch = new ImportedDirectories();
+        batch.Locate(Outside, null);
+        batch.Locate(Target, Parent);
+        batch.Locate(Folder, Moved);
+        // The moved directory contributes one child and two name records.
+        for (uint i = 1; i < children; i++)
+            batch.Record(Folder, Folder.Value + i, 0x102, 0);
+        for (int i = children + 1; i < records; i++)
+            batch.Record(Folder, Folder.Value + 1, 2, 0);
+        batch.Record(Outside, Folder.Value, 0x1000, Dir);
+        batch.Record(Target, Folder.Value, 0x2000, Dir);
+        return batch;
+    }
+
+    [Theory]
+    [InlineData(256, 4096)]
+    [InlineData(256, 4097)]
+    [InlineData(257, 4096)]
+    [InlineData(257, 4097)]
+    public void LargeImportsVerifyEveryDistinctChild(int children, int records)
+    {
+        var batch = MoveWithWrites(children, records);
+        var visited = new HashSet<UInt128>();
+        Assert.True(batch.Matches(Events, [Moved], SameDirectory,
+            (child, directory) =>
+            {
+                Assert.True(visited.Add(child.Child));
+                return Resolve(child, directory);
+            }, Budget()));
+        Assert.True(visited.SetEquals(Enumerable.Range(0, children)
+            .Select(i => Folder.Value + (uint)i)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    public void LastRecordCanVetoAnImport(int id)
+    {
+        var batch = MoveWithWrites(257, 4096);
+        // ID 0 is invalid. ID 4 was previously recorded as a file.
+        batch.Record(Folder, (uint)id, 0x8000, Dir);
+        Assert.False(batch.NeedsFullRead(Budget()));
+        Assert.False(batch.Matches(Events, [Moved], SameDirectory, Resolve,
+            Budget()));
+    }
+
+    [Fact]
+    public void OnePhysicalChildUnderTwoLocalParentsVetoesTheImport()
+    {
+        var batch = MoveWithWrites(257, 4097);
+        // The same file was already written under Folder, without a link event.
+        batch.Record(Target, Folder.Value + 1, 0x102, 0);
+        Assert.False(batch.NeedsFullRead(Budget()));
+        Assert.False(batch.Matches(Events, [Moved], SameDirectory, Resolve, Budget()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WritesInAnExistingSiblingCannotDeferAnEmptyImport(bool inMovedFolder)
+    {
+        var batch = new ImportedDirectories();
+        batch.Locate(Outside, null);
+        batch.Locate(Target, Parent);
+        var writer = inMovedFolder ? Folder : Leaf;
+        batch.Locate(writer, inMovedFolder ? Moved : Parent + "/existing");
+        for (uint i = 0; i < 11; i++) batch.Record(writer, 5 + i, 0x102, 0);
+        batch.Record(Outside, Folder.Value, 0x1000, Dir);
+        batch.Record(Target, Folder.Value, 0x2000, Dir);
+        Assert.Equal(inMovedFolder, batch.NeedsFullRead(Budget()));
+    }
+
+    [Fact]
+    public void OnlyAnImportWithInteriorWritesCanOutgrowAShortProbe()
+    {
+        var clock = new Clock();
+        var budget = Budget(clock);
+        var batch = Import();
+        clock.Now = 7;
+        Assert.False(batch.NeedsFullRead(budget));
+        clock.Now = 8;
+        Assert.True(batch.NeedsFullRead(budget));
+        Assert.False(Import(false).NeedsFullRead(budget));
+        batch.Record(Outside, Folder.Value, 0x800, Dir);
+        Assert.False(batch.NeedsFullRead(budget));
+
+        var other = new ImportedDirectories();
+        other.Locate(Outside, null);
+        for (uint i = 10; i < 300; i++) other.Record(Outside, i, 0x102, 0);
+        Assert.False(other.NeedsFullRead(budget));
+        // Only the nested directory received a write before the move.
+        other.Locate(Target, Parent);
+        other.Locate(Leaf, Nested);
+        other.Record(Leaf, 5, 0x102, 0);
+        other.Record(Outside, Folder.Value, 0x1000, Dir);
+        other.Record(Target, Folder.Value, 0x2000, Dir);
+        clock.Now = 9;
+        Assert.False(other.NeedsFullRead(budget));
+        clock.Now = 10;
+        Assert.True(other.NeedsFullRead(budget));
+        Assert.True(other.Matches(Events, [Nested], SameDirectory, Resolve));
+
+        clock.Now = 11;
+        Assert.False(MoveWithWrites(1, 2).NeedsFullRead(budget));
+    }
+
+    [Theory]
+    [InlineData(256, 10000, true)]
+    [InlineData(257, 296, true)]
+    [InlineData(257, 297, false)]
+    [InlineData(1024, 999, true)]
+    [InlineData(1024, 1000, false)]
+    public void OnlyDistinctLocalChildrenCountTowardTheFinalRootCheck(
+        int children, int elapsed, bool expected)
+    {
+        var batch = MoveWithWrites(children, 4097);
+        batch.Record(Outside, 10000, 0x102, 0);
+        Assert.True(batch.NeedsFullRead(Budget()));
+        var clock = new Clock();
+        var budget = Budget(clock, largeRead: true);
+        clock.Now = 10;
+        int roots = 0, visits = 0;
+        bool result = batch.Matches(Events, [Moved], name =>
+        {
+            if (++roots == 2) clock.Now = elapsed;
+            return SameDirectory(name);
+        }, (child, directory) =>
+        {
+            visits++;
+            clock.Now = elapsed - 1;
+            return Resolve(child, directory);
+        }, budget);
+        Assert.Equal(children, visits);
+        Assert.Equal(2, roots);
+        Assert.Equal(expected, result);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LastChildMustResolveWithinTheReadBudget(bool timeout)
+    {
+        var batch = MoveWithWrites(257, 4097);
+        var clock = new Clock();
+        int visits = 0;
+        Assert.False(batch.Matches(Events, [Moved], SameDirectory,
+            (child, directory) =>
+            {
+                if (++visits == 257)
+                {
+                    if (!timeout) return null;
+                    clock.Now = 10_000;
+                }
+                return Resolve(child, directory);
+            }, Budget(clock)));
+        Assert.Equal(257, visits);
+    }
+
+    [Fact]
+    public void ManyImportedParentsStillNeedAllAddedNames()
+    {
+        var batch = new ImportedDirectories();
+        batch.Locate(Outside, null);
+        batch.Locate(Target, Parent);
+        var events = new List<PathChange>();
+        var unmatched = new HashSet<string>();
+        for (uint i = 0; i < 257; i++)
+        {
+            var folder = new ParentId(10 + i, true);
+            string name = Parent + "/" + folder.Value;
+            batch.Locate(folder, name);
+            batch.Record(folder, 1000 + i, 0x102, 0);
+            batch.Record(Outside, folder.Value, 0x1000, Dir);
+            batch.Record(Target, folder.Value, 0x2000, Dir);
+            events.Add(new(name, ChangeKind.Added));
+            unmatched.Add(name);
+        }
+        bool Matches() => batch.Matches(events, unmatched, SameDirectory,
+            (child, _) => child.Parent + "/" + child.Child, Budget());
+        Assert.True(Matches());
+        events[^1] = new(Parent + "/other", ChangeKind.Added);
+        Assert.False(Matches());
     }
 
     [Theory]

@@ -139,7 +139,8 @@ internal sealed class Observation : IDisposable
         List<UInt128>? staged = null;
         void StageFile(UInt128 id) => (staged ??= []).Add(id);
         string? gap = journal?.Drain(parents, out ambiguous, out deleted,
-            out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes, clock);
+            out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes,
+            clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0);
         if (journal?.Deferred == true)
         {
             snapshots = snapshots?.ForProbe();
@@ -226,13 +227,13 @@ internal sealed class Observation : IDisposable
             imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
             gap = "USN directory without matching notifications";
 
-        if (gap == null && deleted != null && !ScopeDeletions(deleted, paths, ref rules))
+        if (gap == null && deleted != null && !ScopeDeletions(deleted, paths, ref rules, edits))
         {
             gap = JournalFence.DeletedDirectory;
             detail = "unmatched deletion";
         }
         if (gap == null && edits.LinkParents != null)
-            rules |= InvalidateLinkedParents(paths, edits.LinkParents);
+            rules |= RelistParents(paths, edits.LinkParents);
         return new(gap != null, index, rules, paths, gap, detail) { ListingWrite = listingWrite };
 
         Changes DeclineProbe()
@@ -253,7 +254,7 @@ internal sealed class Observation : IDisposable
 
     // ReFS can report a sibling edit but omit the removal of an open
     // file. Even a rule or nested .git marker can lose its last name.
-    internal static bool InvalidateLinkedParents(List<PathChange> paths, HashSet<string> parents)
+    internal static bool RelistParents(List<PathChange> paths, IReadOnlyCollection<string> parents)
     {
         if (parents.Contains("")) return true;
         foreach (var parent in parents)
@@ -265,19 +266,28 @@ internal sealed class Observation : IDisposable
         path.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase);
 
+    // A linked worktree's external index watch is a separate queue.
+    internal static int WorktreeChanges(ReadOnlySpan<PathChange> queued)
+    {
+        int count = 0;
+        foreach (var item in queued)
+            if (!IsMetadata(item.Path)) count++;
+        return count;
+    }
+
     // USN supplies counts at the first surviving parent but no names.
     // Require the entire deleted forest. A previously resolved ID can
     // distinguish the actual directory from a late, same-sized removal.
     internal static bool ScopeDeletions(IReadOnlyList<JournalFence.DeletedTree> trees,
-        List<PathChange> paths, ref bool rules)
+        List<PathChange> paths, ref bool rules, JournalFence.FileEdits edits = default)
     {
-        if (trees.Count == 0) return false;
+        if (trees.Count == 0 || edits.UnsafeDirectory) return false;
 
         static ReadOnlySpan<char> Parent(ReadOnlySpan<char> path) =>
             path[..Math.Max(0, path.LastIndexOf('/'))];
 
-        var surviving = new Dictionary<string, int>(StringComparer.Ordinal);
-        var seen = new (int Count, int Roots, int Created)[trees.Count];
+        var surviving = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var seen = new (int Count, int Roots, int Created, int DirectCreated)[trees.Count];
         var identified = new bool[trees.Count];
         for (int i = 0; i < trees.Count; i++)
         {
@@ -290,54 +300,100 @@ internal sealed class Observation : IDisposable
                 !MatchesRewrite(tree.Parent, paths))) return false;
         }
 
-        var removed = new HashSet<string>(StringComparer.Ordinal);
-        var added = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in paths)
+        // ReFS can report Modified for an existing sibling directory
+        // when one of its children disappears. Corroborate the exact
+        // physical parent with a structural notification one level down.
+        var structural = new Dictionary<string, bool>(StringComparer.Ordinal);
+        if (edits.StructuralParents != null)
+            foreach (var parent in edits.StructuralParents) structural[parent] = false;
+        var directories = structural.GetAlternateLookup<ReadOnlySpan<char>>();
+        var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var added = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int n = 0; n < paths.Count; n++)
         {
+            var item = paths[n];
             if (!RepositoryLayout.OrdinaryPath(item.Path)) return false;
             switch (item.Kind)
             {
                 case ChangeKind.Modified: break;
                 case ChangeKind.Added:
-                    if (removed.Contains(item.Path) || !added.Add(item.Path))
-                        return false;
+                    if (!added.TryAdd(item.Path, n)) return false;
                     break;
                 case ChangeKind.Removed:
                     if (!removed.Add(item.Path)) return false;
                     break;
                 default: return false;
             }
+            if (item.Kind != ChangeKind.Modified &&
+                directories.TryGetValue(Parent(item.Path), out string? directory, out _))
+                structural[directory] = true;
         }
-        if (!added.IsSubsetOf(removed)) return false;
+        if (trees[0].Rewritten && (added.Count != 0 || removed.Count != 2)) return false;
 
         var names = removed.GetAlternateLookup<ReadOnlySpan<char>>();
+        var creations = added.GetAlternateLookup<ReadOnlySpan<char>>();
         var roots = surviving.GetAlternateLookup<ReadOnlySpan<char>>();
-        foreach (var item in paths)
+        // Case folding can disprove a match but cannot establish one.
+        // No surviving parent or ancestor may itself have been replaced.
+        bool CompatibleAncestors(ReadOnlySpan<char> path, bool survivor)
         {
-            if (item.Kind == ChangeKind.Added) continue;
-            var parent = Parent(item.Path);
-            if (item.Kind == ChangeKind.Modified)
+            for (; !path.IsEmpty; path = Parent(path))
+                if (names.Contains(path) ||
+                    creations.TryGetValue(path, out int start) &&
+                        (survivor || !path.SequenceEqual(paths[start].Path)) ||
+                    roots.TryGetValue(path, out int i) && !path.SequenceEqual(trees[i].Parent))
+                    return false;
+            return true;
+        }
+        foreach (var tree in trees)
+            if (!CompatibleAncestors(tree.Parent, true)) return false;
+
+        for (int n = 0; n < paths.Count; n++)
+        {
+            var item = paths[n];
+            bool gone = removed.TryGetValue(item.Path, out var old);
+            bool created = added.TryGetValue(item.Path, out int start);
+            if (gone && old != item.Path || created && paths[start].Path != item.Path) return false;
+            if (surviving.TryGetValue(item.Path, out int self))
             {
-                if (removed.Contains(item.Path) || surviving.ContainsKey(item.Path))
-                    continue;
-                if (roots.ContainsKey(parent) || names.Contains(parent)) return false;
+                if (item.Path != trees[self].Parent) return false;
                 continue;
             }
-            bool direct = !names.Contains(parent);
-            while (names.Contains(parent)) parent = Parent(parent);
-            if (!roots.TryGetValue(parent, out int i)) return false;
+            var parent = Parent(item.Path);
+            bool direct = true;
+            while (names.TryGetValue(parent, out var ancestor))
+            {
+                if (!parent.SequenceEqual(ancestor)) return false;
+                direct = false;
+                parent = Parent(parent);
+            }
+            if (!roots.TryGetValue(parent, out int i))
+            {
+                // Independent edits, including file replacements, retain
+                // their original events. Never skip a missing tree level.
+                if (!direct || !CompatibleAncestors(parent, false)) return false;
+                continue;
+            }
+            if (!parent.SequenceEqual(trees[i].Parent) || created && n < start) return false;
+            if (!gone && (!direct || !created && !structural.GetValueOrDefault(item.Path)))
+                return false;
+            if (item.Kind == ChangeKind.Added)
+            {
+                seen[i].Created++;
+                if (direct) seen[i].DirectCreated++;
+            }
+            if (item.Kind != ChangeKind.Removed) continue;
             seen[i].Count++;
             if (direct)
             {
                 seen[i].Roots++;
                 identified[i] = trees[i].KnownPath == item.Path;
             }
-            if (added.Contains(item.Path)) seen[i].Created++;
         }
         for (int i = 0; i < trees.Count; i++)
         {
             var tree = trees[i];
-            if (seen[i] != (tree.Count, tree.Roots, tree.Created))
+            if (seen[i] != (tree.Count, tree.Roots, tree.Created, tree.DirectCreated))
                 return false;
         }
 
@@ -352,10 +408,10 @@ internal sealed class Observation : IDisposable
         {
             if (surviving.ContainsKey(item.Path)) return true;
             if (!removed.Contains(item.Path)) return false;
-            if (item.Kind != ChangeKind.Removed) return true;
             var parent = Parent(item.Path);
-            return !parent.IsEmpty &&
-                (!roots.TryGetValue(parent, out int i) || !KeepRoots(trees[i]));
+            if (names.Contains(parent)) return true;
+            if (!roots.TryGetValue(parent, out int i)) return false;
+            return item.Kind != ChangeKind.Removed || !parent.IsEmpty && !KeepRoots(trees[i]);
         });
         for (int i = 0; i < trees.Count; i++)
         {
@@ -368,6 +424,14 @@ internal sealed class Observation : IDisposable
             }
             if (tree.Parent.Length == 0) rules = true;
             else paths.Add(new(tree.Parent, KeepRoots(tree) ? ChangeKind.Modified : ChangeKind.Removed));
+        }
+        // An independent creation or removal may be the only reported
+        // sibling of a rule change. Relist that parent as well, without
+        // allowing its notifications to count toward a deleted tree.
+        if (structural.Count != 0)
+        {
+            foreach (var item in paths) structural.Remove(item.Path);
+            rules |= RelistParents(paths, structural.Keys);
         }
         return true;
     }

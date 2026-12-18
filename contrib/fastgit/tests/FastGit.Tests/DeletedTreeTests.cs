@@ -39,6 +39,8 @@ public sealed class DeletedTreeTests
         Assert.False(Matches(paths));
 
         paths = RewriteEvents();
+        Assert.False(Matches([.. paths, new("Code/other", ChangeKind.Added)]));
+        Assert.False(Matches([.. paths, new("Code/other", ChangeKind.Removed)]));
         Assert.True(Matches(paths));
         Assert.Equal([new("Code/file", ChangeKind.Modified),
             new("Scratch", ChangeKind.Removed)], paths);
@@ -57,21 +59,24 @@ public sealed class DeletedTreeTests
         Assert.False(Matches(paths));
     }
 
-    [Fact]
-    public void TopLevelRemovalInvalidatesAllDirectoryViewsAndKeepsTrackedEvents()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void TopLevelRemovalInvalidatesAllDirectoryViewsAndKeepsTrackedEvents(int created)
     {
-        var tree = new DeletedTree("", 2);
+        var tree = new DeletedTree("", 2, Created: created, DirectCreated: created);
         List<PathChange> paths =
             [new("Scratch/cache", ChangeKind.Removed),
              new("Scratch", ChangeKind.Removed),
              new("Code/file", ChangeKind.Modified)];
+        if (created == 1) paths.Add(new("New", ChangeKind.Added));
+        var expected = paths.Skip(1).ToArray();
         bool rules = false;
         Assert.False(Observation.ScopeDeletions([tree with { Count = 3 }], paths, ref rules));
         Assert.False(rules);
         Assert.True(Observation.ScopeDeletions([tree], paths, ref rules));
         Assert.True(rules);
-        Assert.Equal([new("Scratch", ChangeKind.Removed),
-            new("Code/file", ChangeKind.Modified)], paths);
+        Assert.Equal(expected, paths);
     }
 
     [Theory]

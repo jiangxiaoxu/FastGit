@@ -4,7 +4,6 @@ namespace FastGit;
 // metadata. The NTFS history check separately verifies its destination.
 internal sealed class LfsSnapshots(string directory, FileIdentity identity, FileIdentity storage)
 {
-    internal const int Limit = 4096;
     private const uint Create = 0x100, Extend = Create | 0x2,
         Overwrite = Extend | 0x1, Close = 0x80000000, Deleted = Close | 0x200;
     private const uint OldName = 0x1000, NewName = 0x2000,
@@ -51,13 +50,12 @@ internal sealed class LfsSnapshots(string directory, FileIdentity identity, File
             else if ((reason & link) != 0)
             {
                 (links ??= []).Add(file);
-                if (file == 0 || links.Count > Limit) invalid = true;
+                if (file == 0) invalid = true;
             }
             return;
         }
         if (file == 0 || file == identity.Id || attributes != FileAttributes.Archive ||
-            source != 0 || (reason & link) != 0 || links?.Contains(file) == true ||
-            reason == Create && files.Count == Limit)
+            source != 0 || (reason & link) != 0 || links?.Contains(file) == true)
         {
             invalid = true;
             return;

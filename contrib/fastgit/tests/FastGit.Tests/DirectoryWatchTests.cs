@@ -29,6 +29,38 @@ public sealed class DirectoryWatchTests : IDisposable
     }
 
     [Fact]
+    public void ForegroundEnforcesTimeOnlyAfterThirtyTwoBatches()
+    {
+        using var watch = new DirectoryWatch(_root, recursive: true);
+        var limit = TimeSpan.FromMilliseconds(12);
+        var before = limit - TimeSpan.FromTicks(1);
+
+        Assert.Null(watch.BatchLoss(16, 16, 31, TimeSpan.FromSeconds(1)));
+        Assert.Null(watch.BatchLoss(16, 16, 32, before));
+        Assert.Null(watch.BatchLoss(16, 16, 512, before));
+        Assert.Equal("watcher batch limit", watch.BatchLoss(16, 16, 32, limit));
+        Assert.Equal("watcher batch limit",
+            watch.BatchLoss(16, 16, 512, TimeSpan.FromSeconds(1)));
+    }
+
+    [Fact]
+    public void NotificationAndByteChecksTakePriorityOverTime()
+    {
+        using var watch = new DirectoryWatch(_root, recursive: true);
+        int size = watch.BufferBytes;
+        var elapsed = TimeSpan.FromSeconds(1);
+
+        Assert.Null(watch.BatchLoss(size, size, 0, elapsed));
+        Assert.Equal("watcher overflow", watch.BatchLoss(0, 0, 32, elapsed));
+        Assert.Equal("invalid notification",
+            watch.BatchLoss(-1, 0, 32, elapsed));
+        Assert.Equal("invalid notification",
+            watch.BatchLoss(size + 1, size, 32, elapsed));
+        Assert.Equal("watcher byte limit",
+            watch.BatchLoss(size, size - 1, 32, elapsed));
+    }
+
+    [Fact]
     public async Task ReportsNestedWritesAndDeletesAcrossDrains()
     {
         string subtree = Directory.CreateDirectory(Path.Combine(_root, "Code")).FullName;

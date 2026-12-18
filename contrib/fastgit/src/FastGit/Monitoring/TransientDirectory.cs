@@ -2,8 +2,6 @@ namespace FastGit;
 
 internal sealed unsafe partial class JournalFence
 {
-    internal const int TransientLimit = 64;
-
     // ReFS can stop opening a directory after LINK | CLOSE without
     // reporting a directory delete. Prove where its children lived.
     // Never deliver replayed events to the active observers.
@@ -12,15 +10,16 @@ internal sealed unsafe partial class JournalFence
         out ParentId failed)
     {
         failed = candidates[0];
-        GapDetail = null;
-        if (_layout == null || VolumeFormat != "ReFS" || budget.Expired ||
-            FileIdentity.At(_root) is not { } root ||
-            _layout.InputAnchors(root.Volume) is not { } anchors)
+        GapDetail = "transient input unavailable";
+        if (_layout == null || VolumeFormat != "ReFS") return false;
+        if (budget.Expired)
         {
-            GapDetail = budget.Expired
-                ? "transient time limit" : "transient input unavailable";
+            GapDetail = "transient time limit";
             return false;
         }
+        if (FileIdentity.At(_root) is not { } root ||
+            _layout.InputAnchors(root.Volume) is not { } anchors) return false;
+        GapDetail = null;
         bool verified = VerifyTransientDirectories(candidates, start, end, budget, anchors,
             position => ReadPage(_volume, start.Journal, position,
                 buffer.AsSpan(0, PageSize), out int size)
@@ -67,7 +66,7 @@ internal sealed unsafe partial class JournalFence
     {
         failed = default;
         detail = "transient input unavailable";
-        if (candidates.Count is 0 or > TransientLimit || start.Next < 0 ||
+        if (candidates.Count == 0 || start.Next < 0 ||
             !end.Covers(start)) return false;
         detail = "transient history mismatch";
         var members = new Dictionary<UInt128, TransientHistory>();
@@ -82,20 +81,27 @@ internal sealed unsafe partial class JournalFence
                 !members.TryAdd(id.FirstChild, history)) return false;
         }
 
-        // All candidates share one replay. Only a missing birth can widen
-        // it, once, without extending the deadline or skipping a conflict.
+        // All candidates share one replay of the pages already drained.
+        // Only a missing birth can widen it, once, on the original deadline.
         budget.Extend();
         var historyReader = new HistoryReader(budget, read);
-        int limit = BasePages;
+        int limit = budget.ReplayPages;
         ParentId problem = candidates[0];
         bool missingBirth = false;
         string? conflict = null;
         long first = start.Next, position = first;
         if (!Replay(end.Next, out failed, out detail))
         {
-            if (!missingBirth || first <= end.First || budget.Expired) return false;
-            first = position = Math.Max(end.First, (first - 512 * 1024) & ~4095L);
-            limit = 16;
+            if (!missingBirth || first <= end.First || !InTime(out detail))
+                return false;
+            // The first attempt can reach the last page before discovering
+            // a missing birth. Allow one reread plus the bounded prefix.
+            const int lookback = 512 * 1024;
+            first = position = Math.Max(end.First, (first - lookback) & ~4095L);
+            // Keep one spare page for the USN headers and unused space
+            // when the next whole record does not fit.
+            int prefixPages = (int)((start.Next - first + PageSize - 1) / PageSize);
+            limit = 2 * limit + Math.Max(lookback / PageSize, prefixPages + 1);
             outers.Clear();
             foreach (var id in candidates) members[id.Value].Step = 0;
             if (!Replay(end.Next, out failed, out detail)) return false;
@@ -117,8 +123,19 @@ internal sealed unsafe partial class JournalFence
                 return false;
             }
         if (!InTime(out detail) || Recheck(end, out detail) is not { } mark) return false;
-        if (mark.Next > end.Next && (!Replay(mark.Next, out failed, out detail) ||
-            Recheck(mark, out detail) == null)) return false;
+        if (mark.Next > end.Next)
+        {
+            // The suffix was not part of the original drain. Bound this
+            // one additional range by its span and the original deadline.
+            if (mark.Next - end.Next > budget.BeginHistory())
+            {
+                detail = "transient history window";
+                return false;
+            }
+            limit = int.MaxValue;
+            if (!Replay(mark.Next, out failed, out detail) ||
+                Recheck(mark, out detail) == null) return false;
+        }
         return InTime(out detail);
 
         bool InTime(out string? reason)
@@ -146,7 +163,7 @@ internal sealed unsafe partial class JournalFence
             bool ok = historyReader.Replay(ref position, through, Check, limit);
             unresolved = problem;
             if (ok) reason = null;
-            else if (budget.Expired) reason = "transient time limit";
+            else if (historyReader.TimedOut) reason = "transient time limit";
             else if (missingBirth || historyReader.Exceeded(limit))
                 reason = "transient history window";
             else reason = conflict ?? "transient input unavailable";

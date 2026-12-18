@@ -10,9 +10,6 @@ namespace FastGit;
 // the complete history of a new, single-directory file, including its birth.
 internal sealed class DeferredDeletes
 {
-    internal const int Limit = 512;
-    internal const int ParentLimit = 128;
-    internal const int PendingLimit = Limit;
     internal static bool IsDetail(string? detail) => detail is
         "parentless directory" or "parentless data change" or
         "parentless link change" or "unclassified parentless record" or
@@ -66,7 +63,7 @@ internal sealed class DeferredDeletes
         internal readonly long From = from;
         internal long Placed, Unlink;
         internal UInt128 Parent;
-        internal int Step;
+        internal int Step, PrefixBytes;
         internal WriteKind Kind;
         private ReadOnlySpan<uint> Pattern => Kind switch
         {
@@ -105,21 +102,15 @@ internal sealed class DeferredDeletes
 
     private readonly Dictionary<UInt128, History> files = [];
     private readonly HashSet<UInt128> parents = [];
+    private long prefixBytes;
     private long through;
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
-    internal bool FileLimitExceeded { get; private set; }
-    internal bool ParentLimitExceeded => parents.Count > ParentLimit;
 
     internal bool Add(UInt128 child, long usn)
     {
         if (child == 0 || usn < 0) return false;
-        if (files.Count >= Limit)
-        {
-            FileLimitExceeded = !files.ContainsKey(child);
-            return false;
-        }
         if (!files.TryAdd(child, new History(usn))) return false;
         First = Math.Min(First, usn);
         return true;
@@ -156,7 +147,7 @@ internal sealed class DeferredDeletes
             done = true;
             // Check the first record's V3.0 version before renting a buffer.
             // Replay validates every record before saving any new history.
-            if (!more && !linksChanged || pending?.Count == PendingLimit ||
+            if (!more && !linksChanged ||
                 page.Length is < 16 or > JournalFence.PageSize ||
                 ReadInt64LittleEndian(page) != end || position < 0 || end <= position ||
                 count != 0 && position != through || ReadUInt32LittleEndian(page[12..]) != 3)
@@ -164,7 +155,7 @@ internal sealed class DeferredDeletes
             if (count == 0) first = position;
             if (linksChanged)
                 pending = Seed(page, position, end, prior.AsSpan(0, count), first, pending);
-            if (more && count < PriorPages && pending?.Count != PendingLimit)
+            if (more && count < PriorPages)
             {
                 prior ??= new (byte[], int)[PriorPages];
                 var buffer = ArrayPool<byte>.Shared.Rent(page.Length);
@@ -203,7 +194,6 @@ internal sealed class DeferredDeletes
                 var child = ReadUInt128LittleEndian(data[8..]);
                 links ??= new DeferredDeletes { First = first, through = end };
                 if (child == 0 || pending?.files.ContainsKey(child) == true ||
-                    links.Count + (pending?.Count ?? 0) >= PendingLimit ||
                     !links.files.TryAdd(child, new History(long.MaxValue, first)))
                     return pending;
             }
@@ -218,6 +208,12 @@ internal sealed class DeferredDeletes
             !links.files.Values.All(file => file.AwaitingClose))
             return pending;
         if (pending == null) return links;
+        // Each prefix is page-bounded. Across drains charge the actual
+        // records of all proven files that still have open handles.
+        // An uncached close still gets the normal journal replay.
+        if (!JournalFence.ReadBudget.CanGrow(pending.prefixBytes + links.prefixBytes))
+            return pending;
+        pending.prefixBytes += links.prefixBytes;
         foreach (var (id, file) in links.files) pending.files.Add(id, file);
         pending.parents.UnionWith(links.parents);
         return pending;
@@ -230,10 +226,7 @@ internal sealed class DeferredDeletes
     {
         if (position != through || page.Length <= 8 || ReadInt64LittleEndian(page) != end)
             return false;
-        if (closing != null)
-            foreach (var (id, file) in closing.files)
-                if (files.TryGetValue(id, out var saved)) saved.Terminal = file.Terminal;
-        if (!Replay(page, ref position, end)) return false;
+        if (!Replay(page, ref position, end, closing)) return false;
         through = position;
         return true;
     }
@@ -269,6 +262,7 @@ internal sealed class DeferredDeletes
         {
             if (closing?.files.ContainsKey(id) == true) continue;
             copy.First = Math.Min(copy.First, file.From);
+            copy.prefixBytes += file.PrefixBytes;
             copy.files.Add(id, file.Copy());
             copy.parents.Add(file.Parent);
         }
@@ -277,7 +271,8 @@ internal sealed class DeferredDeletes
 
     // This is a separate, bounded read. Never deliver a historical event
     // to the active worktree, index or LFS observers a second time.
-    internal bool Replay(ReadOnlySpan<byte> page, ref long position, long end)
+    internal bool Replay(ReadOnlySpan<byte> page, ref long position, long end,
+        DeferredDeletes? closing = null)
     {
         if (page.Length <= 8 || position < 0) return false;
         long next = ReadInt64LittleEndian(page);
@@ -298,6 +293,8 @@ internal sealed class DeferredDeletes
             if (files.ContainsKey(parent)) return false;
             if (files.TryGetValue(child, out var file))
             {
+                if (closing != null && closing.files.TryGetValue(child, out var terminal))
+                    file.Terminal = terminal.Terminal;
                 if (file.Step == 0 && reason != Create)
                 {
                     MissingStart = true;
@@ -305,6 +302,11 @@ internal sealed class DeferredDeletes
                 }
                 if (ReadUInt32LittleEndian(page[60..]) != 0 ||
                     !file.Record(usn, parent, reason, attrs)) return false;
+                if (file.Terminal == long.MaxValue)
+                {
+                    file.PrefixBytes += size;
+                    prefixBytes += size;
+                }
                 parents.Add(file.Parent);
             }
             // A directory or one of its ancestors could have moved out
@@ -324,7 +326,7 @@ internal sealed class DeferredDeletes
     }
 
     internal bool Confirm(Func<UInt128, bool> outside) =>
-        files.Count != 0 && !ParentLimitExceeded &&
+        files.Count != 0 &&
         files.Values.All(file => file.Complete) && parents.All(outside);
 
     // An older metadata unlink and a more recent index replacement
@@ -388,11 +390,7 @@ internal sealed unsafe partial class JournalFence
 
         bool Confirm(long first)
         {
-            if (!deletes.Confirm(ConfirmParent))
-            {
-                if (deletes.ParentLimitExceeded) GapDetail = "delete parent limit";
-                return false;
-            }
+            if (!deletes.Confirm(ConfirmParent)) return false;
             // Resolve every parent by ID first, then compare the entire
             // batch with one reading of the Git and input directories.
             if (batch is { Count: > 0 } && (!InBudget() ||
@@ -425,7 +423,7 @@ internal sealed unsafe partial class JournalFence
                 deletes.KnownMetadata(observed.Directory, initialUnlinks, end,
                     observed, IndexUnlinks.SingleFile(_layout.IndexPath)))
                 return true;
-            if (initialUnlinks is { } initial && _layout != null)
+            if (initialUnlinks is { } initial && initial.IsParent(id) && _layout != null)
             {
                 // The common directory of a linked worktree can only
                 // use the pre-layout proof.

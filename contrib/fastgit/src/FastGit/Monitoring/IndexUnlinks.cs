@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using static FastGit.JournalFence;
 
 namespace FastGit;
@@ -9,13 +10,23 @@ namespace FastGit;
 internal sealed class IndexUnlinks(FileIdentity directory)
 {
     private readonly Dictionary<UInt128, Watermark> loaded = [];
+    private Watermark swept;
     internal FileIdentity Directory => directory;
 
     internal void Remember(FileIdentity file, Watermark stamp)
     {
         if (file.Volume != directory.Volume || file.Id == 0 || file == directory) return;
-        if (loaded.Count == InitialUnlinks.Limit && !loaded.ContainsKey(file.Id))
-            loaded.Remove(loaded.MinBy(item => item.Value.Next).Key);
+        // A pending close can outlive the replay window. Sweep stale
+        // observations in batches as the journal's oldest USN advances.
+        if (swept.Journal != stamp.Journal || stamp.First - swept.First >= ReadBudget.MaxHistoryBytes)
+        {
+            foreach (var (id, seen) in loaded)
+                if (!stamp.Covers(seen)) loaded.Remove(id);
+            swept = stamp;
+        }
+        if (loaded.Count == loaded.Capacity &&
+            !ReadBudget.CanGrow((long)loaded.Count * 2 * Unsafe.SizeOf<(UInt128, Watermark)>()) &&
+            !loaded.ContainsKey(file.Id)) return;
         loaded[file.Id] = stamp;
     }
 

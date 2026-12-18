@@ -32,10 +32,9 @@ public sealed partial class JournalFenceTests
     {
         var edits = new TreeEdits { Removed = 1 };
         var id = new ParentId(2, true) { Edits = edits };
-        Assert.Null(TransientBlocker(id, TransientLimit - 1));
-        Assert.Null(TransientBlocker(id with { Edits = edits with { Created = 1 } }, 0));
-        Assert.Equal("transient directory limit", TransientBlocker(id, TransientLimit));
-        Assert.Equal("transient unsupported ID", TransientBlocker(id with { Extended = false }, 0));
+        Assert.Null(TransientBlocker(id));
+        Assert.Null(TransientBlocker(id with { Edits = edits with { Created = 1 } }));
+        Assert.Equal("transient unsupported ID", TransientBlocker(id with { Extended = false }));
         foreach (var mixed in new[]
         {
             id with { Ambiguous = true }, id with { DeletedSubtree = true },
@@ -45,7 +44,7 @@ public sealed partial class JournalFenceTests
             id with { Edits = edits with { Removed = 0 } },
             id with { Edits = edits with { Removed = 2 } }
         })
-            Assert.Equal("transient mixed edits", TransientBlocker(mixed, 0));
+            Assert.Equal("transient mixed edits", TransientBlocker(mixed));
     }
 
     [Fact]
@@ -65,13 +64,20 @@ public sealed partial class JournalFenceTests
     }
 
     [Theory]
-    [InlineData(false, 12)]
-    [InlineData(true, 40)]
-    public void BusyBatchesUseTheOriginalStartTime(bool largeRead, int limit)
+    [InlineData(false, 0, 12)]
+    [InlineData(false, int.MaxValue, 12)]
+    [InlineData(true, 0, 40)]
+    [InlineData(true, 135, 40)]
+    [InlineData(true, 136, 41)]
+    [InlineData(true, 2096, 286)]
+    [InlineData(true, 7807, 999)]
+    [InlineData(true, 7808, 1000)]
+    [InlineData(true, int.MaxValue, 1000)]
+    public void BusyBatchesUseTheOriginalStartTime(bool largeRead, int worktreeChanges, int limit)
     {
         var clock = new TestClock();
-        var pages = new ReadBudget(clock, largeRead);
-        var parents = new ReadBudget(clock, largeRead);
+        var pages = new ReadBudget(clock, largeRead, worktreeChanges);
+        var parents = new ReadBudget(clock, largeRead, worktreeChanges);
         var batch = new ParentBatch(stackalloc ParentId[128]);
         try
         {
@@ -82,40 +88,109 @@ public sealed partial class JournalFenceTests
                 ref position, ref parents, out _));
             Assert.True(pages.Extended);
             Assert.True(parents.Extended);
+            Assert.True(pages.TryBeginPage());
             parents.Extend(); // A deletion retry shares this deadline.
             Assert.False(parents.Expired);
             clock.Milliseconds++;
             Assert.True(pages.Expired);
+            Assert.False(pages.TryBeginPage());
             Assert.True(parents.Expired);
         }
         finally { batch.Dispose(); }
     }
 
-    [Fact]
-    public void ADirectoryDeletionRaceKeepsTheOriginalShortDeadline()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(int.MaxValue)]
+    public void ADirectoryDeletionRaceKeepsTheOriginalShortDeadline(int worktreeChanges)
     {
         var clock = new TestClock();
-        var budget = new ReadBudget(clock, largeRead: true);
-        budget.Extend();
+        var budget = new ReadBudget(clock, largeRead: true, worktreeChanges);
+        var batch = new ParentBatch(stackalloc ParentId[1]);
+        try
+        {
+            long position = 100;
+            var page = ChildPage(position, 3, 2, 1, 0x80000200, false);
+            Assert.True(batch.Append(page, ref position, ref budget, out _));
+            Assert.True(batch.TryFollowDeletion(batch.Items[0], ref budget));
+        }
+        finally { batch.Dispose(); }
         clock.Milliseconds = 11;
         Assert.Equal(8 * 1024 * 1024, budget.BeginHistory());
         for (int i = 0; i < 5; i++) Assert.True(budget.TryBeginPage());
+        var import = budget.ForImport(257);
+        Assert.False(import.Expired);
         clock.Milliseconds++;
+        Assert.True(budget.Expired);
+        Assert.True(import.Expired);
+    }
+
+    [Theory]
+    [InlineData(false, 0, 257, 12, 12)]
+    [InlineData(true, 0, 257, 40, 297)]
+    [InlineData(true, 7807, 257, 999, 999)]
+    [InlineData(true, 0, int.MaxValue, 40, 1000)]
+    public void ImportVerificationSharesTheStartButKeepsItsOwnDeadline(
+        bool largeRead, int worktreeChanges, int children, int original, int limit)
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock, largeRead, worktreeChanges);
+        budget.Extend(busy: true);
+        clock.Milliseconds = 10;
+        var import = budget.ForImport(children);
+        clock.Milliseconds = limit - 1;
+        Assert.False(import.Expired);
+        Assert.Equal(original < limit, budget.Expired);
+        clock.Milliseconds++;
+        Assert.True(import.Expired);
         Assert.True(budget.Expired);
     }
 
     [Theory]
-    [InlineData(false, 8, 12)]
-    [InlineData(true, 16, 40)]
-    public void HistoryReadsShareTheInitialDeadline(bool largeRead, int mib, int ms)
+    [InlineData(false, 0, 8, 12)]
+    [InlineData(false, int.MaxValue, 8, 12)]
+    [InlineData(true, 0, 16, 40)]
+    [InlineData(true, 2096, 16, 286)]
+    [InlineData(true, int.MaxValue, 16, 1000)]
+    public void HistoryReadsShareTheInitialDeadline(bool largeRead, int worktreeChanges,
+        int mib, int ms)
     {
         var clock = new TestClock();
-        var budget = new ReadBudget(clock, largeRead);
+        var budget = new ReadBudget(clock, largeRead, worktreeChanges);
         clock.Milliseconds = ms - 1;
         Assert.Equal(mib * 1024 * 1024, budget.BeginHistory());
         Assert.False(budget.Expired);
         clock.Milliseconds++;
         Assert.True(budget.Expired);
+    }
+
+    [Fact]
+    public void HistoryChargesActualRecordSizesAndStopsBeforeAnExpiredPage()
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock);
+        budget.Extend();
+        var page = Page(100, 200, (3, 1), (3, 2));
+        Array.Resize(ref page, page.Length + 24);
+        WriteInt32LittleEndian(page.AsSpan(8 + 80), 104);
+        int reads = 0;
+        var reader = new HistoryReader(budget, _ =>
+        {
+            reads++;
+            return page;
+        });
+        long position = 100;
+        List<int> bytes = [];
+        Assert.False(reader.Replay(ref position, 300, (_, _, _, _, _, _) =>
+        {
+            bytes.Add(reader.RecordBytes);
+            if (bytes.Count == 2) clock.Milliseconds = 12;
+            return true;
+        }));
+        Assert.Equal(new[] { 80, 104 }, bytes);
+        Assert.True(reader.TimedOut);
+        Assert.Equal(1, reads);
+        Assert.Equal(200, position);
     }
 
     [Fact]
@@ -269,33 +344,61 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
-    public void EvenFastBatchesHaveABoundedParentTable()
+    public void AdditionalStorageNeedsHeadroomForTheIndexAndOverlappingCopies()
     {
+        Assert.True(ReadBudget.CanGrow(ReadBudget.MaxHistoryBytes));
+        Assert.False(ReadBudget.CanGrow(long.MaxValue));
+    }
+
+    [Fact]
+    public void ParentTableGrowsPastSixtyFourThousandWithoutRestartingTheDeadline()
+    {
+        const int formerLimit = 64 * 1024;
         var batch = new ParentBatch(stackalloc ParentId[128]);
         try
         {
-            var budget = new ReadBudget(new TestClock());
+            var clock = new TestClock();
+            var budget = new ReadBudget(clock);
             long position = 1;
-            for (int first = 1; first <= ParentBatch.Limit; first += 1000)
+            for (int first = 1; first <= formerLimit; first += 1000)
             {
                 Assert.True(budget.TryBeginPage());
-                int count = Math.Min(1000, ParentBatch.Limit - first + 1);
+                int count = Math.Min(1000, formerLimit - first + 1);
                 var page = DistinctPage(position, first, count);
                 Assert.True(batch.Append(page, ref position, ref budget,
                     out _));
             }
+            clock.Milliseconds = 11;
+            Assert.True(batch.Append(DistinctPage(position, formerLimit + 1, 1),
+                ref position, ref budget, out _));
             Assert.True(batch.Append(DistinctPage(position, 4095, 3),
                 ref position, ref budget, out _));
-            Assert.Equal(64 * 1024, batch.Items.Length);
+            Assert.Equal(formerLimit + 1, batch.Items.Length);
+            Assert.Equal((UInt128)1, batch.Items[0].Value);
+            Assert.Equal((UInt128)(formerLimit + 1), batch.Items[^1].Value);
+            clock.Milliseconds++;
             long prior = position;
-            var extra = DistinctPage(position, ParentBatch.Limit + 1, 1);
+            var extra = DistinctPage(position, formerLimit + 2, 1);
             Assert.False(batch.Append(extra, ref position, ref budget,
                 out var error));
-            Assert.Equal(PageError.ParentLimit, error);
+            Assert.Equal(PageError.TimeLimit, error);
             Assert.Equal(prior, position);
         }
         finally { batch.Dispose(); }
     }
+
+    [Theory]
+    [InlineData("USN time limit", null, true)]
+    [InlineData("USN missing parent", "delete history time limit", true)]
+    [InlineData("USN parent open failed: 87", "transient time limit", true)]
+    [InlineData("USN time limit", "transient history mismatch", false)]
+    [InlineData("USN missing parent", "delete history mismatch", false)]
+    [InlineData("USN missing parent", "delete history span limit", false)]
+    [InlineData("USN parent open failed: 87", "transient history window", false)]
+    [InlineData("USN journal discontinuity", "transient time limit", false)]
+    public void OnlyAnUnambiguousProbeTimeoutCanDeferTheOriginalInterval(
+        string gap, string? detail, bool expected) =>
+        Assert.Equal(expected, ProbeTimedOut(gap, detail));
 
     [Theory]
     [InlineData(2, false, 12)]
@@ -796,12 +899,158 @@ public sealed partial class JournalFenceTests
         List<DeletedTree>? trees = null;
         const string root = @"\\?\E:\Work";
         Assert.True(CollectDirectory(root, root, [], ids[0], ref trees));
-        Assert.Equal(new DeletedTree("", 2, Created: 2), Assert.Single(trees!));
+        Assert.Equal(new DeletedTree("", 2, Created: 2, DirectCreated: 1),
+            Assert.Single(trees!));
         trees = null;
         Assert.True(CollectDirectory(root, root + @"\Scratch", [],
             ids[0], ref trees));
-        Assert.Equal(new DeletedTree("Scratch", 2, Created: 2),
+        Assert.Equal(new DeletedTree("Scratch", 2, Created: 2, DirectCreated: 1),
             Assert.Single(trees!));
+    }
+
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    [InlineData(3, false, 140)]
+    public void ClosedSiblingCreatesCanOutnumberADeletedTreeAcrossPages(
+        int version, bool deleteFirst, int created = 3)
+    {
+        UInt128 Id(uint n) => version == 3 ? (UInt128)n << 64 : n;
+        var ids = new ParentId[created + 3];
+        int count = 0;
+        long position = 100;
+        var budget = new ReadBudget(new TestClock());
+        List<UInt128> observed = [];
+        List<PathChange> paths = [];
+        void Record(uint child, uint parent, uint reason, bool directory = false)
+        {
+            var page = ChildPage(position, (ushort)version, Id(child), Id(parent), reason, directory);
+            Assert.True(JournalFence.ParsePage(page, ref position, ids, ref count,
+                ref budget, out _, observeFile: observed.Add));
+        }
+        void RemoveOld()
+        {
+            Record(3, 2, 0x80000200);
+            Record(2, 1, 0x80000200, true);
+            paths.Add(new("Assets/Old/file", ChangeKind.Removed));
+            paths.Add(new("Assets/Old", ChangeKind.Removed));
+        }
+
+        if (deleteFirst) RemoveOld();
+        for (uint i = 0; i < created; i++)
+        {
+            uint folder = 10 + 2 * i;
+            Record(folder, 1, 0x100, true);
+            Record(folder, 1, 0x80000100, true);
+            Record(folder + 1, folder, 0x80000102);
+            paths.Add(new($"Assets/New{i}", ChangeKind.Added));
+            paths.Add(new($"Assets/New{i}/file", ChangeKind.Added));
+            paths.Add(new($"Assets/New{i}", ChangeKind.Modified));
+        }
+        Record(5, 4, 0x80000001);
+        paths.Add(new("Code/edited", ChangeKind.Modified));
+        if (!deleteFirst) RemoveOld();
+
+        Assert.Equal(created + 2, count);
+        Assert.Contains(Id(3), observed);
+        Assert.Contains(Id(5), observed);
+        var parent = Assert.Single(ids[..count], id => id.DeletedSubtree);
+        Assert.Equal(Id(1), parent.Value);
+        const string root = @"\\?\E:\Work";
+        List<DeletedTree>? trees = null;
+        Assert.True(CollectDirectory(root, root + @"\Assets", [], parent, ref trees));
+        Assert.Equal(new DeletedTree("Assets", 2, Created: created, DirectCreated: created),
+            Assert.Single(trees!));
+
+        var expected = paths.Where(p => p.Path != "Assets/Old/file").ToList();
+        expected.Add(new("Assets", ChangeKind.Modified));
+        bool rules = false;
+        Assert.True(Observation.ScopeDeletions(trees!, paths, ref rules));
+        Assert.False(rules);
+        Assert.Equal(expected, paths);
+    }
+
+    [Theory]
+    [InlineData(0x100u)] // Unclosed create
+    [InlineData(0x80000001u)] // Write to an existing sibling
+    [InlineData(0x80000900u)] // Security
+    [InlineData(0x80001100u)] // Rename
+    [InlineData(0x80010100u)] // Hard link
+    [InlineData(0x80000100u, FileAttributes.ReparsePoint)]
+    [InlineData(0x80000100u, FileAttributes.Device)]
+    public void ANewSiblingCannotHideUnsafeEditsAtTheSurvivingParent(
+        uint reason, FileAttributes attributes = 0)
+    {
+        var ids = new ParentId[2];
+        int count = 0;
+        long position = 100;
+        var last = ChildPage(400, 3, 5, 1, reason, false);
+        WriteUInt32LittleEndian(last.AsSpan(8 + 56 + 12), (uint)attributes);
+        foreach (var page in new[]
+        {
+            ChildPage(100, 3, 3, 2, 0x80000200, false),
+            DeletePage(200, 3, 2, 1),
+            ChildPage(300, 3, 4, 1, 0x80000100, true),
+            last
+        })
+            Assert.True(ParsePage(page, ref position, ids, ref count, out _));
+        Assert.Equal(1, count);
+        List<DeletedTree>? trees = null;
+        const string root = @"\\?\E:\Work";
+        Assert.False(CollectDirectory(root, root + @"\Assets", [], ids[0], ref trees));
+        Assert.Null(trees);
+    }
+
+    [Fact]
+    public void ARemovedDirectoryCannotBorrowDeletesFromItsSibling()
+    {
+        var first = new TreeEdits().Record(3, 0x80000200, 0);
+        var second = new TreeEdits().Record(5, 0x80000102, 0);
+        var forest = new TreeEdits()
+            .Record(2, 0x80000200, FileAttributes.Directory).Merge(first)
+            .Record(4, 0x80000200, FileAttributes.Directory).Merge(second);
+        Assert.True(forest.Unsafe);
+    }
+
+    [Theory]
+    [InlineData(0x80000102u, false, true)] // A new file could be .gitignore.
+    [InlineData(0x80000200u, false, true)]
+    [InlineData(0x80000100u, true, true)]
+    [InlineData(0x80001000u, true, false)]
+    [InlineData(0x80002000u, true, false)]
+    [InlineData(0x80010000u, true, false)]
+    [InlineData(0x80100000u, true, false)]
+    [InlineData(0x80000800u, true, false)]
+    public void AReportedWriteCannotHideStructuralChangesOutsideTheDeletedTree(
+        uint reason, bool directory, bool accepted)
+    {
+        var ids = new ParentId[1];
+        int count = 0;
+        long position = 100;
+        foreach (var page in new[]
+        {
+            ChildPage(100, 3, 9, 7, 0x80000001, false),
+            ChildPage(200, 3, 8, 7, reason, directory),
+            ChildPage(300, 3, 9, 7, 0x80000001, false)
+        })
+            Assert.True(ParsePage(page, ref position, ids, ref count, out _));
+
+        FileEdits edits = default;
+        edits.ObserveParent(ids[0], "Code");
+        List<PathChange> paths =
+            [new("Assets/Old/file", ChangeKind.Removed),
+             new("Assets/Old", ChangeKind.Removed),
+             new("Assets/New", ChangeKind.Added),
+             new("Code/edited", ChangeKind.Modified)];
+        bool rules = false;
+        Assert.Equal(accepted, Observation.ScopeDeletions(
+            [new("Assets", 2, Created: 1, DirectCreated: 1)], paths, ref rules, edits));
+        Assert.False(rules);
+        if (!accepted) return;
+        Assert.Contains(new PathChange("Code/edited", ChangeKind.Modified), paths);
+        Assert.Contains(new PathChange("Code", ChangeKind.Modified), paths);
     }
 
     [Theory]

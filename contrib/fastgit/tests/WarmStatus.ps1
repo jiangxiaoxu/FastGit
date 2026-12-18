@@ -190,6 +190,8 @@ function Test-DirectoryRemoval([string]$Scenario) {
 	$initialIndex = Get-IndexState
 	$directory = if ($scenario -eq 'root') {
 		"$repo/ScratchTop"
+	} elseif ($scenario -eq 'siblings') {
+		"$generated/Old"
 	} else {
 		"$repo/Scratch/Generated"
 	}
@@ -197,7 +199,7 @@ function Test-DirectoryRemoval([string]$Scenario) {
 	$tracked = "$repo/base/4.txt"
 	$linked = "$repo/base/5.txt"
 	Invoke-MonitoredTrial {
-		# Start with a real ignored tree. Creating and deleting a file
+		# Start with an existing tree. Creating and deleting a file
 		# in one batch would exercise a different USN sequence.
 		[void][Directory]::CreateDirectory($directory)
 		if ($scenario -eq 'link') {
@@ -208,9 +210,24 @@ function Test-DirectoryRemoval([string]$Scenario) {
 		if ($scenario -eq 'rules') {
 			[File]::WriteAllText("$repo/Scratch/keep.txt", 'hidden')
 		}
+		$initialRows = @()
+		if ($scenario -eq 'siblings') {
+			$initialRows += '? Tools/Generated/Old/single.txt'
+			$survivors = 'Tools/Generated/Existing', 'Source/Packages/one'
+			foreach ($dir in $survivors) {
+				[void][Directory]::CreateDirectory("$repo/$dir")
+				[File]::WriteAllText("$repo/$dir/loose.txt", 'initial')
+				[Directory]::SetLastWriteTimeUtc("$repo/$dir", $stamp)
+				$initialRows += "? $dir/loose.txt"
+			}
+			# Settle the initial directories before requiring a full hit.
+			foreach ($dir in $directory, $generated, "$repo/Tools") {
+				[Directory]::SetLastWriteTimeUtc($dir, $stamp)
+			}
+		}
 		$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
 		$cold = Get-Stats
-		$before = Get-HotReadStats { Compare-Status $all -ExpectedRows @() }
+		$before = Get-HotReadStats { Compare-Status $all -ExpectedRows $initialRows }
 		if ($before.directoryPublishes -le $cold.directoryPublishes -or
 			(Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
 			throw "$scenario did not start with a verified directory view"
@@ -234,9 +251,22 @@ function Test-DirectoryRemoval([string]$Scenario) {
 		}
 		[Directory]::Delete($directory)
 		try {
+			if ($scenario -eq 'siblings') {
+				# ReFS may report Existing as modified when it loses a leaf.
+				# Keep both directories and remove only their loose files.
+				foreach ($dir in $survivors) {
+					[File]::Delete("$repo/$dir/loose.txt")
+				}
+				# Three direct creations outnumber Old and its single leaf.
+				foreach ($i in 1..3) {
+					[void][Directory]::CreateDirectory("$generated/New$i")
+					[File]::WriteAllText("$generated/New$i/file", 'new')
+					$expected += "? Tools/Generated/New$i/file"
+				}
+			}
 			# A vanished top-level parent may invalidate all directory
 			# entries. Its removal does not dirty unrelated tracked files.
-			if ($scenario -in 'delete', 'rewrite', 'root') {
+			if ($scenario -in 'delete', 'rewrite', 'root', 'siblings') {
 				$after = Compare-Status $all $before -Checks 1 -ExpectedRows $expected `
 					-Refresh:($scenario -ne 'root')
 			} else {
@@ -265,6 +295,11 @@ function Test-DirectoryRemoval([string]$Scenario) {
 				[File]::SetLastWriteTimeUtc($ignore, $stamp)
 			}
 			if ($scenario -eq 'move') { [File]::Delete("$repo/exported.txt") }
+			if ($scenario -eq 'siblings') {
+				Remove-GeneratedTree
+				# Leave the empty parent stable for the next case.
+				[Directory]::SetLastWriteTimeUtc("$repo/Tools", $stamp)
+			}
 		}
 	}
 }
@@ -585,7 +620,7 @@ try {
 		'commit', '-qm', 'base')
 	Test-WarmStatus 'modes'
 
-	foreach ($case in 'delete', 'rewrite', 'root', 'move', 'rules') {
+	foreach ($case in 'delete', 'rewrite', 'root', 'move', 'rules', 'siblings') {
 		Test-DirectoryRemoval $case
 	}
 	$format = [DriveInfo]::new([Path]::GetPathRoot($repo)).DriveFormat

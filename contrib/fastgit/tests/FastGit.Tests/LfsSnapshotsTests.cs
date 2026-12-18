@@ -90,17 +90,35 @@ public sealed class LfsSnapshotsTests : IDisposable
         }
     }
 
-    [Fact]
-    public void LinkEvidenceIsBoundedAndExpiresWithTheBatch()
+    [Theory]
+    [InlineData(4096)]
+    [InlineData(4097)]
+    public void EveryTemporaryFileRemainsSensitiveToLaterLinks(int count)
     {
         if (!OperatingSystem.IsWindows()) return;
         var batch = Watch();
-        for (uint i = 2; i <= LfsSnapshots.Limit + 1; i++)
-            batch.Observe(Other, i, 0x80010000, Archive, 0);
-        batch.Observe(Other, LfsSnapshots.Limit + 1u, 0x80010000, Archive, 0);
+        for (uint i = 1; i <= count; i++)
+            Unlink(batch, Other + i);
+        Assert.Equal(count, batch.PendingUnlinks);
+        Assert.True(batch.IsUnlinkSource(identity.Id, Other));
+        batch.Observe(Other, Other + (uint)count, 0x80010000, Archive, 0);
+        Assert.False(batch.IsUnlinkSource(identity.Id, Other));
+    }
+
+    [Theory]
+    [InlineData(4096)]
+    [InlineData(4097)]
+    public void EveryEarlierLinkIsRememberedUntilTheBatchEnds(int count)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var batch = Watch();
+        for (uint i = 1; i <= count; i++)
+            batch.Observe(Other, Other + i, 0x80010000, Archive, 0);
+        var last = Other + (uint)count;
+        batch.Observe(Other, last, 0x80010000, Archive, 0);
         Unlink(batch, 1);
         Assert.True(batch.IsUnlinkSource(identity.Id, Other));
-        batch.Observe(Other, LfsSnapshots.Limit + 2u, 0x80010000, Archive, 0);
+        Unlink(batch, last);
         Assert.False(batch.IsUnlinkSource(identity.Id, Other));
 
         batch = batch.NextBatch();

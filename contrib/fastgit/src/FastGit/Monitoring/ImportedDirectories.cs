@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using static FastGit.JournalFence;
 
 namespace FastGit;
@@ -8,8 +9,7 @@ namespace FastGit;
 // only good for one continuous read and one verified destination tree.
 internal sealed class ImportedDirectories
 {
-    internal const int RecordLimit = 4096;
-    internal const int ChildLimit = 256;
+    private const int UntimedChildren = 256;
     private const uint Data = 0x7, Create = 0x100, Basic = 0x8000;
     private const uint OldName = 0x1000, NewName = 0x2000, Close = 0x80000000;
     private const FileAttributes Special =
@@ -20,6 +20,7 @@ internal sealed class ImportedDirectories
     private readonly List<Entry> records = [];
     private readonly Dictionary<(UInt128, bool), string?> locations = [];
     private JournalFence? source;
+    private ReadBudget readBudget;
     private long batch;
     private bool rejected;
 
@@ -35,8 +36,12 @@ internal sealed class ImportedDirectories
         FileAttributes attributes)
     {
         if (rejected) return;
-        if (records.Count >= RecordLimit || parent.Value == 0 ||
-            child == 0 || child == parent.Value)
+        // Keep the complete evidence or reject it. Check memory only when
+        // the backing array needs to grow.
+        if (parent.Value == 0 || child == 0 || child == parent.Value ||
+            records.Count == records.Capacity &&
+            !ReadBudget.CanGrow(
+                (long)records.Count * 2 * Unsafe.SizeOf<Entry>()))
         {
             rejected = true;
             return;
@@ -55,10 +60,11 @@ internal sealed class ImportedDirectories
             rejected = true;
     }
 
-    internal void Complete(JournalFence journal)
+    internal void Complete(JournalFence journal, ReadBudget budget)
     {
         source = journal;
         batch = journal.Batch;
+        readBudget = budget;
     }
 
     public bool CanRelist(JournalFence journal, string root,
@@ -73,52 +79,86 @@ internal sealed class ImportedDirectories
             return original == id;
         }
 
-        return source == journal && batch == journal.Batch &&
-            !journal.LinksChanged && journal.Watches(root) &&
-            Matches(paths, unmatched, SameDirectory, journal.ResolveChild);
+        if (source != journal || batch != journal.Batch ||
+            journal.LinksChanged || !journal.Watches(root)) return false;
+        readBudget.Extend(busy: true);
+        return Matches(paths, unmatched, SameDirectory, journal.ResolveChild,
+            readBudget);
     }
 
-    internal bool Matches(List<PathChange> paths, HashSet<string> unmatched,
-        Func<string, bool> verifyRoot,
-        Func<FileWrite, bool, string?> resolveChild)
+    private static bool Inside(string root, string path) =>
+        path.StartsWith(root, StringComparison.Ordinal) &&
+        (path.Length == root.Length || path[root.Length] == '/') &&
+        RepositoryLayout.OrdinaryPath(path);
+
+    // A second parent outside the imported tree is unsafe even if the
+    // watch has already consumed a matching notification for it.
+    private HashSet<string>? LocalParents(string root)
     {
-        if (rejected || unmatched.Count is 0 or > ChildLimit ||
-            paths.Count is 0 or > ChildLimit) return false;
-        string first = unmatched.First();
-        int slash = first.IndexOf('/');
-        if (slash < 1 || !RepositoryLayout.OrdinaryPath(first)) return false;
-        string root = first[..slash];
-        if (!verifyRoot(root)) return false;
-        string prefix = root + "/";
-        bool Inside(string path) => (path == root ||
-            path.StartsWith(prefix, StringComparison.Ordinal)) &&
-            RepositoryLayout.OrdinaryPath(path);
-
-        // Reconstruct the original (case-sensitive) match. A second
-        // parent outside the imported tree is unsafe even if the watch
-        // has already consumed a matching notification for it.
-        var missing = new HashSet<string>(StringComparer.Ordinal);
+        var parents = new HashSet<string>(StringComparer.Ordinal);
         foreach (var parent in locations.Values)
-            if (parent != null && (!Inside(parent) || !missing.Add(parent)))
-                return false;
-        var added = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in paths)
-        {
-            if (!Inside(item.Path)) return false;
-            if (item.Kind == ChangeKind.Added)
-            {
-                if (item.Path == root || !added.Add(item.Path)) return false;
-            }
-            else if (item.Kind != ChangeKind.Modified) return false;
-            int end = item.Path.LastIndexOf('/');
-            if (end > 0) missing.Remove(item.Path[..end]);
-        }
-        if (added.Count == 0 || !missing.SetEquals(unmatched)) return false;
+            if (parent != null && (!Inside(root, parent) || !parents.Add(parent)))
+                return null;
+        return parents;
+    }
 
+    private static bool Below(string path, HashSet<string> roots,
+        HashSet<string>? known = null)
+    {
+        var names = roots.GetAlternateLookup<ReadOnlySpan<char>>();
+        ReadOnlySpan<char> part = path;
+        while (true)
+        {
+            int end = part.LastIndexOf('/');
+            if (end < 1) return false;
+            if (names.Contains(part[..end]) && (known == null ||
+                !known.GetAlternateLookup<ReadOnlySpan<char>>().Contains(part)))
+                return true;
+            part = part[..end];
+        }
+    }
+
+    // This only schedules a full read. That read must still match the
+    // watch and verify every physical identity, including the root.
+    internal bool NeedsFullRead(ReadBudget budget)
+    {
+        if (rejected || !TryCollect(out var moved, out var children) ||
+            budget.CanProbeImport(children.Count)) return false;
+        string first = moved.First().Parent;
+        int slash = first.IndexOf('/');
+        var parents = LocalParents(slash < 0 ? first : first[..slash]);
+        if (parents == null) return false;
+
+        // A write in a known sibling is unrelated. Only infer a possible
+        // ancestor when a deeper write did not expose the moved ID.
+        var direct = new HashSet<(UInt128, bool)>();
+        var unresolved = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in moved)
+        {
+            var id = (item.Child, item.Extended);
+            if (!locations.TryGetValue(id, out var name))
+                unresolved.Add(item.Parent);
+            else
+            {
+                if (name == null || name.LastIndexOf('/') != item.Parent.Length ||
+                    !name.StartsWith(item.Parent, StringComparison.Ordinal)) return false;
+                direct.Add(id);
+            }
+        }
+        foreach (var child in children.Keys)
+            if (direct.Contains((child.ParentId, child.Extended)) ||
+                unresolved.Count != 0 && Below(child.Parent, unresolved, parents))
+                return true;
+        return false;
+    }
+
+    private bool TryCollect(out HashSet<FileWrite> moved,
+        out Dictionary<FileWrite, bool> children)
+    {
         var outside = new HashSet<(UInt128, bool)>();
-        var unsafeOutside = new HashSet<(UInt128, bool)>();
-        var moved = new HashSet<FileWrite>();
-        var children = new Dictionary<FileWrite, bool>();
+        var unavailable = new HashSet<(UInt128, bool)>();
+        moved = [];
+        children = [];
         foreach (var entry in records)
         {
             if (!locations.TryGetValue((entry.Parent, entry.Extended),
@@ -134,7 +174,7 @@ internal sealed class ImportedDirectories
                 if (!directory || (entry.Attributes & Special) != 0 ||
                     reason == 0 ||
                     (reason & ~(Create | Basic | OldName | Close)) != 0)
-                    unsafeOutside.Add(id);
+                    unavailable.Add(id);
                 else if (reason == OldName || reason == (OldName | Close))
                     outside.Add(id);
                 continue;
@@ -158,37 +198,64 @@ internal sealed class ImportedDirectories
             }
             else
             {
-                if (reason == Close || children.Count == ChildLimit)
-                    return false;
+                if (reason == Close) return false;
                 children.Add(child, directory);
             }
         }
         if (moved.Count == 0) return false;
+        // A single-link identity cannot belong to two local parents
+        // or have a conflicting record outside the worktree.
+        foreach (var child in children.Keys)
+            if (!unavailable.Add((child.Child, child.Extended))) return false;
+        return true;
+    }
 
+    internal bool Matches(List<PathChange> paths, HashSet<string> unmatched,
+        Func<string, bool> verifyRoot,
+        Func<FileWrite, bool, string?> resolveChild,
+        ReadBudget budget = default)
+    {
+        if (rejected || unmatched.Count == 0 || paths.Count == 0) return false;
+        string first = unmatched.First();
+        int slash = first.IndexOf('/');
+        if (slash < 1 || !RepositoryLayout.OrdinaryPath(first)) return false;
+        string root = first[..slash];
+        if (!verifyRoot(root)) return false;
+        var missing = LocalParents(root);
+        if (missing == null) return false;
+        var added = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in paths)
+        {
+            if (!Inside(root, item.Path)) return false;
+            if (item.Kind == ChangeKind.Added)
+            {
+                if (item.Path == root || !added.Add(item.Path)) return false;
+            }
+            else if (item.Kind != ChangeKind.Modified) return false;
+            int end = item.Path.LastIndexOf('/');
+            if (end > 0) missing.Remove(item.Path[..end]);
+        }
+        if (added.Count == 0 || !missing.SetEquals(unmatched) ||
+            !TryCollect(out var moved, out var children)) return false;
+
+        // Preserve small batches on slow volumes. Additional physical ID
+        // lookups share the drain's deadline, including the final check.
+        bool timed = children.Count > UntimedChildren;
+        if (timed) budget = budget.ForImport(children.Count);
         var imports = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (child, directory) in children)
         {
+            if (timed && budget.Expired) return false;
             // Verify every file ID, including writes under matched
             // parents. A pre-existing hard link needs no link event.
-            if (unsafeOutside.Contains((child.Child, child.Extended)))
-                return false;
             string? path = resolveChild(child, directory);
-            if (path == null || !Inside(path)) return false;
+            if (path == null || !Inside(root, path)) return false;
             if (!moved.Contains(child)) continue;
             if (!added.Contains(path)) return false;
             imports.Add(path);
         }
-        var names = imports.GetAlternateLookup<ReadOnlySpan<char>>();
         foreach (string parent in missing)
-        {
-            ReadOnlySpan<char> path = parent;
-            while (!names.Contains(path))
-            {
-                int end = path.LastIndexOf('/');
-                if (end < 1) return false;
-                path = path[..end];
-            }
-        }
-        return verifyRoot(root);
+            if (!imports.Contains(parent) && !Below(parent, imports)) return false;
+        return verifyRoot(root) && (!timed || !budget.Expired);
     }
 }

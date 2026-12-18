@@ -208,7 +208,8 @@ try {
 	$before = Get-HotReadStats { Read-Status 'warmup' }
 	if (!$before.cleanEntries) { throw 'No clean tracked files in the ReFS fixture' }
 
-	foreach ($case in 'batch', 'split', 'wide', 'large-copy', 'overflow', 'worktree', 'link') {
+	$batches = 'batch', 'split', 'wide', 'large-copy', 'large-batch'
+	foreach ($case in $batches + @('worktree', 'link')) {
 		$parent = if ($case -eq 'worktree') { $repo } else { $outside }
 		$held = [Collections.Generic.List[IDisposable]]::new()
 		try {
@@ -220,7 +221,7 @@ try {
 				'split' { 128 }
 				'wide' { 129 }
 				'large-copy' { 1 }
-				'overflow' { 513 }
+				'large-batch' { 513 }
 				default { 4 }
 			}
 			foreach ($i in 1..$count) {
@@ -237,16 +238,16 @@ try {
 				$held.Add([File]::OpenHandle($name, [FileMode]::Open,
 					[FileAccess]::Read, [FileShare]'ReadWrite, Delete'))
 				[File]::Delete($name)
-				# Drain the prefix while handles are open so the final
-				# closes hit the file limit before the busy-read deadline.
-				if ($case -eq 'overflow' -and $i % 256 -eq 0) {
+				# Keep each prefix within four pages while all handles
+				# stay open, then close all 513 in one drain.
+				if ($case -eq 'large-batch' -and $i % 128 -eq 0) {
 					$before = Read-Status "before closing $i files" $before -Hit
 				}
 			}
-			if ($case -in 'split', 'large-copy') {
+			if ($case -in 'split', 'large-copy', 'large-batch') {
 				$before = Read-Status 'before last close' $before -Hit
 			}
-			if ($case -in 'split', 'wide', 'large-copy', 'overflow') {
+			if ($case -in $batches -and $case -ne 'batch') {
 				[File]::WriteAllText($tracked, 'edit')
 			} elseif ($case -eq 'worktree') {
 				[File]::WriteAllText($tracked, 'in-tree edit')
@@ -261,26 +262,18 @@ try {
 		} finally {
 			foreach ($handle in $held) { $handle.Dispose() }
 		}
-		$recover = $case -in 'batch', 'split', 'wide', 'large-copy'
+		$recover = $case -in $batches
 		$after = Read-Status $case $before -Hit:$recover -Modified:($case -ne 'batch')
 		$delta = $after.recoveredDeletes - $before.recoveredDeletes
 		if ($recover -and $delta -lt $count) {
 			throw "$case recovered only $delta of $count deferred deletes"
-		}
-		if ($case -eq 'overflow' -and ($after.baselineStarts -ne $before.baselineStarts + 1 -or
-			$after.directoryMisses -ne $before.directoryMisses + 1 -or
-			$after.directoryPublishes -ne $before.directoryPublishes + 1 -or
-			$after.overflows -ne $before.overflows + 1 -or $delta -ne 0 -or
-			$after.lastGap -cne 'USN missing parent' -or
-			$after.lastGapDetail -cne 'delete file limit')) {
-			throw "Expected one rebuild for $count closes. $($after | ConvertTo-Json -Compress)"
 		}
 		$before = $after
 		if ($case -ne 'batch') {
 			[File]::WriteAllText($tracked, 'base')
 			$before = Read-Status "restore after $case" $before
 		}
-		Write-Output "ReFS deferred deletes ($case) passed."
+		Write-Output "ReFS deferred deletes ($case) passed. Recovered $delta."
 	}
 
 	# Some ReFS versions report a normal directory delete even with an
@@ -313,7 +306,7 @@ try {
 		$before = $after
 	}
 
-	# Start a fresh watch after the overflow and late-close cases.
+	# Start a fresh watch after the late-close cases.
 	$null = Invoke-Program $Exe @('self', 'stop')
 	[File]::WriteAllText($tracked, 'base')
 	$before = Get-HotReadStats { Read-Status 'held unlink warmup' }

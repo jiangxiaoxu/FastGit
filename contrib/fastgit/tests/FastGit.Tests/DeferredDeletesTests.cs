@@ -124,7 +124,7 @@ public sealed class DeferredDeletesTests
         Func<UInt128, UInt128, long, bool>? confirm = null, FileIdentity? common = null,
         Func<JournalFence.Watermark?>? query = null, Clock? clock = null) =>
         InitialUnlinks.Capture(GitDir, common, Mark(records.Length), new(clock ?? new Clock()),
-            _ => Page(0, records), confirm ?? ((_, _, _) => true),
+            (_, _) => Page(0, records), confirm ?? ((_, _, _) => true),
             query ?? (() => Mark(records.Length)));
 
     [Fact]
@@ -181,9 +181,13 @@ public sealed class DeferredDeletesTests
         Assert.True(pending.Continue(Page(7, History[^1]), Usn(7), end.Next, closed));
         Assert.True(closed.Restore(pending, Usn(7), end, MaxHistory));
         Assert.True(closed.KnownMetadata(GitDir, null, end, observed, replacement));
-        for (int i = 0; i < InitialUnlinks.Limit; i++)
-            observed.Remember(index with { Id = Child + 3 + (uint)i }, Mark(i + 8));
-        Assert.False(closed.KnownMetadata(GitDir, null, Mark(32), observed, replacement));
+        for (int i = 1; i < 17; i++)
+        {
+            observed.Remember(index with { Id = Child + 2 + (uint)i },
+                Mark(i + 7));
+            Assert.True(closed.KnownMetadata(GitDir, null, Mark(i + 8),
+                observed, replacement));
+        }
     }
 
     [Fact]
@@ -231,13 +235,29 @@ public sealed class DeferredDeletesTests
         Assert.True(initial.Matches(GitDir, Child, Usn(1), Usn(3), Mark(4)));
     }
 
+    [Theory]
+    [InlineData(16)]
+    [InlineData(17)]
+    public void InitialProofRetainsEveryUnlinkStillAwaitingClose(int count)
+    {
+        var links = Enumerable.Range(0, count)
+            .Select(i => History[^2] with
+                { Child = Child + ((UInt128)(uint)i << 64) }).ToArray();
+        var initial = Assert.IsType<InitialUnlinks>(Capture(links));
+        var remaining = Assert.IsType<InitialUnlinks>(
+            Capture([.. links, History[^1]]));
+        for (int i = 0; i < count; i++)
+        {
+            Assert.True(initial.Matches(GitDir, links[i].Child, Usn(i),
+                Usn(count), Mark(count + 1)));
+            Assert.Equal(i != 0, remaining.Matches(GitDir, links[i].Child,
+                Usn(i), Usn(count + 1), Mark(count + 2)));
+        }
+    }
+
     [Fact]
     public void InitialProofRequiresACompleteBoundedReadAndAFreshWatermark()
     {
-        var links = Enumerable.Range(0, InitialUnlinks.Limit + 1)
-            .Select(i => History[^2] with { Child = Child + ((UInt128)(uint)i << 64) }).ToArray();
-        Assert.Null(Capture(links));
-        Assert.NotNull(Capture([links[0], History[^1], .. links[1..]]));
         foreach (var mark in new JournalFence.Watermark?[]
         {
             null, Mark(0), Mark(1) with { Journal = 5 }, Mark(1) with { First = Usn(1) }
@@ -251,25 +271,126 @@ public sealed class DeferredDeletesTests
             clock: clock));
         var truncated = Page(0, History[^2], History[^1])[..^1];
         Assert.Null(InitialUnlinks.Capture(GitDir, null, Mark(2), new(new Clock()),
-            _ => truncated, (_, _, _) => true, () => Mark(2)));
+            (_, _) => truncated, (_, _, _) => true, () => Mark(2)));
     }
 
     [Theory]
-    [InlineData(4, true)]
-    [InlineData(5, false)]
-    public void InitialLookbackAlignsDownAndNeverAcceptsAPartialPrefix(int pages, bool accepted)
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InitialLookbackRequiresEveryPageEvenBeyondFourReads(bool complete)
     {
         var start = Mark(0) with { First = Usn(-1), Next = Usn(1) + 128 * 1024 };
         int reads = 0;
-        var initial = InitialUnlinks.Capture(GitDir, null, start, new(new Clock()), position =>
+        var initial = InitialUnlinks.Capture(GitDir, null, start, new(new Clock()), (position, links) =>
         {
+            if (links) return default;
             Assert.Equal(Usn(reads), position);
             var page = Page(reads, reads == 0 ? History[^2] : new Entry(7, 8, 1));
-            if (++reads == pages) WriteInt64LittleEndian(page, start.Next);
+            if (++reads == 5)
+            {
+                if (!complete) return default;
+                WriteInt64LittleEndian(page, start.Next);
+            }
             return page;
         }, (_, _, _) => true, () => start);
-        Assert.Equal(Math.Min(pages, 4), reads);
-        Assert.Equal(accepted, initial != null);
+        Assert.Equal(5, reads);
+        Assert.Equal(complete, initial != null);
+    }
+
+    [Fact]
+    public void TheAlignedStartupLimitCanContainTheOnlyMetadataLink()
+    {
+        var start = Mark(0) with { First = Usn(-1), Next = Usn(1) + MaxHistory / 2 };
+        long recent = Usn(0) + MaxHistory / 2 - 2 * JournalFence.PageSize;
+        var tail = Page(0, new Entry(7, 8, 1));
+        WriteInt64LittleEndian(tail, start.Next);
+        WriteInt64LittleEndian(tail.AsSpan(8 + 40), recent);
+        var link = Page(0, History[^2]);
+        WriteInt64LittleEndian(link, recent);
+        List<(long, bool)> reads = [];
+        var initial = Assert.IsType<InitialUnlinks>(InitialUnlinks.Capture(
+            GitDir, null, start, new(new Clock()), (position, links) =>
+            {
+                reads.Add((position, links));
+                return position == recent ? tail : link;
+            }, (id, parent, usn) => (id, parent, usn) == (Child, Parent, Usn(0)), () => start));
+        Assert.Equal([(recent, false), (Usn(0), true), (Usn(0), false), (recent, false)], reads);
+        Assert.True(initial.Matches(GitDir, Child, Usn(0), start.Next,
+            start with { Next = start.Next + Size }));
+    }
+
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("stalled filter")]
+    [InlineData("partial filter")]
+    [InlineData("foreign parent")]
+    [InlineData("missing link")]
+    [InlineData("empty raw page")]
+    [InlineData("later write")]
+    [InlineData("unconfirmed")]
+    [InlineData("timeout")]
+    [InlineData("truncated journal")]
+    [InlineData("regressed watermark")]
+    public void OlderLinkHintsNeedAFullReplayWithoutLosingRecentProof(string scenario)
+    {
+        // 544640 bytes between the unaligned LINK and startup. The last
+        // 128 KiB start at record 5120 after rounding down to 4 KiB.
+        const int count = 6809, recent = 5120;
+        var start = Mark(count);
+        var clock = new Clock();
+        var link = History[^2];
+        var records = Enumerable.Repeat(new Entry(7, 8, 1), count).ToArray();
+        if (scenario != "missing link") records[1] = link;
+        records[recent] = link with { Child = Child + 2, Parent = CommonDir.Id };
+        if (scenario == "later write") records[^1] = new(Child, Parent, 1);
+        int filtered = 0, older = 0, queries = 0;
+
+        ReadOnlyMemory<byte> Read(long position, bool links)
+        {
+            if (links)
+            {
+                Assert.Equal(1, queries);
+                Assert.Equal(Usn(filtered), position);
+                if (++filtered == 1)
+                    return Page(scenario == "stalled filter" ? 0 : 1);
+                if (scenario == "partial filter") return filtered == 2 ? Page(1, link) : default;
+                var hints = Page(1, scenario == "foreign parent" ? link with { Parent = 8 } : link);
+                WriteInt64LittleEndian(hints, Usn(recent));
+                return hints;
+            }
+            int first = checked((int)((position - Usn(0)) / Size));
+            Assert.Equal(Usn(first), position);
+            if (first < recent)
+            {
+                if (++older == 1) Assert.Equal(1, first);
+                if (scenario == "timeout") clock.Now = 12;
+                if (scenario == "empty raw page" && older == 2) return Page(count);
+            }
+            const int perPage = (JournalFence.PageSize - 8) / Size;
+            return Page(first, records[first..Math.Min(first + perPage, count)]);
+        }
+
+        var initial = Assert.IsType<InitialUnlinks>(InitialUnlinks.Capture(
+            GitDir, CommonDir, start, new(clock), Read,
+            (id, _, _) => id != Child || scenario != "unconfirmed", () =>
+            {
+                if (++queries == 1)
+                {
+                    clock.Now = 11;
+                    if (scenario == "regressed watermark") return Mark(count + 1);
+                }
+                return queries == 2 && scenario == "truncated journal"
+                    ? start with { First = Usn(2) } : start;
+            }));
+        long terminal = Usn(count + 1);
+        var end = Mark(count + 2);
+        Assert.True(initial.Matches(CommonDir, Child + 2, Usn(recent), terminal, end));
+        Assert.Equal(scenario == "complete",
+            initial.Matches(GitDir, Child, Usn(1), terminal, end));
+        if (scenario is "stalled filter" or "partial filter" or "foreign parent")
+            Assert.Equal(0, older);
+        else Assert.True(older > 0);
+        if (scenario == "complete") Assert.True(older > 4);
     }
 
     [Theory]
@@ -350,9 +471,13 @@ public sealed class DeferredDeletesTests
     private static void CheckLateClose(DeferredDeletes pending, int start)
     {
         const int far = 1 << 18; // 20 MiB of logical journal progress.
+        var observed = new IndexUnlinks(GitDir);
+        var current = new FileIdentity(GitDir.Volume, Child + 2);
+        observed.Remember(new(GitDir.Volume, Child), Mark(start - 1));
         var filler = Page(start, new Entry(7, 8, 1));
         WriteInt64LittleEndian(filler, Usn(far));
         Assert.True(pending.Continue(filler, Usn(start), Usn(far), null));
+        observed.Remember(current, Mark(far));
 
         // A scan probe must not consume the real reader's evidence.
         var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
@@ -360,12 +485,13 @@ public sealed class DeferredDeletesTests
         {
             var close = new DeferredDeletes();
             Assert.True(close.Add(Child, Usn(far)));
-            var end = new JournalFence.Watermark(1, Usn(0), Usn(far + 1));
+            var end = Mark(far + 1);
             Assert.False(close.Restore(reader, Usn(far), end, MaxHistory));
             Assert.True(reader.Continue(Page(far, History[^1]), Usn(far), end.Next, close));
             Assert.False(close.Restore(reader, Usn(far), end with { First = Usn(1) }, MaxHistory));
             Assert.False(close.Restore(reader, Usn(far), end with { Next = end.Next + 1 }, MaxHistory));
             Assert.True(close.Restore(reader, Usn(far), end, MaxHistory));
+            Assert.True(close.KnownMetadata(GitDir, null, end, observed, current));
             Assert.False(close.Confirm(_ => false));
             Assert.True(close.Confirm(id => id == Parent));
             Assert.Null(reader.CopyExcept(close));
@@ -588,32 +714,33 @@ public sealed class DeferredDeletesTests
     }
 
     [Fact]
-    public void SeparateCloseGroupsShareTheBoundWithoutLosingEarlierUnlinks()
+    public void SeparateCloseGroupsRetainEarlierUnlinksUntilTheirLastClose()
     {
         static UInt128 Id(int i) => Child + ((UInt128)(uint)i << 64);
-        const int limit = DeferredDeletes.PendingLimit, batch = 64;
+        const int batch = 64, total = 9 * batch;
         DeferredDeletes? pending = null;
         int offset = 0;
-        for (int first = 0; first <= limit; first += batch)
+        for (int first = 0; first < total; first += batch)
         {
-            int count = first == limit ? 1 : batch;
-            var births = History[..^1].SelectMany(entry => Enumerable.Range(first, count)
-                .Select(i => entry with { Child = Id(i) })).ToArray();
+            var births = History[..^1].SelectMany(entry =>
+                Enumerable.Range(first, batch).Select(i =>
+                    entry with { Child = Id(i) })).ToArray();
             var page = Page(offset, births);
             long start = Usn(offset), end = Usn(offset += births.Length);
             if (pending != null) Assert.True(pending.Continue(page, start, end, null));
             pending = RememberPage(page, start, end, pending);
             Assert.NotNull(pending);
-            Assert.Equal(Math.Min(first + count, limit), pending.Count);
+            Assert.Equal(first + batch, pending.Count);
         }
         var filler = Page(offset, new Entry(7, 8, 1));
         long before = Usn(offset);
         WriteInt64LittleEndian(filler, Usn(offset += 1 << 18));
         Assert.NotNull(pending);
         Assert.True(pending.Continue(filler, before, Usn(offset), null));
-        for (int last = limit; last > 0; last -= batch)
+        for (int last = total; last > 0; last -= batch)
         {
             Assert.NotNull(pending);
+            Assert.Equal(last, pending.Count);
             var close = new DeferredDeletes();
             var entries = Enumerable.Range(last - batch, batch)
                 .Select(i => History[^1] with { Child = Id(i) }).ToArray();
@@ -668,17 +795,20 @@ public sealed class DeferredDeletesTests
     }
 
     [Theory]
-    [InlineData(19, 1, true)]
-    [InlineData(36, 1, true)]
-    [InlineData(65, 1, true)]
-    [InlineData(128, 1, true)]
-    [InlineData(128, 64, true)]
-    [InlineData(65, 65, true)]
-    [InlineData(512, 1, true)]
-    [InlineData(512, 128, true)]
-    [InlineData(129, 129, false)]
-    public void ReopenedAndOrdinaryUnlinksShareASeparateParentLimit(
-        int count, int directories, bool accepted)
+    [InlineData(19, 1)]
+    [InlineData(36, 1)]
+    [InlineData(65, 1)]
+    [InlineData(65, 65)]
+    [InlineData(128, 1)]
+    [InlineData(128, 64)]
+    [InlineData(128, 128)]
+    [InlineData(129, 129)]
+    [InlineData(512, 1)]
+    [InlineData(512, 128)]
+    [InlineData(513, 1)]
+    [InlineData(513, 129)]
+    public void ReopenedAndOrdinaryUnlinksRequireEveryParent(
+        int count, int directories)
     {
         List<Entry> births = [], terminals = [];
         for (int i = 0; i < count; i++)
@@ -691,6 +821,7 @@ public sealed class DeferredDeletesTests
         }
         var pages = births.Chunk((JournalFence.PageSize - 8) / Size).ToArray();
         var pending = Assert.IsType<DeferredDeletes>(RememberPrefix(pages));
+        Assert.Equal(count, pending.Count);
         var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
         long start = Usn(births.Count), end = Usn(births.Count + terminals.Count);
         var page = Page(births.Count, [.. terminals]);
@@ -719,9 +850,9 @@ public sealed class DeferredDeletesTests
         void CheckParents(DeferredDeletes close)
         {
             HashSet<UInt128> expected = [.. births.Select(e => e.Parent)];
-            Assert.Equal(!accepted, close.ParentLimitExceeded);
-            Assert.Equal(accepted, close.Confirm(expected.Remove));
-            Assert.Equal(accepted ? 0 : directories, expected.Count);
+            Assert.False(close.Confirm(id => id != births[^1].Parent));
+            Assert.True(close.Confirm(expected.Remove));
+            Assert.Empty(expected);
         }
     }
 
@@ -914,19 +1045,16 @@ public sealed class DeferredDeletesTests
     }
 
     [Fact]
-    public void CandidatesAreDistinctAndBounded()
+    public void LargeBatchesStillRejectDuplicateCandidates()
     {
         var deletes = new DeferredDeletes();
         Assert.True(deletes.Add(Child, Usn(0)));
         Assert.False(deletes.Add(Child, Usn(1)));
-        deletes = new DeferredDeletes();
-        const int limit = DeferredDeletes.Limit;
-        for (int i = 0; i < limit; i++)
+        for (int i = 1; i < 513; i++)
             Assert.True(deletes.Add(Child + (uint)i, Usn(i)));
-        Assert.False(deletes.Add(Child, Usn(limit)));
-        Assert.False(deletes.FileLimitExceeded);
-        Assert.False(deletes.Add(Child + limit, Usn(limit)));
-        Assert.True(deletes.FileLimitExceeded);
+        Assert.False(deletes.Add(Child, Usn(513)));
+        Assert.False(deletes.Add(Child + 512, Usn(514)));
+        Assert.Equal(513, deletes.Count);
     }
 
     [Theory]

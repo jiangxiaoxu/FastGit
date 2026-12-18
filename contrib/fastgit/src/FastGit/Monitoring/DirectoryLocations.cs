@@ -5,19 +5,40 @@ namespace FastGit;
 internal sealed class DirectoryLocations
 {
     internal const int Limit = 8192;
+    private const int LocalGenerationBytes = 8 * 1024 * 1024;
     private HashSet<(UInt128 Id, bool Extended)> recent = [];
     private HashSet<(UInt128 Id, bool Extended)> older = [];
-    private readonly Dictionary<(UInt128, bool), string> local = [];
+    private Dictionary<(UInt128, bool), string> local = [], previousLocal = [];
+    private int localBytes;
     private Dictionary<(UInt128, bool), string>? removed;
 
     internal int OutsideCount => recent.Count + older.Count;
 
+    // UTF-16 name plus an estimate for the string header, ID and map slot.
+    private static int LocalSize(string path) => 80 + path.Length * sizeof(char);
+
     internal void RememberLocal(JournalFence.ParentId id, string path)
     {
         if (id.Value == 0 || !RepositoryLayout.OrdinaryPath(path)) return;
-        // Eviction only widens the scope of a later deletion.
-        if (local.Count == Limit) local.Clear();
-        local[id.Key] = path;
+        // Losing a top-level name can invalidate every directory view on
+        // deletion. Refresh a known ID and age out only the oldest names.
+        ForgetLocal(id.Key);
+        int size = LocalSize(path);
+        if (localBytes > LocalGenerationBytes - size)
+        {
+            previousLocal.Clear();
+            (previousLocal, local) = (local, previousLocal);
+            localBytes = 0;
+        }
+        local.Add(id.Key, path);
+        localBytes += size;
+    }
+
+    private string? ForgetLocal((UInt128, bool) key)
+    {
+        if (local.Remove(key, out var path)) localBytes -= LocalSize(path);
+        else previousLocal.Remove(key, out path);
+        return path;
     }
 
     internal string? RemovedName(JournalFence.ParentId id) =>
@@ -30,6 +51,8 @@ internal sealed class DirectoryLocations
         recent.Clear();
         older.Clear();
         local.Clear();
+        previousLocal.Clear();
+        localBytes = 0;
         EndBatch();
     }
 
@@ -71,7 +94,7 @@ internal sealed class DirectoryLocations
             recent.Remove(key);
             older.Remove(key);
             removed?.Remove(key);
-            if (local.Remove(key, out var path) && reason == 0x80000200)
+            if (ForgetLocal(key) is { } path && reason == 0x80000200)
                 (removed ??= [])[key] = path;
         }
     }

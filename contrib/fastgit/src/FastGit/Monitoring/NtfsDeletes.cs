@@ -11,10 +11,9 @@ namespace FastGit;
 // the same records. Only a live, unlinked file can identify the target.
 internal sealed class NtfsDeletes(UInt128 parentId)
 {
-    internal const int Limit = 128;
     private const uint OldName = 0x1000, NewName = 0x2000;
     private const uint FinalDelete = 0x80002200;
-    private readonly Dictionary<UInt128, long> files = [];
+    private readonly Dictionary<UInt128, (long Usn, int Bytes)> files = [];
     private readonly UInt128 parent = parentId;
 
     internal enum FileState { Invalid, Verified, Gone, Unavailable }
@@ -41,13 +40,13 @@ internal sealed class NtfsDeletes(UInt128 parentId)
         }
     }
 
-    internal long First => files.Values.Min();
+    internal long First { get; private set; } = long.MaxValue;
 
     // Called even on pages where the protected parent never appears.
     // An ID reused in a different role invalidates the saved evidence.
     internal bool Conflicts(UInt128 directory, UInt128 child, long usn, uint reason) =>
         child == parent || files.ContainsKey(directory) ||
-        files.TryGetValue(child, out long seen) && usn > seen &&
+        files.TryGetValue(child, out var seen) && usn > seen.Usn &&
         (directory != parent || reason != FinalDelete);
 
     // An earlier refresh and status can both leave files in the NTFS
@@ -95,7 +94,7 @@ internal sealed class NtfsDeletes(UInt128 parentId)
                 ? confirm(target, child, usn) : FileState.Invalid,
             (source, allowLfs) => allowLfs && proof.IsUnlinkSource(source, target),
             () => query() is { } mark && mark.First <= first ? mark : null,
-            out var result) && result.Unlinks == moves.Count ? result.Pending : null;
+            out var result, out _) && result.Unlinks == moves.Count ? result.Pending : null;
 
         // A can close between B's move and startup. Its original move
         // may precede the replay for B. Match only the exact records
@@ -120,7 +119,6 @@ internal sealed class NtfsDeletes(UInt128 parentId)
             if (child == oldFile && file && reason == NewName &&
                 parent != 0 && parent != tmp.Id && parent != child)
             {
-                if (moves?.Count == InitialUnlinks.Limit) return false;
                 (moves ??= []).Add(child, (oldUsn, usn, parent));
             }
             oldFile = file && parent == tmp.Id && reason == OldName ? child : 0;
@@ -135,18 +133,21 @@ internal sealed class NtfsDeletes(UInt128 parentId)
         Func<UInt128, long, uint, bool>? closedBeforeWatch,
         Func<long, ReadOnlyMemory<byte>> read, Func<UInt128, long, FileState> confirm,
         Func<UInt128, bool, bool> outside, Func<JournalFence.Watermark?> query,
-        out Recovery recovery)
+        out Recovery recovery, out bool timedOut)
     {
         recovery = default;
+        timedOut = false;
         if (target == 0 || start.Next < 0 || !end.Covers(start) ||
             prior != null && prior.parent != target) return false;
+        budget.Extend();
+        if (!InTime(out timedOut)) return false;
         var result = new NtfsDeletes(target);
         if (prior?.First < end.First) prior = null;
         // A move captured at startup may still be in the unconsumed
         // range. Require it to occur at the same USN.
         if (prior != null)
             foreach (var (id, stamp) in prior.files)
-                if (stamp < start.Next) result.files.Add(id, stamp);
+                if (stamp.Usn < start.Next) result.files.Add(id, stamp);
 
         // Never use the new location to clear activity in a worktree,
         // Git directory or the parent of a configured input.
@@ -160,12 +161,18 @@ internal sealed class NtfsDeletes(UInt128 parentId)
             seed.CoveredBy(start) && seed.CoveredBy(end);
         bool anchored = false, seedClosed = false;
         UInt128 oldName = 0, oldParent = 0;
-        int moves = 0;
+        int moves = 0, oldBytes = 0;
         long position = start.Next;
-        budget.Extend();
         var history = new JournalFence.HistoryReader(budget, read);
-        if (!history.Replay(ref position, end.Next, Record) ||
-            moves + closed.Count == 0) return false;
+        // Only a check stopped by its deadline may defer a short probe.
+        // A conflict or failed lookup can finish at that same deadline.
+        bool moveTimedOut = false;
+        if (!history.Replay(ref position, end.Next, Record, budget.ReplayPages))
+        {
+            timedOut = history.TimedOut || moveTimedOut;
+            return false;
+        }
+        if (moves + closed.Count == 0) return false;
         long first = start.Next;
         if (inferred != null)
         {
@@ -175,29 +182,55 @@ internal sealed class NtfsDeletes(UInt128 parentId)
                 if (!closed.ContainsKey(id)) return false;
             first = seed.Usn;
             long prefix = first;
-            if (!valid || !new JournalFence.HistoryReader(budget, read)
-                .Replay(ref prefix, start.Next, Prefix) || !anchored) return false;
+            var priorHistory = new JournalFence.HistoryReader(budget, read);
+            if (!valid || !priorHistory.Replay(ref prefix, start.Next, Prefix) || !anchored)
+            {
+                timedOut = priorHistory.TimedOut;
+                return false;
+            }
         }
         foreach (var (source, allowLfs) in sources)
-            if (budget.Expired || !outside(source, allowLfs)) return false;
-        if (budget.Expired ||
+            if (!InTime(out timedOut) || !outside(source, allowLfs)) return false;
+        if (!InTime(out timedOut) ||
             query() is not { } latest || !latest.Covers(end) || latest.First > first)
             return false;
 
-        // A close in the suffix belongs to the next drain. Check it for
-        // conflicts without consuming it or advancing the main cursor.
-        if (latest.Next > end.Next && (!history.Replay(ref position, latest.Next, Record) ||
-            query() is not { } final || !final.Covers(latest) ||
-            final.First > first)) return false;
-        if (budget.Expired || inferred != null && !valid) return false;
+        // A close in the suffix belongs to the next drain. Check only
+        // the sampled range, bounded by its span and the same deadline.
+        // The main replay may already have used every page it read.
+        if (latest.Next > end.Next &&
+            (latest.Next - end.Next > budget.BeginHistory() ||
+             !history.Replay(ref position, latest.Next, Record, int.MaxValue) ||
+             query() is not { } final || !final.Covers(latest) ||
+             final.First > first))
+        {
+            timedOut = history.TimedOut;
+            return false;
+        }
+        if (!InTime(out timedOut)) return false;
         // A preview never consumes a close. The foreground drain must
         // still be able to replay that record from its original cursor.
         foreach (var (id, stamp) in closed)
             if (stamp < end.Next && (!probe || inferred?.Contains(id) == true))
                 result.files.Remove(id);
+        // Only live pairs need storage beyond this drain. Account for
+        // their original journal records, including variable-length names.
+        long bytes = 0;
+        foreach (var move in result.files.Values)
+        {
+            bytes += move.Bytes;
+            result.First = Math.Min(result.First, move.Usn);
+        }
+        if (!JournalFence.ReadBudget.CanGrow(bytes) || !InTime(out timedOut)) return false;
         recovery = new(result.files.Count == 0 ? null : result, verified,
             moves, inferred?.Count ?? 0);
         return true;
+
+        bool InTime(out bool expired)
+        {
+            expired = budget.Expired;
+            return !expired;
+        }
 
         bool Continues(UInt128 directory, UInt128 child, uint reason, uint source,
             FileAttributes attributes)
@@ -225,6 +258,7 @@ internal sealed class NtfsDeletes(UInt128 parentId)
                 rename = 0x3000, link = 0x10000, reparse = 0x100000;
             // A conflict may precede the first missing child in this read.
             if (valid) valid = Continues(directory, child, reason, source, attributes);
+            if (inferred != null && !valid) return false;
             bool folder = (attributes & FileAttributes.Directory) != 0;
             if (folder && (reason & (rename | reparse)) != 0 ||
                 sources.ContainsKey(child) &&
@@ -236,6 +270,7 @@ internal sealed class NtfsDeletes(UInt128 parentId)
             {
                 oldName = file && reason == OldName ? child : 0;
                 oldParent = directory;
+                oldBytes = history.RecordBytes;
                 return true;
             }
             if (!file) return false;
@@ -246,16 +281,16 @@ internal sealed class NtfsDeletes(UInt128 parentId)
             if (usn < end.Next && closedBeforeWatch?.Invoke(child, usn, reason) == true)
                 return true;
             if (reason == FinalDelete)
-                return result.files.TryGetValue(child, out long move) &&
-                    move < usn && closed.TryAdd(child, usn);
-            if (!paired || reason != NewName || usn >= end.Next ||
-                result.files.Count >= Limit || budget.Expired) return false;
-            if (prior != null && prior.files.TryGetValue(child, out long seen))
+                return result.files.TryGetValue(child, out var move) &&
+                    move.Usn < usn && closed.TryAdd(child, usn);
+            if (!paired || reason != NewName || usn >= end.Next) return false;
+            if (prior != null && prior.files.TryGetValue(child, out var seen))
             {
-                if (seen != usn) return false;
+                if (seen.Usn != usn) return false;
             }
             else
             {
+                if (!InTime(out moveTimedOut)) return false;
                 switch (confirm(child, usn))
                 {
                     case FileState.Verified:
@@ -269,7 +304,7 @@ internal sealed class NtfsDeletes(UInt128 parentId)
                         return false;
                 }
             }
-            if (!result.files.TryAdd(child, usn)) return false;
+            if (!result.files.TryAdd(child, (usn, oldBytes + history.RecordBytes))) return false;
             sources.TryAdd(oldParent, true);
             moves++;
             return true;
@@ -305,12 +340,13 @@ internal sealed unsafe partial class JournalFence
     }
 
     private bool ConfirmNtfsDeletes(UInt128 parent, Watermark start, Watermark end,
-        byte[] buffer, ReadBudget budget, out NtfsDeletes.Recovery recovery)
+        byte[] buffer, ReadBudget budget, out NtfsDeletes.Recovery recovery, out bool timedOut)
     {
         recovery = default;
+        timedOut = false;
         try
         {
-            if (budget.Expired || VolumeFormat != "NTFS") return false;
+            if (VolumeFormat != "NTFS") return false;
             var volume = FileIdentity.Read(_volume).Volume;
             bool unavailable = false;
             bool success = NtfsDeletes.Verify(parent, volume, start, end, budget,
@@ -326,8 +362,8 @@ internal sealed unsafe partial class JournalFence
                 },
                 (source, allowLfs) => allowLfs && snapshots?.IsUnlinkSource(source, parent) == true ||
                     OutsideWatch(source),
-                () => Query(_volume), out recovery);
-            if (!success && unavailable) GapDetail ??= "NTFS unlink unavailable";
+                () => Query(_volume), out recovery, out timedOut);
+            if (!success && !timedOut && unavailable) GapDetail ??= "NTFS unlink unavailable";
             return success;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)

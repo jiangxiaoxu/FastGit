@@ -331,7 +331,8 @@ public sealed class TrackedCacheTests
             new("Assets/Generated", ChangeKind.Removed)
         ];
         bool rules = false;
-        Assert.True(Observation.ScopeDeletions([new("Assets", 3, Created: 3)], changes, ref rules));
+        Assert.True(Observation.ScopeDeletions(
+            [new("Assets", 3, Created: 3, DirectCreated: 1)], changes, ref rules));
         Assert.False(rules);
         cache.Invalidate(changes);
         fills.Observe(changes);
@@ -346,6 +347,29 @@ public sealed class TrackedCacheTests
         Assert.NotNull(fills.Take(123, token, out var ids, out var delta));
         Assert.True(cache.Apply(Records((0, 1u), (1, 2u), (3, 4u)), ids, delta));
         Assert.Equal(new byte[] { 0x14 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void ANewSiblingInvalidatesItsWholeIndexRangeAndPendingChecks()
+    {
+        var cache = Verified(Index("Assets/Keep/file", "Assets/New/other",
+            "Assets/Old/file", "Code/edited"));
+        List<PathChange> changes =
+        [
+            new("Assets/Old/file", ChangeKind.Removed),
+            new("Assets/Old", ChangeKind.Removed),
+            new("Assets/New", ChangeKind.Added),
+            new("Assets/New/child", ChangeKind.Added),
+            new("Code/edited", ChangeKind.Modified)
+        ];
+        bool rules = false;
+        Assert.True(Observation.ScopeDeletions(
+            [new("Assets", 2, Created: 1, DirectCreated: 1)], changes, ref rules));
+        Assert.False(rules);
+        cache.Invalidate(changes);
+        Assert.Equal(new byte[] { 1 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((1, 2u), (2, 3u), (3, 4u)), [], changes));
+        Assert.Equal(new byte[] { 1 }, cache.Bitmap());
     }
 
     [Fact]

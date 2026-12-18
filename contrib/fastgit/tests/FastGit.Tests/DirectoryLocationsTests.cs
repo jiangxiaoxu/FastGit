@@ -63,6 +63,90 @@ public sealed class DirectoryLocationsTests
         Assert.False(cache.IsOutside(Second));
     }
 
+    [Theory]
+    [InlineData(8192, false)]
+    [InlineData(8192, true)]
+    [InlineData(8193, false)]
+    public void TopLevelDeletionsStayScopedAcrossTheOldLocalLimit(int count, bool repeat)
+    {
+        const string root = @"\\?\D:\Repo";
+        var cache = new DirectoryLocations();
+        cache.RememberLocal(First, "Scratch");
+        for (uint i = 1; i < count; i++)
+            cache.RememberLocal(new(i + 2, true), $"Other/{i}");
+        if (repeat) cache.RememberLocal(Second, "Other/1");
+        cache.EndBatch();
+
+        cache.Observe(First, 0x80000200);
+        var parent = new ParentId(1, true)
+        {
+            FirstChild = First.Value,
+            DeletedSubtree = true,
+            Edits = new() { Direct = 1, Removed = 2 }
+        };
+        List<DeletedTree>? trees = null;
+        Assert.True(CollectDirectory(root, root, [], parent, ref trees, cache));
+        cache.EndBatch();
+        Assert.NotNull(trees);
+        Assert.Equal("Scratch", Assert.Single(trees).KnownPath);
+        foreach (var notified in new[] { "Scratch", "scratch" })
+        {
+            List<PathChange> paths = [new(notified + "/file", ChangeKind.Removed),
+                new(notified, ChangeKind.Removed)];
+            bool rules = false;
+            Assert.True(Observation.ScopeDeletions(trees, paths, ref rules));
+            Assert.Equal(notified != "Scratch", rules);
+            Assert.Equal(new PathChange(notified, ChangeKind.Removed), Assert.Single(paths));
+        }
+    }
+
+    [Fact]
+    public void LocalRotationPreservesThePreviousGenerationAndRefreshedNames()
+    {
+        // 4096 entries of 984 UTF-16 characters plus 80 bytes fill 8 MiB.
+        const int capacity = 4096;
+        var path = string.Join("/", Enumerable.Repeat(new string('x', 196), 5));
+        var updated = path.ToUpperInvariant();
+        var cache = new DirectoryLocations();
+        uint next = 4;
+        ParentId Add()
+        {
+            var id = new ParentId(next++, true);
+            cache.RememberLocal(id, path);
+            return id;
+        }
+        string? Remove(ParentId id)
+        {
+            cache.Observe(id, 0x80000200);
+            return cache.RemovedName(new ParentId(1, true) { FirstChild = id.Value });
+        }
+
+        var oldest = Add();
+        var reused = Add();
+        var evicted = Add();
+        var promoted = Add();
+        for (int i = 4; i < capacity; i++) Add();
+        // Replacing a name in a full generation must credit its previous size.
+        cache.RememberLocal(evicted, "short");
+        cache.RememberLocal(evicted, path);
+
+        var middle = Add();
+        var moved = Add();
+        cache.RememberLocal(promoted, updated);
+        for (int i = 3; i < capacity; i++) Add();
+        cache.Observe(reused, 0x100);
+        Assert.Null(Remove(reused));
+        Assert.Equal(path, Remove(oldest));
+
+        var newest = Add();
+        Assert.Null(Remove(evicted));
+        Assert.Equal(updated, Remove(promoted));
+        Assert.Equal(path, Remove(middle));
+        Assert.Equal(path, Remove(newest));
+        cache.Observe(new(1, true), 0x1000);
+        Assert.Null(Remove(moved));
+    }
+
     [Fact]
     public void OnlyTheCompleteDirectoryIdFromThisDeletionCarriesAName()
     {
