@@ -289,6 +289,108 @@ function Test-LinkedWrites {
     $null = Assert-GeneratedStatus
 }
 
+function Assert-ColdUntrackedRead([string[]]$Command, $Expected, [switch]$Writable, [switch]$Override) {
+    $mode = if ($Override) { $Command[1] } else { "writable=$Writable" }
+    if ((Get-Stats).running) { throw "Expected a cold UNTR read for $mode" }
+    if ($Writable) {
+        [IO.File]::WriteAllText($trace, '')
+        $actual = Invoke-Program $client $Command -Environment @{ GIT_TRACE2_EVENT = $trace }
+    } else {
+        $actual = Read-Status $Command
+    }
+    Assert-ProgramEqual $actual $Expected "cold UNTR $mode"
+    $cold = Get-Stats
+    $supported = $cold.running -and $cold.journal -and
+        [IO.DriveInfo]::new($repo).DriveFormat -in 'NTFS', 'ReFS'
+    $leaves = Get-FastGitTraceValue $trace 'directory/untracked_cache'
+    if ($Override) {
+        if ($null -ne $leaves) { throw "Used the old UNTR rules for $mode" }
+    } elseif (($supported -or $null -ne $leaves) -and [int]$leaves -lt 1) {
+        throw "No clean UNTR leaf reused for $mode"
+    }
+    Assert-ProgramEqual (Read-Status $Command) $Expected "repeat UNTR $mode"
+    if ($supported) { Assert-Reuse $cold (Get-Stats) "hot UNTR $mode" }
+    if ($null -ne (Get-FastGitTraceValue $trace 'directory/prefetch_attempted')) {
+        throw "Unexpected directory prefetch during hot UNTR $mode"
+    }
+    if ($null -eq $leaves) { $leaves = 'bypassed' }
+    Write-Host "Cold UNTR $mode, reused leaves=$leaves."
+    $null = Invoke-Program $Exe @('self', 'stop')
+}
+
+function Test-ColdUntrackedCache([string]$Repo) {
+    [void][IO.Directory]::CreateDirectory($repo)
+    $null = Invoke-Native @('init', '-q', '-b', 'main')
+    $null = Invoke-Native @('config', 'core.autocrlf', 'false')
+    $null = Invoke-Native @('config', 'core.ignoreCase', 'true')
+    $null = Invoke-Native @('config', 'core.fsmonitor', 'false')
+    $null = Invoke-Native @('config', 'core.fscache', 'true')
+    $null = Invoke-Native @('config', 'core.untrackedCache', 'true')
+    $null = Invoke-Native @('config', 'status.showUntrackedFiles', 'all')
+    $store = "$sandbox/nested-store"
+    $null = Invoke-Native @('init', '-q', '--template=', '--separate-git-dir', $store, 'nested')
+    $head = [IO.File]::ReadAllText("$store/HEAD")
+    [IO.File]::WriteAllText("$store/HEAD", "invalid`n")
+    Set-FixtureFiles @{
+        '.gitignore' = "*.scratch`n"
+        'stable/one/anchor' = 'base'
+        'stable/two/anchor' = 'base'
+        'restored/anchor' = 'base'
+        'rules/.gitignore' = '*.tmp'
+        'rules/leaf/anchor' = 'base'
+        'rules/leaf/hidden.tmp' = 'hidden'
+        'nested/child' = 'visible'
+    }
+    # Let the natural directory timestamps precede the index by a clock tick.
+    Start-Sleep -Seconds 1
+    $null = Invoke-Native @('add', '--', '.gitignore', 'stable', 'restored', 'rules')
+    $null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+    $command = 'status', '--porcelain=v2', '-z', '-uall'
+    foreach ($pass in 1, 2) {
+        $seed = Invoke-Native $command
+        if ([Text.Encoding]::UTF8.GetString($seed.Stdout) -cne "? nested/child`0") {
+            throw "Unexpected stock Git status while priming UNTR (pass $pass)"
+        }
+    }
+    $index = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$repo/.git/index"))
+    if (!$index.Contains('UNTR') -or !$index.Contains("child`0")) { throw 'Missing stock UNTR fixture' }
+
+    # All three changes precede the first watch. No tracked path changes size.
+    $mtime = [IO.Directory]::GetLastWriteTimeUtc("$repo/restored")
+    Set-FixtureFiles @{ 'restored/new' = 'added'; 'rules/.gitignore' = '*.bak' }
+    [IO.Directory]::SetLastWriteTimeUtc("$repo/restored", $mtime)
+    [IO.File]::WriteAllText("$store/HEAD", $head)
+    $expected = Invoke-Native ($scan + $command)
+    $text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
+    foreach ($name in 'nested/', 'restored/new', 'rules/leaf/hidden.tmp') {
+        if (!$text.Contains("? $name`0")) { throw "Uncached Git missed $name" }
+    }
+    Assert-ColdUntrackedRead $command $expected
+    Assert-ColdUntrackedRead $command $expected -Writable
+    Assert-ProgramEqual (Invoke-Native (@('--no-optional-locks') + $command)) $expected 'Git after UNTR refresh'
+
+    # Only the per-command case policy changes after Git has hidden the file.
+    $name = "? rules/leaf/hidden.tmp`0"
+    foreach ($local in $true, $false) {
+        $rules = if ($local) { "*.TMP`n" } else { "*.tmp`n!*.TMP`n" }
+        $null = Invoke-Native @('config', 'core.ignoreCase', "$local")
+        Set-FixtureFiles @{ 'rules/.gitignore' = $rules }
+        $null = Invoke-Native @('-c', 'core.untrackedCache=false', 'add', '--', 'rules/.gitignore')
+        foreach ($pass in 1, 2) {
+            $seed = Invoke-Native $command
+            if ([Text.Encoding]::UTF8.GetString($seed.Stdout).Contains($name)) {
+                throw "Git did not hide the file with core.ignoreCase=$local"
+            }
+        }
+        $query = @('-c', "core.ignoreCase=$(!$local)") + $command
+        $expected = Invoke-Native ($scan + $query)
+        if (![Text.Encoding]::UTF8.GetString($expected.Stdout).Contains($name)) {
+            throw "The override did not expose the file with $($query[1])"
+        }
+        Assert-ColdUntrackedRead $query $expected -Override
+    }
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Native @('init', '-q', '-b', 'main')
@@ -418,6 +520,7 @@ try {
         Assert-ProgramEqual (Invoke-Program $client @('status')) (Invoke-Native ($scan + 'status')) `
             "optional status, core.fsmonitor=$monitor"
     }
+    Test-ColdUntrackedCache "$sandbox/cold"
     Write-Host 'Discovery and incremental Tools edits matched uncached Git.'
 } finally {
     try {
@@ -427,6 +530,6 @@ try {
             ) -Environment $native -ExpectedExit -1
         }
     } finally {
-        Remove-TestSandbox @($repo)
+        Remove-TestSandbox @($repo, "$sandbox/cold")
     }
 }

@@ -1281,10 +1281,18 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 				 (pos = index_name_pos(istate, fname, strlen(fname))) >= 0 &&
 				 !ce_stage(istate->cache[pos]) &&
 				 ce_uptodate(istate->cache[pos]) &&
-				 !would_convert_to_git(istate, fname))
-				oidcpy(&oid_stat->oid,
-				       &istate->cache[pos]->oid);
-			else
+				 !would_convert_to_git(istate, fname)) {
+#ifdef WITH_FASTGIT
+				/* A stat match can hide an equal-size edit. Compare
+				 * the actual bytes with the blob Git used for UNTR,
+				 * excluding the LF appended for the parser above. */
+				if (fastgit_check_others)
+					hash_object_file(the_hash_algo, buf, size - 1,
+							 OBJ_BLOB, &oid_stat->oid);
+				else
+#endif
+					oidcpy(&oid_stat->oid, &istate->cache[pos]->oid);
+			} else
 				hash_object_file(the_hash_algo, buf, size,
 						 OBJ_BLOB, &oid_stat->oid);
 			fill_stat_data(&oid_stat->stat, &st);
@@ -2623,6 +2631,44 @@ static void record_untracked(struct cached_dir *cdir, const char *name)
 	add_untracked(cdir->untracked, name);
 }
 
+#ifdef WITH_FASTGIT
+/*
+ * The parent was actually opened, so Git has already checked its rules
+ * and decided to recurse. For a tracked leaf with no local rules or
+ * untracked names, validate Git's empty UNTR node against the very same
+ * parent listing. This also avoids enumerating it just to look for an
+ * absent .gitignore. Never accept a collapsed directory or a cached name.
+ */
+static int reuse_untracked_leaf(struct dir_struct *dir,
+				struct untracked_cache_dir *node,
+				struct index_state *istate,
+				const struct strbuf *path, int check_only)
+{
+	const struct stat_data *sd;
+	struct stat st;
+	int coherent;
+
+	if (!dir->internal.fastgit_use_untracked || !fastgit_check_others ||
+	    !node || !node->valid || !path->len || check_only || node->check_only ||
+	    node->dirs_nr || node->untracked_nr || !is_null_oid(&node->exclude_oid))
+		return 0;
+
+	sd = &node->stat_data;
+	dir->internal.fastgit_leaf_candidates++;
+	if (fscache_lstat_directory(path->buf, &st, &coherent) || !coherent ||
+	    match_stat_data_racy(istate, sd, &st) ||
+	    sd->sd_mtime.nsec != ST_MTIME_NSEC(st) ||
+	    sd->sd_ctime.sec != (unsigned int)st.st_ctime ||
+	    sd->sd_ctime.nsec != ST_CTIME_NSEC(st) ||
+	    directory_exists_in_index(istate, path->buf, path->len - 1) != index_directory)
+		return 0;
+
+	node->fastgit_seen = 1;
+	dir->internal.fastgit_leaf_hits++;
+	return 1;
+}
+#endif
+
 static int valid_cached_dir(struct dir_struct *dir,
 			    struct untracked_cache_dir *untracked,
 			    struct index_state *istate,
@@ -2672,20 +2718,34 @@ static int valid_cached_dir(struct dir_struct *dir,
 }
 
 #ifdef WITH_FASTGIT
+/* A partial directory stream must not become a valid empty UNTR leaf
+ * just because close_cached_dir() is about to finish the walk. */
+static void untracked_read_failed(struct dir_struct *dir, struct cached_dir *cdir)
+{
+	struct untracked_cache_dir *node = cdir->reopened ? cdir->reopened : cdir->untracked;
+	int saved_errno = errno;
+
+	fastgit_check_others = 0;
+	dir->internal.fastgit_read_error = 1;
+	if (node) {
+		invalidate_directory(dir->untracked, node);
+		cdir->untracked = NULL;
+	}
+	errno = saved_errno;
+}
+
 /* A malformed gitfile or an uncacheable ignore file blocks publication
  * to the daemon. Git can still maintain UNTR after a successful walk. */
-static struct dirent *read_disk_entry(struct dir_struct *dir, DIR *fdir)
+static struct dirent *read_disk_entry(struct dir_struct *dir, struct cached_dir *cdir)
 {
 	struct dirent *de;
 
 	if (!dir->internal.fastgit)
-		return readdir_skip_dot_and_dotdot(fdir);
+		return readdir_skip_dot_and_dotdot(cdir->fdir);
 	errno = 0;
-	de = readdir_skip_dot_and_dotdot(fdir);
-	if (!de && errno) {
-		fastgit_check_others = 0;
-		dir->internal.fastgit_read_error = 1;
-	}
+	de = readdir_skip_dot_and_dotdot(cdir->fdir);
+	if (!de && errno)
+		untracked_read_failed(dir, cdir);
 	return de;
 }
 
@@ -2718,7 +2778,7 @@ static void order_reopened_directory(struct dir_struct *dir,
 		struct string_list_item *item;
 		struct untracked_cache_dir *child = NULL;
 
-		de = read_disk_entry(dir, cdir->fdir);
+		de = read_disk_entry(dir, cdir);
 		if (!de)
 			break;
 		if (DTYPE(de) == DT_DIR)
@@ -2810,6 +2870,10 @@ static int open_cached_dir(struct cached_dir *cdir,
 
 	memset(cdir, 0, sizeof(*cdir));
 	cdir->untracked = untracked;
+#ifdef WITH_FASTGIT
+	if (reuse_untracked_leaf(dir, untracked, istate, path, check_only))
+		return 0;
+#endif
 	if (valid_cached_dir(dir, untracked, istate, path, check_only)) {
 #ifdef WITH_FASTGIT
 		if (fastgit_directory_refreshing(dir)) {
@@ -2827,8 +2891,8 @@ static int open_cached_dir(struct cached_dir *cdir,
 	cdir->fdir = opendir(c_path);
 	if (!cdir->fdir) {
 #ifdef WITH_FASTGIT
-		fastgit_check_others = 0;
-		dir->internal.fastgit_read_error = 1;
+		if (dir->internal.fastgit)
+			untracked_read_failed(dir, cdir);
 #endif
 		warning_errno(_("could not open directory '%s'"), c_path);
 	}
@@ -2862,7 +2926,7 @@ static int read_cached_dir(struct cached_dir *cdir,
 			cdir->d_type = item->util ? (int)(intptr_t)item->util - 1 : DT_DIR;
 			return 0;
 		}
-		de = read_disk_entry(dir, cdir->fdir);
+		de = read_disk_entry(dir, cdir);
 #else
 		de = readdir_skip_dot_and_dotdot(cdir->fdir);
 #endif

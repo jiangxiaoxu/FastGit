@@ -217,6 +217,27 @@ function Test-UntrackedTransitions {
     }
     Assert-UntrackedStatus 'Racy UNTR' -Racy
     Assert-UntrackedStatus 'Settled UNTR' -Hot
+
+    # The first lock-free normal read can borrow the clean writable view.
+    $reader = @('--no-optional-locks') + $command
+    if ($bundled) { $beforeRead = Get-Stats }
+    Assert-NoWrite $reader
+    if ($bundled) {
+        $afterRead = Get-Stats
+        if ($beforeRead.overflows -eq $afterRead.overflows -and
+            (($beforeRead.journal -and $afterRead.journal) -or [IO.DriveInfo]::new($repo).DriveFormat -eq 'NTFS')) {
+            $events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+            $visits = @($events | Where-Object {
+                $_.sid -eq $events[0].sid -and $_.event -eq 'data' -and $_.key -eq 'directories-visited'
+            } | ForEach-Object { [int]$_.value })
+            $hit = Get-FastGitTraceValue $trace 'directory/hit'
+            $borrowed = Get-FastGitTraceValue $trace 'directory/borrowed'
+            if ($hit -ne 1 -or $borrowed -ne 1 -or $visits.Count -ne 1 -or $visits[0] -ne 0) {
+                throw "Expected a borrowed directory hit. Hit [$hit], borrowed [$borrowed], visits [$visits]"
+            }
+        }
+    }
+
     $saved = "$sandbox/saved.index"
     foreach ($change in 'add', 'remove', 'nested') {
         [IO.File]::Copy($reference.GIT_INDEX_FILE, $saved, $true)
@@ -224,7 +245,17 @@ function Test-UntrackedTransitions {
         if ($change -eq 'remove') { [IO.File]::Delete("$repo/$dir/fresh.txt") }
         else { Write-FixtureFile "$dir/fresh.txt" fresh }
         [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime.AddMinutes(10 + [int]($change -eq 'remove')))
+        if ($change -ne 'nested') {
+            Assert-NoWrite $reader
+            if ($bundled -and (Get-FastGitTraceValue $trace 'directory/borrowed') -eq 1) {
+                throw "Borrowed a dirty directory view after $change"
+            }
+        }
         Assert-UntrackedStatus "Publish $change"
+        if ($change -ne 'nested' -and ![Linq.Enumerable]::SequenceEqual(
+            [IO.File]::ReadAllBytes($index), [IO.File]::ReadAllBytes($reference.GIT_INDEX_FILE))) {
+            throw "Index differs from Git after $change"
+        }
         # Restore immediately after removal, before any read of the new index.
         if ($change -ne 'remove') { Assert-UntrackedStatus "Confirm $change" -Hot }
         [IO.File]::Copy($saved, $reference.GIT_INDEX_FILE, $true)
@@ -334,6 +365,44 @@ function Test-UntrackedTransitions {
             Assert-ReopenedStatus 'Deleted sibling before early stop'
         }
     }
+
+    # Invalidate the earlier -uall view. Reopen the collapsed a/ path
+    # and the directory replacing a tracked file, but retain sub/.
+    [void][IO.Directory]::CreateDirectory("$repo/other/deep/a/child")
+    Write-FixtureFile other/deep/a.txt sibling
+    Write-FixtureFile other/deep/a/child/.gitignore '*.tmp'
+    Write-FixtureFile other/deep/a/child/hidden.tmp hidden
+    Write-FixtureFile other/deep/a/child/visible visible
+    [IO.File]::Move("$repo/dirty.txt", "$repo/dirty.txt.bak")
+    [void][IO.Directory]::CreateDirectory("$repo/dirty.txt")
+    Write-FixtureFile dirty.txt/new visible
+    foreach ($dir in 'other/deep/a/child', 'other/deep/a', 'other/deep', 'other', 'dirty.txt', '.') {
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime.AddMinutes(22))
+    }
+    $command = 'status', '-sb', '-unormal'
+    [IO.File]::Copy($index, $reference.GIT_INDEX_FILE, $true)
+    Assert-UntrackedStatus 'Prepare normal view for -uall'
+    if (!(Get-UntrackedCache).Contains("a/`0")) { throw 'Missing folded a/ in UNTR' }
+    Assert-UntrackedStatus 'Warm normal view for -uall' -Hot
+    $expanded = Invoke-Program $git ($uncached + $status)
+    Assert-ProgramEqual (Invoke-Program $git $readOnly) $expanded 'Stock -uall without UNTR'
+    $beforeRead = Get-Stats
+    foreach ($pass in 1, 2) {
+        Assert-NoWrite $readOnly
+        $afterRead = Get-Stats
+        if ($beforeRead.overflows -eq $afterRead.overflows -and
+            (($beforeRead.journal -and $afterRead.journal) -or [IO.DriveInfo]::new($repo).DriveFormat -eq 'NTFS')) {
+            $borrowed = Get-FastGitTraceValue $trace 'directory/borrowed'
+            $reused = Get-FastGitTraceValue $trace 'directory/reused'
+            if ($borrowed -ne 1 -or $reused -lt 1 -or
+                $null -ne (Get-FastGitTraceValue $trace 'directory/hit') -or
+                $null -ne (Get-FastGitTraceValue $trace 'directory/published') -or
+                $null -ne (Get-FastGitTraceValue $trace 'directory/prefetched')) {
+                throw "Expected read-only -uall reuse on pass $pass. Borrowed [$borrowed], reused [$reused]"
+            }
+        }
+    }
+    Assert-UntrackedStatus 'Writable normal view after -uall' -Hot
 }
 
 function Test-UntrackedWrite {

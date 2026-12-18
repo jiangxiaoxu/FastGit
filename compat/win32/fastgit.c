@@ -518,6 +518,7 @@ static int read_view(struct repository *repo, const struct index_version *v,
 		cache_free(reply.block);
 		goto done;
 	}
+	view->kind = kind;
 	view->root = root;
 	view->data = reply.block;
 	view->len = reply.len;
@@ -534,13 +535,19 @@ done:
 }
 
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
-			const unsigned char key[32], struct fastgit_view *view)
+			const unsigned char *key, size_t key_len, struct fastgit_view *view)
 {
+	const char *phase = kind == FASTGIT_TRACKED ? "tracked-begin" : "directory-begin";
+	int ok;
+
 	if (!fastgit_cache_enabled(istate) ||
 	    (kind == FASTGIT_TRACKED &&
 	     istate->cache_nr != (unsigned int)version.entries))
 		return 0;
-	if (!read_view(istate->repo, &version, kind, key, 32, view))
+	trace2_region_enter("fastgit", phase, istate->repo);
+	ok = read_view(istate->repo, &version, kind, key, key_len, view);
+	trace2_region_leave("fastgit", phase, istate->repo);
+	if (!ok)
 		return 0;
 	if (kind == FASTGIT_DIRECTORY && view->dirty_len)
 		trace2_data_intmax("fastgit", istate->repo, "directory/dirty_bytes", view->dirty_len);
@@ -550,10 +557,14 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len)
 {
+	const char *phase = view->kind == FASTGIT_TRACKED ? "tracked-publish" : "directory-publish";
 	int saved_errno = errno;
-	int accepted = len <= INT_MAX && extra_len <= INT_MAX &&
-		cache_publish(view->root, view->token, data, len, extra, extra_len);
+	int accepted;
 
+	trace2_region_enter("fastgit", phase, NULL);
+	accepted = len <= INT_MAX && extra_len <= INT_MAX &&
+		cache_publish(view->root, view->token, data, len, extra, extra_len);
+	trace2_region_leave("fastgit", phase, NULL);
 	errno = saved_errno;
 	return accepted;
 }

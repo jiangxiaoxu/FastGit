@@ -16,6 +16,8 @@
 #include "fastgit-preload.h"
 #include "lazyload.h"
 #include "wsl.h"
+#include <winternl.h>
+#include <ntstatus.h>
 
 /*
  * FileStatBasicByNameInfo supplies both the stat and the full ReFS ID
@@ -31,6 +33,13 @@ struct file_stat_by_name {
 };
 
 typedef BOOL (WINAPI *stat_by_name_fn)(LPCWSTR, int, void *, ULONG);
+typedef NTSTATUS (NTAPI *relative_stat_fn)(POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+					   PVOID, ULONG, FILE_INFORMATION_CLASS);
+
+struct relative_lookup {
+	relative_stat_fn query;
+	int by_name;
+};
 
 /* Also the wire format. A zero ID revokes an earlier clean bit. */
 struct tracked_entry {
@@ -42,6 +51,9 @@ struct fastgit_listing {
 	struct index_state *index;
 	struct fastgit_view view;
 	stat_by_name_fn stat_by_name;
+	relative_stat_fn relative_stat;
+	HANDLE root;
+	volatile LONG by_name;
 	struct tracked_entry *entries;
 	size_t alloc;
 	unsigned int full_nr, next_pos;
@@ -254,19 +266,18 @@ static struct fastgit_listing *begin_scan(struct index_state *istate)
 	/* Keep the native path for WSL mode bits and transformed indexes. */
 	if (!are_wsl_compatible_mode_bits_enabled() && !cfg->apply_sparse_checkout &&
 	    !(istate->cache_changed & (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) &&
-	    fastgit_cache_enabled(istate) && INIT_PROC_ADDR(GetFileInformationByName)) {
+	    INIT_PROC_ADDR(GetFileInformationByName)) {
 		scan->stat_by_name = GetFileInformationByName;
-		scan->ticket = fastgit_cache_begin(istate, FASTGIT_TRACKED, key, &scan->view);
+		scan->ticket = fastgit_cache_begin(istate, FASTGIT_TRACKED, key,
+						  sizeof(key), &scan->view);
 		if (scan->ticket && scan->view.hit &&
 		    (!scan->view.data || scan->view.len != DIV_ROUND_UP((size_t)istate->cache_nr, 8))) {
 			fastgit_cache_release(&scan->view);
 			scan->ticket = 0;
 		}
 	}
-	if (!scan->ticket) {
-		scan->stat_by_name = NULL;
+	if (!scan->ticket)
 		scan->view.hit = 0;
-	}
 	/* No leading-path result from before the ticket can certify a file. */
 	flush_fscache();
 	invalidate_lstat_cache();
@@ -280,37 +291,109 @@ static int has_id(const struct tracked_entry *entry)
 	return memcmp(entry->id, zero, sizeof(zero)) != 0;
 }
 
+static int use_stat(const struct fastgit_listing *scan, const char *path,
+		    struct file_stat_by_name *info, struct stat *st, unsigned char *id)
+{
+	if ((info->attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+	    info->links != 1 || (scan->ticket && info->volume != scan->view.volume))
+		return 0;
+
+	/* Match mingw_lstat, including creation time as ctime. */
+	memset(st, 0, sizeof(*st));
+	st->st_nlink = 1;
+	st->st_mode = file_attr_to_st_mode(info->attributes, 0, path);
+	st->st_size = info->size.QuadPart;
+	filetime_to_timespec(&info->accessed, &st->st_atim);
+	filetime_to_timespec(&info->written, &st->st_mtim);
+	filetime_to_timespec(&info->created, &st->st_ctim);
+	if (scan->ticket)
+		memcpy(id, info->id, sizeof(info->id));
+	return 1;
+}
+
 static int read_stat(const struct fastgit_listing *scan, const char *path,
 		     struct stat *st, unsigned char *id)
 {
 	struct file_stat_by_name info;
 	wchar_t name[MAX_LONG_PATH];
 
-	if (!scan->stat_by_name || xutftowcs_long_path(name, path) < 0 ||
+	if (!scan->ticket || xutftowcs_long_path(name, path) < 0 ||
 	    !scan->stat_by_name(name, 3, &info, sizeof(info)) ||
-	    (info.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-	    info.links != 1 || info.volume != scan->view.volume)
+	    !use_stat(scan, path, &info, st, id))
 		return mingw_lstat(path, st);
-
-	/* Match mingw_lstat, including creation time as ctime. */
-	memset(st, 0, sizeof(*st));
-	st->st_nlink = 1;
-	st->st_mode = file_attr_to_st_mode(info.attributes, 0, path);
-	st->st_size = info.size.QuadPart;
-	filetime_to_timespec(&info.accessed, &st->st_atim);
-	filetime_to_timespec(&info.written, &st->st_mtim);
-	filetime_to_timespec(&info.created, &st->st_ctim);
-	memcpy(id, info.id, sizeof(info.id));
 	return 0;
+}
+
+static void prepare_relative_stat(struct fastgit_listing *scan)
+{
+	DECLARE_PROC_ADDR(ntdll.dll, NTSTATUS, NTAPI, NtQueryInformationByName,
+			  POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PVOID, ULONG,
+			  FILE_INFORMATION_CLASS);
+	int saved_errno = errno;
+
+	if (scan->nr > 1 && scan->stat_by_name && repo_protect_ntfs(scan->index->repo) &&
+	    INIT_PROC_ADDR(NtQueryInformationByName)) {
+		scan->root = CreateFileW(L".", FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+					 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+					 NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+		if (scan->root != INVALID_HANDLE_VALUE)
+			scan->relative_stat = NtQueryInformationByName;
+	}
+	errno = saved_errno;
+}
+
+/* Resolve the entire path and get the single-link identity in one lookup.
+ * On any failure, including a reparse, keep Git's leading-path check. */
+static int try_relative_stat(const struct fastgit_listing *scan,
+			     struct relative_lookup *lookup, const struct cache_entry *ce,
+			     struct stat *st, unsigned char *id)
+{
+	struct file_stat_by_name info;
+	OBJECT_ATTRIBUTES attrs = { 0 };
+	IO_STATUS_BLOCK io = { 0 };
+	NTSTATUS status;
+	UNICODE_STRING name;
+	wchar_t buf[MAX_PATH];
+	int len = xutftowcs_path(buf, ce->name);
+
+	/* Leave long paths and Win32 name translation to the regular path. */
+	if (len <= 0 || is_dir_sep(buf[0]) || buf[1] == L':' ||
+	    !verify_path(ce->name, ce->ce_mode))
+		return 0;
+	for (int i = 0; i < len; i++) {
+		if (buf[i] == L'/')
+			buf[i] = L'\\';
+		/* Win32 also recognizes COM/LPT with superscript digits. */
+		else if (buf[i] == 0xb9 || buf[i] == 0xb2 || buf[i] == 0xb3)
+			return 0;
+	}
+	name.Buffer = buf;
+	name.Length = len * sizeof(*buf);
+	name.MaximumLength = sizeof(buf);
+	InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+				   scan->root, NULL);
+	/* FileStatBasicInformation postdates the API. Stop probing unsupported
+	 * systems in this worker, but keep trying after path-specific errors. */
+	status = lookup->query(&attrs, &io, &info, sizeof(info), (FILE_INFORMATION_CLASS)77);
+	if (!status)
+		status = io.Status;
+	if (status || io.Information != sizeof(info)) {
+		if (!status || status == STATUS_INVALID_PARAMETER ||
+		    status == STATUS_INVALID_INFO_CLASS || status == STATUS_INFO_LENGTH_MISMATCH ||
+		    status == STATUS_NOT_IMPLEMENTED || status == STATUS_NOT_SUPPORTED ||
+		    status == STATUS_INVALID_DEVICE_REQUEST)
+			lookup->query = NULL;
+		return 0;
+	}
+	return use_stat(scan, ce->name, &info, st, id);
 }
 
 static int match_entry(struct fastgit_listing *scan, const struct cache_entry *ce,
 		       struct tracked_entry *entry,
-		       struct stat *st, int *err)
+		       struct stat *st, int err)
 {
-	*err = read_stat(scan, ce->name, st, entry->id);
-	if (*err || ie_match_stat(scan->index, ce, st,
-				  CE_MATCH_RACY_IS_DIRTY | CE_MATCH_IGNORE_FSMONITOR)) {
+	if (err || ie_match_stat(scan->index, ce, st,
+				 CE_MATCH_RACY_IS_DIRTY | CE_MATCH_IGNORE_FSMONITOR)) {
 		memset(entry->id, 0, sizeof(entry->id));
 		return 0;
 	}
@@ -379,19 +462,26 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 	}
 	*pending = scan->nr;
 	*limit = !scan->ticket || scan->view.refs ? 4 : 16;
+	prepare_relative_stat(scan);
 	return scan;
 }
 
 static int check_entry(struct fastgit_listing *scan, struct cache_def *cache,
-		       struct tracked_entry *entry)
+		       struct tracked_entry *entry, struct relative_lookup *lookup)
 {
 	struct cache_entry *ce = scan->index->cache[entry->pos];
 	struct stat st;
-	int err;
+	int err = 0;
 
-	if (threaded_has_symlink_leading_path(cache, ce->name, ce_namelen(ce)))
-		return 0;
-	if (match_entry(scan, ce, entry, &st, &err))
+	if (lookup && lookup->query &&
+	    try_relative_stat(scan, lookup, ce, &st, entry->id)) {
+		lookup->by_name++;
+	} else {
+		if (threaded_has_symlink_leading_path(cache, ce->name, ce_namelen(ce)))
+			return 0;
+		err = read_stat(scan, ce->name, &st, entry->id);
+	}
+	if (match_entry(scan, ce, entry, &st, err))
 		ce_mark_uptodate(ce);
 	return 1;
 }
@@ -436,7 +526,7 @@ void fastgit_check_serial(struct index_state *istate, const struct cache_entry *
 		if (!serial->ticket)
 			return;
 		entry = (struct tracked_entry){ .pos = pos };
-		check_entry(serial, &serial->leading, &entry);
+		check_entry(serial, &serial->leading, &entry, NULL);
 		if (has_id(&entry) || bit_set(serial, pos))
 			append_entry(serial, &entry);
 	}
@@ -455,6 +545,7 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count)
 {
 	struct cache_def cache = CACHE_DEF_INIT;
+	struct relative_lookup lookup = { .query = scan->relative_stat };
 	int checked = 0;
 
 	if (offset >= scan->nr)
@@ -462,7 +553,9 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 	if (count > scan->nr - offset)
 		count = scan->nr - offset;
 	for (unsigned int i = offset; i < offset + count; i++)
-		checked += check_entry(scan, &cache, scan->entries + i);
+		checked += check_entry(scan, &cache, scan->entries + i, &lookup);
+	if (lookup.by_name)
+		InterlockedExchangeAdd(&scan->by_name, lookup.by_name);
 	cache_def_clear(&cache);
 	return checked;
 }
@@ -470,6 +563,12 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 void fastgit_end_preload(struct fastgit_listing *scan)
 {
 	unsigned int added = 0;
+
+	if (scan->relative_stat) {
+		CloseHandle(scan->root);
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/by_name",
+				   scan->by_name);
+	}
 
 	/* Only the main thread may update the index's shared FSMN state. */
 	scan->checked = scan->nr;
@@ -512,7 +611,8 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 	if (clean_hit(scan, pos, ce))
 		return 1;
 	scan->checked++;
-	clean = match_entry(scan, ce, &entry, st, stat_err);
+	*stat_err = read_stat(scan, path, st, entry.id);
+	clean = match_entry(scan, ce, &entry, st, *stat_err);
 	saved_errno = errno;
 	/* ls-files checks the leaf directly. Only export matches which
 	 * would also pass the worktree diff's leading path check. */

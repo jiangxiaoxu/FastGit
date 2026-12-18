@@ -76,6 +76,9 @@ struct fsentry {
 
 	/* Length of name. */
 	unsigned short len;
+#ifdef WITH_FASTGIT
+	unsigned char coherent_directory;
+#endif
 	/*
 	 * Name of the entry. For directory listings: relative path of the
 	 * directory, without trailing '/' (empty for cwd()). For file entries:
@@ -213,6 +216,14 @@ static struct fsentry *fseentry_create_entry(struct fscache *cache,
 
 	fse = fsentry_alloc(cache, list, buf, len);
 
+#ifdef WITH_FASTGIT
+	/* Keep the change-time check from the same directory enumeration
+	 * as the stat. Restoring LastWriteTime need not restore ChangeTime. */
+	fse->coherent_directory = (fdata->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+		!(fdata->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+		fdata->LastWriteTime.QuadPart > 0 &&
+		fdata->ChangeTime.QuadPart == fdata->LastWriteTime.QuadPart;
+#endif
 	fse->reparse_tag =
 		fdata->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ?
 		fdata->EaSize : 0;
@@ -767,7 +778,8 @@ void fscache_flush(void)
  * Lstat replacement, uses the cache if enabled, otherwise redirects to
  * mingw_lstat.
  */
-int fscache_lstat(const char *filename, struct stat *st)
+static int do_fscache_lstat(const char *filename, struct stat *st,
+			    int *coherent MAYBE_UNUSED)
 {
 	int dirlen, base, len;
 #pragma GCC diagnostic push
@@ -826,10 +838,32 @@ int fscache_lstat(const char *filename, struct stat *st)
 	st->st_mtim = fse->u.s.st_mtim;
 	st->st_ctim = fse->u.s.st_ctim;
 
+#ifdef WITH_FASTGIT
+	/* The normal cache lookup may have folded the case of either key. */
+	if (coherent && fse->list && fse->coherent_directory && S_ISDIR(st->st_mode) &&
+	    !strcmp(fse->list->dirent.d_name, key[0].u.ent.dirent.d_name) &&
+	    !strcmp(fse->dirent.d_name, key[1].u.ent.dirent.d_name))
+		*coherent = 1;
+#endif
 	/* don't forget to release fsentry */
 	fsentry_release(fse);
 	return 0;
 }
+
+int fscache_lstat(const char *filename, struct stat *st)
+{
+	return do_fscache_lstat(filename, st, NULL);
+}
+
+#ifdef WITH_FASTGIT
+int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent)
+{
+	*coherent = 0;
+	if (lstat != fscache_lstat)
+		return lstat(filename, st);
+	return do_fscache_lstat(filename, st, coherent);
+}
+#endif
 
 /*
  * is_mount_point() replacement, uses cache if enabled, otherwise falls

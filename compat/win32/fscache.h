@@ -31,6 +31,9 @@ struct fscache *fscache_getcache(void);
 #define getcache_fscache() fscache_getcache()
 
 #ifdef WITH_FASTGIT
+/* Report matching change and write times only for an exact directory entry. */
+int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent);
+
 struct fscache_path {
 	const char *name;
 	unsigned int len;

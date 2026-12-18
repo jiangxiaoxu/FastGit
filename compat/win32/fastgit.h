@@ -24,6 +24,7 @@ struct fastgit_view {
 	size_t len;
 	const char *dirty;
 	size_t dirty_len;
+	enum fastgit_cache_kind kind;
 	int hit;
 	int refs;
 	uint64_t volume;
@@ -37,7 +38,7 @@ void fastgit_end_index(void);
 int fastgit_verify_index(const struct index_state *istate, int fd);
 int fastgit_cache_enabled(struct index_state *istate);
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
-			const unsigned char key[32], struct fastgit_view *view);
+			const unsigned char *key, size_t key_len, struct fastgit_view *view);
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len);
 void fastgit_cache_release(struct fastgit_view *view);
