@@ -24,7 +24,16 @@ internal readonly record struct IndexVersion(FileIdentity Id, long ChangeTime,
     }
 }
 internal sealed record CacheRequest(string Root, string GitDir, string CommonDir,
-    string IndexPath, IndexVersion Version, CacheKind Kind, byte[] Key);
+    string IndexPath, IndexVersion Version, CacheKind Kind, byte[] Key)
+{
+    // A status can present its previous tracked ticket after the walk
+    // keys. The ticket lives for one handoff and never identifies a view.
+    internal bool DirectoryPair => Kind == CacheKind.Directory &&
+        Key.Length is CacheProtocol.DirectoryPairSize or CacheProtocol.PreloadedPairSize;
+    internal Guid PreloadToken => Kind == CacheKind.Directory &&
+        Key.Length is CacheProtocol.PreloadedKeySize or CacheProtocol.PreloadedPairSize
+        ? new Guid(Key.AsSpan(^16)) : default;
+}
 internal sealed record CacheReply(Guid Token, bool Hit, bool Refs, byte[] Data,
     byte[] Dirty);
 
@@ -83,7 +92,7 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             // A compatible view belongs to the writable walk. A read-only
             // caller may borrow a complete hit but cannot publish to it.
             CacheKind.Directory => Token != default ||
-                request.Key.Length == CacheProtocol.DirectoryPairSize && Hit && Length > 0 && Extra == 0,
+                request.DirectoryPair && Hit && Length > 0 && Extra == 0,
             CacheKind.Seed => Token == default && Length == 0 && Extra == 0,
             CacheKind.Lookup => Hit && Token == default && Extra == 0 &&
                 Length == sizeof(int) + request.Version.HashLength,
@@ -100,6 +109,8 @@ internal static class CacheProtocol
     internal const int DirtyLimit = 16 * 1024 * 1024;
     internal const int KeySize = SHA256.HashSizeInBytes;
     internal const int DirectoryPairSize = 2 * KeySize;
+    internal const int PreloadedKeySize = KeySize + 16;
+    internal const int PreloadedPairSize = DirectoryPairSize + 16;
     internal const int VersionSize = 88;
     private const int Prefix = sizeof(int) + VersionSize;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -173,7 +184,8 @@ internal static class CacheProtocol
             version.Entries < -1 || (request.Kind switch
             {
                 CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize,
-                CacheKind.Directory => version.Entries < 0 || key.Length is not (KeySize or DirectoryPairSize),
+                CacheKind.Directory => version.Entries < 0 ||
+                    key.Length is not (KeySize or DirectoryPairSize) && request.PreloadToken == default,
                 CacheKind.Seed => key.Length != 0 || version.Entries < 0,
                 CacheKind.Lookup => version != version.Metadata || key.Length < 2 || key[0] > 3 ||
                     key.AsSpan(1).Contains((byte)0) || Utf8.GetCharCount(key.AsSpan(1)) == 0,

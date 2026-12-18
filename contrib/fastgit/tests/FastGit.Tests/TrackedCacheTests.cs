@@ -257,6 +257,27 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
+    public void DirectoryIdsAllowInvalidationButCannotProveSingleLinkWrites()
+    {
+        var cache = Verified(Index("b", "c"));
+        var events = Enumerable.Repeat(new PathChange("b", ChangeKind.Modified), 129).ToArray();
+        UInt128 id = (UInt128)1 << 96;
+        Assert.False(cache.Apply(Records((2, id)), [], singleLink: false));
+        Assert.NotNull(JournalFence.TrackedWrites.Capture(cache, events));
+        Assert.True(cache.Apply(Records((0, id)), [], singleLink: false));
+        Assert.Null(JournalFence.TrackedWrites.Capture(cache, events));
+
+        cache.Transition(Index("a", "b", "c"), ["a"]);
+        Assert.True(cache.Apply(Records((0, 5)), []));
+        Assert.Equal(id, cache.VerifiedId("b"));
+        Assert.Null(JournalFence.TrackedWrites.Capture(cache, events));
+        cache.Invalidate(id);
+        Assert.Equal(new byte[] { 5 }, cache.Bitmap());
+        cache.Invalidate([new("c", ChangeKind.Modified)]);
+        Assert.Equal(new byte[] { 1 }, cache.Bitmap());
+    }
+
+    [Fact]
     public void OnlyAnExactNotificationForACleanOrdinaryFileCanMatchAWrite()
     {
         var cache = Verified(Index(".gitignore", "Dir/A", "Dir/B", "Dir/C"));

@@ -12,6 +12,7 @@
 #include "../../thread-utils.h"
 #include "../../trace2.h"
 #include "fastgit.h"
+#include "fastgit-preload.h"
 #include "wsl.h"
 
 #define DIRECTORY_LIMIT (64 * 1024 * 1024)
@@ -902,9 +903,9 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	static const unsigned char no_ticket[sizeof(cache->view.token)];
 	const unsigned normal = DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES;
-	unsigned char key[2 * GIT_SHA256_RAWSZ];
+	unsigned char key[2 * GIT_SHA256_RAWSZ + sizeof(no_ticket)];
 	size_t key_len = GIT_SHA256_RAWSZ;
-	int partial, reuse = 0, expand = 0;
+	int partial, reuse = 0, expand = 0, preloaded = 0;
 
 	if (!cache || cache->unsafe || !ps ||
 	    !directory_key(dir, istate, path, len, ps, dir->flags,
@@ -920,23 +921,33 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 		if ((dir->untracked || expand) && should_write_untracked_cache(istate) &&
 		    directory_key(dir, istate, path, len, ps, expand ? normal : dir->flags,
 				  1, key + key_len))
-			key_len = sizeof(key);
+			key_len = 2 * GIT_SHA256_RAWSZ;
 	}
 	strbuf_reset(&cache->inputs);
-	if (!fastgit_cache_begin(istate, FASTGIT_DIRECTORY, key, key_len, &cache->view))
+	/* Git can always use its own preload. Publishing from that listing
+	 * requires uninterrupted observation from before the workers ran. */
+	if (!cache->listing && !len && !ps->nr)
+		preloaded = fastgit_take_preload_fscache(istate, key + key_len);
+	if ((preloaded && !memcmp(key + key_len, no_ticket, sizeof(no_ticket))) ||
+	    !fastgit_cache_begin(istate, FASTGIT_DIRECTORY, key,
+				 key_len + (preloaded ? sizeof(no_ticket) : 0), &cache->view)) {
+		if (preloaded)
+			trace2_data_intmax("fastgit", istate->repo, "directory/preload_local", 1);
 		return 0;
+	}
 	cache->begun = 1;
 	cache->borrowed = !memcmp(cache->view.token, no_ticket, sizeof(no_ticket));
 	cache->scoped = simple_pathspec(ps) &&
 		(!dir->flags || dir->flags == normal);
 	cache->reuse_walks = cache->scoped || (!len && !ps->nr);
-	/* A previous preload may have enumerated directories before the daemon
-	 * armed its watches. Never publish those results under a newer ticket. */
-	flush_fscache();
+	if (preloaded)
+		trace2_data_intmax("fastgit", istate->repo, "directory/preload_fscache", 1);
+	else
+		flush_fscache();
 	invalidate_lstat_cache();
 	fastgit_begin_others(dir);
 	partial = cache->view.dirty_len != 0;
-	if (cache->borrowed && (key_len != sizeof(key) || !cache->view.hit || partial))
+	if (cache->borrowed && (key_len != 2 * GIT_SHA256_RAWSZ || !cache->view.hit || partial))
 		goto reread;
 	if (cache->view.hit && partial && can_reuse_subtrees(dir) &&
 	    (len || cache->reuse_walks) &&
@@ -967,11 +978,12 @@ reread:
 	    dir->untracked && dir->untracked->root->dirs_nr &&
 	    can_use_untracked_leaves(istate)) {
 		dir->internal.fastgit_use_untracked = 1;
+		dir->internal.fastgit_native_untracked = preloaded && !dir->untracked->use_fsmonitor;
 		return 0;
 	}
 	if (dir->untracked && !cache->writable)
 		dir->untracked = NULL;
-	if ((!cache->view.hit || (cache->borrowed && !cache->names)) &&
+	if (!preloaded && (!cache->view.hit || (cache->borrowed && !cache->names)) &&
 	    !cache->listing && !cache->writable &&
 	    !len && !ps->nr && !(dir->flags & DIR_SHOW_IGNORED_TOO))
 		prefetch_directories(cache);
@@ -1056,6 +1068,9 @@ void fastgit_store_directory(struct dir_struct *dir)
 	trace2_data_intmax("fastgit", NULL, "directory/reused", cache->reused);
 	trace2_data_intmax("fastgit", NULL, "directory/checks", cache->reused_checks);
 	if (dir->internal.fastgit_use_untracked) {
+		if (dir->internal.fastgit_native_untracked)
+			trace2_data_intmax("fastgit", NULL, "directory/untracked_nodes",
+					   dir->internal.fastgit_untracked_nodes);
 		trace2_data_intmax("fastgit", NULL, "directory/untracked_candidates",
 				   dir->internal.fastgit_leaf_candidates);
 		trace2_data_intmax("fastgit", NULL, "directory/untracked_cache",

@@ -63,15 +63,25 @@ function Test-ShortDirectory([string]$Repo) {
     $null = Invoke-Program $client @('fastgit', 'stop')
 }
 
-function Test-DirectoryPrefetch([string]$Repo) {
+function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
     $query = @('-c', 'core.fscache=true') + $readOnly
     $index = "$repo/.git/index"
     $initial = [IO.File]::ReadAllBytes($index)
     $mtime = [IO.File]::GetLastWriteTimeUtc($index)
     $extra = "$repo/Assets/Models/Group-1/new.uasset"
+    $edited = "$repo/Assets/Models/Group-1/edited.uasset"
+    if (!$Shared) {
+        # Warm only tracked entries so the first directory read still
+        # exercises the independent prefetch path.
+        $tracked = $query + '-uno'
+        Assert-ProgramEqual (Invoke-Program $client $tracked) (Invoke-Native $tracked) 'tracked-only preload'
+    }
     foreach ($step in 'cold', 'partial', 'hot') {
-        if ($step -eq 'partial') { [IO.File]::WriteAllText($extra, 'new') }
-        $want = Invoke-Native ($scan + $status)
+        if ($step -eq 'partial') {
+            [IO.File]::WriteAllText($extra, 'new')
+            if ($Shared) { [IO.File]::WriteAllText($edited, 'new data') }
+        }
+        $want = if ($Shared) { Invoke-Native $query } else { Invoke-Native ($scan + $status) }
         [IO.File]::WriteAllText($trace, '')
         $got = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
         Assert-ProgramEqual $got $want "directory prefetch $step"
@@ -79,8 +89,22 @@ function Test-DirectoryPrefetch([string]$Repo) {
             ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
             throw "Index changed during $step directory check"
         }
+        # The tracked preload needs a journal before it can lend Git's
+        # listings to a directory fill in the same command.
+        if ($Shared -and $step -eq 'cold') {
+            $journal = (Get-Stats).journal
+            $count = Get-FastGitTraceValue $trace 'tracked/fscache'
+            $handoff = Get-FastGitTraceValue $trace 'directory/preload_fscache'
+            Write-Host "Shared preload. Journal=$journal, tracked=$count, directory=$handoff."
+        }
+        if ($Shared -and !$journal) { continue }
         $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
-        if ($step -eq 'cold') {
+        if ($Shared -and $step -eq 'cold') {
+            if ($count -ne 1026 -or $handoff -ne 1 -or $null -ne $attempted -or
+                (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
+                throw "Expected one shared preload. Tracked $count, prefetched $attempted"
+            }
+        } elseif ($step -eq 'cold') {
             # Both parents and all 513 leaves are predicted. The parent
             # listing may need more than one buffer and be read by Git.
             $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
@@ -90,6 +114,9 @@ function Test-DirectoryPrefetch([string]$Repo) {
                 (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
                 throw "Incomplete prefetch. Tried $attempted, ready $ready, unused $unused"
             }
+        } elseif ($Shared -and ((Get-FastGitTraceValue $trace 'tracked/checked') -ne 1 -or
+            (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1025)) {
+            throw "Expected only the edited tracked file to be checked during $step"
         } elseif ($null -ne $attempted -or
             ($step -eq 'partial' -and (Get-FastGitTraceValue $trace 'directory/reused') -lt 1) -or
             ($step -eq 'hot' -and (Get-FastGitTraceValue $trace 'directory/hit') -ne 1)) {
@@ -97,6 +124,10 @@ function Test-DirectoryPrefetch([string]$Repo) {
         }
     }
     [IO.File]::Delete($extra)
+    if ($Shared) {
+        [IO.File]::WriteAllText($edited, 'base')
+        [IO.File]::SetLastWriteTimeUtc($edited, $old)
+    }
     $null = Invoke-Program $client @('fastgit', 'stop')
 }
 
@@ -116,6 +147,7 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     }
     $null = Invoke-Native @('add', '--', 'Assets')
     $null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+    Test-DirectoryPrefetch $repo -Shared
     Test-DirectoryPrefetch $repo
     $null = [IO.Directory]::CreateDirectory("$repo/.git/hooks")
     [IO.File]::WriteAllText("$repo/.git/hooks/frozen", $Hook)

@@ -89,7 +89,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
         internal static TrackedWrites? Capture(TrackedCache tracked, ReadOnlySpan<PathChange> events)
         {
-            if (events.Length <= InlineParents) return null;
+            if (events.Length <= InlineParents || !tracked.CanMatchWrites) return null;
             TrackedWrites? result = null;
             foreach (var item in events)
             {

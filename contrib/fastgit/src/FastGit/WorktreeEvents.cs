@@ -84,6 +84,7 @@ internal sealed partial class Repository
         if (changes.Rules) DropDirectories();
         if (changes.Paths.Count > 0)
         {
+            preload = default;
             tracked?.Invalidate(changes.Paths);
             fills.Observe(changes.Paths);
             if (changes.ListingWrite == null) directories.Invalidate(changes.Paths);

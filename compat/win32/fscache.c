@@ -31,6 +31,7 @@ struct fscache {
 	HANDLE prefetch_watch;
 	volatile LONG prefetch_stop;
 	size_t prefetch_remaining;
+	int collect_file_ids;
 #endif
 	struct mem_pool mem_pool;
 	unsigned int lstat_requests;
@@ -77,7 +78,8 @@ struct fsentry {
 	/* Length of name. */
 	unsigned short len;
 #ifdef WITH_FASTGIT
-	unsigned char coherent_directory;
+	unsigned char coherent_directory : 1;
+	unsigned char has_file_id : 1;
 #endif
 	/*
 	 * Name of the entry. For directory listings: relative path of the
@@ -153,16 +155,21 @@ static void fsentry_init(struct fsentry *fse, struct fsentry *list,
 /*
  * Allocate an fsentry structure on the heap.
  */
-static struct fsentry *fsentry_alloc(struct fscache *cache, struct fsentry *list, const char *name,
-		size_t len)
+static struct fsentry *fsentry_alloc(struct fscache *cache, struct fsentry *list,
+				    const char *name, size_t len, const unsigned char *id)
 {
-	/* overallocate fsentry and copy the name to the end */
+	/* Only preload's ordinary files need space for an ID after the name. */
 	struct fsentry *fse =
-		mem_pool_alloc(&cache->mem_pool, sizeof(*fse) + len + 1);
+		mem_pool_alloc(&cache->mem_pool, sizeof(*fse) + len + 1 + (id ? 16 : 0));
 	/* init the rest of the structure */
 	fsentry_init(fse, list, name, len);
 	fse->next = NULL;
 	fse->u.refcnt = 1;
+#ifdef WITH_FASTGIT
+	fse->has_file_id = !!id;
+	if (id)
+		memcpy(fse->dirent.d_name + len + 1, id, 16);
+#endif
 	return fse;
 }
 
@@ -201,20 +208,31 @@ static int xwcstoutfn(char *utf, int utflen, const wchar_t *wcs, int wcslen)
 	return -1;
 }
 
-/*
- * Allocate and initialize an fsentry from a FILE_FULL_DIR_INFORMATION structure.
- */
+#ifdef WITH_FASTGIT
+/* FILE_ID_EXTD_DIR_INFORMATION shares the prefix through EaSize.
+ * The local ntifs.h lacks this information class and its trailing fields. */
+#define FILE_ID_EXTD_CLASS ((FILE_INFORMATION_CLASS)60)
+struct file_id_tail {
+	ULONG reparse_tag;
+	unsigned char id[16];
+	WCHAR name[FLEX_ARRAY];
+};
+#endif
+
+/* Allocate an entry from either directory information class. */
 static struct fsentry *fseentry_create_entry(struct fscache *cache,
 					     struct fsentry *list,
-					     PFILE_FULL_DIR_INFORMATION fdata)
+					     PFILE_FULL_DIR_INFORMATION fdata,
+					     const WCHAR *name, const unsigned char *id)
 {
 	char buf[MAX_PATH * 3];
 	int len;
 	struct fsentry *fse;
 
-	len = xwcstoutfn(buf, ARRAY_SIZE(buf), fdata->FileName, fdata->FileNameLength / sizeof(wchar_t));
-
-	fse = fsentry_alloc(cache, list, buf, len);
+	len = xwcstoutfn(buf, ARRAY_SIZE(buf), name, fdata->FileNameLength / sizeof(wchar_t));
+	if (len < 0)
+		return NULL;
+	fse = fsentry_alloc(cache, list, buf, len, id);
 
 #ifdef WITH_FASTGIT
 	/* Keep the change-time check from the same directory enumeration
@@ -293,6 +311,8 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 	wchar_t pattern[MAX_LONG_PATH];
 	NTSTATUS status;
 	IO_STATUS_BLOCK iosb;
+	FILE_INFORMATION_CLASS info = FileFullDirectoryInformation;
+	BOOLEAN restart = FALSE;
 	PFILE_FULL_DIR_INFORMATION di;
 	HANDLE h;
 	int wlen;
@@ -329,14 +349,25 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 	}
 
 	/* allocate object to hold directory listing */
-	list = fsentry_alloc(cache, NULL, dir->dirent.d_name, dir->len);
+	list = fsentry_alloc(cache, NULL, dir->dirent.d_name, dir->len, NULL);
 	list->st_mode = S_IFDIR;
 	list->dirent.d_type = DT_DIR;
+#ifdef WITH_FASTGIT
+	if (!speculative && cache->collect_file_ids)
+		info = FILE_ID_EXTD_CLASS;
+retry:
+#endif
 
 	/* walk directory and build linked list of fsentry structures */
 	phead = &list->next;
 	status = NtQueryDirectoryFile(h, NULL, 0, 0, &iosb, cache->buffer,
-		sizeof(cache->buffer), FileFullDirectoryInformation, FALSE, NULL, FALSE);
+		sizeof(cache->buffer), info, FALSE, NULL, restart);
+#ifdef WITH_FASTGIT
+	if (info == FILE_ID_EXTD_CLASS && status)
+		goto fallback;
+	if (restart && !status)
+		cache->collect_file_ids = 0;
+#endif
 	if (!NT_SUCCESS(status)) {
 		/*
 		 * NtQueryDirectoryFile returns STATUS_INVALID_PARAMETER when
@@ -364,11 +395,48 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 	}
 	di = (PFILE_FULL_DIR_INFORMATION)(cache->buffer);
 	for (;;) {
+		const WCHAR *name = di->FileName;
+		const unsigned char *id = NULL;
+#ifdef WITH_FASTGIT
+		if (info == FILE_ID_EXTD_CLASS) {
+			static const unsigned char zero[16];
+			const struct file_id_tail *tail = (const void *)di->FileName;
+			size_t offset = (PUCHAR)di - (PUCHAR)cache->buffer;
+			size_t header = offsetof(FILE_FULL_DIR_INFORMATION, FileName) +
+				offsetof(struct file_id_tail, name);
+
+			(void)BUILD_ASSERT_OR_ZERO(offsetof(FILE_FULL_DIR_INFORMATION, FileName) == 68);
+			(void)BUILD_ASSERT_OR_ZERO(offsetof(struct file_id_tail, name) == 20);
+			if (status || iosb.u.Status || iosb.Information > sizeof(cache->buffer) ||
+			    offset + header > iosb.Information ||
+			    !di->FileNameLength || di->FileNameLength % sizeof(WCHAR) ||
+			    di->FileNameLength > iosb.Information - offset - header ||
+			    (di->NextEntryOffset &&
+			     (di->NextEntryOffset % 8 ||
+			      di->NextEntryOffset < header + di->FileNameLength ||
+			      di->NextEntryOffset > iosb.Information - offset - header)))
+				goto fallback;
+			name = tail->name;
+			/* FileFull reports the reparse tag in place of EaSize. */
+			if (di->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+				di->EaSize = tail->reparse_tag;
+			else if (!(di->FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) &&
+				 memcmp(tail->id, zero, sizeof(zero)))
+				id = tail->id;
+		}
+#endif
 		/* Read ignore-file stat and contents together in the foreground. */
 		if (speculative && di->FileNameLength == 10 * sizeof(WCHAR) &&
-		    CompareStringOrdinal(di->FileName, 10, L".gitignore", 10, TRUE) == CSTR_EQUAL)
+		    CompareStringOrdinal(name, 10, L".gitignore", 10, TRUE) == CSTR_EQUAL)
 			goto discard;
-		*phead = fseentry_create_entry(cache, list, di);
+		*phead = fseentry_create_entry(cache, list, di, name, id);
+		if (!*phead) {
+#ifdef WITH_FASTGIT
+			if (info == FILE_ID_EXTD_CLASS)
+				goto fallback;
+#endif
+			goto discard;
+		}
 		phead = &(*phead)->next;
 
 		/* If there is no offset in the entry, the buffer has been exhausted. */
@@ -376,10 +444,14 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 			if (speculative)
 				break;
 			status = NtQueryDirectoryFile(h, NULL, 0, 0, &iosb, cache->buffer,
-				sizeof(cache->buffer), FileFullDirectoryInformation, FALSE, NULL, FALSE);
+				sizeof(cache->buffer), info, FALSE, NULL, FALSE);
 			if (!NT_SUCCESS(status)) {
 				if (status == STATUS_NO_MORE_FILES)
 					break;
+#ifdef WITH_FASTGIT
+				if (info == FILE_ID_EXTD_CLASS)
+					goto fallback;
+#endif
 				goto Error;
 			}
 
@@ -394,6 +466,14 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 	CloseHandle(h);
 	return list;
 
+#ifdef WITH_FASTGIT
+fallback:
+	/* Never mix formats or cache a partial listing. Restart once. */
+	list->next = NULL;
+	info = FileFullDirectoryInformation;
+	restart = TRUE;
+	goto retry;
+#endif
 Error:
 	trace_printf_key(&trace_fscache,
 			 "fscache: status(%ld) unable to query directory "
@@ -628,7 +708,7 @@ static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 			 */
 			fse = fsentry_alloc(cache, key->list->list,
 					    key->list->dirent.d_name,
-					    key->list->len);
+					    key->list->len, NULL);
 			fse->st_mode = 0;
 			hashmap_add(&cache->map, &fse->ent);
 		}
@@ -779,7 +859,7 @@ void fscache_flush(void)
  * mingw_lstat.
  */
 static int do_fscache_lstat(const char *filename, struct stat *st,
-			    int *coherent MAYBE_UNUSED)
+			    int *coherent MAYBE_UNUSED, unsigned char *id MAYBE_UNUSED)
 {
 	int dirlen, base, len;
 #pragma GCC diagnostic push
@@ -840,10 +920,14 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 
 #ifdef WITH_FASTGIT
 	/* The normal cache lookup may have folded the case of either key. */
-	if (coherent && fse->list && fse->coherent_directory && S_ISDIR(st->st_mode) &&
+	if ((coherent || id) && fse->list &&
 	    !strcmp(fse->list->dirent.d_name, key[0].u.ent.dirent.d_name) &&
-	    !strcmp(fse->dirent.d_name, key[1].u.ent.dirent.d_name))
-		*coherent = 1;
+	    !strcmp(fse->dirent.d_name, key[1].u.ent.dirent.d_name)) {
+		if (coherent && fse->coherent_directory && S_ISDIR(st->st_mode))
+			*coherent = 1;
+		if (id && cache->collect_file_ids && fse->has_file_id && S_ISREG(st->st_mode))
+			memcpy(id, fse->dirent.d_name + fse->len + 1, 16);
+	}
 #endif
 	/* don't forget to release fsentry */
 	fsentry_release(fse);
@@ -852,16 +936,32 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 
 int fscache_lstat(const char *filename, struct stat *st)
 {
-	return do_fscache_lstat(filename, st, NULL);
+	return do_fscache_lstat(filename, st, NULL, NULL);
 }
 
 #ifdef WITH_FASTGIT
+void fscache_collect_file_ids(void)
+{
+	struct fscache *cache = lstat == fscache_lstat ? fscache_getcache() : NULL;
+
+	if (cache)
+		cache->collect_file_ids = 1;
+}
+
+int fscache_lstat_file(const char *filename, struct stat *st, unsigned char id[16])
+{
+	memset(id, 0, 16);
+	if (lstat != fscache_lstat)
+		return lstat(filename, st);
+	return do_fscache_lstat(filename, st, NULL, id);
+}
+
 int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent)
 {
 	*coherent = 0;
 	if (lstat != fscache_lstat)
 		return lstat(filename, st);
-	return do_fscache_lstat(filename, st, coherent);
+	return do_fscache_lstat(filename, st, coherent, NULL);
 }
 #endif
 
@@ -1020,6 +1120,8 @@ void fscache_merge(struct fscache *dest)
 	initialized--;
 	LeaveCriticalSection(&fscache_cs);
 
+	/* The entries moved into dest, but the worker still owns its buckets. */
+	hashmap_clear(&cache->map);
 	free(cache);
 
 }

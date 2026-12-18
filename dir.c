@@ -1840,7 +1840,7 @@ static void prep_exclude(struct dir_struct *dir,
 		     */
 		    (!untracked || !untracked->valid ||
 #ifdef WITH_FASTGIT
-		     fastgit_directory_refreshing(dir) ||
+		     (fastgit_directory_refreshing(dir) && !dir->internal.fastgit_native_untracked) ||
 #endif
 		     /*
 		      * .. and .gitignore does not exist before
@@ -2655,6 +2655,8 @@ static int reuse_untracked_leaf(struct dir_struct *dir,
 
 	sd = &node->stat_data;
 	dir->internal.fastgit_leaf_candidates++;
+	if (dir->internal.fastgit_native_untracked)
+		return 0; /* valid_cached_dir() can use the preload directly. */
 	if (fscache_lstat_directory(path->buf, &st, &coherent) || !coherent ||
 	    match_stat_data_racy(istate, sd, &st) ||
 	    sd->sd_mtime.nsec != ST_MTIME_NSEC(st) ||
@@ -2665,6 +2667,27 @@ static int reuse_untracked_leaf(struct dir_struct *dir,
 
 	node->fastgit_seen = 1;
 	dir->internal.fastgit_leaf_hits++;
+	return 1;
+}
+
+/* Keep Git's fast UNTR iteration for branches with no reported names.
+ * Reopen the parents of collapsed or untracked directories so that
+ * treat_directory() still checks their nested repository inputs. */
+static int reuse_native_untracked(struct dir_struct *dir,
+				  struct untracked_cache_dir *node)
+{
+	if (!dir->internal.fastgit_native_untracked || node->check_only || node->untracked_nr)
+		return 0;
+	for (unsigned int i = 0; i < node->dirs_nr; i++) {
+		struct untracked_cache_dir *child = node->dirs[i];
+
+		if (child->recurse && (child->check_only || child->untracked_nr))
+			return 0;
+	}
+	node->fastgit_seen = 1;
+	dir->internal.fastgit_untracked_nodes++;
+	if (!node->dirs_nr && is_null_oid(&node->exclude_oid))
+		dir->internal.fastgit_leaf_hits++;
 	return 1;
 }
 #endif
@@ -2876,6 +2899,8 @@ static int open_cached_dir(struct cached_dir *cdir,
 #endif
 	if (valid_cached_dir(dir, untracked, istate, path, check_only)) {
 #ifdef WITH_FASTGIT
+		if (reuse_native_untracked(dir, untracked))
+			return 0;
 		if (fastgit_directory_refreshing(dir)) {
 			/* Reopening for evidence alone does not justify a write. */
 			dir->internal.fastgit_reopened++;

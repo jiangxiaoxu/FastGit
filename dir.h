@@ -372,7 +372,8 @@ struct dir_struct {
 		struct fastgit_directory *fastgit;
 		int fastgit_reopened;
 		int fastgit_read_error;
-		int fastgit_use_untracked;
+		int fastgit_use_untracked, fastgit_native_untracked;
+		unsigned int fastgit_untracked_nodes;
 		unsigned int fastgit_leaf_candidates, fastgit_leaf_hits;
 #endif
 	} internal;

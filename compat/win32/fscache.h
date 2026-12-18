@@ -31,6 +31,10 @@ struct fscache *fscache_getcache(void);
 #define getcache_fscache() fscache_getcache()
 
 #ifdef WITH_FASTGIT
+/* Preload workers can collect file IDs with their ordinary directory reads. */
+void fscache_collect_file_ids(void);
+int fscache_lstat_file(const char *filename, struct stat *st, unsigned char id[16]);
+
 /* Report matching change and write times only for an exact directory entry. */
 int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent);
 

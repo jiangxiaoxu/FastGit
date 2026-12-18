@@ -11,8 +11,12 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload,
 					     unsigned int *pending, int *limit);
+int fastgit_preload_uses_fscache(const struct fastgit_listing *scan);
+void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
+			    const unsigned char id[16]);
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count);
-void fastgit_end_preload(struct fastgit_listing *scan);
+void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat);
+int fastgit_take_preload_fscache(struct index_state *istate, unsigned char token[16]);
 
 #endif

@@ -17,6 +17,7 @@ internal sealed partial class Repository(string root) : IDisposable
     private TrackedCache? tracked;
     private string? statKey;
     private bool checkIndex;
+    private (Guid Token, int Pid, long Generation, bool Published) preload;
 
     private static bool Unavailable(Exception e) => e is IOException or Win32Exception or
         UnauthorizedAccessException or NotSupportedException or InvalidDataException or
@@ -60,10 +61,12 @@ internal sealed partial class Repository(string root) : IDisposable
                 return new(default, existing, refs, [], []);
             }
 
-            bool pair = request.Kind == CacheKind.Directory &&
-                request.Key.Length == CacheProtocol.DirectoryPairSize;
-            string key = Convert.ToHexString(request.Key.AsSpan(0,
-                pair ? CacheProtocol.KeySize : request.Key.Length));
+            // The source of a cold stat does not change Git's stat rules.
+            Span<byte> primary = stackalloc byte[CacheProtocol.KeySize];
+            request.Key.AsSpan(0, primary.Length).CopyTo(primary);
+            bool batch = request.Kind == CacheKind.Tracked && primary[8] == 1;
+            if (batch) primary[8] = 0;
+            string key = Convert.ToHexString(primary);
             byte[]? data;
             byte[] dirty = [];
             switch (request.Kind)
@@ -92,11 +95,21 @@ internal sealed partial class Repository(string root) : IDisposable
                         directoryMisses++;
                         return null;
                     }
+                    // A reused FSCache predates this directory ticket.
+                    // Allow it once, after the same client's successful
+                    // preload and an uninterrupted, quiet worktree watch.
+                    var prior = request.PreloadToken;
+                    if (prior != default)
+                    {
+                        if (preload != (prior, pid, generation, true)) return null;
+                        preload = default;
+                    }
                     // Prefer a complete result before encoding any dirty
                     // paths. Borrowing never retires changes in either view.
-                    data = pair ? directories.GetClean(key) : null;
-                    if (data == null && pair && directories.GetClean(
-                        Convert.ToHexString(request.Key.AsSpan(CacheProtocol.KeySize))) is { } borrowed)
+                    data = request.DirectoryPair ? directories.GetClean(key) : null;
+                    if (data == null && request.DirectoryPair && directories.GetClean(
+                        Convert.ToHexString(request.Key.AsSpan(CacheProtocol.KeySize,
+                            CacheProtocol.KeySize))) is { } borrowed)
                     {
                         directoryHits++;
                         return new(default, true, refs, borrowed, []);
@@ -112,7 +125,8 @@ internal sealed partial class Repository(string root) : IDisposable
                 default:
                     return null;
             }
-            var token = fills.Begin(pid, request.Kind, key, data != null);
+            var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null);
+            if (batch && data == null) preload = (token, pid, generation, false);
             return new(token, data != null, refs, data ?? [], dirty);
         }
         catch (Exception e) when (Unavailable(e))
@@ -146,7 +160,9 @@ internal sealed partial class Repository(string root) : IDisposable
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
                     (extra.Length == 0 ? data.Length == 0 : !ticket.Hit) ||
-                    !tracked.Apply(data, changed, delta, extra)) return false;
+                    !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload))
+                    return false;
+                if (preload.Token == token) preload.Published = true;
                 trackedPublishes++;
             }
             else
@@ -206,6 +222,7 @@ internal sealed partial class Repository(string root) : IDisposable
 
     private void DropDirectories()
     {
+        preload = default;
         directories.Clear();
         rules.Clear();
         fills.Drop(CacheKind.Directory);

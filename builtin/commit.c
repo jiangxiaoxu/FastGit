@@ -1625,7 +1625,11 @@ struct repository *repo UNUSED)
 
 #ifdef WITH_FASTGIT
 	s.fastgit_index_lock = &index_lock;
-	fastgit_enable_preload(the_repository);
+	if (s.show_untracked_files != SHOW_NO_UNTRACKED_FILES &&
+	    !s.pathspec.nr && s.show_ignored_mode == SHOW_NO_IGNORED)
+		fastgit_enable_status_preload(the_repository);
+	else
+		fastgit_enable_preload(the_repository);
 #endif
 
 	enable_fscache(0);

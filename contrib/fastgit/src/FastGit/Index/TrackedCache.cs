@@ -24,6 +24,7 @@ internal sealed class TrackedCache
     }
 
     public int Count => verified.Count;
+    internal bool CanMatchWrites { get; private set; } = true;
 
     // A pipe response can outlive this generation.
     public byte[] Bitmap() => (byte[])clean.Clone();
@@ -79,7 +80,7 @@ internal sealed class TrackedCache
 
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
         IReadOnlyList<PathChange>? concurrent = null,
-        ReadOnlySpan<byte> revoked = default)
+        ReadOnlySpan<byte> revoked = default, bool singleLink = true)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
@@ -108,6 +109,9 @@ internal sealed class TrackedCache
                 return false;
             previous = position;
         }
+        // Directory enumeration supplies IDs but no link counts. A partial
+        // refresh or index transition can retain any of these IDs.
+        CanMatchWrites &= singleLink;
         if (!revoked.IsEmpty && TryRebuild(revoked)) revoked = default;
         for (int b = 0; b < revoked.Length; b++)
         {

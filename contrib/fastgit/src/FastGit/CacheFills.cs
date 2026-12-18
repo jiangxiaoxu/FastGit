@@ -6,7 +6,8 @@ namespace FastGit;
 // different client drained them before we learned the new file IDs.
 internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
 {
-    internal sealed record Ticket(int Pid, CacheKind Kind, string Key, bool Hit, long Start);
+    internal sealed record Ticket(int Pid, CacheKind Kind, string Key, bool Hit, long Start,
+        bool Preload);
 
     // Each reader holds the first batch it needs. Once a reader goes away,
     // its private prefix can be collected without copying the remaining log.
@@ -24,7 +25,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     private Batch? tail;
     private long oldest, end;
 
-    internal Guid Begin(int pid, CacheKind kind, string key, bool hit)
+    internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false)
     {
         long now = Stopwatch.GetTimestamp();
         // Complete hits never need to return their ticket. A stream of
@@ -38,7 +39,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         if (tail == null) tail = new(end);
         else if (tail.Offset != end) tail = tail.Next = new(end);
         var id = Guid.NewGuid();
-        pending.Add(id, (new(pid, kind, key, hit, now), tail));
+        pending.Add(id, (new(pid, kind, key, hit, now, preload), tail));
         return id;
     }
 

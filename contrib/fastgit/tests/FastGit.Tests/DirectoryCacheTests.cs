@@ -1,4 +1,5 @@
 using System.Text;
+using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
 
@@ -13,6 +14,119 @@ public sealed class DirectoryCacheTests
         return (primary with { Key = key },
             primary with { Key = [.. primary.Key, .. key] });
     }
+
+    private static void WithPreload(
+        Action<Repository, CacheRequest, CacheRequest, byte[]> run) =>
+        RepositoryFixture.WithIndex((repo, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            string path = Path.Combine(view.Root, "a");
+            File.WriteAllText(path, "a");
+            byte[] record = new byte[20];
+            WriteUInt128LittleEndian(record.AsSpan(4),
+                FileIdentity.At(path)!.Value.Id);
+            byte[] key = [.. view.Key];
+            key[8] = 1;
+            run(repo, view, view with { Kind = CacheKind.Tracked, Key = key },
+                record);
+        });
+
+    private static CacheRequest After(CacheRequest view, CacheReply fill) =>
+        view with { Key = [.. view.Key, .. fill.Token.ToByteArray()] };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ColdPreloadTransfersOnceWithoutChangingViewKeys(bool pair) =>
+        WithPreload((repo, view, tracked, record) =>
+        {
+            var (writable, both) = Requests(view);
+            var seed = repo.Begin(1, writable)!;
+            Assert.True(repo.Publish(1, seed.Token, [7], []));
+            var cold = repo.Begin(1, tracked)!;
+            Assert.False(cold.Hit);
+            Assert.True(repo.Publish(1, cold.Token, record, []));
+
+            var request = After(pair ? both : view, cold);
+            var walk = repo.Begin(1, request)!;
+            Assert.Equal(pair, walk.Hit);
+            if (pair)
+            {
+                Assert.Equal(Guid.Empty, walk.Token);
+                Assert.Equal(new byte[] { 7 }, walk.Data);
+            }
+            else
+            {
+                Assert.True(repo.Publish(1, walk.Token, [3], []));
+                Assert.Equal(new byte[] { 3 }, repo.Begin(1, view)!.Data);
+            }
+            Assert.Null(repo.Begin(1, request));
+        });
+
+    [Fact]
+    public void RejectedPartialAndWarmFillsCannotTransfer() =>
+        WithPreload((repo, view, tracked, record) =>
+        {
+            var failed = repo.Begin(1, tracked)!;
+            Assert.Null(repo.Begin(1, After(view, failed)));
+            Assert.False(repo.Publish(1, failed.Token, [1], []));
+            Assert.Null(repo.Begin(1, After(view, failed)));
+
+            var partial = repo.Begin(1, tracked with { Key = view.Key })!;
+            Assert.True(repo.Publish(1, partial.Token, record, []));
+            Assert.Null(repo.Begin(1, After(view, partial)));
+            var warm = repo.Begin(1, tracked)!;
+            Assert.True(warm.Hit);
+            Assert.True(repo.Publish(1, warm.Token, record, []));
+            Assert.Null(repo.Begin(1, After(view, warm)));
+            Assert.NotNull(repo.Begin(1, view));
+        });
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ChangesRevokePreloadsOnEitherSideOfPublish(
+        bool rules, bool before) =>
+        WithPreload((repo, view, tracked, record) =>
+        {
+            var changes = new Changes(false, false, rules,
+                rules ? [] : [new("other", ChangeKind.Added)], null, null);
+            var cold = repo.Begin(1, tracked)!;
+            if (before) repo.ApplyChanges(changes);
+            Assert.True(repo.Publish(1, cold.Token, record, []));
+            if (!before) repo.ApplyChanges(changes);
+            Assert.Null(repo.Begin(1, After(view, cold)));
+            Assert.NotNull(repo.Begin(1, view));
+        });
+
+    [Theory]
+    [InlineData("pid")]
+    [InlineData("token")]
+    [InlineData("reset")]
+    [InlineData("index")]
+    public void TransferRequiresTheSameReaderAndGeneration(string change) =>
+        WithPreload((repo, view, tracked, record) =>
+        {
+            var cold = repo.Begin(1, tracked)!;
+            Assert.True(repo.Publish(1, cold.Token, record, []));
+            if (change == "reset")
+                repo.Execute(new(view.Root, ["cache", "invalidate"]));
+            if (change == "index")
+            {
+                string path = view.IndexPath;
+                File.Copy(path, path + ".lock");
+                File.Move(path + ".lock", path, true);
+                var metadata = RepositoryFixture.Metadata(path);
+                view = view with { Version = metadata.WithData(GitIndex.Read(path)) };
+            }
+            var request = After(view, cold);
+            if (change == "token") request.Key[^1] ^= 1;
+            Assert.Null(repo.Begin(change == "pid" ? 2 : 1, request));
+            Assert.NotNull(repo.Begin(1, view));
+        });
 
     [Fact]
     public void PairedWalksPreferThePrimaryUnlessTheWritableViewIsFresher() =>

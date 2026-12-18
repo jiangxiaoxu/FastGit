@@ -171,6 +171,36 @@ public sealed class CacheProtocolTests
     }
 
     [Fact]
+    public void DirectoryRequestsCanCarryOnePreloadTicketAfterTheirKeys()
+    {
+        var directory = Request(CacheKind.Directory);
+        var token = Guid.NewGuid();
+        var borrowed = new CacheHeader(0, 24, Hit: true);
+        foreach (bool paired in new[] { false, true })
+        {
+            byte[] keys = paired ? [.. directory.Key, .. directory.Key] : directory.Key;
+            var plain = directory with { Key = keys };
+            var request = plain with { Key = [.. keys, .. token.ToByteArray()] };
+            var bytes = CacheProtocol.Encode(request);
+            var parsed = CacheProtocol.Decode(bytes);
+            Assert.Equal(request.Key, parsed.Key);
+            Assert.Equal(token, parsed.PreloadToken);
+            Assert.Equal(Guid.Empty, plain.PreloadToken);
+            Assert.Equal(paired, parsed.DirectoryPair);
+            Assert.Equal(paired, borrowed.ValidReply(parsed));
+            Assert.True(new CacheHeader(0, Token: Guid.NewGuid()).ValidReply(parsed));
+            Assert.Throws<InvalidDataException>(() => CacheProtocol.Decode(bytes[..^1]));
+            Assert.Throws<InvalidDataException>(() => CacheProtocol.Decode([.. bytes, 0]));
+            Assert.Throws<InvalidDataException>(() =>
+                CacheProtocol.Encode(plain with { Key = [.. keys, .. new byte[16]] }));
+            Assert.Throws<InvalidDataException>(() =>
+                CacheProtocol.Encode(request with { Kind = CacheKind.Tracked }));
+        }
+        var lookup = Request(CacheKind.Lookup) with { Key = [0, .. Encoding.ASCII.GetBytes(new string('a', 47))] };
+        Assert.Equal(Guid.Empty, lookup.PreloadToken);
+    }
+
+    [Fact]
     public void DirectoryAndIndexQueriesHaveDifferentReplyShapes()
     {
         var directory = Request(CacheKind.Directory);

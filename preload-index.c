@@ -61,7 +61,7 @@ static void *preload_thread(void *_data)
 	struct cache_def cache = CACHE_DEF_INIT;
 
 #ifdef WITH_FASTGIT
-	if (p->scan) {
+	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
 		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
 		return NULL;
 	}
@@ -72,9 +72,16 @@ static void *preload_thread(void *_data)
 	last_nr = nr;
 
 	enable_fscache(nr);
+#ifdef WITH_FASTGIT
+	if (p->scan)
+		fscache_collect_file_ids();
+#endif
 	do {
 		struct cache_entry *ce = *cep++;
 		struct stat st;
+#ifdef WITH_FASTGIT
+		unsigned char id[16];
+#endif
 
 		if (ce_stage(ce))
 			continue;
@@ -100,11 +107,21 @@ static void *preload_thread(void *_data)
 		if (threaded_has_symlink_leading_path(&cache, ce->name, ce_namelen(ce)))
 			continue;
 		p->t2_nr_lstat++;
+#ifdef WITH_FASTGIT
+		if (p->scan) {
+			if (fscache_lstat_file(ce->name, &st, id))
+				continue;
+		} else
+#endif
 		if (lstat(ce->name, &st))
 			continue;
 		if (ie_match_stat(index, ce, &st, CE_MATCH_RACY_IS_DIRTY|CE_MATCH_IGNORE_FSMONITOR))
 			continue;
 		ce_mark_uptodate(ce);
+#ifdef WITH_FASTGIT
+		if (p->scan)
+			fastgit_record_preload(p->scan, cep - index->cache - 1, id);
+#endif
 		mark_fsmonitor_valid(index, ce);
 	} while (--nr > 0);
 	if (p->progress) {
@@ -143,13 +160,13 @@ void preload_index(struct index_state *index,
 	}
 #ifdef WITH_FASTGIT
 	scan = fastgit_begin_preload(index, pathspec, threads >= 2, &entries, &max_parallel);
-	if (scan) {
+	if (scan && !fastgit_preload_uses_fscache(scan)) {
 		/* The queue contains only matching entries without a proof. */
 		pathspec = NULL;
 		threads = entries / THREAD_COST;
 		if (threads < 2) {
 			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries);
-			fastgit_end_preload(scan);
+			fastgit_end_preload(scan, t2_sum_lstat);
 			trace2_data_intmax("index", NULL, "preload/sum_lstat", t2_sum_lstat);
 			return;
 		}
@@ -205,7 +222,7 @@ void preload_index(struct index_state *index,
 	stop_progress(&pd.progress);
 #ifdef WITH_FASTGIT
 	if (scan)
-		fastgit_end_preload(scan);
+		fastgit_end_preload(scan, t2_sum_lstat);
 #endif
 
 	if (pathspec) {
