@@ -56,16 +56,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.17 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.18 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.17-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.17-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.17-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.17-SHA256SUMS` with all three hashes
+- `FastGit-0.5.18-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.18-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.18-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.18-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.17-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.18-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## GitHub release
@@ -665,7 +665,7 @@ and cleanup while Git commands are running. This PowerShell example
 checks two upgrade paths in one batch.
 
 ```powershell
-$zips = '0.5.6', '0.5.16' | ForEach-Object {
+$zips = '0.5.6', '0.5.17' | ForEach-Object {
     "D:\Releases\FastGit-$_-PortableGit-2.56.1.2-64-bit.zip"
 }
 just test-hot-update @zips
@@ -673,8 +673,15 @@ just test-hot-update @zips
 
 ### Inspecting cache reuse
 
-From the fork root, scan an existing Trace2 EVENT JSONL file offline.
-This requires no FastGit build and runs no Git commands.
+To investigate invalidation, rejected fills or fallback, start with
+`git fastgit report --json` in the worktree. Inspect the reasons and
+batch counts with `git fastgit logs --jsonl --limit 100`. The default
+[activity log](PORTABLE.md#activity-logs) omits paths, command lines
+and normal fast hits.
+
+To audit cache reuse, run this command from the fork root on an existing
+Git Trace2 EVENT JSONL file. The audit requires Trace2 session data that
+the activity log omits. It needs no FastGit build and runs no Git commands.
 
 ```powershell
 just audit-trace D:\Temp\fastgit.jsonl
@@ -713,8 +720,6 @@ include paths and arguments.
   verified positions currently retained by the service.
 - Check `journal`, `generation`, `indexTransitions`, `rejectedPublishes`,
   `overflows` and `lastGap` when investigating repeated misses.
-  `git fastgit report --json` summarizes logged cache, monitoring and
-  lock events. Ordinary fast hits are omitted from the log.
 - In Trace2 category `fastgit`, compare `tracked/hits` with
   `tracked/checked` to see how many positions Git reused or checked.
   `directory/hit` marks a complete restore. `directory/reused` and

@@ -41,14 +41,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.17)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.18)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.17`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.18`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add`, working-tree diff previews and ordinary
 checkouts can share data blocks with the local LFS object on the same
@@ -357,7 +357,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.17 can update registered copies of FastGit 0.5.6 through 0.5.16
+FastGit 0.5.18 can update registered copies of FastGit 0.5.6 through 0.5.17
 on Git for Windows `2.56.1.windows.2`. Choose **Hot update** when the
 installer offers it. If you have the standalone Update EXE, double-click
 it and confirm the installation path. Both use the same offline updater.
@@ -386,7 +386,7 @@ to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.17-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.18-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
@@ -433,39 +433,66 @@ old Git.
 
 ## Activity logs
 
-Run `git fastgit logs` at the worktree root to see the last 20 events
-in recording order. `git fastgit report` summarizes up to 1,000 recent
-events. Both work offline with the daemon stopped. Use `--limit` to
-select 1 to 1,000 events and `--json` for machine-readable output.
+FastGit records worktree activity locally in JSONL by default. At the
+worktree root, `git fastgit logs` shows the last 20 events in recording
+order and `git fastgit report` summarizes the last 1,000. Both work with
+the daemon stopped and accept `--limit` from 1 to 1,000.
 
 ```powershell
-git fastgit report --limit 100
-$events = git fastgit logs --json --limit 50 | ConvertFrom-Json
-$events | Select-Object -Last 5 |
-    Format-List timeUtc,kind,command,reason,pid,clientPid,elapsedMs,queueMs,gapDetail
+git fastgit report --json
+git fastgit logs --jsonl --limit 50
+git fastgit logs --path
 ```
 
-- For `kind=cache`, `command` identifies the data requested (`tracked`,
+`logs --jsonl` prints one JSON object per line and nothing if the log
+is empty. `logs --json` returns the same events as an array. To inspect
+a drop in cache reuse, check `kind`, `command` and `reason` together.
+
+- `invalidate` summarizes the effect of a batch of worktree changes
+  (`watch`), an index update (`index`) or a cache reset. A monitoring
+  gap is recorded separately as `gap`.
+- `reject` means the daemon declined a cache fill, for example because
+  the data was stale. Git can still use its own result.
+- `bypass` identifies a reason Git may need to check data itself, such
+  as an unavailable journal. A persistent limitation can be logged once
+  across many requests. Ordinary lookup misses are omitted.
+- For `cache`, `command` identifies the data requested (`tracked`,
   `directory` or `index`). `clientPid` identifies the Git process.
   `reason` distinguishes a cold fill, a slow partial fill or a slow
   request. A fill can include time spent computing the data in Git.
-- For `kind=gap`, `command=watch` indicates a loss of monitoring
+- For `gap`, `command=watch` indicates a loss of monitoring
   coverage. Check `gap` and `gapDetail` for the cause.
-- For `kind=lock`, `command` identifies the writer. `elapsedMs` covers
+- For `lock`, `command` identifies the writer. `elapsedMs` covers
   the lock wait, including `queueMs` spent waiting for a turn.
 
-The slow event threshold is 500 ms. Cold fills, monitoring gaps,
-lock timeouts and stale lock recovery can be logged sooner. Normal
-fast hits are omitted. Contention or I/O errors can drop events.
-The report groups events by kind, source and reason. `cacheMs` sums
-logged cache event durations, which can overlap. Use the
+Where present, `generation` identifies the cache generation within one
+daemon process. `changedPaths` counts path change records in a watch
+batch or changed paths in an index update. `invalidatedEntries` counts
+verified tracked entries revoked. `dirtyViews` counts directory views
+that became dirty and `droppedViews` counts views discarded. A missing
+count means it was not recorded.
+
+The daemon uses a queue of 128 events. Cache requests never wait for queue
+space or log writes. The background writer can lag behind, so recent
+events may appear later. A full queue drops events. `queueDrops` in the
+report sums only losses recorded on the selected lines. Contention,
+shutdown and I/O errors can also cause losses. Rare lock diagnostics
+are written by the Git process before it exits.
+
+In `report --json`, `invalidationEvents`, `rejectedEvents` and
+`bypassEvents` count event rows. `eventReasons` groups events by kind,
+source and reason. `cacheMs` sums only logged cache event durations,
+which can overlap. The slow event threshold is 500 ms. Cold fills,
+gaps, invalidations, rejections, bypasses, lock timeouts and stale lock
+recovery can be logged sooner. Normal fast hits are omitted. Use the
 [worktree counters](#read-the-counters) for cache activity and
 [Trace2](#trace-a-git-command) for individual Git commands.
 
 `git fastgit logs --path` prints the current file path, even before
 the first event. Under `%LOCALAPPDATA%\FastGit\Logs`, each worktree
 has a `fastgit-<hash>.jsonl` file and at most one previous segment
-ending in `.1.jsonl`. The hash identifies the worktree. Events omit
+ending in `.1.jsonl`. FastGit skips logging if this directory is inside
+the worktree itself. The hash identifies the worktree. Events omit
 paths, file IDs, arguments, environment values, Git output and
 exception text.
 
