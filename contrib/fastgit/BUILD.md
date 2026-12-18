@@ -393,7 +393,15 @@ file IDs against the watch, checks the surviving files and verifies
 that the exchange stayed below a single, stable, non-root directory.
 It invalidates that entire subtree, including pending fills. This can
 also cover an ignore file removed with the original directory.
-An incomplete sequence or an unverified move still requires a new
+`Monitoring/SiblingRotation.cs` checks a same-parent swap with a short-lived
+lock directory. It verifies both renames, the retired files, the surviving
+file IDs and the lock's removal before invalidating the common parent.
+
+For a directory link probe at the worktree root,
+`Monitoring/TransientRootProbe.cs` requires a complete create/remove
+sequence for the temporary directory, its empty child and a directory
+link. The service never follows the link and keeps the notifications for
+in-flight scans. Incomplete or conflicting evidence still requires a new
 baseline.
 
 For a file rewritten and removed with its top-level directory, a

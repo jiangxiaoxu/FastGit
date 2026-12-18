@@ -56,6 +56,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     {
         public bool Rewritten { get; init; }
         public bool LeafLinkChanged { get; init; }
+        public bool TransientProbe { get; init; }
         public string? KnownPath { get; init; }
     }
     internal readonly record struct FileWrite(string Parent, UInt128 Child,
@@ -757,18 +758,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     GapDetail = "directory casing";
                 else if (path[..length].TrimEnd('\\').Length == _root.Length)
                 {
-                    if (VolumeFormat != "ReFS" || !LinksChanged || deferred != null ||
-                        candidate != null || capture?.IsRootLinkChange(id, budget) != true)
-                        GapDetail = "root deletion";
-                    else
+                    if (candidate == null && ConfirmRootDeletion(id, budget) is { } tree)
                     {
-                        // Only the directory has a confirmed final delete.
-                        candidate = [new("", 1)
-                        {
-                            LeafLinkChanged = true, KnownPath = locations.RemovedName(id)
-                        }];
+                        candidate = [tree];
                         changed.Add("");
                     }
+                    else if (budget.Expired) return TimeLimit();
+                    else GapDetail = "root deletion";
                 }
                 else if (!id.Edits.Unsafe) GapDetail = "incomplete deletion";
                 else if (mixed != null || !id.Extended || capture == null ||
@@ -776,8 +772,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     GapDetail = "mixed deletion";
                 else
                 {
-                    // A single affected survivor may be a staging area.
-                    // Resolve every other parent before checking the move.
+                    // The survivor can be the staging area or the common
+                    // parent of both names. Resolve other parents first.
                     string area = path[(_root.Length + 1)..length]
                         .TrimEnd('\\').ToString().Replace('\\', '/');
                     mixed = (area, id.Value);
@@ -824,10 +820,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (mixed is { } failedArea)
         {
             budget.Extend(busy: true);
-            if (candidate != null || moving is not { } origin ||
-                ConfirmRotation(origin, failedArea, start, end, buffer, budget)
+            if (candidate != null || moving == null && files.UnsafeDirectory ||
+                ConfirmRotation(moving, failedArea, start, end, buffer, budget)
                     is not { } rotation)
             {
+                if (budget.Expired) return TimeLimit();
                 GapDetail = "mixed deletion";
                 return DeletedDirectory;
             }
@@ -839,6 +836,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (budget.Expired) return TimeLimit();
         if (unlinkTarget != 0) pendingNtfs = ntfs.Pending;
         return null;
+    }
+
+    private DeletedTree? ConfirmRootDeletion(ParentId id, ReadBudget budget)
+    {
+        if (capture == null || deferred != null || VolumeFormat != "ReFS") return null;
+        if (!LinksChanged)
+            return capture.IsTransientRootProbe(id, budget) ? TransientRootProbe.Tree : null;
+        // A hard link change only confirms the final removal of the directory.
+        return capture.IsRootLinkChange(id, budget)
+            ? new("", 1) { LeafLinkChanged = true, KnownPath = locations.RemovedName(id) }
+            : null;
     }
 
     internal static string? TransientBlocker(ParentId id)

@@ -2,9 +2,9 @@ using static FastGit.JournalFence;
 
 namespace FastGit;
 
-// A staging directory and the directory it replaces share a stable
-// non-root parent. The watch must still name both ends of each swap.
-internal sealed record DirectoryRotation(string Root, string Staging,
+// Staging is the stable non-root parent or one of its children.
+// The watch must still name both ends of each swap.
+internal sealed partial record DirectoryRotation(string Root, string Staging,
     string Current, int Rounds)
 {
     internal enum Step : byte
@@ -20,13 +20,39 @@ internal sealed record DirectoryRotation(string Root, string Staging,
         path.StartsWith(parent, StringComparison.Ordinal) &&
         RepositoryLayout.OrdinaryPath(path);
 
+    private bool CheckScope(string path, ChangeKind kind, out bool inside)
+    {
+        const StringComparison fold = StringComparison.OrdinalIgnoreCase;
+        inside = path.Length > Root.Length && path[Root.Length] == '/' &&
+            path.StartsWith(Root, fold);
+        if (Budget.Expired) return false;
+        if (inside) return path.StartsWith(Root, StringComparison.Ordinal);
+        if (path.Length <= Root.Length && Root.StartsWith(path, fold) &&
+            (path.Length == Root.Length || Root[path.Length] == '/'))
+            return kind == ChangeKind.Modified && Root.StartsWith(path, StringComparison.Ordinal);
+        return true;
+    }
+
     internal bool Match(List<PathChange> paths, HashSet<string> unmatched,
         ref bool rules, FileEdits edits)
     {
+        if (Rounds < 1 || !Direct(Root, Current) ||
+            unmatched.Count != 0 && !unmatched.SetEquals([Current]) ||
+            !(Staging == Root ? MatchSiblings(paths) : MatchStaged(paths))) return false;
+
+        // Retire the entire original tree, including in-flight writes
+        // and rules. Independent structural parents still need a relist.
+        unmatched.Clear();
+        paths.Add(new(Root, ChangeKind.Removed));
+        if (edits.StructuralParents != null)
+            rules |= Observation.RelistParents(paths, edits.StructuralParents);
+        return true;
+    }
+
+    private bool MatchStaged(List<PathChange> paths)
+    {
         const StringComparison fold = StringComparison.OrdinalIgnoreCase;
-        if (Rounds < 1 || !Direct(Root, Staging) || !Direct(Root, Current) ||
-            Staging.Equals(Current, fold) ||
-            unmatched.Count != 0 && !unmatched.SetEquals([Current])) return false;
+        if (!Direct(Root, Staging) || Staging.Equals(Current, fold)) return false;
         int position = 0;
         string? stage = null, from = null, old = null, next = null;
         var stages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -35,17 +61,8 @@ internal sealed record DirectoryRotation(string Root, string Staging,
         HashSet<string>? previous = null;
         foreach (var (path, kind) in paths)
         {
-            if (Budget.Expired) return false;
-            if (path.Length <= Root.Length && Root.StartsWith(path, fold) &&
-                (path.Length == Root.Length || Root[path.Length] == '/'))
-            {
-                if (kind != ChangeKind.Modified ||
-                    !Root.StartsWith(path, StringComparison.Ordinal)) return false;
-                continue;
-            }
-            if (path.Length <= Root.Length || path[Root.Length] != '/' ||
-                !path.StartsWith(Root, fold)) continue;
-            if (!path.StartsWith(Root, StringComparison.Ordinal)) return false;
+            if (!CheckScope(path, kind, out bool inside)) return false;
+            if (!inside) continue;
 
             // Only the original tree can lose an existing ignore rule.
             // A deletion elsewhere in staging cannot stand in for it.
@@ -134,17 +151,9 @@ internal sealed record DirectoryRotation(string Root, string Staging,
                 }
             }
         }
-        if (stage != null || from != null || position != Steps.Count ||
-            stages.Count != Rounds || previous?.SetEquals(Files) != true ||
-            Budget.Expired) return false;
-
-        // Retire the entire original tree, including in-flight writes
-        // and rules. Independent structural parents still need a relist.
-        unmatched.Clear();
-        paths.Add(new(Root, ChangeKind.Removed));
-        if (edits.StructuralParents != null)
-            rules |= Observation.RelistParents(paths, edits.StructuralParents);
-        return true;
+        return stage == null && from == null && position == Steps.Count &&
+            stages.Count == Rounds && previous?.SetEquals(Files) == true &&
+            !Budget.Expired;
     }
 }
 
@@ -158,9 +167,23 @@ internal sealed partial class ImportedDirectories
         internal Phase State = phase;
     }
 
-    // Only the rejected mixed-deletion path pays for this pass. Discover
-    // the IDs first so an earlier event outside the tree cannot disappear
-    // when its child later enters the tree.
+    // Discover the IDs first so an earlier event outside the tree cannot
+    // disappear when its child later enters the tree.
+    private bool CollectMembers(HashSet<UInt128> members, ReadBudget budget)
+    {
+        foreach (var entry in records)
+        {
+            if (budget.Expired) return false;
+            if (members.Contains(entry.Parent)) members.Add(entry.Child);
+        }
+        return true;
+    }
+
+    private static bool RotationFile(FileAttributes attributes, uint reason) =>
+        attributes == FileAttributes.Archive ||
+        attributes == (FileAttributes.Archive | FileAttributes.SparseFile) &&
+        (reason & (Create | Basic | Close)) == (Create | Basic);
+
     internal DirectoryRotation? TryRotation(FileWrite staging, ReadBudget budget,
         Func<FileWrite, bool, string?> resolveChild,
         Func<IReadOnlySet<UInt128>, bool> confirm)
@@ -175,11 +198,7 @@ internal sealed partial class ImportedDirectories
             !ReadBudget.CanGrow((long)records.Count * 160)) return null;
 
         var members = new HashSet<UInt128> { root, area };
-        foreach (var entry in records)
-        {
-            if (budget.Expired) return null;
-            if (members.Contains(entry.Parent)) members.Add(entry.Child);
-        }
+        if (!CollectMembers(members, budget)) return null;
         var known = new Dictionary<UInt128, Member>
         {
             [root] = new(0, true, Phase.Live),
@@ -205,9 +224,7 @@ internal sealed partial class ImportedDirectories
                 child == root || child == area || parent == current) return null;
             uint reason = entry.Reason;
             bool directory = entry.Attributes == FileAttributes.Directory;
-            if (!directory && entry.Attributes != FileAttributes.Archive &&
-                !(entry.Attributes == (FileAttributes.Archive | FileAttributes.SparseFile) &&
-                  (reason & (Create | Basic | Close)) == (Create | Basic))) return null;
+            if (!directory && !RotationFile(entry.Attributes, reason)) return null;
             if (!known.TryGetValue(child, out var node))
             {
                 if (reason == Create && parent != root)
@@ -332,12 +349,11 @@ internal sealed partial class ImportedDirectories
 
 internal sealed unsafe partial class JournalFence
 {
-    private DirectoryRotation? ConfirmRotation((string Path, UInt128 Id) origin,
+    private DirectoryRotation? ConfirmRotation((string Path, UInt128 Id)? origin,
         (string Path, UInt128 Id) area, Watermark start, Watermark end,
         byte[] buffer, ReadBudget budget)
     {
-        if (capture == null || deferred != null ||
-            !DirectoryRotation.Direct(origin.Path, area.Path)) return null;
+        if (capture == null || deferred != null) return null;
         // A linked worktree may keep its index or exclude file in a
         // separate directory. A local relist cannot cover that change.
         bool Confirm(IReadOnlySet<UInt128> members) =>
@@ -348,7 +364,11 @@ internal sealed unsafe partial class JournalFence
                 position => ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)
                     ? buffer.AsMemory(0, size) : default, () => Query(_volume));
-        var result = capture.TryRotation(new(origin.Path, area.Id, origin.Id, true),
+        if (origin is not { } parent)
+            return LinksChanged ? null : capture.TrySiblingRotation(area.Path, area.Id,
+                budget, ResolveChild, Confirm);
+        if (!DirectoryRotation.Direct(parent.Path, area.Path)) return null;
+        var result = capture.TryRotation(new(parent.Path, area.Id, parent.Id, true),
             budget, ResolveChild, Confirm);
         return result?.Staging == area.Path ? result : null;
     }

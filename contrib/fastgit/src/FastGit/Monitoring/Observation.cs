@@ -304,6 +304,8 @@ internal sealed class Observation : IDisposable
         for (int i = 0; i < trees.Count; i++)
         {
             var tree = trees[i];
+            if (tree.TransientProbe)
+                return TransientRootProbe.Match(trees, paths, edits);
             if (tree.LeafLinkChanged)
             {
                 if (trees.Count != 1 || tree.Parent.Length != 0 || tree.Roots != 1 ||
