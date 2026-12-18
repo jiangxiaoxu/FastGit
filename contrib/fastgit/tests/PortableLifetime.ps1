@@ -16,7 +16,8 @@ if ($image.VersionInfo.FileDescription -cne 'FastGit Daemon') {
 	throw 'Unexpected Task Manager description for the daemon'
 }
 $Exe = $image.FullName
-$query = '--no-optional-locks', 'status', '--porcelain=v2', '-z'
+$query = '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall'
+$stamp = [DateTime]::UnixEpoch.AddYears(51)
 
 function Get-TestWorktree([string]$Name) {
 	$path = [Path]::GetFullPath($Name, $sandbox)
@@ -32,6 +33,16 @@ function Get-WorktreeStats([string]$Path) {
 	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
 }
 
+function Write-VolumeStats([string]$Step, $Stats) {
+	$fields = 'pid', 'watching', 'journal', 'baselineStarts', 'overflows',
+		'lastGap', 'lastGapDetail', 'lastInvalidation', 'cachedOutsideParents',
+		'outsideParentHits', 'journalPagesPrefetched', 'journalPagesReused',
+		'indexEntries', 'cleanEntries', 'trackedHits', 'trackedMisses',
+		'directoryHits', 'directoryMisses', 'rejectedPublishes'
+	$data = $Stats | Select-Object -Property $fields | ConvertTo-Json -Compress
+	Write-Host "USN $Step $data"
+}
+
 function New-TestRepository([string]$Path, [string]$Marker) {
 	[void][Directory]::CreateDirectory($Path)
 	$init = 'init', '-q', '-b', 'main'
@@ -44,6 +55,7 @@ function New-TestRepository([string]$Path, [string]$Marker) {
 	}
 
 	[File]::WriteAllText("$Path/tracked.txt", $Marker)
+	[File]::SetLastWriteTimeUtc("$Path/tracked.txt", $stamp)
 	$null = Invoke-Program $git @('add', 'tracked.txt') $Path $native
 	$commit = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
 		'commit', '-qm', 'base'
@@ -60,9 +72,10 @@ function Get-ActiveDaemon([string]$Path, [string]$Marker, $Result) {
 	Assert-ProgramEqual $Result $expected "first status in $Path"
 	$stats = Get-WorktreeStats $Path
 	if (!$stats.running -or !$stats.watching -or $stats.root -ne $Path -or
-		!$stats.generation -or !$stats.gitCalls -or !$stats.fullScans) {
+		!$stats.baselineStarts -or $stats.indexEntries -ne 1 -or
+		!$stats.directoryMisses -or ($stats.journal -and !$stats.cleanEntries)) {
 		$info = $stats | ConvertTo-Json -Compress
-		throw "Missing initial snapshot in $Path. $info"
+		throw "Missing initial cache data in $Path. $info"
 	}
 	$process = Get-Process -Id $stats.pid
 	$processes.Add($process)
@@ -84,13 +97,26 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 	$timer = [Diagnostics.Stopwatch]::new()
 	function Get-IdleReadStats([string[]]$Options, [int]$Evictions) {
 		$expected = Invoke-Program $direct $Options $Path $native
-		$stats = Get-HotReadStats {
+		$sample = {
 			$timer.Restart()
 			$actual = Invoke-Program $direct $Options $Path $isolated
 			Assert-ProgramEqual $actual $expected "idle test $Options"
 			Get-WorktreeStats $Path
 		}
-		if ($stats.pid -ne $DaemonId -or $stats.forwarded -or
+		if ($refs -and $Options -contains 'status' -and !(Get-WorktreeStats $Path).journal) {
+			# An idle daemon also reports no journal. Check the new
+			# watch before expecting either reuse or disk-only reads.
+			$cold = & $sample
+			$stats = & $sample
+			if (!$stats.journal -and ($stats.cleanEntries -or $stats.directoryViews -or
+				$stats.directoryMisses -le $cold.directoryMisses -or
+				$stats.directoryHits -ne $cold.directoryHits)) {
+				throw "Expected a fresh ReFS read without USN. $stats"
+			}
+		} else {
+			$stats = Get-HotReadStats $sample
+		}
+		if (!$stats.watching -or $stats.pid -ne $DaemonId -or
 			$stats.idleTimeoutMs -ne $TimeoutMs -or
 			$stats.idleEvictions -ne $Evictions) {
 			throw "Unexpected daemon after $Options. $stats"
@@ -98,19 +124,17 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 		$stats
 	}
 
-	# Prime the listing as well as status. Only the first query supplied
+	# Prime the index as well as status. Only the first query supplied
 	# the timeout, so subsequent clients must keep the daemon setting.
 	$list = 'ls-files', '--stage', '-z'
 	$listed = Get-IdleReadStats $list 0
 	$before = Get-IdleReadStats $query 0
-	# A verified USN reset during status also discarded the listing.
-	if ((Test-ReadReset $listed $before) -or
-		(Test-JournalFallback $listed $before)) {
-		$before = Get-IdleReadStats $list 0
-	}
-	if (!$before.observedAt -or $before.cachedReplies -lt 1 -or
-		$before.cachedReplyBytes -le 0) {
-		throw "Expected status and a cached listing before idle. $before"
+	if (!$listed.indexHits -or $before.indexEntries -ne 1 -or
+		(($before.journal -or !$refs) -and (!$before.observedAt -or !$before.directoryViews -or
+			!$before.directoryBytes -or $before.directoryHits -le $listed.directoryHits)) -or
+		($before.journal -and ($before.cleanEntries -ne 1 -or
+			$before.trackedHits -le $listed.trackedHits))) {
+		throw "Expected cached index, directory and tracked data before idle. $before"
 	}
 
 	# Neither notifications nor continuous passive stats should keep
@@ -136,24 +160,26 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 		$idle.peakBatchBytes -lt $peakBatch -or
 		$idle.peakQueueBytes -lt $peakQueue -or
 		$idle.idleEvictions -ne 1 -or
-		$idle.cachedReplies -ne 0 -or $idle.cachedReplyBytes -ne 0 -or
-		$idle.replyEvictions -ne $before.replyEvictions -or
+		$idle.indexEntries -or $idle.cleanEntries -or
+		$idle.directoryViews -or $idle.directoryBytes -or
 		$idle.lastInvalidation -cne 'idle timeout' -or
 		$idle.journal -or $idle.watchBufferBytes -or
 		$null -ne $idle.indexPath -or $null -ne $idle.observedAt) {
 		throw "Unexpected idle eviction. $idle"
 	}
-	foreach ($name in 'hits', 'misses', 'fullScans', 'incrementalScans',
-		'baselineStarts', 'generation', 'gitCalls', 'forwarded', 'indexWrites') {
+	foreach ($name in 'hits', 'misses', 'baselineStarts', 'generation',
+		'trackedHits', 'trackedMisses', 'trackedPublishes', 'directoryHits',
+		'directoryMisses', 'directoryPublishes', 'indexHits', 'indexMisses') {
 		if ($idle.$name -ne $before.$name) {
 			throw "Idle changed $name from $($before.$name) to $($idle.$name)"
 		}
 	}
 
-	# Change the index while no watch exists. The old cached listing
-	# and the old worktree status must both be discarded.
+	# Change the index and untracked names while no watch exists.
 	[File]::WriteAllText("$Path/after.txt", 'staged after eviction')
+	[File]::SetLastWriteTimeUtc("$Path/after.txt", $stamp)
 	$null = Invoke-Program $direct @('add', 'after.txt') $Path $isolated
+	[File]::WriteAllText("$Path/fresh.txt", 'untracked after eviction')
 	$written = Get-WorktreeStats $Path
 	if ($written.pid -ne $DaemonId -or $written.watching -or
 		$written.writerChecks -ne $idle.writerChecks -or
@@ -164,12 +190,16 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 	$bytes = [File]::ReadAllBytes($index)
 	$mtime = [File]::GetLastWriteTimeUtc($index)
 	$hot = Get-IdleReadStats $query 1
-	if (!$hot.observedAt -or $hot.indexPath -ne $index -or
+	if ($hot.indexPath -ne $index -or
 		$hot.baselineStarts -le $idle.baselineStarts -or
-		$hot.fullScans -le $idle.fullScans) {
-		throw "Missing status rebuild after idle. $hot"
+		$hot.indexEntries -ne 2 -or $hot.directoryMisses -le $idle.directoryMisses -or
+		(($hot.journal -or !$refs) -and (!$hot.observedAt -or $hot.directoryHits -le $idle.directoryHits)) -or
+		($hot.journal -and ($hot.cleanEntries -ne 1 -or
+			$hot.trackedMisses -le $idle.trackedMisses))) {
+		throw "Missing cache rebuild after idle. $hot"
 	}
-	$null = Get-IdleReadStats $list 1
+	$listed = Get-IdleReadStats $list 1
+	if ($listed.indexHits -le $hot.indexHits) { throw 'Expected the new index to be reused' }
 	if ($mtime -ne [File]::GetLastWriteTimeUtc($index) -or
 		![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
 		throw 'Read after idle changed the index'
@@ -177,6 +207,7 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 }
 
 $sandbox = New-TestSandbox
+$refs = [DriveInfo]::new([Path]::GetPathRoot($sandbox)).DriveFormat -eq 'ReFS'
 $repo = Get-TestWorktree 'original repository'
 $linked = Get-TestWorktree 'linked worktree'
 $ready = Get-TestWorktree 'replacement'
@@ -204,13 +235,23 @@ try {
 	}
 	$add = 'worktree', 'add', '-q', '--detach', $linked, 'HEAD'
 	$null = Invoke-Program $git $add $repo $native
+	[File]::SetLastWriteTimeUtc("$linked/tracked.txt", $stamp)
+	$null = Invoke-Program $git @('update-index', '--refresh') $linked $native
 	[File]::WriteAllText("$linked/other.txt", 'untracked')
 
-	$null = Invoke-Program $git @('fastgit', 'start') $repo $isolated
+	# A profile containing a forward slash can put the private runtime
+	# image beyond MAX_PATH even though the worktree itself is short.
+	$deepUser = "$sandbox/profile-".PadRight(161, 'x')
+	$null = [Directory]::CreateDirectory("$deepUser/AppData/Local")
+	$longProfile = $isolated.Clone()
+	$longProfile.USERPROFILE = $deepUser
+	$longProfile.LOCALAPPDATA = $deepUser
+	$null = Invoke-Program $git @('fastgit', 'start') $repo $longProfile
 	$idle = Get-WorktreeStats $repo
 	if (!$idle.running -or $idle.watching -or $idle.indexPath -or
 		$idle.idleTimeoutMs -ne 1800000 -or $idle.idleEvictions -ne 0 -or
-		$idle.gitCalls -or $idle.generation -or $idle.fullScans) {
+		$idle.hits -or $idle.misses -or $idle.baselineStarts -or $idle.generation -or
+		$idle.indexEntries -or $idle.cleanEntries -or $idle.directoryViews) {
 		$info = $idle | ConvertTo-Json -Compress
 		throw "Unexpected startup work. $info"
 	}
@@ -235,6 +276,7 @@ try {
 	# Unrelated volume activity must not make every lookup scan the tree.
 	$initial = Get-WorktreeStats $repo
 	if ($initial.journal) {
+		Write-VolumeStats 'before volume load' $initial
 		$noise = Get-TestWorktree 'outside'
 		$prior = $initial
 		foreach ($round in 1, 2) {
@@ -246,23 +288,22 @@ try {
 			$r = Invoke-Program $git $query $repo $isolated
 			Assert-ProgramEqual $r $result "busy volume $round"
 			$now = Get-WorktreeStats $repo
-			if (!$now.watching -or $now.pid -ne $initial.pid -or
-				$now.forwarded -ne $initial.forwarded) {
+			Write-VolumeStats "after round $round" $now
+			if (!$now.watching -or $now.pid -ne $initial.pid -or $now.indexEntries -ne 1) {
 				throw 'Lost monitoring under volume load'
 			}
 			# The complete batch may fit the extended read budget.
 			# A real gap must rebuild once, then keep serving hits.
-			if (Test-JournalFallback $prior $now) {
-				$counts = 'fullScans', 'overflows',
-					'baselineStarts'
-				foreach ($name in $counts) {
+			if ((Test-ReadReset $prior $now) -or (Test-JournalFallback $prior $now)) {
+				foreach ($name in 'overflows', 'baselineStarts') {
 					$want = $initial.$name + 1
 					if ($now.$name -ne $want) {
-						throw "Unexpected $name"
+						throw "Unexpected $name after round $round. Expected $want, got $($now.$name)"
 					}
 				}
-			} elseif ($now.hits -le $prior.hits -or
-				$now.fullScans -ne $prior.fullScans -or
+			} elseif ($now.directoryHits -le $prior.directoryHits -or
+				($now.journal -and $now.trackedHits -le $prior.trackedHits) -or
+				$now.baselineStarts -ne $prior.baselineStarts -or
 				$now.overflows -ne $prior.overflows -or
 				$now.journal -ne $prior.journal) {
 				throw 'Repeated rescan under volume load'
@@ -272,8 +313,10 @@ try {
 		$r = Invoke-Program $git $query $repo $isolated
 		Assert-ProgramEqual $r $result 'reuse after volume load'
 		$hot = Get-WorktreeStats $repo
-		if ($hot.hits -le $prior.hits -or $hot.pid -ne $initial.pid -or
-			$hot.fullScans -ne $prior.fullScans) {
+		Write-VolumeStats 'reuse after volume load' $hot
+		if ($hot.directoryHits -le $prior.directoryHits -or $hot.pid -ne $initial.pid -or
+			($hot.journal -and $hot.trackedHits -le $prior.trackedHits) -or
+			$hot.baselineStarts -ne $prior.baselineStarts) {
 			throw 'Missing cache hit after volume load'
 		}
 		[File]::WriteAllText("$repo/live.txt", 'new')

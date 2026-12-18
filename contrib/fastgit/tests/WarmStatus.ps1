@@ -6,24 +6,13 @@ param([string]$Exe, [string]$Git)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Commands.ps1"
-if (!$Exe) {
-	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
+if (!$Exe -or [Path]::GetFileName($Exe) -ne 'git.exe') {
+	throw 'Use -Exe <FastGit>/cmd/git.exe and -Git <stock>/cmd/git.exe'
 }
-$client = $Exe = (Get-Item -LiteralPath $Exe).FullName
-$bundled = [Path]::GetFileName($client) -eq 'git.exe'
-if ($bundled) {
-	# Use the independent manager for stats and cleanup.
-	$root = Split-Path (Split-Path $client)
-	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
-	if (!$Git) { $Git = $client }
-}
-if (!$Git) {
-	$Git = (Get-Command git.exe -CommandType Application |
-		Select-Object -First 1).Source
-}
-$Git = (Get-Item -LiteralPath $Git).FullName
-$settings = @{}
-if (!$bundled) { $settings.PATH = "$(Split-Path $Git);$env:PATH" }
+$client = (Get-Item -LiteralPath $Exe).FullName
+$Exe = "$(Split-Path (Split-Path $client))/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+if (![File]::Exists($Exe)) { throw "Missing bundled daemon at $Exe" }
+$Git = if ($Git) { (Get-Item -LiteralPath $Git).FullName } else { $client }
 $utf8 = [Text.Encoding]::UTF8
 $scan = @('--no-optional-locks', '-c', 'core.fsmonitor=false',
 	'-c', 'core.fscache=false', '-c', 'core.untrackedCache=false')
@@ -43,6 +32,15 @@ function Get-IndexState {
 	"$ticks " + (Get-FileHash -LiteralPath $index -Algorithm SHA256).Hash
 }
 
+function Assert-SingleStatus([string]$Context) {
+	$events = [File]::ReadAllLines($trace)
+	$commands = @($events -match '"event":"cmd_name"')
+	$prints = @($events -match '"event":"region_enter"' -match '"category":"status"' -match '"label":"print"')
+	if ($commands.Count -ne 1 -or $commands[0] -notmatch '"name":"status"' -or $prints.Count -ne 1) {
+		throw "$Context expected one foreground Git status and one status printer"
+	}
+}
+
 function Remove-GeneratedTree {
 	$path = [Path]::GetFullPath($generated)
 	$expected = [Path]::Combine($sandbox, 'warm status', 'Tools', 'Generated')
@@ -51,17 +49,19 @@ function Remove-GeneratedTree {
 }
 
 function Compare-Status(
-	[string[]]$Command, $Before, [switch]$Edit, [switch]$Hit,
+	[string[]]$Command, $Before, [switch]$Refresh, [switch]$Hit, [int]$Checks = -1,
 	[string[]]$ExpectedRows
 ) {
 	$context = "$scenario ($Command)"
 	$request = $Command
 	if ($readOnly) { $request = @('--no-optional-locks') + $Command }
 	# Query immediately after the edit. Git must not refresh first.
-	$actual = Invoke-Program $client $request -Environment $settings `
+	[File]::WriteAllText($trace, '')
+	$actual = Invoke-Program $client $request -Environment @{ GIT_TRACE2_EVENT = $trace } `
 		-ExpectedExit -1
 	$expected = Invoke-Native ($scan + $Command)
 	Assert-ProgramEqual $actual $expected $context
+	Assert-SingleStatus $context
 	if ((Get-IndexState) -cne $initialIndex) {
 		throw "$context rewrote an index with no stat updates"
 	}
@@ -86,26 +86,39 @@ function Compare-Status(
 		}
 	}
 	$after = Get-Stats
-	if (!$after.running -or !$after.watching -or !$after.observedAt -or
-		!$after.fullScans -or $after.forwarded) {
+	$checked = Get-FastGitTraceValue $trace 'tracked/checked'
+	$reused = Get-FastGitTraceValue $trace 'tracked/hits'
+	if (!$after.running -or !$after.watching -or $after.indexEntries -lt 4225 -or
+		$null -eq $checked -or $null -eq $reused -or
+		([int]$checked + [int]$reused) -ne $after.indexEntries) {
 		$info = $after | ConvertTo-Json -Compress
-		throw "$context did not use a monitored snapshot. $info"
+		throw "$context checked $checked and reused $reused tracked files. $info"
 	}
-	if (!$Before) { return $after }
-	$hits = $after.hits - $Before.hits
-	$misses = $after.misses - $Before.misses
-	if ($after.pid -ne $Before.pid -or $hits + $misses -lt 1) {
-		throw "$context bypassed or restarted PID $($Before.pid)"
+	if ($Before) {
+		Assert-ReadContinuity $Before $after $context -DeferredDelete
+		if ($after.pid -ne $Before.pid -or $after.overflows -ne $Before.overflows -or
+			$after.baselineStarts -ne $Before.baselineStarts -or
+			($Before.journal -and (!$after.journal -or $after.trackedHits -le $Before.trackedHits -or
+				$reused -lt 1))) {
+			$info = @($Before, $after) | ConvertTo-Json -Compress
+			throw "$context lost tracked reuse. $info"
+		}
+		if ($Command -contains '-uno') {
+			if ($after.directoryHits -ne $Before.directoryHits -or
+				$after.directoryMisses -ne $Before.directoryMisses) {
+				throw "$context unexpectedly requested directory data"
+			}
+		} elseif ($Hit -and ($after.directoryHits -le $Before.directoryHits -or
+			(Get-FastGitTraceValue $trace 'directory/hit') -ne 1)) {
+			throw "$context did not reuse the complete directory view"
+		} elseif ($Refresh -and ($after.directoryRefreshes -le $Before.directoryRefreshes -or
+			$after.directoryPublishes -le $Before.directoryPublishes -or
+			(Get-FastGitTraceValue $trace 'directory/reused') -lt 1)) {
+			throw "$context did not reuse clean subtrees. $($after | ConvertTo-Json -Compress)"
+		}
 	}
-	Assert-ReadContinuity $Before $after $context
-	if ($after.overflows -ne $Before.overflows -or
-		$after.fullScans -ne $Before.fullScans -or
-		$after.statScans -ne $Before.statScans -or
-		($Hit -and ($hits -lt 1 -or $misses)) -or
-		($Edit -and
-		 $after.incrementalScans -le $Before.incrementalScans)) {
-		$info = @($Before, $after) | ConvertTo-Json -Compress
-		throw "$context lost warm status. $info"
+	if ($after.journal -and $Checks -ge 0 -and $checked -ne $Checks) {
+		throw "$context checked $checked tracked files, expected $Checks"
 	}
 	$after
 }
@@ -129,88 +142,36 @@ function Test-StableLinks {
 			if ($external) {
 				[File]::Move($alias, $outside)
 				$scenario = 'external link'
-				$writes = @($first)
+				$writes = $outside, $first, $outside, $second
 			} else {
 				$scenario = 'stable links'
 				$writes = $alias, $first, $second, $alias
 			}
 			Invoke-MonitoredTrial {
-				param($retry)
 				[File]::WriteAllText($first, 'base')
 				[File]::SetLastWriteTimeUtc($first, $stamp)
-				# On NTFS the second name can still list the old size
-				# until its next open. Settle it before starting the watch.
-				if ($external -and [File]::ReadAllText($second) -cne 'base') {
-					throw "$scenario failed to restore the second link"
-				}
-				$null = Invoke-Program $Exe @('self', 'cache', 'invalidate') `
-					-Environment $settings
-				$cold = Get-Stats
+				$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
 				$before = Get-HotReadStats { Compare-Status $all -ExpectedRows @() }
-				if ($before.nativeScans -le $cold.nativeScans -or
-					!$before.scannedDirectories) {
-					throw "$scenario did not start from a tree scan"
+				# Git must inspect the two hardlinks even while clean.
+				# A later write may be reported only outside the worktree.
+				if ($before.journal -and ($before.cleanEntries -ne $before.indexEntries - 2 -or
+					(Get-FastGitTraceValue $trace 'tracked/checked') -ne 2)) {
+					throw "$scenario unexpectedly certified a shared file"
 				}
 				$dirty = $false
 				foreach ($name in $writes) {
 					$dirty = !$dirty
 					if ($dirty) {
 						[File]::WriteAllText($name, 'linked edit')
-						# Isolate the outside-link rejection from a late
-						# directory update during the replacement scan.
-						if ($external -and
-							[File]::ReadAllText($second) -cne 'linked edit') {
-							throw 'The second link did not reflect the edit'
-						}
 						$rows = 'base/7.txt', 'base/8.txt'
 					} else {
 						[File]::WriteAllText($name, 'base')
+						[File]::SetLastWriteTimeUtc($name, $stamp)
 						$rows = @()
 					}
-					$after = Compare-Status $all -ExpectedRows $rows
-					Assert-ReadContinuity $before $after $scenario
-					if ($after.pid -ne $before.pid -or
-						$after.overflows -ne $before.overflows) {
-						throw "$scenario lost its watch after writing $name"
-					}
-					$rebuilt = $after.fullScans -eq $before.fullScans + 1 -and
-						$after.baselineStarts -eq $before.baselineStarts + 1 -and
-						$after.misses -eq $before.misses + 1
-					# A link change elsewhere on the volume can block
-					# enumeration. Repeat the complete sequence only once.
-					if (!$retry -and $before.journal -and $rebuilt -and
-						$after.lastInvalidation -eq 'worktree links changed') {
-						$gap = [InvalidOperationException]::new(
-							"$scenario saw a volume link change")
-						$gap.Data['FastGitReadGap'] = $true
-						$gap.Data['FastGitPid'] = $after.pid
-						throw $gap
-					}
-					if ($external -or !$before.journal) {
-						# The rejection can occur in either foreground
-						# drain. A late timestamp can also arrive while
-						# verifying the first replacement baseline.
-						$reason = $after.lastInvalidation
-						$scans = $after.fullScans - $before.fullScans
-						if ($scans -notin 1, 2 -or
-							$after.baselineStarts -ne $before.baselineStarts + $scans -or
-							$after.misses -ne $before.misses + $scans -or
-							$reason -notin 'multiple worktree links',
-								'working tree changed during query: multiple worktree links') {
-							$info = @($before, $after) | ConvertTo-Json -Compress
-							throw "$scenario failed to rebuild. $info"
-						}
-						if ($external) {
-							$null = Compare-Status $all $after -Hit -ExpectedRows $rows
-						}
-					} elseif (!$after.journal -or $after.fullScans -ne $before.fullScans -or
-						$after.statScans -ne $before.statScans -or
-						$after.incrementalScans -le $before.incrementalScans -or
-						$after.hits -le $before.hits) {
-						$info = @($before, $after) | ConvertTo-Json -Compress
-						throw "$scenario lost incremental status after writing $name. $info"
-					}
-					$before = $after
+					# Check before opening either sibling through its own name.
+					$after = Compare-Status $all $before -Checks 2 -ExpectedRows $rows
+					$before = Compare-Status $all $after -Checks 2 -Hit -ExpectedRows $rows
 				}
 				Write-Host "$scenario passed with journal=$($before.journal)."
 			}
@@ -247,13 +208,12 @@ function Test-DirectoryRemoval([string]$Scenario) {
 		if ($scenario -eq 'rules') {
 			[File]::WriteAllText("$repo/Scratch/keep.txt", 'hidden')
 		}
-		$null = Invoke-Program $Exe @('self', 'cache', 'invalidate') `
-			-Environment $settings
+		$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
 		$cold = Get-Stats
 		$before = Get-HotReadStats { Compare-Status $all -ExpectedRows @() }
-		if ($before.nativeScans -le $cold.nativeScans -or
-			!$before.scannedDirectories -or !$before.untrackedCandidates) {
-			throw "$scenario did not start from a tree scan. $($before.scanFallback)"
+		if ($before.directoryPublishes -le $cold.directoryPublishes -or
+			(Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
+			throw "$scenario did not start with a verified directory view"
 		}
 		$expected = @('base/4.txt')
 		[File]::WriteAllText($tracked, 'tracked edit')
@@ -274,13 +234,11 @@ function Test-DirectoryRemoval([string]$Scenario) {
 		}
 		[Directory]::Delete($directory)
 		try {
-			# Watch-only monitoring cannot rule out a vanished alias.
-			# Complex batches may also need to rebuild the snapshot.
-			if ($before.journal -and $scenario -in 'delete', 'rewrite', 'root') {
-				$after = Compare-Status $all $before -Edit -ExpectedRows $expected
-				if ($after.untrackedScans -ne $before.untrackedScans) {
-					throw "$scenario relisted the entire worktree"
-				}
+			# A vanished top-level parent may invalidate all directory
+			# entries. Its removal does not dirty unrelated tracked files.
+			if ($scenario -in 'delete', 'rewrite', 'root') {
+				$after = Compare-Status $all $before -Checks 1 -ExpectedRows $expected `
+					-Refresh:($scenario -ne 'root')
 			} else {
 				$after = Compare-Status $all -ExpectedRows $expected
 				if ($after.pid -ne $before.pid -or $after.hits + $after.misses -le
@@ -288,8 +246,12 @@ function Test-DirectoryRemoval([string]$Scenario) {
 					throw "$scenario bypassed or restarted PID $($before.pid)"
 				}
 			}
-			Write-Host "$scenario passed with journal=$($before.journal)," `
-				"$($after.fullScans - $before.fullScans) additional full scans."
+			$settled = Get-HotReadStats { Compare-Status $all -ExpectedRows $expected }
+			if ($settled.pid -ne $before.pid -or
+				(Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
+				throw "$scenario did not establish a reusable view after deletion"
+			}
+			Write-Host "$scenario passed with journal=$($before.journal)."
 		} finally {
 			[File]::WriteAllText($tracked, 'base')
 			[File]::SetLastWriteTimeUtc($tracked, $stamp)
@@ -307,13 +269,95 @@ function Test-DirectoryRemoval([string]$Scenario) {
 	}
 }
 
-function Test-InterruptedScan {
-	# Hold a content check after enumeration. Move the index timestamp
-	# during the first, deliberately long scan, before any optional write.
+function Invoke-PausedStatus([string[]]$Command, [scriptblock]$During) {
+	[File]::Delete("$sandbox/checks")
+	[File]::WriteAllText("$sandbox/hold", '')
+	[File]::WriteAllText($trace, '')
+	$actual = Invoke-Program $client $Command `
+		-Environment @{ FASTGIT_TEST_PAUSE = '1'; GIT_TRACE2_EVENT = $trace } -OnStarted {
+		param($reader)
+		try {
+			$clock = [Diagnostics.Stopwatch]::StartNew()
+			while (![File]::Exists("$sandbox/checks")) {
+				if ($reader.WaitForExit(10) -or $clock.ElapsedMilliseconds -gt 8000) {
+					throw 'No foreground clean filter in progress'
+				}
+			}
+			& $During
+			if ($reader.HasExited) { throw 'The status ended before the filter was released' }
+		} finally {
+			[File]::Delete("$sandbox/hold")
+		}
+	}
+	Assert-SingleStatus "paused $Command"
+	if ([File]::ReadAllLines("$sandbox/checks").Length -ne 1) {
+		throw 'The foreground status replayed a clean filter'
+	}
+	$actual
+}
+
+function Test-SkipHashStatus {
+	# The status has seen base/5.txt when it pauses on base/6.txt. The
+	# optional lock is still free for a writer with a different staged OID.
+	$other = 'base/5.txt'
+	$touch = "$repo/base/6.txt"
+	$skip = '-c', 'index.skipHash=true'
+	$null = Invoke-Native ($skip + 'update-index' + '--force-write-index')
+	$old = [File]::ReadAllBytes($index)
+	if ($old[-20..-1] -ne 0) { throw 'Expected an all-zero SHA-1 index checksum before status' }
+	$oldOid = $utf8.GetString((Invoke-Native @('rev-parse', '--verify', ":$other")).Stdout).Trim()
+	$debug = 'ls-files', '--debug', '--', 'base/6.txt'
+	$before = $utf8.GetString((Invoke-Native $debug).Stdout)
+	$mtime = $stamp.AddDays(3)
+	[File]::SetLastWriteTimeUtc($touch, $mtime)
+	$target = "mtime: $([DateTimeOffset]::new($mtime).ToUnixTimeSeconds()):"
+
+	# Prove that the same stat-only edit causes Git to write the index
+	# without a concurrent add. Run the control on a private copy.
+	$copy = @{ FASTGIT_BYPASS = '1'; GIT_INDEX_FILE = "$sandbox/optional.index" }
+	[File]::Copy($index, $copy.GIT_INDEX_FILE)
+	$reference = Invoke-Program $Git ($skip + $none) -Environment $copy
+	$updated = $utf8.GetString((Invoke-Program $Git $debug -Environment $copy).Stdout)
+	if ($reference.Stdout.Length -or $before.Contains($target) -or !$updated.Contains($target) -or
+		![Linq.Enumerable]::SequenceEqual($old, [File]::ReadAllBytes($index))) {
+		throw "Expected a private stat-only refresh. Before [$before] after [$updated]"
+	}
+	$published = @{}
+	$actual = Invoke-PausedStatus ($skip + $none) {
+		if ([File]::Exists("$index.lock")) { throw 'Status locked the index before refresh completed' }
+		[File]::WriteAllText("$repo/$other", 'concurrent stage')
+		[File]::SetLastWriteTimeUtc("$repo/$other", $stamp.AddDays(4))
+		$null = Invoke-Native ($skip + 'add' + '--' + $other)
+		$published.oid = $utf8.GetString((Invoke-Native @('rev-parse', '--verify', ":$other")).Stdout).Trim()
+		$expectedOid = $utf8.GetString((Invoke-Native @('hash-object', '--', $other)).Stdout).Trim()
+		$published.index = [File]::ReadAllBytes($index)
+		$published.mtime = [File]::GetLastWriteTimeUtc($index)
+		if ($published.oid -ceq $oldOid -or $published.oid -cne $expectedOid -or
+			($published.index[-20..-1] -ne 0)) {
+			throw 'The concurrent add must publish a new object with a zero index checksum'
+		}
+	}
+	Assert-ProgramEqual $actual $reference 'optional status used its original index'
+	$final = $utf8.GetString((Invoke-Native @('rev-parse', '--verify', ":$other")).Stdout).Trim()
+	if ($final -cne $published.oid -or [File]::Exists("$index.lock") -or
+		[File]::GetLastWriteTimeUtc($index) -ne $published.mtime -or
+		![Linq.Enumerable]::SequenceEqual($published.index, [File]::ReadAllBytes($index))) {
+		throw "Optional status replaced a concurrent zero-checksum index. Expected $($published.oid), got $final"
+	}
+	[File]::SetLastWriteTimeUtc($touch, $stamp)
+	[File]::WriteAllText("$repo/$other", 'base')
+	[File]::SetLastWriteTimeUtc("$repo/$other", $stamp)
+	$null = Invoke-Native @('add', '--', $other)
+	Write-Host 'Optional status preserved the concurrent add with index.skipHash=true.'
+}
+
+function Test-IndexDuringStatus {
+	# The same-size edit is clean under the original stat policy. Moving
+	# only the index timestamp makes this entry racy for the next Git.
 	$filter = @'
-if test -f ../hold
+if test -n "$FASTGIT_TEST_PAUSE"
 then
-	: >../started
+	echo checked >>../checks
 	i=0
 	while test -f ../hold
 	do
@@ -324,60 +368,51 @@ then
 fi
 cat
 '@
-	$null = Invoke-Program $Exe @('self', 'logs', '--clear') -Environment $settings
 	$path = "$repo/base/6.txt"
 	$attributes = "$repo/.git/info/attributes"
 	[File]::WriteAllText($attributes, "base/6.txt filter=pause`n")
 	$null = Invoke-Native @('config', 'filter.pause.clean', $filter.Replace("`r", ''))
-	[File]::SetLastWriteTimeUtc($path, $stamp.AddDays(2))
-	$ticket = [File]::GetLastWriteTimeUtc($index).AddSeconds(5)
-	$hash = (Get-FileHash -LiteralPath $index).Hash
-	$read = @('--no-optional-locks') + $all
-	[File]::WriteAllText("$sandbox/hold", '')
-	$actual = Invoke-Program $client $read -Environment $settings -OnStarted {
-		param($reader)
-		try {
-			$clock = [Diagnostics.Stopwatch]::StartNew()
-			while (![File]::Exists("$sandbox/started")) {
-				if ($reader.WaitForExit(10) -or $clock.ElapsedMilliseconds -gt 8000) {
-					throw 'No content check in progress'
-				}
-			}
-			[File]::SetLastWriteTimeUtc($index, $ticket)
-			Start-Sleep -Milliseconds 1500
-		} finally {
-			[File]::Delete("$sandbox/hold")
+	$original = $null
+	try {
+		Test-SkipHashStatus
+		$original = [File]::GetLastWriteTimeUtc($index)
+		$hash = (Get-FileHash -LiteralPath $index).Hash
+		[File]::SetLastWriteTimeUtc($path, $stamp.AddDays(2))
+		[File]::WriteAllText($race, 'edit')
+		[File]::SetLastWriteTimeUtc($race, $raceTime)
+		$reference = Invoke-Native ($scan + $all)
+		if ($reference.Stdout.Length) { throw 'Expected the edit to precede the racy window' }
+
+		$actual = Invoke-PausedStatus (@('--no-optional-locks') + $all) {
+			[File]::SetLastWriteTimeUtc($index, $raceTime)
 		}
+		Assert-ProgramEqual $actual $reference 'in-flight status kept its original index'
+		if ([File]::GetLastWriteTimeUtc($index) -ne $raceTime -or
+			(Get-FileHash -LiteralPath $index).Hash -cne $hash) {
+			throw 'Read-only status wrote the index'
+		}
+
+		$first = Get-Stats
+		$scenario = 'index timestamp changed during status'
+		$readOnly = $true
+		$initialIndex = Get-IndexState
+		$next = Compare-Status $all -ExpectedRows @('base/1.txt')
+		if (!$first.running -or $first.pid -ne $next.pid) {
+			throw 'Expected the new index version on the original daemon'
+		}
+		# The racy path and stat-only filter stay uncertified.
+		$null = Compare-Status $all $next -Hit -Checks 2 -ExpectedRows @('base/1.txt')
+		Write-Host 'Foreground filter ran once. The next Git detected the racy edit.'
+	} finally {
+		[File]::Delete("$sandbox/hold")
+		[File]::Delete($attributes)
+		[File]::WriteAllText($race, 'base')
+		[File]::SetLastWriteTimeUtc($race, $raceTime)
+		if ($original) { [File]::SetLastWriteTimeUtc($index, $original) }
+		[File]::SetLastWriteTimeUtc($path, $stamp)
+		$null = Invoke-Native @('config', '--unset', 'filter.pause.clean')
+		$null = Invoke-Program $Exe @('self', 'stop')
 	}
-	Assert-ProgramEqual $actual (Invoke-Native ($scan + $all)) 'interrupted scan'
-	$after = Get-Stats
-	if ($after.abortedScans -ne 1 -or $after.fullScans -or $after.indexWrites -or
-		$after.forwarded -ne 1 -or $after.observedAt -or
-		$after.lastInvalidation -ne 'index changed during scan' -or
-		[File]::GetLastWriteTimeUtc($index) -ne $ticket -or
-		(Get-FileHash -LiteralPath $index).Hash -cne $hash) {
-		throw "Unexpected interrupted scan. $($after | ConvertTo-Json -Compress)"
-	}
-	$result = Invoke-Program $Exe @('self', 'report', '--json') -Environment $settings
-	$report = $utf8.GetString($result.Stdout) | ConvertFrom-Json
-	if ($report.statusScans -ne 1 -or $report.abortedScans -ne 1 -or
-		$report.forwardedScans -ne 1 -or $report.treeMs -le 0 -or
-		$report.treeMs -ne $report.forwardedTreeMs -or
-		$report.reasons.reason -notcontains 'index changed during scan') {
-		throw "Missing scan interruption in report. $($utf8.GetString($result.Stdout))"
-	}
-	$actual = Invoke-Program $client $read -Environment $settings
-	Assert-ProgramEqual $actual (Invoke-Native ($scan + $all)) 'after interruption'
-	$ready = Get-Stats
-	if ($ready.pid -ne $after.pid -or $ready.fullScans -ne 1 -or
-		!$ready.observedAt -or $ready.forwarded -ne $after.forwarded) {
-		throw 'The next status did not establish a fresh baseline'
-	}
-	$null = Invoke-Program $Exe @('self', 'stop')
-	[File]::Delete($attributes)
-	$null = Invoke-Native @('config', '--unset', 'filter.pause.clean')
-	[File]::SetLastWriteTimeUtc($path, $stamp)
-	Write-Host 'Interrupted scan handed off to Git once and recovered.'
 }
 
 function Test-WarmStatus([string]$Scenario, [switch]$ReadOnly) {
@@ -396,7 +431,7 @@ function Test-WarmStatus([string]$Scenario, [switch]$ReadOnly) {
 				}
 			}
 			$reset = 'self', 'cache', 'invalidate'
-			$null = Invoke-Program $Exe $reset -Environment $settings
+			$null = Invoke-Program $Exe $reset
 		}
 		Test-WarmSequence
 	}
@@ -434,28 +469,35 @@ function Test-RemovedGitlink {
 function Test-WarmSequence {
 	if ($scenario -eq 'modes') {
 		$last = Compare-Status $none
-		$last = Compare-Status $all $last
-		$last = Compare-Status $normal $last
-		$last = Compare-Status $long $last
+		$last = Compare-Status $all $last -Checks 0
+		$last = Compare-Status $normal $last -Checks 0
+		$last = Compare-Status $long $last -Checks 0 -Hit
 	} else {
 		$last = Compare-Status $long
 	}
-	$last = Compare-Status $long $last -Hit
+	$checks = switch ($scenario) {
+		'modes' { 0 }
+		'racy' { 1 }
+		'bulk' { $bulk.Count }
+		default { -1 }
+	}
+	$last = Compare-Status $long $last -Hit -Checks $checks
 
 	if ($scenario -eq 'bulk') {
-		# More than 512 changes, but only two affected parent trees.
+		# Add more than 512 changes without forcing another full pass.
 		foreach ($file in $base[99..630]) {
 			[File]::WriteAllText($file, 'longer')
 			[File]::SetLastWriteTimeUtc($file, $stamp.AddDays(1))
 		}
-		$last = Compare-Status $long $last -Edit
-		$last = Compare-Status $long $last -Hit
+		$checks += $base[99..630].Count
+		$last = Compare-Status $long $last -Checks $checks
+		$last = Compare-Status $long $last -Hit -Checks $checks
 	}
 
 	[File]::WriteAllText($loose, 'new')
-	$last = Compare-Status $long $last -Edit
+	$last = Compare-Status $long $last -Refresh -Checks $checks
 	$last = Compare-Status $all $last
-	$last = Compare-Status ($all + '--') $last -Hit
+	$last = Compare-Status ($all + '--') $last -Hit -Checks $checks
 	$last = Compare-Status ($none + '--') $last
 	$last = Compare-Status $normal $last
 	$last = Compare-Status ($long + '--') $last -Hit
@@ -463,10 +505,10 @@ function Test-WarmSequence {
 		# Normal still reports Tools/ while -uall sees both files.
 		$other = "$repo/Tools/second.txt"
 		[File]::WriteAllText($other, 'another')
-		$last = Compare-Status $long $last -Edit -Hit
-		$last = Compare-Status $all $last
+		$last = Compare-Status $long $last -Refresh
+		$last = Compare-Status $all $last -Refresh
 		[File]::Delete($other)
-		$last = Compare-Status $long $last -Edit -Hit
+		$last = Compare-Status $long $last -Refresh
 
 		# Deleting a whole tree can leave USN with only its surviving
 		# parent. Keep a visible sibling in the same untracked scope.
@@ -477,11 +519,11 @@ function Test-WarmSequence {
 				[File]::WriteAllText("$dir/test-$i.cs", 'generated')
 			}
 		}
-		$last = Compare-Status $all $last -Edit
-		$last = Compare-Status $long $last -Hit
+		$last = Compare-Status $all $last -Refresh
+		$last = Compare-Status $long $last -Refresh
 		Remove-GeneratedTree
-		$last = Compare-Status $all $last -Edit
-		$last = Compare-Status $long $last -Hit
+		$last = Compare-Status $all $last -Refresh
+		$last = Compare-Status $long $last -Refresh
 	}
 	if ($scenario -eq 'rename') {
 		$last = Compare-Status ($all + '--no-renames') $last
@@ -489,16 +531,17 @@ function Test-WarmSequence {
 	}
 
 	[File]::Delete($loose)
-	$last = Compare-Status $long $last -Edit -Hit:($scenario -eq 'modes')
-	$last = Compare-Status $all $last
-	$last = Compare-Status $normal $last
+	$last = Compare-Status $long $last -Refresh
+	$last = Compare-Status $all $last -Refresh
+	$last = Compare-Status $normal $last -Hit
 	Assert-ProgramEqual (Invoke-Native $stage) $entries "$scenario OIDs"
-	Write-Host "$scenario passed with $($last.fullScans) full scans," `
-		"$($last.statScans) stat scans and $($last.hits) hits."
+	Write-Host "$scenario passed with $($last.trackedHits) tracked hits," `
+		"$($last.directoryHits) directory hits and $($last.directoryRefreshes) partial refreshes."
 }
 
 $sandbox = New-TestSandbox
 $repo = "$sandbox/warm status"
+$trace = "$sandbox/warm-status.jsonl".Replace('\', '/')
 $index = "$repo/.git/index"
 $loose = "$repo/Tools/new.txt"
 $generated = "$repo/Tools/Generated"
@@ -509,7 +552,7 @@ $ignore = "$repo/.gitignore"
 $rules = "/Scratch/`n/ScratchTop/`n"
 try {
 	[void][Directory]::CreateDirectory("$repo/Tools")
-	$version = Invoke-Program $client @('--version') -Environment $settings
+	$version = Invoke-Program $client @('--version')
 	$reference = Invoke-Native @('--version')
 	$suffix = ' \(FastGit [^)]+\)$'
 	$have = $utf8.GetString($version.Stdout).Trim() -replace $suffix
@@ -519,10 +562,11 @@ try {
 		'--object-format=sha1')
 	$null = Invoke-Native @('config', 'core.autocrlf', 'false')
 	$null = Invoke-Native @('config', 'core.trustctime', 'false')
+	$null = Invoke-Native @('config', 'core.untrackedCache', 'false')
 	$null = Invoke-Native @('config', 'advice.statusUoption', 'false')
 	[File]::WriteAllText($ignore, $rules)
 	[File]::SetLastWriteTimeUtc($ignore, $stamp)
-	# Two leaves exceed both 128 pathspecs and 16k characters.
+	# Both leaves have enough edits to expose a per-file fallback.
 	$bulk = foreach ($group in 'one', 'two') {
 		$dir = "$repo/Source/Packages/$group/Private/Generated/Files"
 		[void][Directory]::CreateDirectory($dir)
@@ -551,7 +595,7 @@ try {
 	}
 	$null = Invoke-Program $Exe @('self', 'stop')
 	[Directory]::Delete("$repo/Scratch")
-	Test-InterruptedScan
+	Test-IndexDuringStatus
 
 	$staged = "$repo/base/2.txt"
 	[File]::WriteAllText($staged, 'staged')
@@ -567,7 +611,7 @@ try {
 	[File]::SetLastWriteTimeUtc($staged, $stamp)
 	$null = Invoke-Native @('add', '--', 'base/2.txt')
 
-	# Both endpoints must be visible when narrowing the Git formatter.
+	# Both endpoints must survive a change in native rename policy.
 	$destination = 'Source/Packages/new name.txt'
 	$null = Invoke-Native @('mv', 'base/3.txt', $destination)
 	$expected = Invoke-Native ($scan + $all)

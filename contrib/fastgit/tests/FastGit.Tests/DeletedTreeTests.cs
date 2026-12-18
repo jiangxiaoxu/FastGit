@@ -1,42 +1,47 @@
-using static FastGit.IndexFixture;
 using static FastGit.JournalFence;
 
 namespace FastGit;
 
 public sealed class DeletedTreeTests
 {
-    private static readonly UntrackedPaths Known = new(GitIndex.Parse(
-        Create(2, [Entry("Code/file", 2)])));
     private const string Folder = "Scratch/Generated";
     private const string FileName = Folder + "/cache";
     private static readonly DeletedTree Rewrite =
         new("Scratch", 2) { Rewritten = true };
 
-    private static Changes RewriteEvents() => new(false, false,
+    private static List<PathChange> RewriteEvents() =>
         [new("Code/file", ChangeKind.Modified),
          new(FileName, ChangeKind.Modified), new(FileName, ChangeKind.Removed),
-         new(Folder, ChangeKind.Modified), new(Folder, ChangeKind.Removed)],
-        null, false, false, false, default);
+         new(Folder, ChangeKind.Modified), new(Folder, ChangeKind.Removed)];
+
+    private static bool Matches(List<PathChange> paths)
+    {
+        bool rules = false;
+        bool success = Observation.ScopeDeletions([Rewrite], paths, ref rules);
+        Assert.False(rules);
+        return success;
+    }
 
     [Fact]
     public void RewritingAnExistingFileRequiresTheCompleteOrderedPair()
     {
-        var changes = RewriteEvents();
-        Assert.True(Observation.CanRelist([Rewrite], Known, changes));
-        Assert.Equal("Code/file", changes.Paths[0].Path);
-        var paths = changes.Paths;
+        var paths = RewriteEvents();
         foreach (int i in new[] { 1, 2, 4 })
         {
             var copy = paths.ToList();
             copy.RemoveAt(i);
-            Assert.False(Observation.CanRelist([Rewrite], Known,
-                changes with { Paths = copy }));
+            Assert.False(Matches(copy));
         }
         (paths[1], paths[2]) = (paths[2], paths[1]);
-        Assert.False(Observation.CanRelist([Rewrite], Known, changes));
+        Assert.False(Matches(paths));
         (paths[1], paths[2]) = (paths[2], paths[1]);
         (paths[2], paths[4]) = (paths[4], paths[2]);
-        Assert.False(Observation.CanRelist([Rewrite], Known, changes));
+        Assert.False(Matches(paths));
+
+        paths = RewriteEvents();
+        Assert.True(Matches(paths));
+        Assert.Equal([new("Code/file", ChangeKind.Modified),
+            new("Scratch", ChangeKind.Removed)], paths);
     }
 
     [Theory]
@@ -47,25 +52,52 @@ public sealed class DeletedTreeTests
     [InlineData("Code/file")]
     public void OtherWritesCannotSubstituteForTheDeletedFile(string path)
     {
-        var changes = RewriteEvents();
-        changes.Paths[1] = new(path, ChangeKind.Modified);
-        Assert.False(Observation.CanRelist([Rewrite], Known, changes));
+        var paths = RewriteEvents();
+        paths[1] = new(path, ChangeKind.Modified);
+        Assert.False(Matches(paths));
     }
 
     [Fact]
-    public void TopLevelRemovalRequiresThePreviouslyIdentifiedRoot()
+    public void TopLevelRemovalInvalidatesAllDirectoryViewsAndKeepsTrackedEvents()
     {
-        var tree = new DeletedTree("", 2) { RemovedRoot = "Scratch" };
-        var changes = new Changes(false, false,
+        var tree = new DeletedTree("", 2);
+        List<PathChange> paths =
             [new("Scratch/cache", ChangeKind.Removed),
              new("Scratch", ChangeKind.Removed),
-             new("Code/file", ChangeKind.Modified)],
-            null, false, false, false, default);
-        Assert.True(Observation.CanRelist([tree], Known, changes));
-        foreach (string? name in new[] { null, "", "Other", "scratch", "Code", ".git" })
-            Assert.False(Observation.CanRelist([tree with { RemovedRoot = name }],
-                Known, changes));
-        changes.Paths.Add(new("Scratch", ChangeKind.Added));
-        Assert.False(Observation.CanRelist([tree], Known, changes));
+             new("Code/file", ChangeKind.Modified)];
+        bool rules = false;
+        Assert.False(Observation.ScopeDeletions([tree with { Count = 3 }], paths, ref rules));
+        Assert.False(rules);
+        Assert.True(Observation.ScopeDeletions([tree], paths, ref rules));
+        Assert.True(rules);
+        Assert.Equal([new("Scratch", ChangeKind.Removed),
+            new("Code/file", ChangeKind.Modified)], paths);
+    }
+
+    [Theory]
+    [InlineData("Code/Current", "Code/Current")]
+    [InlineData("Code/Old", "Code")]
+    [InlineData("Code/current", "Code")]
+    public void OnlyAnIdentifiedForestCanSpareItsSiblings(string notified, string expected)
+    {
+        var child = new ParentId(((UInt128)1 << 80) + 42, true);
+        var parent = new ParentId(7, true)
+        {
+            FirstChild = child.Value,
+            DeletedSubtree = true,
+            Edits = new() { Direct = 1, Removed = 2 }
+        };
+        var locations = new DirectoryLocations();
+        locations.RememberLocal(child, "Code/Current");
+        locations.Observe(child, 0x80000200);
+        List<DeletedTree>? trees = null;
+        Assert.True(CollectDirectory(@"\\?\D:\Repo", @"\\?\D:\Repo\Code",
+            [], parent, ref trees, locations));
+        List<PathChange> paths = [new(notified + "/file", ChangeKind.Removed),
+            new(notified, ChangeKind.Removed)];
+        bool rules = false;
+        Assert.True(Observation.ScopeDeletions(trees!, paths, ref rules));
+        Assert.False(rules);
+        Assert.Equal(new PathChange(expected, ChangeKind.Removed), Assert.Single(paths));
     }
 }

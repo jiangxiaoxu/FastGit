@@ -6,6 +6,7 @@
     使用独立解压的 portable, 运行期间不要让其他客户端使用这份副本.
     每 CheckEvery 轮和末轮执行 FastGit A, stock B, FastGit C.
     首次稳定差异再执行 stock D, FastGit E. 只记录输出长度和 SHA-256.
+    A 或 C 至少一次复用 tracked 或 directory 数据才算 matched.
     间隔从上一轮结束时起算. 对照本身也可能触发 LFS 事件和重扫.
 #>
 [CmdletBinding()]
@@ -22,6 +23,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This observation requires Windows.' }
+. "$PSScriptRoot/Benchmark.ps1"
 if ($env:GIT_DIR -or $env:GIT_COMMON_DIR -or $env:GIT_WORK_TREE -or $env:GIT_INDEX_FILE) {
     throw 'Run from a standard Git environment without worktree or index overrides.'
 }
@@ -104,15 +106,13 @@ function Read-OwnedStats {
 
 function Get-Counters {
     $s = Read-OwnedStats
-    if ($s.indexWrites -ne 0) { throw 'Unexpected index write by the dedicated daemon.' }
-    # 不保存路径, lastFallback 等可能包含原始异常文本的字段. 原因统计使用脱敏的 report.
+    # 只保存数值和布尔字段. 原因统计使用脱敏的 report.
     $counters = [ordered]@{}
-    foreach ($key in 'hits', 'misses', 'forwarded', 'generation', 'indexWrites', 'fullScans', 'nativeScans',
-            'incrementalScans', 'abortedScans', 'baselineStarts', 'overflows', 'recoveredDeletes',
+    foreach ($key in $cacheCounters + @('generation', 'indexEntries', 'cleanEntries',
+            'directoryViews', 'directoryBytes', 'recoveredDeletes', 'recoveredDeletesFromMemory',
             'cachedOutsideParents', 'outsideParentHits', 'transientDirectories', 'ntfsUnlinks',
             'ntfsUnlinksFromHistory', 'journalPagesPrefetched', 'journalPagesReused',
-            'watching', 'journal', 'renewalBlocker', 'renewalDetail', 'lastRenewalBlocker',
-            'lastRenewalDetail', 'idleEvictions', 'privateBytes') {
+            'watching', 'journal', 'idleEvictions', 'privateBytes')) {
         $counters[$key] = $s[$key]
     }
     return $counters
@@ -157,15 +157,16 @@ function Measure-Sample($Row) {
             $Row[$step] = Invoke-Read $Exe $status
             $after = Get-Counters
             $Row[$step].stats = $after
-            $Row[$step].served = $before.forwarded -eq $after.forwarded -and
-                ($after.hits -gt $before.hits -or $after.misses -gt $before.misses)
+            $Row[$step].reused = $after.trackedHits -gt $before.trackedHits -or
+                $after.directoryHits -gt $before.directoryHits
             if ($step -ne 'A') {
                 # 只按对照窗口归类. 其间也可能有用户操作.
                 $prior = if ($step -eq 'C') { $Row.A.stats } else { $Row.C.stats }
                 $Row[$step].controlWindow = [ordered]@{
                     generationChanged = $after.generation -ne $prior.generation
-                    blockerChanged = $after.renewalBlocker -ne $prior.renewalBlocker
-                    fullScans = $after.fullScans - $prior.fullScans
+                    baselineStarts = $after.baselineStarts - $prior.baselineStarts
+                    directoryRefreshes = $after.directoryRefreshes - $prior.directoryRefreshes
+                    rejectedPublishes = $after.rejectedPublishes - $prior.rejectedPublishes
                     overflows = $after.overflows - $prior.overflows
                 }
             }
@@ -176,18 +177,17 @@ function Measure-Sample($Row) {
         }
         if ($Row[$step].exitCode -ne 0) { $Row.reason = "command $step failed"; return 'failed' }
         if ($step -eq 'A' -and !$Row.compare) { return 'observed' }
-        # A native fallback on both sides cannot verify a cached reply.
-        if ($step -in 'A', 'C', 'E' -and !$Row[$step].served) {
-            $Row.reason = 'status delegated to Git'
-            return 'inconclusive'
-        }
         if ($step -notin 'C', 'E') { continue }
 
         if (!(Test-Equivalent $Row.A $Row[$step])) {
             $Row.reason = 'FastGit changed'
             return 'inconclusive'
         }
-        if ($step -eq 'C' -and (Test-Equivalent $Row.A $Row.B)) { return 'matched' }
+        if ($step -eq 'C' -and (Test-Equivalent $Row.A $Row.B)) {
+            if ($Row.A.reused -or $Row.C.reused) { return 'matched' }
+            $Row.reason = 'no tracked or directory data reused'
+            return 'inconclusive'
+        }
         if ($Row.A.stats.generation -ne $Row[$step].stats.generation) {
             $Row.reason = 'generation changed'
             return 'inconclusive'
@@ -276,10 +276,10 @@ try {
         $report.activity = Invoke-Read $Exe @('fastgit', 'report', '--json') -Text | ConvertFrom-Json
     }
     finally {
-        $current = Read-OwnedStats
+        $null = Read-OwnedStats
         $null = Invoke-Read $Exe @('fastgit', 'stop') -Text
         $report.stopped = (Read-Stats).running -eq $false
-        if (!$report.stopped -or $current.indexWrites -ne 0) { throw 'Check daemon cleanup and index writes.' }
+        if (!$report.stopped) { throw 'The dedicated daemon is still running.' }
     }
     $report.ok = $counts.matched -gt 0 -and !$counts.mismatch -and !$counts.failed
 }

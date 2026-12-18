@@ -46,10 +46,6 @@ static inline int ce_path_match(struct index_state *istate,
 				const struct pathspec *pathspec,
 				char *seen)
 {
-#ifdef WITH_FASTGIT
-	if (pathspec && pathspec->use_ce_matched)
-		return !!(ce->ce_flags & CE_MATCHED);
-#endif
 	return match_pathspec(istate, pathspec, ce->name, ce_namelen(ce), 0, seen,
 			      S_ISDIR(ce->ce_mode) || S_ISGITLINK(ce->ce_mode));
 }

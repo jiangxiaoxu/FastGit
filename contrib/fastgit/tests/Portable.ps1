@@ -57,6 +57,40 @@ function Assert-Hot([string[]]$Arguments, [hashtable]$Environment = @{}) {
 	}
 }
 
+function Assert-CachedStatus {
+	$trace = "$sandbox/status-$([guid]::NewGuid()).jsonl"
+	$before = Get-PortableStats
+	$actual = Invoke-Program $portable $readOnly -Environment @{ GIT_TRACE2_EVENT = $trace }
+	Assert-ProgramEqual $actual (Invoke-Program $Git $readOnly) 'warm status'
+	$script:comparisons++
+	$stats = Get-PortableStats
+	Assert-ReadContinuity $before $stats 'warm status' -DeferredDelete
+	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+	$commands = @($events | Where-Object { $_.event -eq 'cmd_name' -and $_.name -eq 'status' })
+	if ($commands.Count -ne 1) { throw "Expected one Git status, got $($commands.Count)" }
+	$regions = $events | Where-Object event -eq 'region_enter' | Where-Object sid -eq $commands[0].sid
+	$prints = @($regions | Where-Object category -eq 'status' | Where-Object label -eq 'print')
+	if ($prints.Count -ne 1 -or $stats.pid -ne $before.pid -or
+		(Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
+		($stats.journal -and ((Get-FastGitTraceValue $trace 'tracked/hits') -ne $stats.indexEntries -or
+			(Get-FastGitTraceValue $trace 'tracked/checked') -ne 0))) {
+		throw 'Expected a single Git status and print using the clean worktree and directory data'
+	}
+}
+
+function Assert-IndexDiff([string[]]$Arguments) {
+	# --cached reads the current object database. Its abbreviations are
+	# independent of any worktree data retained by the daemon.
+	$before = Get-PortableStats
+	Assert-Git $Arguments
+	Assert-Git $Arguments
+	$after = Get-PortableStats
+	if ($after.pid -ne $before.pid -or $after.hits -ne $before.hits -or
+		$after.misses -ne $before.misses) {
+		throw "Unexpected cache request for $Arguments"
+	}
+}
+
 function Assert-MergeHelper {
 	# A stock helper in the distribution would force checkout over new/.
 	$dir = "$sandbox/merge-helper"
@@ -90,20 +124,19 @@ function Assert-Abbreviations {
 	$alternates = "$repo/.git/objects/info/alternates"
 	[IO.File]::WriteAllText($alternates, $objects.Replace('\', '/') + "`n")
 	Assert-Hot $readOnly
-	Assert-Git $raw
-	Assert-Git $raw
+	Assert-IndexDiff $raw
 	$blob = Invoke-Program $Git $write -Environment $other `
 		-StdinBytes $utf8.GetBytes('test-33327') # 8491c
 	Assert-Git $raw
 	$shared = Invoke-Program $Git $raw
 	[IO.File]::Delete($alternates)
-	Assert-Hot $raw
+	Assert-IndexDiff $raw
 	$before = Invoke-Program $Git $raw
 
 	$null = Invoke-Program $Git @('pack-objects',
 		"$repo/.git/objects/pack/pack") -Environment $other `
 		-StdinBytes $blob.Stdout
-	Assert-Hot $raw
+	Assert-IndexDiff $raw
 	$packed = Invoke-Program $Git $raw
 	Assert-Hot $readOnly
 	$warm = Get-PortableStats
@@ -111,15 +144,15 @@ function Assert-Abbreviations {
 		-StdinBytes $utf8.GetBytes('test-106970') # 86816
 	Assert-Git $readOnly
 	$after = Get-PortableStats
-	if (Test-JournalFallback $warm $after) {
+	if (Test-ReadReset $warm $after -DeferredDelete) {
 		Assert-Hot $readOnly
-	} elseif ($after.pid -ne $warm.pid -or $after.hits -le $warm.hits -or
-		$after.gitCalls -ne $warm.gitCalls -or
+	} elseif ($after.pid -ne $warm.pid -or $after.directoryHits -le $warm.directoryHits -or
+		($warm.journal -and $after.trackedHits -le $warm.trackedHits) -or
 		$after.indexTransitions -ne $warm.indexTransitions -or
-		$after.incrementalScans -ne $warm.incrementalScans) {
+		$after.baselineStarts -ne $warm.baselineStarts) {
 		throw 'Publishing a loose object invalidated the worktree'
 	}
-	Assert-Hot $raw
+	Assert-IndexDiff $raw
 	$loose = Invoke-Program $Git $raw
 	if ($utf8.GetString($shared.Stdout) -cnotmatch ' 8681 8491a M' -or
 		$utf8.GetString($before.Stdout) -cnotmatch ' 8681 8491 M' -or
@@ -144,14 +177,21 @@ function Assert-Refresh {
 		[Convert]::ToBase64String($stat.Stdout)) {
 		throw 'Official Git did not refresh the fixture'
 	}
+	$trace = "$sandbox/refresh.jsonl"
 	$before = Get-PortableStats
-	$actual = Invoke-Program $portable $refresh -ExpectedExit 1
+	$actual = Invoke-Program $portable $refresh -ExpectedExit 1 -Environment @{ GIT_TRACE2_EVENT = $trace }
 	$after = Get-PortableStats
 	Assert-ProgramEqual $actual $expected 'update-index --refresh'
-	if ($before.pid -ne $after.pid -or
-		$after.indexWrites -ne $before.indexWrites + 1 -or
+	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+	$commands = @($events | Where-Object { $_.event -eq 'cmd_name' -and $_.name -eq 'update-index' })
+	if ($commands.Count -ne 1) { throw "Expected one Git refresh, got $($commands.Count)" }
+	$writes = @($events | Where-Object {
+		$_.sid -eq $commands[0].sid -and $_.event -eq 'data' -and $_.key -eq 'write/cache_nr'
+	})
+	if ($before.pid -ne $after.pid -or $after.writerChecks -ne $before.writerChecks + 1 -or
+		$writes.Count -ne 1 -or [int]$writes[0].value -ne $before.indexEntries -or
 		[IO.File]::Exists($lock)) {
-		throw 'Expected one daemon write and no remaining lock'
+		throw 'Expected one native refresh and index write with no remaining lock'
 	}
 	Assert-ProgramEqual (Invoke-Program $Git $debug) $stat 'stat'
 	Assert-ProgramEqual (Invoke-Program $Git $stage) $staged 'OIDs'
@@ -193,16 +233,30 @@ function Assert-Locks {
 		throw 'add failed to stage the expected bytes'
 	}
 
-	# Both launchers must be able to wait without blocking each other.
+	# Optional status locks never wait for or recover another writer's lock.
 	[IO.File]::WriteAllBytes($lock, $binary)
+	$hash = (Get-FileHash -LiteralPath $index).Hash
+	$modified = [IO.File]::GetLastWriteTimeUtc($index)
 	$expected = Invoke-Program $Git $status
-	$first = Invoke-Program $portable $status -Environment $bounded `
-		-OnStarted {
-		$second = Invoke-Program "$Root/bin/git.exe" $status `
-			-Environment $bounded
-		Assert-ProgramEqual $second $expected 'bin/git stale lock'
+	foreach ($program in $portable, "$Root/bin/git.exe") {
+		$result = Invoke-Program $program $status -Environment $short -TimeoutMs 5000
+		Assert-ProgramEqual $result $expected "optional status lock via $program"
+		if ((Get-FileHash -LiteralPath $index).Hash -ne $hash -or
+			[IO.File]::GetLastWriteTimeUtc($index) -ne $modified -or
+			[Convert]::ToBase64String([IO.File]::ReadAllBytes($lock)) -cne
+			[Convert]::ToBase64String($binary)) {
+			throw "Status changed the index or stale lock via $program"
+		}
 	}
-	Assert-ProgramEqual $first $expected 'cmd/git stale lock'
+	# Queue two explicit writers through the launchers. Only one may
+	# recover the abandoned lock and neither should change the staged blob.
+	$staged = Invoke-Program $Git $stage
+	$first = Invoke-Program $portable $add -Environment $bounded -OnStarted {
+		$second = Invoke-Program "$Root/bin/git.exe" $add -Environment $bounded
+		if ($second.Stdout.Length -or $second.Stderr.Length) { throw 'Unexpected bin/git add output' }
+	}
+	if ($first.Stdout.Length -or $first.Stderr.Length) { throw 'Unexpected cmd/git add output' }
+	Assert-ProgramEqual (Invoke-Program $Git $stage) $staged 'concurrent add'
 	$backups = [IO.Directory]::GetFiles("$repo/.git",
 		'index.fastgit-stale-*.bak')
 	if ([IO.File]::Exists($lock) -or $backups.Length -ne 1) {
@@ -226,7 +280,7 @@ try {
 	foreach ($file in 'clean.txt', 'tracked.txt', 'dir/a b.txt') {
 		[IO.File]::WriteAllText("$repo/$file", 'base')
 	}
-	# Cross the native scan threshold and the large reply threshold.
+	# Exercise a multithreaded preload and a large native ls-files output.
 	for ($i = 0; $i -lt 4096; $i++) {
 		[IO.File]::WriteAllText("$repo/dir/file-$i.txt", 'shared')
 	}
@@ -294,15 +348,21 @@ try {
 		}
 	}
 
-	Assert-Hot $readOnly
+	Invoke-MonitoredTrial {
+		Assert-Hot $readOnly
+		Assert-CachedStatus
+	}
 	$started = Get-PortableStats
 	$self = Get-Stats
 	$processName = (Get-Process -Id $started.pid).ProcessName
 	if (!$self.running -or $started.pid -ne $self.pid -or
 		$processName -ne 'fastgit-daemon' -or
-		$started.git -ne $portable -or $started.nativeScans -lt 1) {
+		$started.git -ne $portable -or !$started.watching -or $started.indexEntries -ne 4101 -or
+		$started.directoryPublishes -lt 1 -or $started.directoryHits -lt 1 -or
+		($started.journal -and ($started.cleanEntries -ne $started.indexEntries -or
+			$started.trackedPublishes -lt 1 -or $started.trackedHits -lt 1))) {
 		$details = $started | ConvertTo-Json -Compress
-		throw "Wrong daemon or no native scan. $details"
+		throw "Wrong daemon or missing worktree data. $details"
 	}
 	Assert-Git $readOnly @{ FASTGIT_BYPASS = 'debug' }
 	$bypassed = Get-PortableStats
@@ -324,13 +384,16 @@ try {
 			Assert-Hot ($flags + $readOnly)
 		}
 		$after = Get-PortableStats
-		if ($after.fullScans -eq $before.fullScans) { break }
-		if ($attempt -or !(Test-JournalFallback $before $after)) {
+		if ($after.baselineStarts -eq $before.baselineStarts -and
+			$after.indexHits -gt $before.indexHits -and
+			$after.directoryHits -gt $before.directoryHits -and
+			(!$before.journal -or ($after.trackedHits -gt $before.trackedHits -and
+				$after.trackedMisses -eq $before.trackedMisses))) { break }
+		if ($attempt -or !(Test-ReadReset $before $after -DeferredDelete)) {
 			$stats = @($before, $after) | ConvertTo-Json -Compress
 			throw "Formatting rescanned a clean tree. $stats"
 		}
-		# A volume gap discards the -uall snapshot. Clear exact
-		# replies too, so the next pass tests first use again.
+		# Rebuild the independent stat and directory views after a gap.
 		Write-Host "Rebuilding after $($after.lastGap)"
 		$clear = 'fastgit', 'cache', 'invalidate'
 		$null = Invoke-Program $portable $clear
@@ -426,5 +489,5 @@ try {
 		$null = Invoke-Program $Exe @('self', 'stop')
 		if ((Get-Stats).running) { throw "Daemon active in $repo" }
 	}
-	Remove-TestSandbox
+	Remove-TestSandbox @("$sandbox/merge-helper")
 }

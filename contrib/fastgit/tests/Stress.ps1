@@ -1,19 +1,20 @@
 #requires -Version 7.2
 param(
-    [string]$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe",
-    [int]$Seed = 20261213,
-	[ValidateRange(1, [int]::MaxValue)][int]$Steps = 60,
-	[string]$Git
+	[Parameter(Mandatory)][string]$Exe,
+	[Parameter(Mandatory)][string]$Git,
+	[int]$Seed = 20261213,
+	[ValidateRange(1, [int]::MaxValue)][int]$Steps = 60
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $helpers = "$PSScriptRoot/Commands.ps1"
 . $helpers
-$Exe = (Get-Item -LiteralPath $Exe).FullName
-if (!$Git) {
-	$Git = (Get-Command git.exe -CommandType Application |
-		Select-Object -First 1).Source
+$client = (Get-Item -LiteralPath $Exe).FullName
+$root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($client))
+$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+if ([IO.Path]::GetFileName($client) -ne 'git.exe' -or ![IO.File]::Exists($Exe)) {
+	throw 'Stress requires -Exe <FastGit portable>/cmd/git.exe and -Git <reference git.exe>'
 }
 $Git = (Get-Item -LiteralPath $Git).FullName
 $random = [Random]::new($Seed)
@@ -28,11 +29,46 @@ function Invoke-ReferenceGit([string[]]$Arguments, [int]$ExpectedExit = 0) {
 		-ExpectedExit $ExpectedExit
 }
 
+function Get-IndexState {
+	$stamp = [IO.File]::GetLastWriteTimeUtc($index).Ticks
+	"$stamp $([Convert]::ToBase64String([IO.File]::ReadAllBytes($index)))"
+}
+
+function Assert-StatusTrace([string]$Trace) {
+	$events = [IO.File]::ReadLines($Trace) | ConvertFrom-Json -AsHashtable
+	$commands = @($events | Where-Object { $_.event -eq 'cmd_name' -and $_.name -eq 'status' })
+	$prints = @($events | Where-Object {
+		$_.event -eq 'region_enter' -and $_['category'] -eq 'status' -and $_['label'] -eq 'print'
+	})
+	if ($commands.Count -ne 1 -or $prints.Count -ne 1 -or $commands[0].sid -cne $prints[0].sid) {
+		throw "Expected Git to run status and print once. Commands=$($commands.Count) prints=$($prints.Count)"
+	}
+}
+
+function Assert-HotReads($Before, $After, [string[]]$Traces) {
+	$count = $Traces.Count
+	if (!$After.watching -or $After.pid -ne $Before.pid -or
+		$After.baselineStarts -ne $Before.baselineStarts -or
+		$After.directoryHits -ne $Before.directoryHits + $Count -or
+		$After.directoryRefreshes -ne $Before.directoryRefreshes -or
+		($Before.journal -and $Before.cleanEntries -and
+			$After.trackedHits -ne $Before.trackedHits + $Count)) {
+		$stats = @($Before, $After) | ConvertTo-Json -Compress
+		throw "Expected $Count reads to reuse unchanged data. $stats"
+	}
+	foreach ($trace in $Traces) {
+		if ((Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
+			throw 'Git did not restore the complete directory view on a hot read'
+		}
+	}
+}
+
 function Assert-ParallelStatus([hashtable]$Expected, [switch]$Retried) {
     if ($Expected.all.Stdout.Length -le 128KB -or $Expected.normal.Stdout.Length -ge 128KB) {
         throw 'Expected both large and small status responses'
     }
     $before = Get-Stats
+	$initial = Get-IndexState
     $clients = 8
     $gate = [Threading.Barrier]::new($clients)
     try {
@@ -47,15 +83,19 @@ function Assert-ParallelStatus([hashtable]$Expected, [switch]$Retried) {
             $arguments = $using:status + @("--untracked-files=$mode")
             $gate = $using:gate
             if (!$gate.SignalAndWait(15000)) { throw 'Parallel client barrier timed out' }
-            $actual = Invoke-Program $using:Exe $arguments -ExpectedExit -1
-            [pscustomobject]@{ Client = $_; Mode = $mode; Actual = $actual }
+			$trace = "$sandbox/$([guid]::NewGuid()).jsonl"
+			$actual = Invoke-Program $using:client $arguments -ExpectedExit -1 `
+				-Environment @{ GIT_TRACE2_EVENT = $trace }
+			[pscustomobject]@{ Client = $_; Mode = $mode; Actual = $actual; Trace = $trace }
         })
     } finally {
         $gate.Dispose()
     }
     if ($results.Count -ne $clients) { throw "Only $($results.Count) of $clients clients completed" }
+	if ((Get-IndexState) -cne $initial) { throw 'Parallel status clients modified the index' }
     foreach ($result in $results) {
         Assert-ProgramEqual $result.Actual $Expected[$result.Mode] "client $($result.Client) $($result.Mode)"
+		Assert-StatusTrace $result.Trace
         $script:comparisons++
     }
     $after = Get-Stats
@@ -65,14 +105,11 @@ function Assert-ParallelStatus([hashtable]$Expected, [switch]$Retried) {
 		Assert-ParallelStatus $Expected -Retried
 		return
 	}
-    if ($after.pid -ne $before.pid -or $after.hits -lt $before.hits + $clients) {
-        throw "Expected $clients concurrent hits, saw $($after.hits - $before.hits)"
-    }
+	Assert-HotReads $before $after $results.Trace
 }
 
-function Assert-Status([switch]$PassThru, [switch]$NormalFirst) {
-    $indexBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))
-    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
+function Assert-Status([switch]$PassThru, [switch]$NormalFirst, [hashtable]$Traces) {
+	$initial = Get-IndexState
     $expected = @{}
     # 两种模式轮流先查. 修改后不 sleep, 不轮询等结果收敛, 不让 Git 预先刷新索引.
 	$modes = if ($NormalFirst -or $step % 2) {
@@ -80,16 +117,17 @@ function Assert-Status([switch]$PassThru, [switch]$NormalFirst) {
 	} else { 'all', 'normal' }
     foreach ($mode in $modes) {
         $arguments = $status + @("--untracked-files=$mode")
-        $actual = Invoke-Program $Exe $arguments -ExpectedExit -1
+		$trace = "$sandbox/$([guid]::NewGuid()).jsonl"
+		$actual = Invoke-Program $client $arguments -ExpectedExit -1 `
+			-Environment @{ GIT_TRACE2_EVENT = $trace }
 		$expected[$mode] = Invoke-ReferenceGit $arguments -1
         Assert-ProgramEqual $actual $expected[$mode] "$action $mode"
         if ($expected[$mode].ExitCode -ne 0) { throw "Git status failed for $mode" }
+		Assert-StatusTrace $trace
+		if ($null -ne $Traces) { $Traces[$mode] = $trace }
         $script:comparisons++
     }
-    if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
-        $indexBytes -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))) {
-        throw 'Read-only status modified the index'
-    }
+	if ((Get-IndexState) -cne $initial) { throw 'Read-only status modified the index' }
 	if ($PassThru) { $expected }
 }
 
@@ -98,22 +136,25 @@ function Assert-Recovery($Before, $After) {
 	# first mode while computing the second. Rewarm both.
 	Write-Host "Checking recovery for $action ($($After.lastGap))"
 	$hotPair = Get-HotReadStats { Assert-Status; Get-Stats }
-	if ($hotPair.pid -ne $Before.pid -or
-		$hotPair.fullScans -le $Before.fullScans) {
-		throw "No rebuild after $($After.lastGap)"
+	if (!$After.lastGap -or $hotPair.pid -ne $Before.pid -or
+		$hotPair.baselineStarts -le $Before.baselineStarts -or
+		$hotPair.directoryMisses -le $Before.directoryMisses -or
+		$hotPair.directoryPublishes -le $Before.directoryPublishes) {
+		throw "No directory rebuild after $($After.lastGap)"
 	}
 }
 
 function Assert-Edit(
 	[string]$Name, [scriptblock]$Edit, [switch]$MayRebuild,
-	[switch]$Concurrent
+	[switch]$Concurrent, [switch]$Directory, [switch]$RuleChange
 ) {
 	$script:action = $Name
 	# Include any work the daemon does before the first status request.
 	$before = Get-Stats
 	& $Edit
 	$normal = $incrementalChecks % 2 -eq 1
-	$expected = Assert-Status -NormalFirst:$normal -PassThru:$Concurrent
+	$traces = @{}
+	$expected = Assert-Status -NormalFirst:$normal -PassThru:$Concurrent -Traces $traces
 	$after = Get-Stats
 	if ($after.pid -ne $before.pid) { throw "Lost daemon during $Name" }
 	if ($after.overflows -gt $before.overflows) {
@@ -121,20 +162,31 @@ function Assert-Edit(
 	} elseif (!$before.watching -or !$after.watching) {
 		throw "Lost the active watch during $Name"
 	} elseif (!$MayRebuild) {
-		$extra = $after.fullScans - $before.fullScans
-		$delta = $after.incrementalScans - $before.incrementalScans
-		if ($delta -le 0 -or $extra -or
-			$after.untrackedScans -ne $before.untrackedScans -or
-			$after.forwarded -ne $before.forwarded) {
+		$delta = $after.directoryRefreshes - $before.directoryRefreshes
+		$misses = $after.directoryMisses - $before.directoryMisses
+		if ($after.baselineStarts -ne $before.baselineStarts -or
+			($before.journal -and $before.cleanEntries -and
+				$after.trackedHits -ne $before.trackedHits + 2) -or
+			$after.directoryHits + $misses -ne $before.directoryHits + 2 -or
+			(!$RuleChange -and $misses) -or
+			($RuleChange -and $delta + $misses -ne 2) -or
+			($Directory -and ($delta -ne 2 -or
+				(Get-FastGitTraceValue $traces.all 'directory/reused') -lt 1))) {
 			$stats = @($before, $after) | ConvertTo-Json -Compress
-			throw "Expected incremental status for $Name. $stats"
+			throw "Unexpected cache invalidation for $Name. $stats"
 		}
 		$script:incrementalChecks++
 		if ($Concurrent) {
-			Write-Host "$Name had no gap. Incremental=$delta"
+			Write-Host "$Name had no gap. Directory refreshes=$delta"
 		}
 	}
-	if ($Concurrent) { Assert-ParallelStatus $expected }
+	if ($Concurrent) {
+		# The edit has already been checked before the reference read.
+		# Consume any delayed Modified for the newly enumerated Burst
+		# directory in both views before measuring concurrent hot reads.
+		Assert-Status
+		Assert-ParallelStatus $expected
+	}
 }
 
 function Test-WorktreeEdits {
@@ -142,20 +194,22 @@ function Test-WorktreeEdits {
 	# stats does not drain the watch. A new batch before any read
 	# demonstrates that a quiet service actually woke to collect it.
 	$idle = Get-Stats
+	$initial = Get-IndexState
 	[IO.File]::WriteAllText("$repo/a", 'awake')
 	$timer = [Diagnostics.Stopwatch]::StartNew()
 	do {
 		Start-Sleep -Milliseconds 30
 		$collected = Get-Stats
-	} while ($collected.backgroundStats -eq $idle.backgroundStats -and
+	} while ($collected.backgroundBatches -eq $idle.backgroundBatches -and
 		$timer.ElapsedMilliseconds -lt 3000)
 	if ($collected.backgroundBatches -le $idle.backgroundBatches -or
-		$collected.backgroundStats -le $idle.backgroundStats -or
-		$collected.gitCalls -ne $idle.gitCalls -or
-		$collected.indexWrites -ne $idle.indexWrites) {
-		throw 'Expected passive collection without Git or index writes'
+		$collected.hits -ne $idle.hits -or $collected.misses -ne $idle.misses -or
+		$collected.trackedPublishes -ne $idle.trackedPublishes -or
+		$collected.directoryPublishes -ne $idle.directoryPublishes -or
+		(Get-IndexState) -cne $initial) {
+		throw 'Expected passive collection without cache requests or index writes'
 	}
-	# Replace the speculative size verdict before a foreground read.
+	# Replace the observed contents before the first foreground read.
 	[IO.File]::WriteAllText("$repo/a", 'late')
 	Assert-Status
 	Assert-Edit 'restore after collection' {
@@ -181,15 +235,15 @@ function Test-WorktreeEdits {
 	$rules = "$nested/.gitignore"
 	Assert-Edit 'loose file beside tracked map' {
 		[IO.File]::WriteAllText($draft, 'draft')
-	}
+	} -Directory
 	Assert-Edit 'compact loose siblings to a tracked directory' {
 		foreach ($n in 1..140) {
 			[IO.File]::WriteAllText("$maps/$n.new", 'new')
 		}
-	}
+	} -Directory
 	Assert-Edit 'delete siblings without dropping unrelated files' {
 		foreach ($n in 1..140) { [IO.File]::Delete("$maps/$n.new") }
-	}
+	} -Directory
 	Assert-Edit 'loose subtree beside tracked map' {
 		[void][IO.Directory]::CreateDirectory($nested)
 		[IO.File]::WriteAllText("$nested/a.bin", 'a')
@@ -198,27 +252,27 @@ function Test-WorktreeEdits {
 	Assert-Edit 'nested ignore with one exception' {
 		[IO.File]::WriteAllText($rules, "*`n!a.bin`n")
 		[IO.File]::SetLastWriteTimeUtc($rules, $baseTime)
-	}
+	} -RuleChange
 	Assert-Edit 'replace same-size ignore at the same timestamp' {
 		$tmp = "$nested/save.tmp"
 		[IO.File]::WriteAllText($tmp, "*`n!b.bin`n")
 		[IO.File]::SetLastWriteTimeUtc($tmp, $baseTime)
 		[IO.File]::Move($tmp, $rules, $true)
-	}
+	} -RuleChange
 	# Even the directory record in normal mode must disappear.
 	Assert-Edit 'hide entire untracked subtree' {
 		[IO.File]::WriteAllText($rules, "*`n")
-	}
-	Assert-Edit 'remove nested ignore' { [IO.File]::Delete($rules) }
+	} -RuleChange
+	Assert-Edit 'remove nested ignore' { [IO.File]::Delete($rules) } -RuleChange
 
 	# Relist both siblings when their parent's ignore rules change.
 	$parent = "$maps/.gitignore"
 	Assert-Edit 'ignore both loose siblings' {
 		[IO.File]::WriteAllText($parent, "/draft.bin`n/Drafts/`n")
-	}
+	} -RuleChange
 	Assert-Edit 'remove ancestor rules' {
 		[IO.File]::Delete($parent)
-	}
+	} -RuleChange
 	$moved = "$repo/Content/Moved"
 	Assert-Edit 'move tracked subtree with loose children' {
 		[IO.Directory]::Move($maps, $moved)
@@ -248,7 +302,7 @@ try {
     foreach ($dir in 'Script', 'Content/Maps', 'Content/Loose') {
         [void][IO.Directory]::CreateDirectory("$repo/$dir")
     }
-	$version = Invoke-Program $Exe @('--version')
+	$version = Invoke-Program $client @('--version')
 	$reference = Invoke-ReferenceGit @('--version')
 	$utf8 = [Text.Encoding]::UTF8
 	$current = $utf8.GetString($version.Stdout).Trim()
@@ -270,6 +324,9 @@ try {
     [IO.File]::WriteAllBytes("$repo/Content/Maps/original.umap", [byte[]](0, 255, 42))
 	[IO.File]::WriteAllText("$repo/a", 'base')
 	[IO.File]::WriteAllText("$repo/b", 'base')
+	foreach ($path in '.gitignore', 'a', 'b', 'Script/old.as', 'Content/Maps/original.umap') {
+		[IO.File]::SetLastWriteTimeUtc("$repo/$path", $baseTime)
+	}
 	$null = Invoke-ReferenceGit @('add', '--', '.gitignore', 'Script',
 		'Content', 'a', 'b')
 	$null = Invoke-ReferenceGit @('-c', 'user.name=Stress', '-c',
@@ -278,6 +335,9 @@ try {
     [IO.File]::WriteAllBytes("$repo/Content/Loose/保留.uasset", $asset)
 
     $action = 'warm cache'
+	# NTFS can report Modified for Content/Loose on first enumeration.
+	# Finish fixture setup before arming the watch for the cold/hot pair.
+	$null = Invoke-ReferenceGit ($status + '--untracked-files=all')
     $null = Invoke-Program $Exe @('self', 'start')
     Assert-Status
     $cold = Get-Stats
@@ -287,13 +347,14 @@ try {
         Assert-Status
         $cold = Get-Stats
     }
-	Assert-Status
+	$traces = @{}
+	Assert-Status -Traces $traces
 	$warm = Get-Stats
 	if ($warm.overflows -gt $cold.overflows) {
 		Assert-Recovery $cold $warm
-	} elseif ($warm.pid -ne $cold.pid -or $warm.hits -lt $cold.hits + 2) {
-		$stats = @($cold, $warm) | ConvertTo-Json -Compress
-		throw "Missing warm status hits. $stats"
+	} else {
+		if ($warm.journal -and !$warm.cleanEntries) { throw 'No tracked entries certified at warmup' }
+		Assert-HotReads $cold $warm $traces.Values
 	}
 
     # 最终内容和上次检查同长且 mtime 相同, 但与 index 时间不同, Git 必须重新核对内容.
@@ -404,12 +465,19 @@ try {
     $action = 'restart'
     $null = Invoke-Program $Exe @('self', 'restart')
     Assert-Status
-    Assert-Status
+	$cold = Get-Stats
+	$traces = @{}
+	Assert-Status -Traces $traces
     $restarted = Get-Stats
-    if (!$restarted.running -or $restarted.pid -eq $after.pid -or !$restarted.hits) {
+    if (!$restarted.running -or $restarted.pid -eq $after.pid) {
         throw 'Restart did not produce a new daemon with working cache'
     }
-    Write-Host "Stress passed. Seed=$Seed steps=$Steps comparisons=$comparisons hits=$($after.hits) incremental=$($after.incrementalScans) gaps=$($after.overflows)"
+	if ($restarted.overflows -gt $cold.overflows) {
+		Assert-Recovery $cold $restarted
+	} else {
+		Assert-HotReads $cold $restarted $traces.Values
+	}
+	Write-Host "Stress passed. Seed=$Seed steps=$Steps comparisons=$comparisons tracked=$($after.trackedHits) directory=$($after.directoryHits) refreshes=$($after.directoryRefreshes) gaps=$($after.overflows)"
 } catch {
     throw "Stress failed. Seed=$Seed steps=$Steps step=$step action=$action. $($_.Exception.Message)"
 } finally {

@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.IO.MemoryMappedFiles;
 using System.Security.Cryptography;
 using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
@@ -10,10 +9,9 @@ namespace FastGit;
 // every later write can be reported under that other name alone.
 internal sealed class IgnoreInputs
 {
-    // EXCLUDE_MAP_SIZE includes 64 bytes of identity and digest per
-    // NUL-terminated UTF-8 name. Only copy the part the reader filled.
-    internal const int Capacity = 4 * 1024 * 1024;
-    private const int Limit = 4096;
+    internal const int Capacity = CacheProtocol.ExtraLimit;
+    private const int AggregateLimit = 4 * Capacity;
+    private const int HeaderSize = 64;
     internal const long ReadLimit = 4 * 1024 * 1024;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     private readonly record struct Rule(FileIdentity Id, long ChangeTime, UInt128 Low, UInt128 High);
@@ -21,6 +19,7 @@ internal sealed class IgnoreInputs
     private readonly HashSet<UInt128> ids = [];
     private HashSet<UInt128>? touched;
     private ulong volume;
+    private int bytes;
     private bool conflicting;
 
     internal void Clear()
@@ -28,6 +27,8 @@ internal sealed class IgnoreInputs
         files.Clear();
         ids.Clear();
         touched = null;
+        volume = 0;
+        bytes = 0;
         conflicting = false;
     }
 
@@ -65,8 +66,13 @@ internal sealed class IgnoreInputs
         }
     }
 
-    internal bool Remember(string path, ref long remaining) =>
-        ReadFile(path, ref remaining) is { } rule && Add(path, rule);
+    internal bool Remember(string root, string path, ref long remaining) =>
+        ReadFile(path, ref remaining) is { } rule && Add(Name(root, path), rule);
+
+    // Use the watch's slash-separated names. Normalize once, so even
+    // a large structural batch needs no temporary strings per rule.
+    private static string Name(string root, string path) =>
+        RepositoryLayout.WorktreeInput(root, path) ?? path;
 
     private bool Add(string path, Rule version)
     {
@@ -78,12 +84,23 @@ internal sealed class IgnoreInputs
             if (prior != version) conflicting = true;
             return prior == version;
         }
-        if (files.Count >= Limit || ids.Count >= Limit) return false;
-        if (files.Count == 0) volume = version.Id.Volume;
-        else if (volume != version.Id.Volume) volume = 0;
+        int size = Size(path);
+        if (size > AggregateLimit - bytes) return false;
+        bytes += size;
         files.Add(path, version);
-        ids.Add(version.Id.Id);
+        Track(version.Id);
         return true;
+    }
+
+    // Each walk has its own frame limit. Multiple views can cover
+    // different subtrees, so budget the union by its stored names.
+    private static int Size(string path) => HeaderSize + Utf8.GetByteCount(path) + 1;
+
+    private void Track(FileIdentity file)
+    {
+        if (ids.Count == 0) volume = file.Volume;
+        else if (volume != file.Volume) volume = 0;
+        ids.Add(file.Id);
     }
 
     internal bool Merge(IgnoreInputs other)
@@ -94,36 +111,26 @@ internal sealed class IgnoreInputs
         return true;
     }
 
-    // The private mapping is initially zero. Only a completed traversal
-    // writes the length. No filenames are added to stdout or stderr.
-    internal bool Read(MemoryMappedFile map, string root)
-    {
-        using var view = map.CreateViewAccessor(0, Capacity, MemoryMappedFileAccess.Read);
-        int length = view.ReadInt32(0);
-        if (length is < 4 or > Capacity) return false;
-        if (length == 4) return true;
-        var bytes = new byte[length - 4];
-        return view.ReadArray(4, bytes, 0, bytes.Length) == bytes.Length &&
-            Read(bytes, root);
-    }
+    internal bool Intersects(HashSet<UInt128> changed) => ids.Overlaps(changed);
 
     // fastgit_begin_exclude and fastgit_finish_exclude write FILE_ID_INFO,
     // ChangeTime, SHA-256 and the NUL-terminated UTF-8 path, unaligned.
     internal bool Read(ReadOnlySpan<byte> bytes, string root)
     {
+        if (bytes.Length > Capacity) return false;
         while (!bytes.IsEmpty)
         {
-            if (bytes.Length < 66) return false;
+            if (bytes.Length < HeaderSize + 2) return false;
             var id = new FileIdentity(ReadUInt64LittleEndian(bytes),
                 ReadUInt128LittleEndian(bytes[8..]));
             long changed = ReadInt64LittleEndian(bytes[24..]);
             var rule = new Rule(id, changed, ReadUInt128LittleEndian(bytes[32..]),
                 ReadUInt128LittleEndian(bytes[48..]));
-            bytes = bytes[64..];
+            bytes = bytes[HeaderSize..];
             int end = bytes.IndexOf((byte)0);
             if (end <= 0) return false;
             string path = Path.GetFullPath(Utf8.GetString(bytes[..end]), root);
-            if (!Add(path, rule)) return false;
+            if (!Add(Name(root, path), rule)) return false;
             bytes = bytes[(end + 1)..];
         }
         return true;
@@ -138,7 +145,7 @@ internal sealed class IgnoreInputs
     {
         string parent = Path.GetFullPath(write.Parent, root);
         string file = Path.Combine(parent, ".gitignore");
-        return files.TryGetValue(file, out var version) &&
+        return files.TryGetValue(Name(root, file), out var version) &&
             version.Id == new FileIdentity(volume, write.Child) &&
             FileIdentity.At(parent) == new FileIdentity(volume, write.ParentId) &&
             FileIdentity.At(file) == version.Id;
@@ -157,42 +164,62 @@ internal sealed class IgnoreInputs
             Path.GetFileName(first.Path.AsSpan()).Equals(".gitignore", StringComparison.OrdinalIgnoreCase) &&
             paths.TrueForAll(item => item == first))
         {
-            string path = Path.GetFullPath(first.Path, root);
-            if (files.TryGetValue(path, out var rule) && journalVolume == rule.Id.Volume &&
+            if (files.TryGetValue(first.Path, out var rule) && journalVolume == rule.Id.Volume &&
                 seen.Contains(rule.Id.Id))
             {
-                using var file = FileIdentity.OpenLink(path);
+                using var file = FileIdentity.OpenLink(Path.GetFullPath(first.Path, root));
                 if (!file.IsInvalid && FileIdentity.Inspect(file, out var count) == FileIdentity.Links.Multiple &&
                     count > 1 && FileIdentity.Read(file) == rule.Id) return true;
             }
         }
-        // An atomic save can notify the original name but only report
-        // data writes to the replacement ID. The local relist will read it.
-        foreach (var item in paths)
-            if (Path.GetFileName(item.Path.AsSpan()).Equals(".gitignore",
-                StringComparison.OrdinalIgnoreCase))
-                files.Remove(Path.GetFullPath(item.Path, root));
-        if (seen == null && volume != 0 && journalVolume == volume)
-            return false;
+        ForgetLocal(paths);
+        if (volume != 0 && journalVolume == volume)
+            return seen != null && ids.Overlaps(seen);
         long remaining = ReadLimit;
         foreach (var (path, version) in files)
         {
             if (journalVolume == version.Id.Volume)
             {
-                if (seen?.Contains(version.Id.Id) != true) continue;
+                if (seen?.Contains(version.Id.Id) == true) return true;
             }
-            else if (ReadFile(path, ref remaining) == version)
-                continue;
-
-            // A local edit already makes Git relist the affected scope.
-            // Forget that version even if the file has since disappeared.
-            if (RepositoryLayout.WorktreeInput(root, path) is not { } relative ||
-                !paths.Exists(item => item.Path == relative ||
-                    item.Kind != ChangeKind.Modified &&
-                    relative.StartsWith(item.Path + "/", StringComparison.Ordinal)))
+            else if (ReadFile(Path.GetFullPath(path, root), ref remaining) != version)
                 return true;
-            files.Remove(path);
         }
         return false;
+    }
+
+    // An atomic save can change the rule ID. Moving a directory can
+    // replace all rules below it without a single child notification.
+    private void ForgetLocal(List<PathChange> paths)
+    {
+        HashSet<string>? changed = null;
+        foreach (var item in paths)
+            if (item.Kind != ChangeKind.Modified ||
+                Path.GetFileName(item.Path.AsSpan()).Equals(".gitignore",
+                    StringComparison.OrdinalIgnoreCase))
+                (changed ??= new(StringComparer.OrdinalIgnoreCase)).Add(item.Path);
+        if (changed == null) return;
+
+        // Git revisits case aliases, but never a sibling sharing a prefix.
+        var names = changed.GetAlternateLookup<ReadOnlySpan<char>>();
+        int before = files.Count;
+        foreach (string path in files.Keys)
+        {
+            var name = path.AsSpan();
+            for (int end = name.Length; end > 0; end = name[..end].LastIndexOf('/'))
+            {
+                if (!names.Contains(name[..end])) continue;
+                files.Remove(path);
+                bytes -= Size(path);
+                break;
+            }
+        }
+        if (before == files.Count) return;
+
+        // A different rule may still refer to the same file. Keep its
+        // journal evidence even when the edit also touched a local name.
+        ids.Clear();
+        volume = 0;
+        foreach (var rule in files.Values) Track(rule.Id);
     }
 }

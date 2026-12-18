@@ -33,7 +33,7 @@ public sealed class ImportedDirectoriesTests
         return batch;
     }
 
-    private static bool Ignored(string name) => name == "Cache";
+    private static bool SameDirectory(string name) => name == "Cache";
     private static string Resolve(FileWrite child, bool directory) =>
         child.Parent + "/" + (directory
             ? child.Child == Folder.Value ? "moved" : "child"
@@ -44,7 +44,7 @@ public sealed class ImportedDirectoriesTests
     {
         var batch = Import();
         var visited = new HashSet<UInt128>();
-        Assert.True(batch.Matches(Events, [Moved, Nested], Ignored,
+        Assert.True(batch.Matches(Events, [Moved, Nested], SameDirectory,
             (child, directory) =>
             {
                 Assert.True(visited.Add(child.Child));
@@ -52,7 +52,7 @@ public sealed class ImportedDirectoriesTests
             }));
         Assert.True(visited.SetEquals([3, 4, 5, 6]));
         foreach (var id in visited)
-            Assert.False(batch.Matches(Events, [Moved, Nested], Ignored,
+            Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory,
                 (child, dir) => child.Child == id
                     ? null : Resolve(child, dir)));
         Assert.False(batch.Matches(Events, [Moved, Nested], _ => false,
@@ -75,7 +75,7 @@ public sealed class ImportedDirectoriesTests
         var batch = Import();
         batch.Record(Leaf, 6, (uint)reason, attributes);
         batch.Record(Leaf, 6, 0x80000002, 0);
-        Assert.False(batch.Matches(Events, [Moved, Nested], Ignored, Resolve));
+        Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
     }
 
     [Fact]
@@ -83,10 +83,10 @@ public sealed class ImportedDirectoriesTests
     {
         var batch = Import();
         batch.Record(Outside, 99, 0x800, Dir);
-        Assert.True(batch.Matches(Events, [Moved, Nested], Ignored, Resolve));
+        Assert.True(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
         batch.Record(Outside, Folder.Value, 0x800, Dir);
         batch.Record(Outside, Folder.Value, 0x1000, Dir);
-        Assert.False(batch.Matches(Events, [Moved, Nested], Ignored, Resolve));
+        Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
     }
 
     [Theory]
@@ -102,7 +102,7 @@ public sealed class ImportedDirectoriesTests
         var batch = Import();
         batch.Locate(new(7, true), name);
         Assert.False(batch.Matches(Events, [Moved, Nested, name],
-            Ignored, Resolve));
+            SameDirectory, Resolve));
     }
 
     [Fact]
@@ -110,12 +110,12 @@ public sealed class ImportedDirectoriesTests
     {
         var batch = Import();
         batch.Record(Target, 8, 1, 0);
-        Assert.False(batch.Matches(Events, [Moved, Nested], Ignored,
+        Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory,
             (child, dir) => child.Child == 8 ? null : Resolve(child, dir)));
         batch.Locate(new(9, true), "Tracked");
         var events = Events;
         events.Add(new("Tracked/a", ChangeKind.Modified));
-        Assert.False(batch.Matches(events, [Moved, Nested], Ignored,
+        Assert.False(batch.Matches(events, [Moved, Nested], SameDirectory,
             Resolve));
     }
 
@@ -124,14 +124,14 @@ public sealed class ImportedDirectoriesTests
     {
         var batch = Import();
         Assert.False(Import(false).Matches(Events, [Moved, Nested],
-            Ignored, Resolve));
-        Assert.False(batch.Matches(Events, [Moved], Ignored, Resolve));
-        Assert.False(batch.Matches(Events, [Moved, Nested], Ignored,
+            SameDirectory, Resolve));
+        Assert.False(batch.Matches(Events, [Moved], SameDirectory, Resolve));
+        Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory,
             (child, dir) => child.Child == 3 ? Moved + "2" :
                 Resolve(child, dir)));
         var events = Events;
         events[0] = new(Moved, ChangeKind.RenamedTo);
-        Assert.False(batch.Matches(events, [Moved, Nested], Ignored, Resolve));
+        Assert.False(batch.Matches(events, [Moved, Nested], SameDirectory, Resolve));
     }
 
     [Fact]
@@ -141,7 +141,7 @@ public sealed class ImportedDirectoriesTests
         {
             var invalid = Import();
             invalid.Record(Leaf, id, 2, 0);
-            Assert.False(invalid.Matches(Events, [Moved, Nested], Ignored,
+            Assert.False(invalid.Matches(Events, [Moved, Nested], SameDirectory,
                 Resolve));
         }
         var children = Import();
@@ -150,9 +150,9 @@ public sealed class ImportedDirectoriesTests
             children.Record(Leaf, i + 10, 2, 0);
         for (int i = 0; i < ImportedDirectories.RecordLimit; i++)
             records.Record(Leaf, 5, 2, 0);
-        Assert.False(children.Matches(Events, [Moved, Nested], Ignored,
+        Assert.False(children.Matches(Events, [Moved, Nested], SameDirectory,
             Resolve));
-        Assert.False(records.Matches(Events, [Moved, Nested], Ignored,
+        Assert.False(records.Matches(Events, [Moved, Nested], SameDirectory,
             Resolve));
     }
 
@@ -204,11 +204,14 @@ public sealed class ImportedDirectoriesTests
             Record(2, 5, 0x2);
             Record(2, 6, 0x80010000);
             Record(2, 7, 0x8000, true);
+            Record(2, 8, 0x80000200);
+            Record(2, 9, 0x1000);
+            Record(2, 10, 0x800);
             Record(1, 2, 0x80000200, true);
             Assert.True(journal.LinksChanged);
             Assert.Equal(1, count);
             Assert.True(parents[0].DeletedSubtree);
-            Assert.Equal(new[] { high + 4, high + 5, high + 6 }, watched);
+            Assert.Equal(new[] { high + 4, high + 5, high + 6, high + 8, high + 9, high + 10 }, watched);
         }
         finally { root.Delete(recursive: true); }
     }

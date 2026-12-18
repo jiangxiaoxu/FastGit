@@ -14,7 +14,7 @@ internal sealed unsafe partial class JournalFence
     // first notification so a busy volume cannot keep the service awake.
     internal bool WarmJournal()
     {
-        if (_cursor is not { } start || scanProbe || RetryLater ||
+        if (_cursor is not { } start || RetryLater || Deferred ||
             journalCache is { CanWarm: false }) return false;
         try
         {

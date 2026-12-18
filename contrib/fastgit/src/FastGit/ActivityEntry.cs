@@ -6,70 +6,34 @@ namespace FastGit;
 
 // Local diagnostics must never copy argv, paths, environment values,
 // command output or exception messages into a persistent log.
-internal sealed record ActivityEntry(string Kind, string Command,
-    double ElapsedMs, string Reason)
+internal sealed class ActivityEntry(string kind, string command,
+    double elapsedMs, string reason)
 {
     internal const int SlowMs = 500;
+    public string Kind { get; } = kind is "cache" or "gap" or "lock" ? kind : "other";
+    public string Command { get; } = kind == "lock" ? SafeCommand(command) :
+        IsDataCommand(command) ? command : "other";
+    public double ElapsedMs { get; } = elapsedMs;
+    public string Reason { get; } = SafeReason(reason) ?? "other";
     public DateTime TimeUtc { get; } = DateTime.UtcNow;
     public int Pid { get; } = Environment.ProcessId;
     public string Version =>
         typeof(Program).Assembly.GetName().Version!.ToString(3);
 
-    // The daemon records the caller's PID for correlation with a later
-    // native status. One git.exe handles a single top-level invocation.
+    // Multiple data requests can originate in the same Git process.
     public int? ClientPid { get; init; }
-    public string? Context { get; init; }
-    public string? Gap { get; init; }
-    public string? GapDetail { get; init; }
-    public string? RenewalBlocker { get; init; }
-    public string? RenewalDetail { get; init; }
-    public string? Invalidation { get; init; }
-    public string? ScanFallback { get; init; }
-    public double? CpuMs { get; init; }
-    public double? GitMs { get; init; }
-    public double? TreeMs { get; init; }
-    public double? NativeMs { get; init; }
+    public string? Gap { get; init => field = SafeReason(value); }
+    public string? GapDetail { get; init => field = SafeGapDetail(value); }
     public double? QueueMs { get; init; }
     public int? IndexEntries { get; init; }
-    public int? Directories { get; init; }
-    public long? GitCalls { get; init; }
-    public long? FullScans { get; init; }
-    public long? NativeScans { get; init; }
-    public long? IncrementalScans { get; init; }
-    public long? IgnoredWrites { get; init; }
-    public long? JournalWrites { get; init; }
-    public long? RecoveredDeletes { get; init; }
-    public long? ImportedTrees { get; init; }
-    public long? ScanBatches { get; init; }
-    public long? AbortedScans { get; init; }
-    public int? WatchBufferBytes { get; init; }
-    public int? PeakBatchBytes { get; init; }
-    public int? PeakQueueBytes { get; init; }
-    public long? BaselineStarts { get; init; }
     public long? Gaps { get; init; }
-    public long? Forwarded { get; init; }
-    public long? IndexWrites { get; init; }
     public bool? Journal { get; init; }
-    public bool? Terminal { get; init; }
 
     internal static double Since(long start) =>
         Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
 
-    // Exit 1 can mean a difference, a dirty path or no ignore match.
-    internal static bool IsError(Operation operation, int code) =>
-        code > 0 && !(code == 1 &&
-            operation is Operation.Diff or Operation.Refresh or Operation.PathQuery);
-
-    internal static ActivityEntry StatusFailure(long start, Exception error) =>
-        new("error", "status", Since(start), error switch
-        {
-            EndOfStreamException => "incomplete response",
-            InvalidDataException => "invalid response",
-            IOException => "client I/O failure",
-            UnauthorizedAccessException => "client access denied",
-            TimeoutException => "client timeout",
-            _ => "client failure"
-        });
+    internal static bool IsDataCommand(string? command) =>
+        command is "tracked" or "directory" or "index" or "watch";
 
     internal static void Lock(string root, string command, long ms,
         long queueMs, bool timedOut, bool recovered)
@@ -77,7 +41,7 @@ internal sealed record ActivityEntry(string Kind, string Command,
         if (!timedOut && !recovered && ms < SlowMs) return;
         string reason = timedOut ? "index lock timeout" :
             recovered ? "stale lock preserved" : "index lock wait";
-        new ActivityEntry("lock", SafeCommand(command), ms, reason)
+        new ActivityEntry("lock", command, ms, reason)
         {
             QueueMs = queueMs
         }.Save(root);
@@ -122,12 +86,28 @@ internal sealed record ActivityEntry(string Kind, string Command,
         _ => null
     };
 
+    // Older logs and passive stats may include snapshot expiry details.
+    internal static string? SafeRenewalBlocker(string? value) => value is
+        "watch-only" or "rule" or "refs" or "index" or "index-lock" or
+        "metadata" or "prefetch" or "ambiguous-usn" or "unmatched-usn" or
+        "gap" or "index-identity" or "baseline" or "lfs" ? value : null;
+
     internal static string? SafeRenewalDetail(string? blocker, string? detail) =>
-        blocker == "lfs" && LfsSnapshots.IsDetail(detail) ? detail : null;
+        blocker == "lfs" && detail is
+            "storage location" or "unverified storage" or "object store" or
+            "storage change" or "temporary directory" or "temporary name" or
+            "temporary file limit" or "temporary notifications" or
+            "temporary journal" or "temporary link" or "link evidence limit" or
+            "incomplete temporary file" or "unfinished check" or "lost notifications"
+            ? detail : null;
 
     // Full stats and logs copy fields from other versions verbatim.
     internal static bool IsSafeRenewalField(JsonElement entry, JsonProperty field)
     {
+        if (field.NameEquals("renewalBlocker") || field.NameEquals("lastRenewalBlocker"))
+            return field.Value.ValueKind == JsonValueKind.Null ||
+                field.Value.ValueKind == JsonValueKind.String &&
+                SafeRenewalBlocker(field.Value.GetString()) != null;
         string key;
         if (field.NameEquals("renewalDetail")) key = "renewalBlocker";
         else if (field.NameEquals("lastRenewalDetail")) key = "lastRenewalBlocker";
@@ -166,6 +146,8 @@ internal sealed record ActivityEntry(string Kind, string Command,
             return $"USN parent open failed: {code}";
         return reason switch
         {
+            "cold fill" or "partial fill" or "stale fill" or "slow request" or
+            "index lock wait" or "index lock timeout" or "stale lock preserved" or
             "worktree changed during query" or "Git metadata changed" or
             "index changed during query" or "refs changed during query" or
             "objects changed during query" or

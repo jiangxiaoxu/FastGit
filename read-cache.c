@@ -1377,7 +1377,7 @@ static struct cache_entry *refresh_cache_ent(struct index_state *istate,
 {
 	struct stat st;
 	struct cache_entry *updated;
-	int changed;
+	int changed, stat_err;
 	int refresh = options & CE_MATCH_REFRESH;
 	int ignore_valid = options & CE_MATCH_IGNORE_VALID;
 	int ignore_skip_worktree = options & CE_MATCH_IGNORE_SKIP_WORKTREE;
@@ -1417,7 +1417,14 @@ static struct cache_entry *refresh_cache_ent(struct index_state *istate,
 
 	if (t2_did_lstat)
 		*t2_did_lstat = 1;
-	if (lstat(ce->name, &st) < 0) {
+#ifdef WITH_FASTGIT
+	/* Directory metadata may predate a write through another link. */
+	if (fastgit_direct_stat(istate))
+		stat_err = mingw_lstat(ce->name, &st);
+	else
+#endif
+		stat_err = lstat(ce->name, &st);
+	if (stat_err < 0) {
 		if (ignore_missing && errno == ENOENT)
 			return ce;
 		if (err)
@@ -1555,6 +1562,10 @@ int refresh_index(struct index_state *istate, unsigned int flags,
 	 * we only have to do the special cases that are left.
 	 */
 	preload_index(istate, pathspec, 0);
+#ifdef WITH_FASTGIT
+	if (fastgit_direct_stat(istate))
+		options |= CE_MATCH_IGNORE_FSMONITOR;
+#endif
 	trace2_region_enter("index", "refresh", NULL);
 
 	for (i = 0; i < istate->cache_nr; i++) {
@@ -1598,6 +1609,11 @@ int refresh_index(struct index_state *istate, unsigned int flags,
 		if (filtered)
 			continue;
 
+#ifdef WITH_FASTGIT
+		/* --really-refresh may need to restore CE_VALID on a match. */
+		if (!(really && assume_unchanged))
+			fastgit_check_serial(istate, ce, i);
+#endif
 		new_entry = refresh_cache_ent(istate, ce, options,
 					      &cache_errno, &changed,
 					      &t2_did_lstat, &t2_did_scan);
@@ -1637,6 +1653,9 @@ int refresh_index(struct index_state *istate, unsigned int flags,
 
 		replace_index_entry(istate, i, new_entry);
 	}
+#ifdef WITH_FASTGIT
+	fastgit_end_serial(istate);
+#endif
 	trace2_data_intmax("index", NULL, "refresh/sum_lstat", t2_sum_lstat);
 	trace2_data_intmax("index", NULL, "refresh/sum_scan", t2_sum_scan);
 	trace2_region_leave("index", "refresh", NULL);
@@ -2247,6 +2266,10 @@ int do_read_index(struct index_state *istate, const char *path, int must_exist)
 
 	istate->timestamp.sec = 0;
 	istate->timestamp.nsec = 0;
+#ifdef WITH_FASTGIT
+	if (istate == the_repository->index)
+		fastgit_bind_index(istate, path, -1, 0, NULL, 0);
+#endif
 	fd = open(path, O_RDONLY);
 	if (fd < 0) {
 		if (!must_exist && errno == ENOENT) {
@@ -2268,9 +2291,14 @@ int do_read_index(struct index_state *istate, const char *path, int must_exist)
 	if (mmap == MAP_FAILED)
 		die_errno(_("%s: unable to map index file%s"), path,
 			mmap_os_err());
+	hdr = (const struct cache_header *)mmap;
+#ifdef WITH_FASTGIT
+	if (istate == the_repository->index)
+		fastgit_bind_index(istate, path, fd, ntohl(hdr->hdr_entries),
+				   mmap, mmap_size);
+#endif
 	close(fd);
 
-	hdr = (const struct cache_header *)mmap;
 	if (verify_hdr(hdr, mmap_size) < 0)
 		goto unmap;
 
@@ -2342,6 +2370,10 @@ int do_read_index(struct index_state *istate, const char *path, int must_exist)
 		p.src_offset = src_offset;
 		load_index_extensions(&p);
 	}
+#ifdef WITH_FASTGIT
+	if (istate == the_repository->index)
+		fastgit_end_index();
+#endif
 	munmap((void *)mmap, mmap_size);
 
 	trace2_data_intmax("index", istate->repo, "read/version",
@@ -2765,6 +2797,11 @@ static int verify_index_from(const struct index_state *istate, const char *path)
 
 	if (!hasheq(istate->oid.hash, hash, the_repository->hash_algo))
 		goto out;
+#ifdef WITH_FASTGIT
+	if (istate == the_repository->index &&
+	    is_null_oid(&istate->oid) && !fastgit_verify_index(istate, fd))
+		goto out;
+#endif
 
 	close(fd);
 	return 1;

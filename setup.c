@@ -23,9 +23,6 @@
 #include "trace.h"
 #include "trace2.h"
 #include "worktree.h"
-#ifdef WITH_FASTGIT
-#include "compat/win32/fastgit.h"
-#endif
 
 enum allowed_bare_repo {
 	ALLOWED_BARE_REPO_EXPLICIT = 0,
@@ -468,18 +465,14 @@ int is_nonbare_repository_dir(struct strbuf *path)
 		ret = 1;
 #ifdef WITH_FASTGIT
 	/*
-	 * An external gitdir can become valid or invalid without a change
-	 * under this worktree, even when the nested directory looks empty.
+	 * Valid gitfiles and directories are rechecked by the next reader.
+	 * A read error can itself make Git treat the path as a repository.
+	 * Never publish either a failed read or a malformed target as proof.
 	 */
-	if (fastgit_check_others) {
-		if (gitfile_error == READ_GITFILE_ERR_IS_A_DIR) {
-			strbuf_addstr(path, "/commondir");
-			if (!access(path->buf, F_OK) || errno != ENOENT)
-				fastgit_check_others = 0;
-		} else if (ret || gitfile_error != READ_GITFILE_ERR_MISSING) {
-			fastgit_check_others = 0;
-		}
-	}
+	if (fastgit_check_others &&
+	    (ret ? gitfile_error && gitfile_error != READ_GITFILE_ERR_IS_A_DIR :
+		   gitfile_error != READ_GITFILE_ERR_MISSING))
+		fastgit_check_others = 0;
 #endif
 	strbuf_setlen(path, orig_path_len);
 	return ret;

@@ -142,9 +142,7 @@ function Invoke-GitText([string[]]$Arguments) {
 	$utf8.GetString($result.Stdout).Trim()
 }
 
-function Get-StatusStats([string]$Version = $tag) {
-	$actual = Invoke-Program $git $query $repo $isolated
-	Assert-ProgramEqual $actual $expected 'status around hot update'
+function Get-BuildStats([string]$Version) {
 	# Older clients already return every field and reject --full.
 	$options = 'fastgit', 'stats', '--json'
 	$hasFull = [version]$Version -ge [version]'0.5.8'
@@ -157,26 +155,57 @@ function Get-StatusStats([string]$Version = $tag) {
 	$stats
 }
 
+function Get-StatusStats([string]$Version = $tag) {
+	$actual = Invoke-Program $git $query $repo $isolated
+	Assert-ProgramEqual $actual $expected 'status around hot update'
+	Get-BuildStats $Version
+}
+
+function Assert-StoppedStats($Stats) {
+	if ($Stats.running -or $Stats.clientVersion -cne $tag -or
+		$null -ne $Stats.daemonVersion -or $Stats.PSObject.Properties['pid']) {
+		throw "A v3 client returned data from an incompatible daemon. $Stats"
+	}
+}
+
+function Assert-UnchangedStats($Prior, $Stats) {
+	if (!$Stats.running -or $Stats.pid -ne $Prior.pid -or $Stats.root -ne $repo -or
+		$Stats.hits -ne $Prior.hits -or $Stats.misses -ne $Prior.misses) {
+		throw "The previous daemon or its counters changed. $Stats"
+	}
+	# A v2 daemon is inspected only with its own restored client.
+	$counters = if ($legacy) { 'fullScans', 'forwarded' }
+		else { 'trackedHits', 'directoryHits', 'indexHits', 'generation' }
+	foreach ($key in $counters) {
+		if ($Stats.$key -ne $Prior.$key) { throw "Changed $key for daemon $($Prior.pid)" }
+	}
+}
+
 function Assert-PreviousStats($Prior, [string]$Version) {
-	# A newly installed client must describe the still-running private
-	# image, even when that image predates versioned stats.
 	$text = Invoke-GitText @('fastgit', 'stats')
+	$summary = (Invoke-GitText @('fastgit', 'stats', '--json')) | ConvertFrom-Json
+	$full = (Invoke-GitText @('fastgit', 'stats', '--full', '--json')) | ConvertFrom-Json
+	if ($legacy) {
+		# Passive v3 requests never start a service or send v2 commands.
+		if ($text -cne "FastGit $tag   daemon stopped") { throw "Unexpected passive stats. $text" }
+		Assert-StoppedStats $summary
+		Assert-StoppedStats $full
+		return
+	}
+	# A compatible client can still describe the old private image.
 	if ($text -notmatch '^FastGit\s+(\S+)\s+daemon\s+(\S+)\s+\(PID\s+(\d+)\)' -or
 		$Matches[1] -cne $tag -or $Matches[2] -cne $Version -or [int]$Matches[3] -ne $Prior.pid) {
 		throw "Expected client $tag and daemon $Version (PID $($Prior.pid)). $text"
 	}
-	$summary = (Invoke-GitText @('fastgit', 'stats', '--json')) | ConvertFrom-Json
-	$full = (Invoke-GitText @('fastgit', 'stats', '--full', '--json')) | ConvertFrom-Json
 	foreach ($stats in $summary, $full) {
 		if (!$stats.running -or $stats.pid -ne $Prior.pid -or $stats.root -ne $repo -or
 			$stats.clientVersion -cne $tag -or $stats.daemonVersion -cne $Version -or
-			$stats.fullScans -ne $Prior.fullScans -or $stats.hits -ne $Prior.hits -or
-			$stats.misses -ne $Prior.misses -or $stats.forwarded -ne $Prior.forwarded) {
+			$stats.hits -ne $Prior.hits -or $stats.misses -ne $Prior.misses) {
 			throw "Expected unchanged daemon $Version (PID $($Prior.pid)) before status. $stats"
 		}
 	}
-	# For example, 0.5.6 has no processorAffinity field. --full should
-	# preserve exactly the original fields plus the two versions.
+	Assert-UnchangedStats $Prior $full
+	# --full preserves the old service's own fields plus both versions.
 	$fields = $Prior.PSObject.Properties.Name + @('clientVersion', 'daemonVersion') | Sort-Object -Unique
 	$diff = Compare-Object $fields $full.PSObject.Properties.Name -CaseSensitive
 	if ($diff) { throw "Unexpected field changes for daemon $Version. $($diff.InputObject -join ', ')" }
@@ -237,14 +266,33 @@ function Complete-Readers {
 }
 
 function Get-PassiveStats {
-	# The client must decline IPC while pending. Ask the manager directly
-	# about an existing service without starting one or changing its build.
-	$result = Invoke-Program $manager @('self', 'stats', '--json') $repo $isolated
+	# Do not forward through the installed Git while its client is pending.
+	$result = Invoke-Program $manager @('self', 'stats', '--full', '--json') $repo $native
 	$utf8.GetString($result.Stdout) | ConvertFrom-Json
 }
 
-function Test-LateDaemon {
-	$null = Invoke-GitText @('fastgit', 'stop')
+function Get-StopEvent([Process]$Daemon) {
+	# Match the installer's scoped control event without opening either pipe.
+	$bytes = [Text.Encoding]::Unicode.GetBytes($root.ToUpperInvariant())
+	$id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+	$name = "Global\FastGit.stop.$id.$($Daemon.Id)"
+	$signal = $null
+	$timer = [Stopwatch]::StartNew()
+	while (![Threading.EventWaitHandle]::TryOpenExisting($name, [ref]$signal)) {
+		if ($Daemon.WaitForExit(10) -or $timer.ElapsedMilliseconds -gt 5000) {
+			throw "Missing installation stop event for daemon $($Daemon.Id)"
+		}
+	}
+	$signal
+}
+
+function Test-LateDaemon([switch]$Stop, [switch]$WhileRunning) {
+	if ($WhileRunning) {
+		$active = Get-PassiveStats
+		if (!$active.running) { throw 'Expected an active v3 cache' }
+	} else {
+		$null = Invoke-GitText @('fastgit', 'stop')
+	}
 	# ServiceImage copied the previous executable before the upgrade,
 	# but the process first reads the installation fingerprint after it.
 	$start = New-TestStart $oldImage
@@ -252,17 +300,34 @@ function Test-LateDaemon {
 	foreach ($arg in 'self', '__serve', $repo, $root) { $start.ArgumentList.Add($arg) }
 	$late = [Process]::Start($start)
 	try {
-		$timer = [Stopwatch]::StartNew()
-		do {
-			$ready = Get-PassiveStats
-			if ($ready.running) { break }
-			if ($late.WaitForExit(10) -or $timer.ElapsedMilliseconds -gt 5000) {
-				throw 'The late daemon did not start'
+		if ($WhileRunning) {
+			if (!$late.WaitForExit(10000) -or $late.ExitCode) {
+				throw 'The active cache did not retire a late v2 daemon'
 			}
-		} while ($true)
-		if ($ready.pid -ne $late.Id -or $ready.clientVersion -cne $tag -or
+			$fresh = Get-PassiveStats
+			if (!$fresh.running -or $fresh.pid -ne $active.pid -or
+				$fresh.hits -ne $active.hits -or $fresh.misses -ne $active.misses) {
+				throw 'Background retirement disturbed the active cache'
+			}
+			return
+		}
+		$signal = Get-StopEvent $late
+		try {
+			$ready = Get-PassiveStats
+			if ($late.HasExited -or $signal.WaitOne(0)) { throw 'Passive stats retired the late daemon' }
+		} finally { $signal.Dispose() }
+		if ($legacy) {
+			Assert-StoppedStats $ready
+		} elseif (!$ready.running -or $ready.pid -ne $late.Id -or $ready.clientVersion -cne $tag -or
 			$ready.daemonVersion -cne $old) {
 			throw "Unexpected daemon before first status. $ready"
+		}
+		if ($Stop) {
+			$null = Invoke-GitText @('fastgit', 'stop')
+			if (!$late.WaitForExit(5000) -or $late.ExitCode -or (Get-PassiveStats).running) {
+				throw 'Explicit stop did not retire the previous daemon'
+			}
+			return
 		}
 		$fresh = Get-StatusStats
 		if ($fresh.pid -eq $late.Id -or !$fresh.watching -or
@@ -272,7 +337,8 @@ function Test-LateDaemon {
 		Write-Host "First status replaced late daemon $($late.Id) with $($fresh.pid)."
 	} finally {
 		if (!$late.HasExited) {
-			$null = Invoke-Program $manager @('self', 'stop') $repo $isolated
+			$signal = Get-StopEvent $late
+			try { [void]$signal.Set() } finally { $signal.Dispose() }
 			if (!$late.WaitForExit(5000)) { throw 'Late test daemon did not stop' }
 		}
 		$late.Dispose()
@@ -295,7 +361,9 @@ function Test-Live {
 	$native = $isolated + @{ FASTGIT_BYPASS = '1' }
 	$null = Invoke-Program $git @('init', '-q', '-b', 'main') $repo $native
 	[File]::WriteAllText("$repo/tracked.txt", 'before')
-	$null = Invoke-Program $git @('add', 'tracked.txt') $repo $native
+	[File]::WriteAllText("$repo/clean.txt", 'clean')
+	[File]::SetLastWriteTimeUtc("$repo/clean.txt", [DateTime]::UnixEpoch.AddYears(50))
+	$null = Invoke-Program $git @('add', 'tracked.txt', 'clean.txt') $repo $native
 	$commit = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
 		'commit', '-qm', 'base'
 	$null = Invoke-Program $git $commit $repo $native
@@ -305,10 +373,13 @@ function Test-Live {
 	$expected = Invoke-Program $git $query $repo $native
 	$readers = [Collections.Generic.List[Process]]::new()
 	$daemon = $null
+	$stopEvent = $null
 	try {
 		$prior = Get-StatusStats $old
 		if (!$prior.watching) { throw 'Expected the old daemon to monitor this worktree' }
+		$legacy = !$prior.PSObject.Properties['directoryHits']
 		$daemon = Get-Process -Id $prior.pid
+		$stopEvent = Get-StopEvent $daemon
 		$batch = Start-Reader 'cat-file --batch'
 		# cat-file skips the client. apply --numstat loads it and then
 		# waits for a patch without writing to the worktree or index.
@@ -343,14 +414,16 @@ function Test-Live {
 		}
 		$index = "$repo/.git/index"
 		$checksum = (Get-FileHash -LiteralPath $index).Hash
+		$modified = [File]::GetLastWriteTimeUtc($index)
 		$pending = Invoke-Program $git $query $repo $isolated
 		$disk = Invoke-Program $git $query $repo $native
 		Assert-ProgramEqual $pending $disk 'status with an interrupted update'
 		$after = Get-PassiveStats
+		if ($legacy) { Assert-StoppedStats $after }
+		else { Assert-UnchangedStats $prior $after }
 		if ((Get-FileHash -LiteralPath $index).Hash -ne $checksum -or
-			$daemon.HasExited -or !$after.running -or $after.pid -ne $prior.pid -or
-			$after.hits -ne $prior.hits -or $after.misses -ne $prior.misses -or
-			$after.forwarded -ne $prior.forwarded) {
+			[File]::GetLastWriteTimeUtc($index) -ne $modified -or
+			$daemon.HasExited -or $stopEvent.WaitOne(0)) {
 			throw 'Pending status touched the index or the previous daemon'
 		}
 		Invoke-Probe '--check' $old 'recover'
@@ -358,6 +431,7 @@ function Test-Live {
 		Invoke-Probe '--recover' $old
 		Assert-Installation $before
 		Assert-Clean
+		Assert-UnchangedStats $prior (Get-BuildStats $old)
 		Assert-Readers
 		if ($daemon.HasExited) { throw 'Old daemon exited before the update' }
 
@@ -371,10 +445,15 @@ function Test-Live {
 			throw 'New process did not find the new Git and client'
 		}
 		Assert-PreviousStats $prior $old
-		if ($daemon.HasExited) { throw 'Passive stats retired the previous daemon' }
-		$next = Get-StatusStats
+		if ($daemon.HasExited -or $stopEvent.WaitOne(0)) { throw 'Passive stats retired the previous daemon' }
+		$next = Get-HotReadStats { Get-StatusStats }
 		if ($next.pid -eq $prior.pid -or !$next.watching -or !$daemon.WaitForExit(10000)) {
 			throw 'The previous daemon did not retire'
+		}
+		if (($legacy -and !$stopEvent.WaitOne(0)) -or $next.directoryHits -lt 1 -or
+			$next.indexEntries -ne 2 -or
+			($next.journal -and ($next.cleanEntries -ne 1 -or $next.trackedHits -lt 1))) {
+			throw 'Expected graceful retirement and a fresh native cache after upgrade'
 		}
 		$null = Invoke-Program $git @('add', 'tracked.txt') $repo $isolated
 		if ((Invoke-GitText @('show', ':tracked.txt')) -cne 'after') {
@@ -394,6 +473,10 @@ function Test-Live {
 		Invoke-Probe '--cleanup' $tag
 		Assert-Clean
 		Test-LateDaemon
+		if ($legacy) {
+			Test-LateDaemon -WhileRunning
+			Test-LateDaemon -Stop
+		}
 		Write-Host "Live update $old -> $tag passed. Daemon $($prior.pid) -> $($next.pid)."
 	} finally {
 		foreach ($p in $readers) {
@@ -403,8 +486,17 @@ function Test-Live {
 			}
 			$p.Dispose()
 		}
+		if ($stopEvent) {
+			if (!$daemon.HasExited) {
+				[void]$stopEvent.Set()
+				[void]$daemon.WaitForExit(5000)
+			}
+			$stopEvent.Dispose()
+		}
 		if ($daemon) { $daemon.Dispose() }
-		$null = Invoke-Program $manager @('self', 'stop') $repo $isolated
+		if (![File]::Exists("$state/pending")) {
+			$null = Invoke-Program $manager @('self', 'stop') $repo $isolated
+		}
 	}
 }
 

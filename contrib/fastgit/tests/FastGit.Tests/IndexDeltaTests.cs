@@ -57,20 +57,23 @@ public sealed class IndexDeltaTests : IDisposable
             Assert.Same(old.Entries[i].Path, current.Entries[i].Path);
     }
 
-    [Fact]
-    public void ReportsAllUncachedFieldsAndConsecutiveChangedEntries()
+    [Theory]
+    [InlineData(20)]
+    [InlineData(32)]
+    public void ReportsEveryRawStatAndObjectIdByteWithoutCloningEntries(int hashLength)
     {
-        int[] offsets = [0, 4, 16, 20, 28, 32, 40, 59];
+        // The mode at bytes 24-27 is decoded and checked separately.
+        int[] offsets = Enumerable.Range(0, 40 + hashLength).Where(i => i is < 24 or >= 28).ToArray();
         var names = offsets.Select(i => $"file-{i:D2}").ToArray();
-        var entries = names.Select(n => Entry(n)).ToArray();
-        var old = GitIndex.Parse(Create(2, entries, skipHash: true));
+        var entries = names.Select(n => Entry(n, hashLength: hashLength)).ToArray();
+        var old = GitIndex.Parse(Create(2, entries, hashLength, skipHash: true), hashLength);
         for (int i = 0; i < entries.Length; i++)
             entries[i][offsets[i]] ^= 1;
 
-        var after = Create(2, entries, skipHash: true);
+        var after = Create(2, entries, hashLength, skipHash: true);
         var current = ReadDelta(old, after, names);
         Assert.Same(old.Entries, current.Entries);
-        Assert.Equal(21, current.ObjectId(current.Entries[^1])[^1]);
+        Assert.Equal((byte)(hashLength ^ 1), current.ObjectId(current.Entries[^1])[^1]);
         Assert.Same(current.Entries, ReadDelta(current, after).Entries);
     }
 
@@ -78,7 +81,7 @@ public sealed class IndexDeltaTests : IDisposable
     [InlineData(20, false)]
     [InlineData(32, false)]
     [InlineData(32, true)]
-    public void RotatesBothBuffersAcrossStatAndExtensionWrites(
+    public void RotatesBothBuffersAcrossModeStatAndExtensionWrites(
         int hashLength, bool skipHash)
     {
         var file = Entry("a", hashLength: hashLength);
@@ -91,7 +94,7 @@ public sealed class IndexDeltaTests : IDisposable
         var firstBytes = first.Data;
         var firstEntries = first.Entries;
 
-        file[8] ^= 1;
+        WriteUInt32BigEndian(file.AsSpan(24), 0x81ed);
         byte[] secondImage = Image(large + 10);
         File.WriteAllBytes(_path, secondImage);
         var second = first.ReadChanged(_path, out var edits);
@@ -101,7 +104,7 @@ public sealed class IndexDeltaTests : IDisposable
         Assert.NotSame(firstEntries, secondEntries);
 
         // Only the extension grows. Keep the independent entry array
-        // available for the next write that changes a cached stat.
+        // available for the next write.
         byte[] thirdImage = Image(large + 100);
         File.WriteAllBytes(_path, thirdImage);
         var third = second.ReadChanged(_path, out edits, first);
@@ -125,15 +128,7 @@ public sealed class IndexDeltaTests : IDisposable
         Assert.Equal(shortest.AsSpan(), fourth.Data);
         Assert.Empty(fourth.Extensions);
         Assert.Equal(!skipHash, fourth.ChecksumPresent);
-        Assert.True(IndexWriter.Matches(_path, fourth.Data));
-        Assert.Equal(shortest, IndexWriter.Serialize(fourth, []));
-
-        var update = new StatUpdate(fourth.Entries[0], 1, 2, 3, 4, 5);
-        var refreshed = IndexWriter.Serialize(fourth, [update]);
-        Assert.Equal(shortest.Length, refreshed.Length);
-        var parsed = GitIndex.Parse(refreshed, hashLength);
-        Assert.True(StatScan.Matches(parsed,
-            update with { Entry = parsed.Entries[0] }, trustCTime: true));
+        Assert.Equal(GitIndex.Parse(shortest, hashLength).Entries, fourth.Entries);
     }
 
     [Theory]
@@ -151,7 +146,7 @@ public sealed class IndexDeltaTests : IDisposable
         var original = current.Entries[0];
 
         if (rename) file = Entry("b");
-        file[8] ^= 1;
+        WriteUInt32BigEndian(file.AsSpan(24), 0x81ed);
         var changed = Create(2, [file]);
         File.WriteAllBytes(_path, changed);
         var next = current.ReadChanged(_path, out var edits, first);
@@ -241,6 +236,36 @@ public sealed class IndexDeltaTests : IDisposable
         {
             File.Delete(replacement);
         }
+    }
+
+    [Fact]
+    public void ReadsOnlyTheBorrowedHandleAndLeavesItOpen()
+    {
+        var a = Entry("a");
+        File.WriteAllBytes(_path, Create(2, [a], skipHash: true));
+        string moved = _path + ".old";
+        try
+        {
+            using var file = File.Open(_path, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete);
+            File.Move(_path, moved);
+            File.WriteAllBytes(_path, Create(2, [Entry("b")], skipHash: true));
+            file.Position = 12;
+            var current = GitIndex.Read(file, 20, null, null, out var changed);
+            Assert.Null(changed);
+            Assert.Equal("a", Assert.Single(current.Entries).Path);
+            Assert.Equal("b", Assert.Single(GitIndex.Read(_path).Entries).Path);
+
+            a[40] ^= 1;
+            var previous = GitIndex.Parse(Create(2, [a]));
+            var again = GitIndex.Read(file, 20, previous, null, out changed);
+            Assert.Equal("a", Assert.Single(changed!));
+            Assert.Equal(current.Data, again.Data);
+            Assert.Equal(file.Length, file.Position);
+            Assert.Throws<InvalidDataException>(() =>
+                GitIndex.Read(file, 32, previous, null, out _));
+        }
+        finally { File.Delete(moved); }
     }
 
     [Fact]
@@ -340,5 +365,107 @@ public sealed class IndexDeltaTests : IDisposable
         Assert.Same(old.Entries, current.Entries);
         var empty = ReadDelta(current, Create(2, []), names);
         ReadDelta(empty, after, names);
+    }
+
+    [Theory]
+    [InlineData(20)]
+    [InlineData(32)]
+    public void DirectoryChangesDistinguishStatUpdatesFromRuleAndGitlinkObjectChanges(int hashLength)
+    {
+        byte[][] entries = [
+            Entry(".gitmodules", hashLength: hashLength),
+            Entry("dir/.GITATTRIBUTES", hashLength: hashLength),
+            Entry("dir/.gitignore", hashLength: hashLength),
+            Entry("link", hashLength: hashLength, mode: 0xe000),
+            Entry("plain", hashLength: hashLength)
+        ];
+        byte[] Image() => Create(2, entries, hashLength, skipHash: true);
+        var old = GitIndex.Parse(Image(), hashLength);
+        foreach (var entry in entries) entry[8] ^= 1;
+        File.WriteAllBytes(_path, Image());
+        var stat = old.ReadChanged(_path, out var changed);
+        Assert.Equal(entries.Length, changed.Count);
+        Assert.Empty(old.DirectoryChanges(stat, changed)!);
+
+        foreach (var entry in entries) entry[40 + hashLength - 1] ^= 1;
+        File.WriteAllBytes(_path, Image());
+        var updated = stat.ReadChanged(_path, out changed);
+        Assert.Same(stat.Entries, updated.Entries);
+        Assert.Equal(new[] { ".gitmodules", "dir/.GITATTRIBUTES", "dir/.gitignore", "link" },
+            stat.DirectoryChanges(updated, changed)!.Select(e => e.Path).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void DirectoryChangesPreserveRenameSpellingAndGroupAllConflictStages()
+    {
+        var old = GitIndex.Parse(Create(2, [
+            Entry("B"), Entry("conflict", stage: 1), Entry("conflict", stage: 3),
+            Entry("gone", stage: 1), Entry("gone", stage: 2), Entry("\U00010000")
+        ]));
+        var next = GitIndex.Parse(Create(2, [
+            Entry("b"), Entry("conflict", stage: 2), Entry("conflict", stage: 3),
+            Entry("\ue000", stage: 1), Entry("\ue000", stage: 3), Entry("\U00010000")
+        ]));
+        var dirty = old.DirectoryChanges(next, ["\ue000", "gone", "conflict", "b", "B"]);
+        Assert.Equal(new[]
+        {
+            new PathChange("B", ChangeKind.Removed), new PathChange("b", ChangeKind.Added),
+            new PathChange("conflict", ChangeKind.Modified), new PathChange("gone", ChangeKind.Removed),
+            new PathChange("\ue000", ChangeKind.Added)
+        }, dirty!.OrderBy(e => e.Path, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void DirectoryChangesRejectUnrelatedOrIncompleteDeltas()
+    {
+        var old = GitIndex.Parse(Create(2, [Entry("a")]));
+        Assert.Null(old.DirectoryChanges(old, ["missing"]));
+        Assert.Null(old.DirectoryChanges(GitIndex.Parse(Create(2, [])), []));
+        Assert.Null(old.DirectoryChanges(GitIndex.Parse(Create(2, [], 32), 32), ["a"]));
+    }
+
+    [Fact]
+    public void DirectoryBudgetCountsStructuralChangesEvenInALargerStatRefresh()
+    {
+        const int limit = Repository.PendingPathLimit;
+        static byte[] Image(bool updated)
+        {
+            // Repeat one fixed-width entry to keep the real budget boundary cheap.
+            int count = updated ? limit + 1 : limit;
+            byte[] entry = Entry("a00000000");
+            int name = entry.AsSpan().IndexOf("a00000000"u8);
+            byte[] data = Create(2, [], skipHash: true);
+            Array.Resize(ref data, data.Length + count * entry.Length);
+            WriteUInt32BigEndian(data.AsSpan(8), (uint)count);
+            for (int i = 0; i < count; i++)
+            {
+                var row = data.AsSpan(12 + i * entry.Length, entry.Length);
+                entry.CopyTo(row);
+                if (!i.TryFormat(row.Slice(name + 1, 8), out _, "D8"))
+                    throw new InvalidOperationException();
+                if (!updated) continue;
+                row[8] ^= 1;
+                if (i >= limit - 1) row[name] = (byte)'b';
+            }
+            return data;
+        }
+
+        var old = GitIndex.Parse(Image(false));
+        File.WriteAllBytes(_path, Image(true));
+        var next = old.ReadChanged(_path, out var changed);
+        Assert.Equal(limit + 2, changed.Count);
+        string removed = $"a{limit - 1:D8}";
+        Assert.Equal(new[]
+        {
+            new PathChange(removed, ChangeKind.Removed),
+            new PathChange($"b{limit - 1:D8}", ChangeKind.Added),
+            new PathChange($"b{limit:D8}", ChangeKind.Added)
+        }, old.DirectoryChanges(next, changed)!.OrderBy(e => e.Path, StringComparer.Ordinal));
+
+        var empty = GitIndex.Parse(Create(2, []));
+        var all = old.Entries.Select(e => e.Path).ToHashSet(StringComparer.Ordinal);
+        Assert.Equal(limit, empty.DirectoryChanges(old, all)!.Count);
+        changed.Remove(removed);
+        Assert.Null(empty.DirectoryChanges(next, changed));
     }
 }

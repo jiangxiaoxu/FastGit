@@ -25,11 +25,12 @@ $isolated = @{
 }
 
 function Invoke-LfsGit([string[]]$Arguments, [hashtable]$Extra = @{},
-	[string]$Program = $portable) {
+	[string]$Program = $portable, [switch]$PassThru) {
 	$cmd = [Path]::GetDirectoryName($Program)
 	$envs = $isolated + $Extra
 	$envs.PATH = "$cmd;$([Environment]::SystemDirectory);$env:SystemRoot"
 	$result = Invoke-Program $Program $Arguments $repo $envs
+	if ($PassThru) { return $result }
 	[Text.Encoding]::UTF8.GetString($result.Stdout)
 }
 
@@ -161,14 +162,20 @@ function Test-LfsInputs {
 	[File]::Delete($other.Work)
 }
 
-function Test-DaemonClean {
+function Test-StatusClean {
 	# A fresh same-sized edit forces Git to run the clean filter.
 	# Inspect the new LFS object before any other command can create it.
-	$status = '--no-optional-locks', 'status', '--porcelain=v1', '-z'
-	$before = Get-HotReadStats {
-		if (Invoke-LfsGit $status) { throw 'Expected a clean tree' }
-		Get-Stats
+	$status = '--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall'
+	[File]::SetLastWriteTimeUtc("$repo/.gitattributes", [DateTime]::UnixEpoch.AddYears(51))
+	$null = Invoke-LfsGit @('update-index', '--refresh')
+	if (Invoke-LfsGit $status) { throw 'Expected a clean tree' }
+	$before = Get-Stats
+	if (!$before.running -or !$before.watching) {
+		throw "No active cache after the clean LFS status. $($before | ConvertTo-Json -Compress)"
 	}
+	$index = "$repo/.git/index"
+	$digest = Get-Digest $index
+	$mtime = [File]::GetLastWriteTimeUtc($index)
 	$path = 'sample.bin'
 	$oid = Invoke-LfsGit @('rev-parse', ":$path")
 	foreach ($enabled in $true, $false) {
@@ -177,17 +184,31 @@ function Test-DaemonClean {
 		[File]::SetLastWriteTimeUtc($edit.Work, $stamp)
 		$extra = @{}
 		if (!$enabled) { $extra.FASTGIT_LFS_COW = '0' }
-		if ((Invoke-LfsGit $status $extra) -cne " M $path`0") {
+		$trace = "$sandbox/lfs-clean-$enabled.jsonl"
+		$actual = Invoke-LfsGit $status ($extra + @{ GIT_TRACE2_EVENT = $trace }) -PassThru
+		if ([Text.Encoding]::UTF8.GetString($actual.Stdout) -cne " M $path`0") {
 			throw 'Missing dirty LFS file'
 		}
-		$after = Get-Stats
-		$forwards = $before.forwarded + [int](!$enabled)
-		if ($after.pid -ne $before.pid -or
-			$after.forwarded -ne $forwards -or
-			($enabled -and $after.gitCalls -le $before.gitCalls)) {
-			throw 'Unexpected route for the LFS content check'
-		}
 		Assert-LfsPair $edit 'status' $enabled
+		$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+		$commands = @($events | Where-Object { $_.event -eq 'cmd_name' -and $_.name -eq 'status' })
+		if ($commands.Count -ne 1) { throw 'Expected a single Git status' }
+		$filters = @($events | Where-Object {
+			$_.sid -eq $commands[0].sid -and $_.event -eq 'child_start' -and
+				($_.argv -join ' ') -ceq 'git-lfs filter-process'
+		})
+		if ($filters.Count -ne 1) { throw 'Expected status to start its own LFS filter once' }
+		$after = Get-Stats
+		if (!$after.running -or !$after.watching -or $after.pid -ne $before.pid -or
+			($after.journal -and (Get-FastGitTraceValue $trace 'tracked/checked') -lt 1)) {
+			throw "Status did not recheck the changed LFS file. $($after | ConvertTo-Json -Compress)"
+		}
+		[File]::SetLastWriteTimeUtc($edit.Work, $stamp)
+		$expected = Invoke-LfsGit $status ($extra + @{ FASTGIT_BYPASS = '1' }) -PassThru
+		Assert-ProgramEqual $actual $expected "LFS status with CoW enabled=$enabled"
+		if ((Get-Digest $index) -cne $digest -or [File]::GetLastWriteTimeUtc($index) -ne $mtime) {
+			throw 'Read-only LFS status wrote the index'
+		}
 		$before = $after
 	}
 	if ((Invoke-LfsGit @('rev-parse', ":$path")) -cne $oid) {
@@ -205,6 +226,11 @@ try {
 		$cluster = [FastGit.Tests.LfsCowBlocks]::ClusterSize($repo)
 	}
 	$null = Invoke-LfsGit @('init', '-q', '-b', 'main')
+	# Exercise the file transfer even with a deeply nested TEMP. Git
+	# otherwise falls back to a stream for the 64-hex object path.
+	if ("$repo/.git/local store/objects/aa/bb/".Length + 64 -ge 260) {
+		$null = Invoke-LfsGit @('config', 'core.longpaths', 'true')
+	}
 	$null = Invoke-LfsGit @('lfs', 'install', '--local')
 	$null = Invoke-LfsGit @('lfs', 'track', '*.bin')
 	$commit = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
@@ -263,7 +289,7 @@ try {
 		if (Invoke-LfsGit @('status', '--porcelain=v1')) {
 			throw "$mode left a dirty tree"
 		}
-		if ($enabled) { Test-DaemonClean }
+		if ($enabled) { Test-StatusClean }
 	}
 	$store = 'local store'
 	$null = Invoke-LfsGit @('config', 'lfs.storage', $store)

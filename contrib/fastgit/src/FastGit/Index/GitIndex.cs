@@ -12,10 +12,7 @@ internal readonly record struct IndexEntry(
     int Stage,
     bool AssumeValid,
     bool SkipWorktree,
-    bool IntentToAdd,
-    uint MTimeSeconds,
-    uint MTimeNanoseconds,
-    uint Size);
+    bool IntentToAdd);
 
 // Offset 指向扩展签名, Length 只计入 8 字节头之后的数据.
 internal readonly record struct IndexExtension(string Signature, int Offset, int Length);
@@ -37,19 +34,6 @@ internal sealed class GitIndex
     public bool ChecksumPresent { get; }
     public IndexEntry[] Entries { get; }
     public IndexExtension[] Extensions { get; }
-    private bool? canScope;
-    private IndexEntry[]? gitlinks;
-
-    public IndexEntry[] Gitlinks => gitlinks ??=
-        Array.FindAll(Entries, static e => e.Mode == 0xe000);
-    public bool HasGitlinks => Gitlinks.Length != 0;
-
-    // Git compares a stage-zero symlink as one tracked path. A gitlink
-    // still needs the submodule checks skipped by the scoped -uno query.
-    public bool CanScopeStatus => canScope ??= Array.TrueForAll(Entries,
-        e => (e.Mode is 0x81a4 or 0x81ed ||
-              (e.Mode == 0xa000 && e.Stage == 0)) &&
-            !e.AssumeValid && !e.SkipWorktree && !e.IntentToAdd);
 
     private GitIndex(ArraySegment<byte> storage, int version, int hashLength,
         bool checksumPresent, IndexEntry[] entries, IndexExtension[] extensions)
@@ -68,18 +52,6 @@ internal sealed class GitIndex
     public static GitIndex Read(string indexPath, int hashLength = 20) =>
         Read(indexPath, hashLength, null, null, out _);
 
-    // A cached Git diff may not need the parsed index at all. Use the
-    // header only to decide whether to attempt the small-file ID pass.
-    internal static bool WithinEntryLimit(string path, int limit)
-    {
-        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
-            FileShare.Read | FileShare.Delete);
-        Span<byte> header = stackalloc byte[HeaderLength];
-        return RandomAccess.Read(file, header, 0) == header.Length &&
-            header[..4].SequenceEqual("DIRC"u8) &&
-            ReadUInt32BigEndian(header[8..]) <= limit;
-    }
-
     // The delta shares names with the two indexes and cannot grow
     // beyond their union. A rename includes both paths.
     // Passing a retired snapshot transfers its storage even on failure.
@@ -97,6 +69,22 @@ internal sealed class GitIndex
             FileOptions.SequentialScan);
         var identity = previous == null ? default :
             FileIdentity.Read(file.SafeFileHandle);
+        var result = Read(file, hashLength, previous, spare, out changed);
+
+        // Git may replace the file while the old handle is still readable.
+        if (previous != null && FileIdentity.At(indexPath) != identity)
+            throw new IOException("Git index changed while reading.");
+        return result;
+    }
+
+    // The caller owns the handle and checks its version against Git's
+    // before accepting the snapshot. Never reopen a path during this read.
+    internal static GitIndex Read(FileStream file, int hashLength,
+        GitIndex? previous, GitIndex? spare, out HashSet<string>? changed)
+    {
+        if (previous != null && previous.HashLength != hashLength)
+            throw new InvalidDataException("Git index object ID length changed.");
+        file.Position = 0;
         long length = file.Length;
         if (length > Array.MaxLength)
             throw new NotSupportedException(
@@ -113,13 +101,7 @@ internal sealed class GitIndex
         }
         var storage = new ArraySegment<byte>(bytes, 0, (int)length);
         file.ReadExactly(storage.AsSpan());
-        var result = Parse(storage, hashLength, previous, spare?.Entries,
-            out changed);
-
-        // Git may replace the file while the old handle is still readable.
-        if (previous != null && FileIdentity.At(indexPath) != identity)
-            throw new IOException("Git index changed while reading.");
-        return result;
+        return Parse(storage, hashLength, previous, spare?.Entries, out changed);
     }
 
     // 保留原始缓冲区, 对象 ID 和扩展直接引用其中的字节. 调用方不得再改动 data.
@@ -186,7 +168,7 @@ internal sealed class GitIndex
         int end = EntriesEnd;
         if (body.Length < end) return false;
 
-        // Keep both arrays in rotation across alternating stat-only and
+        // Keep both arrays in rotation across alternating mode-only and
         // extension-only writes. Without a spare, copy lazily below.
         if (spare != null)
         {
@@ -221,18 +203,13 @@ internal sealed class GitIndex
                 return false;
 
             changed.Add(old.Path);
-            var raw = body[old.Offset..next];
-            var updated = old with
-            {
-                Mode = ReadMode(raw, old.Offset),
-                MTimeSeconds = ReadUInt32BigEndian(raw[8..]),
-                MTimeNanoseconds = ReadUInt32BigEndian(raw[12..]),
-                Size = ReadUInt32BigEndian(raw[36..])
-            };
-            if (updated != old)
+            // All stat and OID bytes participate in the delta. Only the
+            // mode is also needed in the decoded entry.
+            uint mode = ReadMode(body[old.Offset..next], old.Offset);
+            if (mode != old.Mode)
             {
                 if (entries == Entries) entries = (IndexEntry[])Entries.Clone();
-                entries[first] = updated;
+                entries[first] = old with { Mode = mode };
             }
             first = limit;
             position = next;
@@ -272,6 +249,73 @@ internal sealed class GitIndex
         int flags = ReadUInt16BigEndian(Data[(entry.Offset + length)..]);
         length += (flags & Extended) != 0 ? 4 : 2;
         return Data.Slice(entry.Offset, length);
+    }
+
+    // A large stat refresh may also stage a few names. Charge the
+    // directory budget only for changes that can affect Git's walk.
+    internal IReadOnlyList<PathChange>? DirectoryChanges(GitIndex next, HashSet<string> changed)
+    {
+        if (HashLength != next.HashLength) return null;
+        List<PathChange> dirty = [];
+        int before = 0, after = 0;
+        int delta = next.Entries.Length - Entries.Length;
+        foreach (string path in changed)
+        {
+            var old = FindStages(Entries, path, ref before);
+            var current = FindStages(next.Entries, path, ref after);
+            if (old.IsEmpty && current.IsEmpty) return null;
+            delta -= current.Length - old.Length;
+            if (old.Length == current.Length && SameDirectoryInput(old, next, current))
+                continue;
+            if (dirty.Count == Repository.PendingPathLimit) return null;
+            dirty.Add(new(path, old.IsEmpty ? ChangeKind.Added :
+                current.IsEmpty ? ChangeKind.Removed : ChangeKind.Modified));
+        }
+        return delta == 0 ? dirty : null;
+    }
+
+    // Consecutive edits usually arrive in index order. The cursor is a
+    // hint only. A sparse or unordered set can seek either way.
+    private static ReadOnlySpan<IndexEntry> FindStages(IndexEntry[] entries,
+        string path, ref int cursor)
+    {
+        if (cursor == entries.Length || entries[cursor].Path != path)
+        {
+            int first = 0, last = entries.Length;
+            while (first < last)
+            {
+                int mid = first + ((last - first) >> 1);
+                if (GitPath.Compare(entries[mid].Path, path) < 0)
+                    first = mid + 1;
+                else
+                    last = mid;
+            }
+            cursor = first;
+        }
+        int start = cursor;
+        while (cursor < entries.Length && entries[cursor].Path == path) cursor++;
+        return entries.AsSpan(start, cursor - start);
+    }
+
+    private bool SameDirectoryInput(ReadOnlySpan<IndexEntry> old, GitIndex next,
+        ReadOnlySpan<IndexEntry> current)
+    {
+        string path = old[0].Path;
+        var name = path.AsSpan(path.LastIndexOf('/') + 1);
+        const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
+        bool rule = name.Equals(".gitignore", cmp) || name.Equals(".gitattributes", cmp) ||
+            name.Equals(".gitmodules", cmp);
+        for (int i = 0; i < old.Length; i++)
+        {
+            ref readonly var a = ref old[i];
+            ref readonly var b = ref current[i];
+            if (((a.Mode ^ b.Mode) & 0xf000) != 0 || a.Stage != b.Stage ||
+                a.AssumeValid != b.AssumeValid || a.SkipWorktree != b.SkipWorktree ||
+                a.IntentToAdd != b.IntentToAdd ||
+                ((rule || a.Mode == 0xe000) && !ObjectId(a).SequenceEqual(next.ObjectId(b))))
+                return false;
+        }
+        return true;
     }
 
     private static bool VerifyChecksum(ReadOnlySpan<byte> body, ReadOnlySpan<byte> expected)
@@ -364,8 +408,7 @@ internal sealed class GitIndex
 
             string path = length == 0 ? string.Empty : order == 0 ? entries[i - 1].Path : DecodePath(previous, offset);
             entries[i] = new IndexEntry(path, offset, mode, stage, (flags & 0x8000) != 0,
-                (extra & 0x4000) != 0, (extra & 0x2000) != 0, ReadUInt32BigEndian(entry[8..]),
-                ReadUInt32BigEndian(entry[12..]), ReadUInt32BigEndian(entry[36..]));
+                (extra & 0x4000) != 0, (extra & 0x2000) != 0);
         }
         return position;
     }

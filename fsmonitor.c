@@ -15,6 +15,7 @@
 #include "trace2.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
+#include "compat/win32/fastgit-preload.h"
 #endif
 
 #define INDEX_EXTENSION_VERSION1	(1)
@@ -257,6 +258,9 @@ static size_t handle_using_name_hash_icase(
 	 */
 	untracked_cache_invalidate_trimmed_path(istate, ce->name, 0);
 
+#ifdef WITH_FASTGIT
+	fastgit_note_fsmonitor(istate, index_name_pos_sparse(istate, ce->name, ce_namelen(ce)));
+#endif
 	invalidate_ce_fsm(ce);
 	return 1;
 }
@@ -350,6 +354,9 @@ static size_t handle_path_without_trailing_slash(
 		 * cache-entry with the same pathname, nor for a cone
 		 * at that directory. (That is, assume no D/F conflicts.)
 		 */
+#ifdef WITH_FASTGIT
+		fastgit_note_fsmonitor(istate, pos);
+#endif
 		invalidate_ce_fsm(istate->cache[pos]);
 		return 1;
 	} else {
@@ -428,6 +435,9 @@ static size_t handle_path_with_trailing_slash(
 	for (i = pos; i < istate->cache_nr; i++) {
 		if (!starts_with(istate->cache[i]->name, name))
 			break;
+#ifdef WITH_FASTGIT
+		fastgit_note_fsmonitor(istate, i);
+#endif
 		invalidate_ce_fsm(istate->cache[i]);
 		nr_in_cone++;
 	}

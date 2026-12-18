@@ -43,11 +43,6 @@
 #include "commit-graph.h"
 #include "pretty.h"
 #include "trailer.h"
-#ifdef WITH_FASTGIT
-#include "compat/win32/fastgit.h"
-#include "hex.h"
-#include "refs.h"
-#endif
 
 static const char * const builtin_commit_usage[] = {
 	N_("git commit [-a | --interactive | --patch] [-s] [-v] [-u[<mode>]] [--amend]\n"
@@ -1539,47 +1534,6 @@ static int git_status_config(const char *k, const char *v,
 	return git_diff_ui_config(k, v, ctx, NULL);
 }
 
-#ifdef WITH_FASTGIT
-static int has_replacement(const struct reference *ref UNUSED, void *data UNUSED)
-{
-	return 1;
-}
-
-/*
- * Reuse Git's final option values, including abbreviated long options,
- * negations and deferred status configuration. Only these printers ignore
- * verbose and column settings. Keep the original argv for other requests.
- */
-static void fastgit_status_options(struct strvec *args, const struct wt_status *s)
-{
-	switch (status_format) {
-	case STATUS_FORMAT_PORCELAIN:
-		strvec_push(args, "--porcelain=v1");
-		break;
-	case STATUS_FORMAT_PORCELAIN_V2:
-		strvec_push(args, "--porcelain=v2");
-		strvec_push(args, s->show_stash ? "--show-stash" : "--no-show-stash");
-		break;
-	case STATUS_FORMAT_SHORT:
-		strvec_push(args, "--short");
-		break;
-	default:
-		return;
-	}
-	if (s->null_termination)
-		strvec_push(args, "-z");
-	strvec_push(args, s->show_untracked_files == SHOW_ALL_UNTRACKED_FILES ?
-		    "-uall" : s->show_untracked_files == SHOW_NO_UNTRACKED_FILES ?
-		    "-uno" : "-unormal");
-	strvec_push(args, s->show_branch ? "--branch" : "--no-branch");
-	if (s->show_branch)
-		strvec_push(args, s->ahead_behind_flags == AHEAD_BEHIND_FULL ?
-			    "--ahead-behind" : "--no-ahead-behind");
-	if (ignored_arg)
-		strvec_push(args, "--ignored=no");
-}
-#endif
-
 int cmd_status(int argc,
 const char **argv,
 const char *prefix,
@@ -1587,27 +1541,12 @@ struct repository *repo UNUSED)
 {
 	static int no_renames = -1;
 	static const char *rename_score_arg = (const char *)-1;
-#ifdef WITH_FASTGIT
-	static const char *worktree_paths_arg;
-	static int headers_only;
-#endif
 	static struct wt_status s;
 	unsigned int progress_flag = 0;
 	int fd;
 	struct object_id oid;
 	static struct option builtin_status_options[] = {
 		OPT__VERBOSE(&verbose, N_("be verbose")),
-#ifdef WITH_FASTGIT
-		OPT_STRING_F(0, "internal-worktree-paths", &worktree_paths_arg,
-			     N_("bytes"), N_("read worktree paths from stdin"),
-			     PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
-		OPT_BOOL_F(0, "internal-worktree-only", &s.worktree_only,
-			   N_("omit staged changes in a worktree content check"),
-			   PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
-		OPT_BOOL_F(0, "internal-status-headers", &headers_only,
-			   N_("print only porcelain v2 headers"),
-			   PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
-#endif
 		OPT_SET_INT('s', "short", &status_format,
 			    N_("show status concisely"), STATUS_FORMAT_SHORT),
 		OPT_BOOL('b', "branch", &s.show_branch,
@@ -1680,73 +1619,13 @@ struct repository *repo UNUSED)
 	    s.show_untracked_files == SHOW_NO_UNTRACKED_FILES)
 		die(_("Unsupported combination of ignored and untracked-files arguments"));
 
-#ifdef WITH_FASTGIT
-	if (s.worktree_only) {
-		const char *bypass = getenv("FASTGIT_BYPASS");
-
-		if (!worktree_paths_arg || !bypass || strcmp(bypass, "client") ||
-		    no_renames != 1 || s.show_branch || s.show_stash)
-			die("invalid internal worktree status request");
-	}
-	/*
-	 * The daemon already has the records. Keep tracking, detached
-	 * HEAD and stash semantics in Git without reading the index again.
-	 */
-	if (headers_only) {
-		const char *bypass = getenv("FASTGIT_BYPASS");
-
-		if (!bypass || strcmp(bypass, "client") || argc || prefix ||
-		    worktree_paths_arg || use_optional_locks() ||
-		    status_format != STATUS_FORMAT_PORCELAIN_V2)
-			die("invalid internal status header request");
-		s.status_format = status_format;
-		s.is_initial = !!repo_get_oid(the_repository, s.reference,
-					      &s.oid_commit);
-		/* Prefix the private reply with a reusable HEAD or an empty
-		 * field. A replace ref can change the tree under the same ID. */
-		if (!s.is_initial &&
-		    !refs_for_each_replace_ref(get_main_ref_store(the_repository),
-					       has_replacement, NULL))
-			fputs(oid_to_hex(&s.oid_commit), stdout);
-		fputc('\0', stdout);
-		wt_status_get_state(the_repository, &s.state,
-				    s.branch && !strcmp(s.branch, "HEAD"));
-		wt_status_print(&s);
-		wt_status_collect_free_buffers(&s);
-		return 0;
-	}
-	if (worktree_paths_arg &&
-	    (argc || prefix || use_optional_locks() || !s.null_termination ||
-	     status_format != STATUS_FORMAT_PORCELAIN_V2 ||
-	     s.show_untracked_files != SHOW_NO_UNTRACKED_FILES))
-		die("invalid internal worktree status request");
-#endif
-
 	parse_pathspec(&s.pathspec, 0,
 		       PATHSPEC_PREFER_FULL,
 		       prefix, argv);
 
 #ifdef WITH_FASTGIT
-	/* Porcelain v1 always prints from the root. V2 and short do so
-	 * for NUL records, but quoted V2 names can still use the prefix. */
-	if (!worktree_paths_arg &&
-	    (!prefix || (!argc && !s.pathspec.nr && !use_optional_locks() &&
-			 (s.null_termination || status_format == STATUS_FORMAT_PORCELAIN ||
-			  (status_format == STATUS_FORMAT_PORCELAIN_V2 && !s.relative_paths))))) {
-		struct strvec options = STRVEC_INIT;
-		int result;
-
-		if (fastgit_active && !argc && !s.pathspec.nr &&
-		    s.show_ignored_mode == SHOW_NO_IGNORED && !ignore_submodule_arg &&
-		    no_renames == -1 && (intptr_t)rename_score_arg == -1)
-			fastgit_status_options(&options, &s);
-		result = fastgit_execute(the_repository, prefix,
-					 options.nr ? options.v : NULL);
-		strvec_clear(&options);
-
-		if (result >= 0)
-			return result;
-	}
+	s.fastgit_index_lock = &index_lock;
+	fastgit_enable_preload(the_repository);
 #endif
 
 	enable_fscache(0);
@@ -1754,12 +1633,6 @@ struct repository *repo UNUSED)
 	    status_format != STATUS_FORMAT_PORCELAIN_V2)
 		progress_flag = REFRESH_PROGRESS;
 	repo_read_index(the_repository);
-#ifdef WITH_FASTGIT
-	if (worktree_paths_arg) {
-		fastgit_read_worktree_paths(the_repository->index, worktree_paths_arg);
-		s.pathspec.use_ce_matched = 1;
-	}
-#endif
 	refresh_index(the_repository->index,
 		      REFRESH_QUIET|REFRESH_UNMERGED|progress_flag,
 		      &s.pathspec, NULL, NULL);

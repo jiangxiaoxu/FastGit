@@ -3,14 +3,15 @@
 .SYNOPSIS
     在一次性仓库中连续编辑文件, 写完立即查询 FastGit, 再与 Git 逐字节比较.
 .EXAMPLE
-    ./benchmarks/Edit.ps1 -Files 2000 -Iterations 30 -Output artifacts/edit.json
+    ./benchmarks/Edit.ps1 -Exe D:\FastGit\cmd\git.exe -ReferenceGit D:\PortableGit\cmd\git.exe -Files 2000 -Iterations 30
 .NOTES
     首次干净查询包含 daemon 启动. 每组分别统计修改及还原, 不计写文件和校验耗时.
     每组共用同一 daemon. 计数器增量包含该组两种操作, 不含外部对照 Git.
 #>
 [CmdletBinding()]
 param(
-    [string] $Exe = "$PSScriptRoot/../artifacts/publish/fastgit.exe",
+    [Parameter(Mandatory)] [string] $Exe,
+    [Parameter(Mandatory)] [string] $ReferenceGit,
     [ValidateRange(1, 100000)] [int] $Iterations = 30,
     [ValidateRange(100, 1000000)] [int] $Files = 2000,
     [string] $Output = "$PSScriptRoot/../artifacts/edit.json"
@@ -19,8 +20,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This benchmark requires Windows.' }
-$Exe = (Get-Item -LiteralPath $Exe).FullName
-$git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+. "$PSScriptRoot/Benchmark.ps1"
+$client = (Get-Item -LiteralPath $Exe).FullName
+$git = (Get-Item -LiteralPath $ReferenceGit).FullName
+$Exe = Get-BenchmarkDaemon $client
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Output))
 . "$PSScriptRoot/../tests/Commands.ps1"
@@ -29,13 +32,13 @@ if (-not ('FastGit.Benchmarks.CommandMeasurement' -as [type])) {
 }
 
 $report = [ordered]@{
-    schemaVersion = 1
+    schemaVersion = 2
     startedUtc = [DateTime]::UtcNow.ToString('o')
     seed = 20261213
     files = $Files
     iterations = $Iterations
     arguments = @('--no-optional-locks', 'status', '--porcelain=v2', '-z', '--untracked-files=all')
-    fastgit = $Exe
+    fastgit = $client
     git = $git
     cases = [ordered]@{}
     comparisons = 0
@@ -46,7 +49,7 @@ $sandbox = New-TestSandbox
 $repo = "$sandbox/edit"
 
 function Measure-Status([string] $Action, [int] $Round, [int] $Records) {
-    $start.FileName = $Exe
+    $start.FileName = $client
     $fast = [FastGit.Benchmarks.CommandMeasurement]::Run($start, $fastOut, $fastErr, $false)
     $start.FileName = $git
     $native = [FastGit.Benchmarks.CommandMeasurement]::Run($start, $gitOut, $gitErr, $false)
@@ -90,7 +93,6 @@ function Measure-Changes([string] $Name, [scriptblock] $Change) {
     if (!$before.running) { throw "No daemon before $Name." }
     $case = [ordered]@{
         before = $before
-        delta = [ordered]@{}
         summary = [ordered]@{}
         samples = [Collections.Generic.List[object]]::new()
     }
@@ -98,13 +100,11 @@ function Measure-Changes([string] $Name, [scriptblock] $Change) {
     for ($n = 1; $n -le $Iterations; $n++) {
         foreach ($sample in (& $Change $n)) { $case.samples.Add($sample) }
     }
-    $after = Get-Stats
-    if (!$after.running -or $before.pid -ne $after.pid) { throw "Daemon changed during $Name." }
-    $case.after = $after
-    foreach ($key in 'fullScans', 'incrementalScans', 'gitCalls', 'hits', 'misses', 'overflows',
-            'forwarded', 'indexWrites', 'daemonCpuSeconds', 'gitCpuSeconds', 'allocatedBytes',
-            'workingSetBytes', 'privateBytes') {
-        $case.delta[$key] = $after.$key - $before.$key
+    $case.after = Get-Stats
+    $case.delta = Get-DaemonDelta $before $case.after
+    if (!$case.delta) { throw "Daemon changed during $Name." }
+    if (!$case.delta.hits -and !$case.delta.misses) {
+        throw "No cache requests during $Name."
     }
     foreach ($action in ($case.samples | Group-Object action)) {
         $case.summary[$action.Name] = [ordered]@{
@@ -126,13 +126,20 @@ try {
         if ($key -match '^(FAST)?GIT_') { [void]$start.Environment.Remove($key) }
     }
     $start.Environment['HOME'] = $start.Environment['XDG_CONFIG_HOME'] = $sandbox
+    $start.Environment['LOCALAPPDATA'] = $sandbox
     $start.Environment['GIT_CONFIG_GLOBAL'] = "$sandbox/empty.config"
     $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
     $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
     $start.Environment['LC_ALL'] = 'C'
     [void][IO.Directory]::CreateDirectory("$repo/Content")
     $report.fileSystem = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo)).DriveFormat
+    $report.gitVersion = [Text.Encoding]::UTF8.GetString((Invoke-Program $git @('--version')).Stdout).TrimEnd()
+    $report.clientVersion = [Text.Encoding]::UTF8.GetString((Invoke-Program $client @('--version')).Stdout).TrimEnd()
+    Assert-BenchmarkGit $report.gitVersion $report.clientVersion
     $null = Invoke-Program $git @('init', '-q', '-b', 'main')
+    foreach ($setting in 'core.fsmonitor', 'core.untrackedCache', 'core.fscache') {
+        $null = Invoke-Program $git @('config', $setting, 'false')
+    }
     $original = [Text.Encoding]::UTF8.GetBytes("int Revision = 0;`n")
     $edited = [Text.Encoding]::UTF8.GetBytes("int Revision = 1;`n")
     $paths = [string[]]::new($Files)

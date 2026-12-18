@@ -28,6 +28,21 @@ public sealed partial class WorktreeLinksTests : IDisposable
         Assert.NotEqual(0, CreateHardLinkW(path, file, 0));
     }
 
+    private string[]? Resolve(string name, JournalFence.FileWrite? write = null,
+        Microsoft.Win32.SafeHandles.SafeFileHandle? observed = null, string? spelling = null)
+    {
+        string path = Path.Combine(root, name);
+        string parent = Path.GetDirectoryName(path)!;
+        if (FileIdentity.At(path) is not { } child || FileIdentity.At(parent) is not { } dir)
+            return null;
+        string relative = Path.GetRelativePath(root, parent).Replace('\\', '/');
+        var actual = write ?? new JournalFence.FileWrite(relative == "." ? "" : relative,
+            child.Id, dir.Id, child.Id > ulong.MaxValue || dir.Id > ulong.MaxValue);
+        using var opened = observed == null ? FileIdentity.OpenLink(path) : null;
+        return WorktreeLinks.Resolve(spelling ?? root, actual, observed ?? opened!,
+            [new(name, ChangeKind.Modified)]);
+    }
+
     [Fact]
     public void EnumeratesEveryNameFromEitherSideOfAnIgnoredWrite()
     {
@@ -38,7 +53,7 @@ public sealed partial class WorktreeLinksTests : IDisposable
         string[] expected = [Ignored, Tracked, "another.txt"];
         foreach (var modified in expected)
         {
-            var names = WorktreeLinks.Resolve(root, modified);
+            var names = Resolve(modified);
             Assert.NotNull(names);
             Assert.Equal(expected, names.Order(StringComparer.Ordinal));
             foreach (var name in names)
@@ -54,12 +69,12 @@ public sealed partial class WorktreeLinksTests : IDisposable
         Link(Ignored);
         string alias = Path.Combine(root, Ignored);
         using var original = FileIdentity.OpenLink(alias);
-        Assert.NotNull(WorktreeLinks.Resolve(root, Ignored, observed: original));
+        Assert.NotNull(Resolve(Ignored, observed: original));
         File.Move(alias, alias + ".old");
         File.WriteAllText(alias, "other");
         Assert.NotEqual(0, CreateHardLinkW(alias + ".new", alias, 0));
-        Assert.NotNull(WorktreeLinks.Resolve(root, Ignored));
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored, observed: original));
+        Assert.NotNull(Resolve(Ignored));
+        Assert.Null(Resolve(Ignored, observed: original));
     }
 
     [Fact]
@@ -75,25 +90,25 @@ public sealed partial class WorktreeLinksTests : IDisposable
         var write = new JournalFence.FileWrite("Source", child.Id, source.Id,
             child.Id > ulong.MaxValue || source.Id > ulong.MaxValue);
 
-        var names = WorktreeLinks.Resolve(root, Ignored, write);
+        var names = Resolve(Ignored, write);
         Assert.NotNull(names);
         Assert.Equal(new[] { Ignored, Tracked }, names.Order(StringComparer.Ordinal));
-        Assert.NotNull(WorktreeLinks.Resolve(root, Tracked, write with
+        Assert.NotNull(Resolve(Tracked, write with
         {
             Parent = "Saved/测试", ParentId = alternate.Id
         }));
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored,
+        Assert.Null(Resolve(Ignored,
             write with { Parent = "source" }));
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored,
+        Assert.Null(Resolve(Ignored,
             write with { ParentId = alternate.Id }));
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored, write with
+        Assert.Null(Resolve(Ignored, write with
         {
             Parent = "Saved", ParentId = DirectoryId("Saved").Id
         }));
         UInt128 high = (UInt128)1 << 96;
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored,
+        Assert.Null(Resolve(Ignored,
             write with { Child = child.Id ^ high }));
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored,
+        Assert.Null(Resolve(Ignored,
             write with { ParentId = source.Id ^ high }));
 
         // Move the same file back under a replacement parent. Current
@@ -103,27 +118,27 @@ public sealed partial class WorktreeLinksTests : IDisposable
         File.Move(Path.Combine(root, "old", Path.GetFileName(file)), file);
         Assert.Equal(child, FileIdentity.At(file));
         Assert.NotEqual(source, DirectoryId("Source"));
-        Assert.NotNull(WorktreeLinks.Resolve(root, Ignored));
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored, write));
+        Assert.NotNull(Resolve(Ignored));
+        Assert.Null(Resolve(Ignored, write));
     }
 
     [Fact]
     public void RejectsMissingOrSingleNamesAndChangesInSpelling()
     {
         if (!OperatingSystem.IsWindows()) return;
-        Assert.Null(WorktreeLinks.Resolve(root, Tracked));
-        Assert.Null(WorktreeLinks.Resolve(root, "missing"));
-        Assert.Null(WorktreeLinks.Resolve(root, "Source"));
+        Assert.Null(Resolve(Tracked));
+        Assert.Null(Resolve("missing"));
+        Assert.Null(Resolve("Source"));
         Link(Ignored);
-        Assert.Null(WorktreeLinks.Resolve(root, Tracked.ToUpperInvariant()));
-        Assert.Null(WorktreeLinks.Resolve(root.ToUpperInvariant(), Tracked));
-        Assert.Null(WorktreeLinks.Resolve(root, "./" + Tracked));
-        Assert.Null(WorktreeLinks.Resolve(root, Tracked + ":stream"));
-        Assert.Null(WorktreeLinks.Resolve(root, Tracked.Replace('/', '\\')));
+        Assert.Null(Resolve(Tracked.ToUpperInvariant()));
+        Assert.Null(Resolve(Tracked, spelling: root.ToUpperInvariant()));
+        Assert.Null(Resolve("./" + Tracked));
+        Assert.Null(Resolve(Tracked + ":stream"));
+        Assert.Null(Resolve(Tracked.Replace('/', '\\')));
     }
 
     [Theory]
-    [InlineData("../Repo-2/other.txt")]
+    [InlineData("../Repo-2/.gitignore")]
     [InlineData(".git/index")]
     [InlineData("Saved/.Git/config")]
     [InlineData("Source/.gitignore")]
@@ -134,8 +149,34 @@ public sealed partial class WorktreeLinksTests : IDisposable
         if (!OperatingSystem.IsWindows()) return;
         Link(Ignored);
         Link(name);
-        Assert.Null(WorktreeLinks.Resolve(root, Ignored));
-        Assert.Null(WorktreeLinks.Resolve(root, Tracked));
+        Assert.Null(Resolve(Ignored));
+        Assert.Null(Resolve(Tracked));
+    }
+
+    [Fact]
+    public void AnExternalAliasNeverEntersTheWorktreeInvalidations()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Link(Ignored);
+        Link("../outside");
+        var child = FileIdentity.At(file)!.Value;
+        var parent = FileIdentity.At(Path.GetDirectoryName(file)!)!.Value;
+        var write = new JournalFence.FileWrite("Source", child.Id, parent.Id,
+            child.Id > ulong.MaxValue || parent.Id > ulong.MaxValue);
+        using var outside = FileIdentity.OpenLink(Path.Combine(temp.FullName, "outside"));
+        string[] expected = [Ignored, Tracked];
+        var names = WorktreeLinks.Resolve(root, write, outside, []);
+        Assert.NotNull(names);
+        Assert.Equal(expected, names.Order(StringComparer.Ordinal));
+        Assert.Null(WorktreeLinks.Resolve(root, write, outside, [new("sibling", ChangeKind.Modified)]));
+        Assert.Null(WorktreeLinks.Resolve(root, write, outside, [new(Tracked, ChangeKind.Added)]));
+        Assert.Null(WorktreeLinks.Resolve(root, write, outside, [new(Ignored, ChangeKind.RenamedFrom)]));
+
+        using var journal = JournalFence.TryOpen(root);
+        if (journal == null) return;
+        names = journal.ResolveLinks(write, [new(Ignored, ChangeKind.Modified)]);
+        Assert.NotNull(names);
+        Assert.Equal(expected, names.Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -143,7 +184,7 @@ public sealed partial class WorktreeLinksTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) return;
         for (int i = 0; i < 64; i++) Link($"Saved/link-{i}");
-        Assert.Null(WorktreeLinks.Resolve(root, Tracked));
+        Assert.Null(Resolve(Tracked));
     }
 
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]

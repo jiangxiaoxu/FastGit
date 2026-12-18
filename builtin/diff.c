@@ -25,9 +25,6 @@
 #include "setup.h"
 #include "oid-array.h"
 #include "tree.h"
-#ifdef WITH_FASTGIT
-#include "compat/win32/fastgit.h"
-#endif
 
 #define DIFF_NO_INDEX_EXPLICIT 1
 #define DIFF_NO_INDEX_IMPLICIT 2
@@ -163,6 +160,9 @@ static void builtin_diff_index(struct rev_info *revs,
 		usage(builtin_diff_usage);
 	if (!(option & DIFF_INDEX_CACHED)) {
 		setup_work_tree(the_repository);
+#ifdef WITH_FASTGIT
+		fastgit_enable_preload(the_repository);
+#endif
 		if (repo_read_index_preload(the_repository,
 					    &revs->diffopt.pathspec, 0) < 0) {
 			die_errno("repo_read_index_preload");
@@ -241,21 +241,15 @@ static void refresh_index_quietly(void)
 {
 	struct lock_file lock_file = LOCK_INIT;
 	int fd;
-#ifdef WITH_FASTGIT
-	const char *bypass = getenv("FASTGIT_BYPASS");
-
-	/*
-	 * FastGit readers need diffcore's stat-only filtering, but must
-	 * never refresh the index with their private config overrides.
-	 */
-	if (bypass && !strcmp(bypass, "client"))
-		return;
-#endif
 
 	fd = repo_hold_locked_index(the_repository, &lock_file, 0);
 	if (fd < 0)
 		return;
 	discard_index(the_repository->index);
+#ifdef WITH_FASTGIT
+	/* Refresh the new, locked generation, including a stat-only touch. */
+	fastgit_enable_preload(the_repository);
+#endif
 	repo_read_index(the_repository);
 	refresh_index(the_repository->index, REFRESH_QUIET|REFRESH_UNMERGED, NULL, NULL,
 		      NULL);
@@ -265,9 +259,6 @@ static void refresh_index_quietly(void)
 static void builtin_diff_files(struct rev_info *revs, int argc, const char **argv)
 {
 	unsigned int options = 0;
-#ifdef WITH_FASTGIT
-	const char *paths = fastgit_diff_paths(&argc, argv);
-#endif
 
 	while (1 < argc && argv[1][0] == '-') {
 		if (!strcmp(argv[1], "--base"))
@@ -299,9 +290,7 @@ static void builtin_diff_files(struct rev_info *revs, int argc, const char **arg
 
 	setup_work_tree(the_repository);
 #ifdef WITH_FASTGIT
-	if (paths)
-		fastgit_preload_diff(revs, paths);
-	else
+	fastgit_enable_preload(the_repository);
 #endif
 	if (repo_read_index_preload(the_repository, &revs->diffopt.pathspec,
 				    0) < 0) {

@@ -42,6 +42,9 @@
 #include "dir.h"
 #include "object-file.h"
 #include "object-name.h"
+#ifdef WITH_FASTGIT
+#include "preload-index.h"
+#endif
 #include "read-cache-ll.h"
 #include "setup.h"
 #include "strmap.h"
@@ -4419,6 +4422,14 @@ static int reuse_worktree_file(struct index_state *istate,
 	 */
 	if ((ce->ce_flags & CE_VALID) || ce_skip_worktree(ce))
 		return 0;
+
+#ifdef WITH_FASTGIT
+	/* A stale FSMonitor bit can survive a pathspec-limited preload.
+	 * Do not use that bit to read the worktree as both sides of a
+	 * change that the direct worktree comparison just found. */
+	if (fastgit_direct_stat(istate))
+		return ce_uptodate(ce) != 0;
+#endif
 
 	/*
 	 * If ce matches the file in the work tree, we can reuse it.

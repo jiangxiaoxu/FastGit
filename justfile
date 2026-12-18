@@ -64,9 +64,11 @@ test-setup:
 # Test the packaged command, LFS, extraction and a live upgrade.
 test-portable:
     pwsh -NoProfile -File {{backend}}/tests/Portable.ps1 -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File {{backend}}/tests/Stats.ps1 \
-        -Exe {{portable}}/cmd/git.exe \
-        -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
+    foreach ($name in 'Integration', 'Stats', 'Formats', 'Discovery', 'Monitor', 'Refresh', 'Lock', 'Stress') { \
+        pwsh -NoProfile -File "{{backend}}/tests/$name.ps1" \
+            -Exe {{portable}}/cmd/git.exe -Git {{base}}/cmd/git.exe; \
+        if ($LASTEXITCODE) { exit $LASTEXITCODE } \
+    }
     pwsh -NoProfile -File {{backend}}/tests/DeferredDeletes.ps1 \
         -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/DeferredNtfsDeletes.ps1 \
@@ -106,9 +108,9 @@ test-portable:
     pwsh -NoProfile -File {{backend}}/tests/PortableIndexLookup.ps1 \
         -Root {{portable}} -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/IndexChanges.ps1 \
-        -Exe {{portable}}/cmd/git.exe; exit $LASTEXITCODE
+        -Exe {{portable}}/cmd/git.exe -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/IndexRenewal.ps1 \
-        -Exe {{portable}}/cmd/git.exe; exit $LASTEXITCODE
+        -Exe {{portable}}/cmd/git.exe -Git {{base}}/cmd/git.exe; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableWriter.ps1 \
         -Root {{portable}}; exit $LASTEXITCODE
     pwsh -NoProfile -File {{backend}}/tests/PortableWriterRoutes.ps1 \
@@ -132,13 +134,24 @@ test-hot-update $previous="":
     pwsh -NoProfile -File {{backend}}/tests/HotUpdate.ps1 \
         -Dist artifacts/dist -PreviousZip ([string]$env:previous); exit $LASTEXITCODE
 
-# Exercise the standalone backend, including index and concurrency tests.
+# Check the managed cache and the standalone Git entry point.
 test:
     just --justfile {{backend}}/justfile test; exit $LASTEXITCODE
 
-# Test the backend's NativeAOT executable in isolated worktrees.
+# Compare the standalone NativeAOT entry point with stock Git.
 test-publish:
     just --justfile {{backend}}/justfile test-publish; exit $LASTEXITCODE
+
+# Measure successive edits and native stat refreshes in temporary worktrees.
+benchmark-edit $iterations="30" $files="2000":
+    pwsh -NoProfile -File {{backend}}/benchmarks/Edit.ps1 \
+        -Exe {{portable}}/cmd/git.exe -ReferenceGit {{base}}/cmd/git.exe \
+        -Iterations $env:iterations -Files $env:files; exit $LASTEXITCODE
+
+benchmark-refresh $iterations="30" $files="20000":
+    pwsh -NoProfile -File {{backend}}/benchmarks/Refresh.ps1 \
+        -Exe {{portable}}/cmd/git.exe -ReferenceGit {{base}}/cmd/git.exe \
+        -Iterations $env:iterations -Files $env:files; exit $LASTEXITCODE
 
 # Compare native writers and post-write reads in a temporary worktree.
 benchmark-writes $files="20000" $iterations="3":

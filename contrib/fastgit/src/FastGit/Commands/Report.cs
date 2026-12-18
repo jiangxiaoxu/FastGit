@@ -5,13 +5,30 @@ namespace FastGit;
 internal sealed record ReportReason(string Field, string Reason,
 	int Scans, int Forwarded);
 
+internal sealed record EventReason(string Kind, string Command, string Reason,
+	string? GapDetail, int Events);
+
 internal sealed class ActivityReport(int limit)
 {
 	public int Limit { get; } = limit;
 	public int LoggedEvents { get; private set; }
 	public bool AtLimit => LoggedEvents == Limit;
+	public int CacheEvents { get; private set; }
+	public int GapEvents { get; private set; }
+	public int LockEvents { get; private set; }
+	public decimal CacheMs { get; private set; }
+	private readonly Dictionary<(string, string, string, string?), EventReason> events = [];
+	public EventReason[] EventReasons => events.Values
+		.OrderBy(r => r.Kind, StringComparer.Ordinal)
+		.ThenByDescending(r => r.Events)
+		.ThenBy(r => r.Command, StringComparer.Ordinal)
+		.ThenBy(r => r.Reason, StringComparer.Ordinal)
+		.ThenBy(r => r.GapDetail, StringComparer.Ordinal).ToArray();
+
 	// Up to 1000 positive Int64 deltas can exceed Int64 in a damaged log.
 	public decimal LoggedRecoveredDeletes { get; private set; }
+	// A single Git invocation can consult several independent caches.
+	// Count older status scans separately.
 	public int StatusScans { get; private set; }
 	public int AbortedScans { get; private set; }
 	public int ForwardedScans { get; private set; }
@@ -35,20 +52,45 @@ internal sealed class ActivityReport(int limit)
 			: report.Summary());
 	}
 
+	private static string? Text(JsonElement entry, string name) =>
+		entry.TryGetProperty(name, out var value) &&
+		value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
 	private void Add(JsonElement entry)
 	{
+		string? kind = Text(entry, "kind");
+		string? command = Text(entry, "command");
+		if (kind == "lock" ||
+			kind is "cache" or "gap" && ActivityEntry.IsDataCommand(command))
+		{
+			string name = kind == "lock" ? ActivityEntry.SafeCommand(command ?? "") : command!;
+			string reason = ActivityEntry.SafeReason(
+				(kind == "gap" ? Text(entry, "gap") : null) ?? Text(entry, "reason")) ?? "unknown";
+			string? detail = kind == "gap" ? ActivityEntry.SafeGapDetail(Text(entry, "gapDetail")) : null;
+			var key = (kind, name, reason, detail);
+			events.TryGetValue(key, out var prior);
+			events[key] = new(kind, name, reason, detail, (prior?.Events ?? 0) + 1);
+			if (kind == "cache")
+			{
+				CacheEvents++;
+				if (entry.TryGetProperty("elapsedMs", out var elapsed) &&
+					elapsed.ValueKind == JsonValueKind.Number &&
+					elapsed.TryGetDecimal(out var ms) && ms is > 0 and <= long.MaxValue)
+					CacheMs += ms;
+			}
+			else if (kind == "gap") GapEvents++;
+			else LockEvents++;
+		}
+		else
+		{
+			if (command == "status") AddScan(entry, kind);
+			LoggedRecoveredDeletes += LogCommand.RecoveredDeletes(entry);
+		}
 		LoggedEvents++;
-		AddScan(entry);
-		// Any daemon query can drain the journal, even on a fast hit.
-		LoggedRecoveredDeletes += LogCommand.RecoveredDeletes(entry);
 	}
 
-	private void AddScan(JsonElement entry)
+	private void AddScan(JsonElement entry, string? kind)
 	{
-		string? Text(string name) =>
-			entry.TryGetProperty(name, out var value) &&
-			value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
 		bool Positive(string name, bool missing = false) =>
 			!entry.TryGetProperty(name, out var value) ? missing :
 			value.ValueKind == JsonValueKind.Number &&
@@ -57,7 +99,7 @@ internal sealed class ActivityReport(int limit)
 		// A full scan may use Git or only stat tracked files. Count
 		// requests with measured directory work, including retries,
 		// without adding overlapping client and native durations.
-		if (Text("command") != "status" || string.IsNullOrEmpty(Text("context")) ||
+		if (kind is "client" or "native" || string.IsNullOrEmpty(Text(entry, "context")) ||
 			!entry.TryGetProperty("treeMs", out var tree) ||
 			tree.ValueKind != JsonValueKind.Number ||
 			!tree.TryGetDecimal(out var ms) || ms is <= 0 or > long.MaxValue)
@@ -65,18 +107,16 @@ internal sealed class ActivityReport(int limit)
 
 		// Read every field before updating totals. A malformed string
 		// can still throw when decoded from a valid JSON object.
-		string? kind = Text("kind");
-		if (kind is "client" or "native") return;
-		string? gap = Text("gap");
+		string? gap = Text(entry, "gap");
 		bool lost = Positive("gaps", gap != null || kind == "gap");
 		bool forwarded = Positive("forwarded", kind == "fallback");
 		bool aborted = Positive("abortedScans");
-		string? fallback = forwarded ? Text("reason") : null;
-		string? invalidation = Text("invalidation");
-		string? scan = Text("scanFallback");
-		string? detail = ActivityEntry.SafeGapDetail(Text("gapDetail"));
-		string? blocker = Text("renewalBlocker");
-		string? renewal = ActivityEntry.SafeRenewalDetail(blocker, Text("renewalDetail"));
+		string? fallback = forwarded ? Text(entry, "reason") : null;
+		string? invalidation = Text(entry, "invalidation");
+		string? scan = Text(entry, "scanFallback");
+		string? detail = ActivityEntry.SafeGapDetail(Text(entry, "gapDetail"));
+		string? blocker = Text(entry, "renewalBlocker");
+		string? renewal = ActivityEntry.SafeRenewalDetail(blocker, Text(entry, "renewalDetail"));
 
 		StatusScans++;
 		if (aborted) AbortedScans++;
@@ -96,8 +136,7 @@ internal sealed class ActivityReport(int limit)
 		}
 		Count("invalidation", ActivityEntry.SafeReason(invalidation));
 		Count("scanFallback", ActivityEntry.SafeReason(scan));
-		if (Observation.IsRenewalBlocker(blocker))
-			Count("renewalBlocker", blocker);
+		Count("renewalBlocker", ActivityEntry.SafeRenewalBlocker(blocker));
 		Count("renewalDetail", renewal);
 
 		void Count(string field, string? reason)
@@ -116,12 +155,24 @@ internal sealed class ActivityReport(int limit)
 		string capped = AtLimit ? " (limit reached)" : "";
 		List<string> lines =
 		[
-			$"Recent worktree events: {LoggedEvents}{capped}. Normal fast hits are omitted.",
-			$"Status requests with directory scans: {StatusScans}",
-			$"Forwarded to Git after scanning: {ForwardedScans}",
-			$"Scans with monitoring gaps: {ScansWithGap} ({ForwardedScansWithGap} forwarded)",
-			$"Directory scan time: {TreeMs:F2} ms ({ForwardedTreeMs:F2} ms before forwarding)"
+			$"Recent worktree events: {LoggedEvents}{capped}. Normal fast hits are omitted."
 		];
+		if (events.Count > 0)
+		{
+			lines.Add($"Cache events {CacheEvents} ({CacheMs:F2} ms)   monitoring gaps {GapEvents}" +
+				$"   lock events {LockEvents}");
+			lines.Add("\nEvents  Kind   Source           Reason");
+			foreach (var r in EventReasons)
+				lines.Add($"{r.Events,6}  {r.Kind,-5}  {r.Command,-15}  {r.Reason}" +
+					(r.GapDetail == null ? "" : $" ({r.GapDetail})"));
+		}
+		if (StatusScans > 0)
+		{
+			lines.Add($"Legacy status requests with directory scans: {StatusScans}");
+			lines.Add($"Forwarded to Git after scanning: {ForwardedScans}");
+			lines.Add($"Scans with monitoring gaps: {ScansWithGap} ({ForwardedScansWithGap} forwarded)");
+			lines.Add($"Directory scan time: {TreeMs:F2} ms ({ForwardedTreeMs:F2} ms before forwarding)");
+		}
 		if (AbortedScans > 0) lines.Add($"Scans stopped early: {AbortedScans}");
 		if (LoggedRecoveredDeletes > 0)
 			lines.Add($"Recovered USN deletes in logged requests: {LoggedRecoveredDeletes}");

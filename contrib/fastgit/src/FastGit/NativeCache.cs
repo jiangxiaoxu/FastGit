@@ -1,0 +1,114 @@
+#if FASTGIT_CLIENT
+using System.Buffers;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using static System.Buffers.Binary.BinaryPrimitives;
+
+namespace FastGit;
+
+internal static unsafe partial class NativeClient
+{
+    private static string CacheRoot(byte* root) =>
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(Argument(root)));
+
+    // Hash Git's existing mapping once, without copying the index over
+    // the pipe. On Windows this uses the system SHA-256 implementation.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_index_digest_v1")]
+    public static int IndexDigest(byte* data, int length, byte* digest)
+    {
+        try
+        {
+            if (data == null || digest == null || length <= 0) return 0;
+            SHA256.HashData(new ReadOnlySpan<byte>(data, length),
+                new Span<byte>(digest, SHA256.HashSizeInBytes));
+            return 1;
+        }
+        catch (Exception) { return 0; }
+    }
+
+    // Git owns the publication buffers until this synchronous call
+    // returns. The pipe completes or cancels its writes before then.
+    private sealed class BorrowedBuffer(byte* data, int length) : MemoryManager<byte>
+    {
+        public override Span<byte> GetSpan() => new(data, length);
+        public override MemoryHandle Pin(int elementIndex = 0)
+        {
+            if ((uint)elementIndex > length) throw new ArgumentOutOfRangeException(nameof(elementIndex));
+            return new MemoryHandle(data + elementIndex);
+        }
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v1")]
+    public static int CacheBegin(byte* worktree, byte* gitDir, byte* commonDir,
+        byte* index, byte* version, int kind, byte* key, int keyLength, byte* reply)
+    {
+        if (reply == null) return 0;
+        var output = new Span<byte>(reply, 40);
+        output.Clear();
+        byte* block = null;
+        try
+        {
+            if (worktree == null || gitDir == null || commonDir == null ||
+                index == null || version == null || (uint)keyLength > CacheProtocol.RequestLimit ||
+                key == null && keyLength != 0) return 0;
+            string root = CacheRoot(worktree);
+            string DirectoryPath(byte* path) => Path.TrimEndingDirectorySeparator(
+                Path.GetFullPath(Argument(path), root));
+            var request = new CacheRequest(root, DirectoryPath(gitDir),
+                DirectoryPath(commonDir), Path.GetFullPath(Argument(index), root),
+                CacheProtocol.ReadVersion(new(version, CacheProtocol.VersionSize)),
+                (CacheKind)kind, new ReadOnlySpan<byte>(key, keyLength).ToArray());
+            var cache = Service.Begin(request);
+            if (cache == null) return 0;
+
+            // Give Git one allocation with no managed pointers. Git can
+            // keep it through the native read and release it on any path.
+            int size = checked(cache.Data.Length + cache.Dirty.Length);
+            if (size != 0)
+            {
+                block = (byte*)NativeMemory.Alloc((nuint)size);
+                var bytes = new Span<byte>(block, size);
+                cache.Data.CopyTo(bytes);
+                cache.Dirty.CopyTo(bytes[cache.Data.Length..]);
+            }
+            cache.Token.TryWriteBytes(output);
+            WriteUInt64LittleEndian(output[16..], (ulong)block);
+            WriteInt32LittleEndian(output[24..], cache.Data.Length);
+            WriteInt32LittleEndian(output[28..], cache.Dirty.Length);
+            WriteInt32LittleEndian(output[32..], cache.Hit ? 1 : 0);
+            WriteInt32LittleEndian(output[36..], cache.Refs ? 1 : 0);
+            return 1;
+        }
+        catch (Exception)
+        {
+            NativeMemory.Free(block);
+            output.Clear();
+            return 0;
+        }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v1")]
+    public static int CachePublish(byte* worktree, byte* token, byte* data,
+        int length, byte* extra, int extraLength)
+    {
+        try
+        {
+            if (worktree == null || token == null ||
+                (uint)length > CacheProtocol.DataLimit || (uint)extraLength > CacheProtocol.ExtraLimit ||
+                data == null && length != 0 || extra == null && extraLength != 0)
+                return 0;
+            Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
+            if (ticket == default) return 0;
+            using var body = new BorrowedBuffer(data, length);
+            using var rules = new BorrowedBuffer(extra, extraLength);
+            return Service.Publish(CacheRoot(worktree), ticket, body.Memory, rules.Memory) ? 1 : 0;
+        }
+        catch (Exception) { return 0; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_free_v1")]
+    public static void CacheFree(void* block) => NativeMemory.Free(block);
+}
+#endif

@@ -1,62 +1,57 @@
 using static FastGit.Observation;
-using static FastGit.IndexFixture;
 
 namespace FastGit;
 
 [Collection("Volume journal")]
 public sealed class ObservationTests
 {
-    private static readonly GitIndex Index = GitIndex.Parse(Create(2,
-        [Entry("Code/file", 2), Entry("external", 2, mode: 0xe000)]));
-    private static readonly UntrackedPaths Known = new(Index);
-
-    private static Changes Removal(string parent)
+    private static List<PathChange> Removal(string parent)
     {
         string top = parent + "/Generated";
-        return new(false, false,
+        return
             [new(top + "/group/file", ChangeKind.Removed),
              new(top + "/group", ChangeKind.Modified),
              new(top + "/group", ChangeKind.Removed),
-             new(top, ChangeKind.Modified), new(top, ChangeKind.Removed)],
-            null, false, false, false, default);
+             new(top, ChangeKind.Modified), new(top, ChangeKind.Removed)];
+    }
+
+    private static bool Scope(List<PathChange> paths, params JournalFence.DeletedTree[] trees)
+    {
+        bool rules = false;
+        bool success = ScopeDeletions(trees, paths, ref rules);
+        Assert.False(rules);
+        return success;
     }
 
     [Theory]
     [InlineData("Tools", true)]
     [InlineData("Tools/nested", true)]
     [InlineData("Code/Generated", true)]
-    [InlineData("code/Generated", false)]
-    [InlineData("Code", false)]
-    [InlineData("Code/file", false)]
-    [InlineData("external", false)]
-    [InlineData("", false)]
+    [InlineData("Code", true)]
     [InlineData(".git", false)]
     [InlineData("Tools/.GIT/refs", false)]
     [InlineData("Tools/../Code", false)]
-    public void OnlyRelistsUnderProvenUntrackedParents(
-        string parent, bool expected)
+    public void InvalidatesTheSurvivingParentWithoutAnIndexOrIgnoreScan(string parent, bool expected)
     {
-        var changes = Removal(parent);
-        var tree = new JournalFence.DeletedTree(parent, 3);
-        Assert.Equal(expected, CanRelist([tree], Known, changes));
-        Assert.Equal(5, changes.Paths.Count);
-        Assert.False(CanRelist([tree], null, changes));
-        Assert.False(CanRelist([tree], new UntrackedPaths(Index, defer: true),
-            changes));
+        var paths = Removal(parent);
+        Assert.Equal(expected, Scope(paths, new JournalFence.DeletedTree(parent, 3)));
+        if (expected) Assert.Equal([new(parent + "/Generated", ChangeKind.Removed),
+            new(parent, ChangeKind.Modified)], paths);
+        else Assert.Equal(5, paths.Count);
     }
 
     [Fact]
-    public void RelistingRequiresAContinuousUnchangedIndex()
+    public void LargeDeletionsKeepOnlyTheRemovedRootAndTheSurvivingParent()
     {
-        var changes = Removal("Tools");
-        var tree = new JournalFence.DeletedTree("Tools", 3);
-        Assert.False(CanRelist([tree], Known, changes with { Lost = true }));
-        Assert.False(CanRelist([tree], Known, changes with { Index = true }));
-        Assert.False(CanRelist([tree], Known, changes with { Refs = true }));
-        Assert.False(CanRelist([tree], Known, changes with { Objects = true }));
-        Assert.False(CanRelist([tree], Known,
-            changes with { Metadata = true }));
-        Assert.False(CanRelist([tree with { Count = 4 }], Known, changes));
+        const int count = 8192;
+        var paths = new List<PathChange>();
+        for (int i = 0; i < count; i++)
+            paths.Add(new($"Cache/Output/{i}", ChangeKind.Removed));
+        paths.Add(new("Cache/Output", ChangeKind.Removed));
+        paths.Add(new("Code/edited", ChangeKind.Modified));
+        Assert.True(Scope(paths, new JournalFence.DeletedTree("Cache", count + 1)));
+        Assert.Equal([new("Cache/Output", ChangeKind.Removed),
+            new("Code/edited", ChangeKind.Modified), new("Cache", ChangeKind.Modified)], paths);
     }
 
     [Theory]
@@ -74,9 +69,9 @@ public sealed class ObservationTests
     public void RequiresOneExactRemovedTree(
         int position, string path, int kind)
     {
-        var changes = Removal("Tools");
-        changes.Paths[position] = new(path, (ChangeKind)kind);
-        Assert.False(CanRelist([new("Tools", 3)], Known, changes));
+        var paths = Removal("Tools");
+        paths[position] = new(path, (ChangeKind)kind);
+        Assert.False(Scope(paths, new JournalFence.DeletedTree("Tools", 3)));
     }
 
     [Fact]
@@ -86,8 +81,6 @@ public sealed class ObservationTests
         try
         {
             string tracked = Path.Combine(root.FullName, "tracked");
-            var paths = new UntrackedPaths(GitIndex.Parse(
-                Create(2, [Entry("tracked", 2)])));
             File.WriteAllText(tracked, "initial");
             var scratch = root.CreateSubdirectory("Scratch");
 
@@ -118,19 +111,19 @@ public sealed class ObservationTests
                 Assert.Equal(new JournalFence.DeletedTree("Scratch", 2,
                     Created: 2), Assert.Single(trees!));
 
-                var changes = new Changes(false, false, [], null, false,
-                    false, false, default);
+                List<PathChange> changes = [];
                 Assert.True(SpinWait.SpinUntil(() =>
                 {
-                    Assert.True(watch.Drain(changes.Paths));
-                    return changes.Paths.Contains(new("tracked",
-                        ChangeKind.Modified));
+                    Assert.True(watch.Drain(changes));
+                    return changes.Contains(new("tracked", ChangeKind.Modified));
                 }, TimeSpan.FromSeconds(3)));
-                Assert.True(CanRelist(trees!, paths, changes),
-                    string.Join(", ", changes.Paths));
-                Assert.True(changes.Paths.Remove(new(
-                    "Scratch/Generated/cache", ChangeKind.Removed)));
-                Assert.False(CanRelist(trees!, paths, changes));
+                var incomplete = changes.ToList();
+                Assert.True(incomplete.Remove(new("Scratch/Generated/cache", ChangeKind.Removed)));
+                Assert.False(Scope(incomplete, trees!.ToArray()));
+                Assert.True(Scope(changes, trees!.ToArray()), string.Join(", ", changes));
+                Assert.Contains(new("tracked", ChangeKind.Modified), changes);
+                Assert.Contains(new("Scratch/Generated", ChangeKind.Removed), changes);
+                Assert.Contains(new("Scratch", ChangeKind.Modified), changes);
                 return;
             }
             Assert.Fail("Unable to resolve a continuous USN batch. " +
@@ -143,7 +136,7 @@ public sealed class ObservationTests
     public void TemporaryTreesNeedEveryCreationAndRemoval()
     {
         var changes = Removal("Tools");
-        changes.Paths.InsertRange(0,
+        changes.InsertRange(0,
         [
             new("Tools/Generated", ChangeKind.Added),
             new("Tools/Generated/group", ChangeKind.Added),
@@ -153,50 +146,34 @@ public sealed class ObservationTests
             new("Logs/active.log", ChangeKind.Modified)
         ]);
         var tree = new JournalFence.DeletedTree("Tools", 3, Created: 3);
-        Assert.True(CanRelist([tree], Known, changes));
-        Assert.Equal(11, changes.Paths.Count);
-        Assert.False(CanRelist([tree with { Created = 2 }], Known, changes));
-        changes.Paths.Add(new("Tools/Generated", ChangeKind.Added));
-        Assert.False(CanRelist([tree], Known, changes));
+        Assert.False(Scope([.. changes], tree with { Created = 2 }));
+        Assert.False(Scope([.. changes, new("Tools/Generated", ChangeKind.Added)], tree));
+        Assert.True(Scope(changes, tree));
+        Assert.Equal(4, changes.Count);
+        Assert.Contains(new("Tools/Generated", ChangeKind.Removed), changes);
+        Assert.Contains(new("Tools", ChangeKind.Modified), changes);
     }
 
     [Fact]
     public void RequiresSeparateCountsAndClosedForestsPerParent()
     {
         var changes = Removal("Tools");
-        changes.Paths.AddRange(Removal("Scratch").Paths);
+        changes.AddRange(Removal("Scratch"));
         var first = new JournalFence.DeletedTree("Tools", 3);
         var second = new JournalFence.DeletedTree("Scratch", 3);
-        Assert.True(CanRelist([first, second], Known, changes));
-        Assert.False(CanRelist([first, first], Known, changes));
-        Assert.False(CanRelist([first with { Count = 2 },
-            second with { Count = 4 }], Known, changes));
-        changes.Paths.Add(new("Tools/other", ChangeKind.Removed));
+        Assert.True(Scope([.. changes], first, second));
+        Assert.False(Scope([.. changes], first, first));
+        Assert.False(Scope([.. changes], first with { Count = 2 }, second with { Count = 4 }));
+        changes.Add(new("Tools/other", ChangeKind.Removed));
         first = first with { Count = 4 };
-        Assert.False(CanRelist([first, second], Known, changes));
-        first = first with { Roots = 2 };
-        Assert.True(CanRelist([first, second], Known, changes));
-    }
-
-    [Theory]
-    [InlineData("", "Scratch")]
-    [InlineData("", "Code")]
-    [InlineData("", "code")]
-    [InlineData("Code", "Scratch")]
-    [InlineData("code", "Scratch")]
-    public void MatchingCountsCannotIdentifyAChildOfATrackedParent(
-        string parent, string child)
-    {
-        // A delayed Scratch/file + Scratch can have the same shape as
-        // Code/file + Code. The journal gives no deleted child names.
-        string top = parent.Length == 0 ? child : parent + "/" + child;
-        var changes = Removal("Tools") with
-        {
-            Paths = [new(top + "/file", ChangeKind.Removed),
-                new(top, ChangeKind.Removed)]
-        };
-        var tree = new JournalFence.DeletedTree(parent, 2);
-        Assert.False(CanRelist([tree], Known, changes));
+        Assert.False(Scope([.. changes], first, second));
+        Assert.True(Scope(changes, first with { Roots = 2 }, second));
+        Assert.Equal(5, changes.Count);
+        Assert.Contains(new("Tools", ChangeKind.Modified), changes);
+        Assert.Contains(new("Tools/Generated", ChangeKind.Removed), changes);
+        Assert.Contains(new("Tools/other", ChangeKind.Removed), changes);
+        Assert.Contains(new("Scratch", ChangeKind.Modified), changes);
+        Assert.Contains(new("Scratch/Generated", ChangeKind.Removed), changes);
     }
 
     [Theory]
@@ -204,118 +181,196 @@ public sealed class ObservationTests
     [InlineData("Tools/.GITATTRIBUTES")]
     [InlineData("Tools/Generated/.gitmodules")]
     [InlineData("nested/.git/index")]
-    [InlineData("Code")]
-    [InlineData("Code/FILE")]
     [InlineData("Tools/../outside")]
-    public void AmbiguousEditsCannotAccompanyARelist(string path)
+    public void ADeletedTreeCannotHideAnAmbiguousRuleEdit(string path)
     {
         var changes = Removal("Tools");
-        changes.Paths.Add(new(path, ChangeKind.Modified));
-        Assert.False(CanRelist([new("Tools", 3)], Known, changes));
+        changes.Add(new(path, ChangeKind.Modified));
+        Assert.False(Scope(changes, new JournalFence.DeletedTree("Tools", 3)));
+    }
+
+    [Fact]
+    public void AReportedSiblingCannotHideAnUnlinkedRuleOrDirectory()
+    {
+        List<PathChange> changes = [new("Code/anchor", ChangeKind.Modified)];
+        Assert.False(InvalidateLinkedParents(changes, ["Code"]));
+        Assert.Contains(new PathChange("Code", ChangeKind.Modified), changes);
+        Assert.True(InvalidateLinkedParents(changes, ["", "Other"]));
+        Assert.DoesNotContain(changes, change => change.Path.Length == 0);
+    }
+
+    private sealed class ProbeClock(int elapsed) : TimeProvider
+    {
+        public int Reads { get; private set; }
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => Reads++ == 0 ? 0 : elapsed;
     }
 
     [Theory]
-    [InlineData("Tools/test.txt")]
-    [InlineData("Tools")]
-    [InlineData(".github/workflows/build.yml")]
-    [InlineData("dir/.gitignore.bak")]
-    [InlineData("untracked.gitattributes")]
-    [InlineData("subdir/.gitmodules-old")]
-    public void OrdinaryPathsAllowPeriodicVerification(string path)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void AShortTimeoutLeavesTheBatchForTheForeground(bool expire, bool moveIndexDirectory)
     {
-        var renewal = new Renewal(true);
-        renewal.ObservePath(path);
-        Assert.Equal(Lifetime.Current, renewal.Decide(300_000));
-        Assert.Equal(Lifetime.Verify, renewal.Decide(300_001));
-        renewal.ObservePath("Tools/another.txt");
-        Assert.Equal(Lifetime.Verify, renewal.Decide(310_000));
+        if (!OperatingSystem.IsWindows()) return;
+        var temp = Directory.CreateTempSubdirectory("fastgit-retry-");
+        try
+        {
+            var root = temp.CreateSubdirectory("worktree");
+            string git = temp.CreateSubdirectory("metadata").FullName;
+            string index = Path.Combine(git, "index");
+            File.WriteAllText(Path.Combine(root.FullName, ".git"), $"gitdir: {git}");
+            File.WriteAllText(index, "original");
+            var layout = new RepositoryLayout(root.FullName, git, git, index, 20);
+            // Only the writes should trigger the 129th distinct parent.
+            var files = Enumerable.Range(0, 130).Select(i =>
+            {
+                string file = Path.Combine(root.CreateSubdirectory($"d{i}").FullName, "file");
+                File.WriteAllText(file, "before");
+                return (Path: file, Relative: $"d{i}/file", Id: FileIdentity.At(file)!.Value.Id);
+            }).ToArray();
+
+            // Other processes can remove an unrelated parent on this volume.
+            List<string> gaps = [];
+            bool Retry(Changes result)
+            {
+                if (result.Lost && (result.Reason is "USN missing parent" or
+                    "USN parent path unavailable" ||
+                    result.Reason?.StartsWith("USN parent open failed:", StringComparison.Ordinal) == true))
+                {
+                    gaps.Add($"{result.Reason} {result.GapDetail}");
+                    return true;
+                }
+                return false;
+            }
+
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                using var watch = new Observation(layout, true, new(), null);
+                if (!watch.HasJournal) return;
+                var fills = new CacheFills();
+                var token = fills.Begin(123, CacheKind.Tracked, "stat", false);
+                foreach (var file in files) File.AppendAllText(file.Path, "edit");
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    watch.Collect();
+                    return watch.QueuedPaths >= files.Length;
+                }, TimeSpan.FromSeconds(3)));
+
+                int queued = watch.QueuedPaths;
+                var observed = new HashSet<UInt128>();
+                var clock = new ProbeClock(20);
+                void Observe(UInt128 id)
+                {
+                    observed.Add(id);
+                    fills.Observe(id);
+                }
+
+                void CheckDeferred(Changes result)
+                {
+                    Assert.True(result.Deferred, result.Reason);
+                    Assert.False(result.Lost);
+                    Assert.False(result.Index);
+                    Assert.Empty(result.Paths);
+                    Assert.Empty(observed);
+                    Assert.True(fills.Owns(123, token));
+                    Assert.Equal(queued, watch.QueuedPaths);
+                }
+
+                var first = watch.Drain(Observe, false, clock: clock);
+                if (Retry(first)) continue;
+                CheckDeferred(first);
+                int reads = clock.Reads;
+                Assert.True(reads > 1);
+                Assert.False(watch.WarmJournal());
+                Assert.Equal(0, watch.JournalPagesPrefetched);
+                CheckDeferred(watch.Drain(Observe, false, clock: clock));
+                Assert.Equal(reads, clock.Reads);
+
+                if (moveIndexDirectory) Directory.Move(git, git + "-moved");
+                var next = watch.Drain(Observe, !moveIndexDirectory,
+                    clock: new ProbeClock(expire ? 40 : 0));
+                Assert.False(next.Deferred);
+                if (!moveIndexDirectory && Retry(next)) continue;
+                if (expire || moveIndexDirectory)
+                {
+                    Assert.True(next.Lost);
+                    Assert.Equal(expire ? "USN time limit" : "directory identity changed", next.Reason);
+                    return;
+                }
+                Assert.False(next.Lost, next.Reason);
+                Assert.False(next.Index);
+                Assert.Equal(0, watch.QueuedPaths);
+                fills.Observe(next.Paths);
+                Assert.NotNull(fills.Take(123, token, out var ids, out var delta));
+                foreach (var file in files)
+                {
+                    Assert.Contains(file.Id, ids);
+                    Assert.Contains(new PathChange(file.Relative, ChangeKind.Modified), delta);
+                }
+
+                // A successful retry must also re-enable ordinary short reads.
+                observed.Clear();
+                File.AppendAllText(index, "again");
+                Assert.True(watch.Signals[1].WaitOne(TimeSpan.FromSeconds(3)));
+                var resumed = watch.Drain(Observe, false, clock: new ProbeClock(0));
+                if (Retry(resumed)) continue;
+                Assert.False(resumed.Deferred);
+                Assert.False(resumed.Lost, resumed.Reason);
+                Assert.True(resumed.Index);
+                Assert.Contains(FileIdentity.At(index)!.Value.Id, observed);
+                return;
+            }
+            Assert.Fail("Unable to resolve a continuous USN batch. " + string.Join(", ", gaps));
+        }
+        finally { temp.Delete(recursive: true); }
     }
 
     [Theory]
-    [InlineData(".gitignore")]
-    [InlineData("Tools/.GITIGNORE")]
-    [InlineData("nested/dir/.gitattributes")]
-    [InlineData(".GitModules")]
-    [InlineData("nested/.git")]
-    [InlineData("nested/.GIT/refs/heads/main")]
-    public void RulesAndNestedRepositoriesPreventRenewal(string path)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyTheIndexReportedByGitInvalidatesTheIndexView(bool linked)
     {
-        var renewal = new Renewal(true);
-        renewal.ObservePath("Tools/readme");
-        renewal.ObservePath(path);
-        renewal.ObservePath("Tools/other");
-        Assert.Equal("rule", renewal.Blocker);
-        Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
-    }
+        if (!OperatingSystem.IsWindows()) return;
+        var directory = Directory.CreateTempSubdirectory("fastgit-observe-index-");
+        try
+        {
+            string root = directory.CreateSubdirectory("worktree").FullName;
+            string git = directory.CreateSubdirectory(linked ? "common" : "worktree/.git").FullName;
+            string actual = linked ? directory.CreateSubdirectory("common/worktrees/test").FullName : git;
+            if (linked) File.WriteAllText(Path.Combine(root, ".git"), $"gitdir: {actual}");
+            string index = Path.Combine(actual, "index");
+            File.WriteAllText(index, "original");
+            var layout = new RepositoryLayout(root, actual, git, index, 20);
+            using var watch = new Observation(layout, false, new(), null);
+            var before = FileIdentity.At(index)!.Value;
+            watch.SetIndex(before);
+            File.WriteAllText(Path.Combine(git, "HEAD"), "another commit");
+            File.WriteAllText(Path.Combine(git, "config"), "# config");
+            File.WriteAllText(Path.Combine(git, "index.lock"), "staged");
+            if (linked) File.WriteAllText(Path.Combine(git, "index"), "other worktree");
+            File.WriteAllText(Path.Combine(root, "tracked"), "change");
+            var paths = new List<PathChange>();
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                var delta = watch.Drain(_ => { }, false);
+                Assert.False(delta.Index);
+                Assert.False(delta.Lost);
+                paths.AddRange(delta.Paths);
+                return paths.Count > 0;
+            }, TimeSpan.FromSeconds(3)));
+            Assert.All(paths, item => Assert.Equal("tracked", item.Path));
 
-    [Fact]
-    public void OrdinaryPathsNeverReinstateAnUncertainBaseline()
-    {
-        var renewal = new Renewal(true);
-        renewal.Block();
-        renewal.ObservePath("Tools/test.txt");
-        Assert.Equal(Lifetime.Current, renewal.Decide(300_000));
-        Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
-    }
-
-    [Fact]
-    public void WatchOnlySnapshotsStillRequireAnEarlyRebuild()
-    {
-        var renewal = new Renewal(false);
-        renewal.ObservePath("Tools/test.txt");
-        renewal.Block("index");
-        Assert.Equal("watch-only", renewal.Blocker);
-        Assert.Equal(Lifetime.Current, renewal.Decide(30_000));
-        Assert.Equal(Lifetime.Expired, renewal.Decide(30_001));
-    }
-
-    [Theory]
-    [InlineData("index")]
-    [InlineData("index-lock")]
-    [InlineData("index-identity")]
-    [InlineData("rule")]
-    [InlineData("refs")]
-    [InlineData("metadata")]
-    [InlineData("prefetch")]
-    [InlineData("ambiguous-usn")]
-    [InlineData("unmatched-usn")]
-    [InlineData("gap")]
-    [InlineData("baseline")]
-    public void PreservesTheFirstBlockerUntilRebuild(string reason)
-    {
-        var renewal = new Renewal(true);
-        Assert.Null(renewal.Blocker);
-        renewal.Block(reason);
-        renewal.ObservePath(".gitignore");
-        renewal.Block("index-lock");
-        Assert.Equal(reason, renewal.Blocker);
-        Assert.True(IsRenewalBlocker(renewal.Blocker));
-        Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
-    }
-
-    [Fact]
-    public void DetailsBelongToTheFirstRenewalBlocker()
-    {
-        var renewal = new Renewal(true);
-        renewal.Block("lfs", "object store");
-        renewal.Block("lfs", "temporary name");
-        renewal.Block("index");
-        Assert.Equal("lfs", renewal.Blocker);
-        Assert.Equal("object store", renewal.Detail);
-        Assert.Equal(Lifetime.Expired, renewal.Decide(300_001));
-
-        renewal = new Renewal(true);
-        renewal.Block("refs");
-        renewal.Block("lfs", "temporary name");
-        Assert.Null(renewal.Detail);
-    }
-
-    [Fact]
-    public void RenewalReportsOnlyKnownCategories()
-    {
-        Assert.True(IsRenewalBlocker("watch-only"));
-        Assert.False(IsRenewalBlocker(null));
-        Assert.False(IsRenewalBlocker("index.lock"));
-        Assert.False(IsRenewalBlocker(".git/worktrees/test/index"));
+            File.WriteAllText(Path.Combine(actual, "new"), "new index");
+            File.Move(Path.Combine(actual, "new"), index, true);
+            Assert.True(watch.Drain(_ => { }, false).Index);
+            watch.SetIndex(FileIdentity.At(index)!.Value);
+            Assert.True(SpinWait.SpinUntil(() => !watch.Drain(_ => { }, false).Index,
+                TimeSpan.FromSeconds(3)));
+            File.AppendAllText(index, "same ID");
+            Assert.True(SpinWait.SpinUntil(() => watch.Drain(_ => { }, false).Index,
+                TimeSpan.FromSeconds(3)));
+        }
+        finally { directory.Delete(recursive: true); }
     }
 }

@@ -49,6 +49,15 @@ struct dir_entry {
 	char name[FLEX_ARRAY]; /* more */
 };
 
+/* Ordered by significance. A directory with both excluded and untracked
+ * children is itself untracked. */
+enum path_treatment {
+	path_none = 0,
+	path_recurse,
+	path_excluded,
+	path_untracked
+};
+
 #define PATTERN_FLAG_NODIR 1
 #define PATTERN_FLAG_ENDSWITH 4
 #define PATTERN_FLAG_MUSTBEDIR 8
@@ -353,10 +362,40 @@ struct dir_struct {
 		/* Stats about the traversal */
 		unsigned visited_paths;
 		unsigned visited_directories;
+#ifdef WITH_FASTGIT
+		struct fastgit_directory *fastgit;
+		int fastgit_reopened;
+#endif
 	} internal;
 };
 
 #define DIR_INIT { 0 }
+
+/* dirname includes the trailing slash. */
+int is_nested_repository(const char *dirname);
+
+#ifdef WITH_FASTGIT
+struct lock_file;
+void fastgit_enable_directory(struct dir_struct *dir, struct index_state *istate,
+			      struct lock_file *status_lock);
+void fastgit_clear_directory(struct dir_struct *dir);
+int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
+			   const char *path, int len, const struct pathspec *pathspec);
+int fastgit_directory_refreshing(struct dir_struct *dir);
+int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
+			  struct untracked_cache_dir *untracked,
+			  enum path_treatment *check);
+void fastgit_record_walk(struct dir_struct *dir, const char *prefix,
+			 enum path_treatment state, int check_only);
+void fastgit_store_directory(struct dir_struct *dir);
+
+extern int fastgit_check_others;
+void fastgit_begin_others(struct dir_struct *dir);
+void fastgit_end_others(struct dir_struct *dir);
+void fastgit_begin_exclude(int fd, const char *path, size_t size);
+void fastgit_finish_exclude(const char *path, const char *buf, size_t size);
+void fastgit_record_nested(const char *path, int nested);
+#endif
 
 struct dirent *readdir_skip_dot_and_dotdot(DIR *dirp);
 
@@ -611,6 +650,7 @@ void free_untracked_cache(struct untracked_cache *);
 struct untracked_cache *read_untracked_extension(const void *data, unsigned long sz);
 void write_untracked_extension(struct strbuf *out, struct untracked_cache *untracked);
 void add_untracked_cache(struct index_state *istate);
+int should_write_untracked_cache(struct index_state *istate);
 void remove_untracked_cache(struct index_state *istate);
 
 /*

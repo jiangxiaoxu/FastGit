@@ -62,22 +62,20 @@ internal sealed class InitialUnlinks
 
 internal sealed unsafe partial class JournalFence
 {
-    // Do this before the first rev-parse. Directory names here are only
-    // hints. The completed replay must also match Git's actual layout.
-    internal static InitialUnlinks? FindInitialUnlinks(string root)
+    // Use Git's resolved directories, including a linked worktree's private one.
+    internal static InitialUnlinks? FindInitialUnlinks(RepositoryLayout layout)
     {
+        string root = layout.Root;
         if (!OperatingSystem.IsWindows() || GetVolumeFormat(root) != "ReFS") return null;
         try
         {
             using var probe = TryOpen(root);
             if (probe?._cursor is not { } start ||
-                Path.GetDirectoryName(IndexLock.DefaultIndex(root)) is not { } dir ||
-                FileIdentity.At(dir) is not { } git ||
+                FileIdentity.At(layout.GitDir) is not { } git ||
                 git.Volume != FileIdentity.Read(probe._volume).Volume)
                 return null;
-            FileIdentity? common = null;
-            if (Directory.GetParent(dir) is { Name: "worktrees", Parent: { } parent })
-                common = FileIdentity.At(parent.FullName);
+            var common = layout.CommonDir == layout.GitDir
+                ? null : FileIdentity.At(layout.CommonDir);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(PageSize);
             try
             {

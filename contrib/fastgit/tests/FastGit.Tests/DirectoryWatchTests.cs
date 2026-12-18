@@ -28,27 +28,6 @@ public sealed class DirectoryWatchTests : IDisposable
         Assert.Null(watch.LastLoss);
     }
 
-    [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void OnlyRefsAndObjectsAllowRecheckingWithoutADiskScan(
-        bool refs, bool objects)
-    {
-        var changed = new Changes(false, false, [], null, false, refs,
-            objects, default);
-        Assert.True(changed.Any);
-        Assert.True(changed.RefsOrObjectsOnly);
-        var empty = changed with { Refs = false, Objects = false };
-        Assert.False(empty.Any);
-        Assert.False(empty.RefsOrObjectsOnly);
-        Assert.False((changed with { Index = true }).RefsOrObjectsOnly);
-        Assert.False((changed with { Lost = true }).RefsOrObjectsOnly);
-        Assert.False((changed with { Metadata = true }).RefsOrObjectsOnly);
-        var edit = new PathChange("tracked", ChangeKind.Modified);
-        Assert.False((changed with { Paths = [edit] }).RefsOrObjectsOnly);
-    }
-
     [Fact]
     public async Task ReportsNestedWritesAndDeletesAcrossDrains()
     {

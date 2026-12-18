@@ -2,187 +2,69 @@
 #include "../../abspath.h"
 #include "../../config.h"
 #include "../../environment.h"
+#include "../../fsmonitor-settings.h"
 #include "../../hash.h"
 #include "../../lockfile.h"
 #include "../../path.h"
-#include "../../preload-index.h"
 #include "../../read-cache-ll.h"
 #include "../../repository.h"
-#include "../../revision.h"
 #include "../../strbuf.h"
-#include "../../utf8.h"
+#include "../../trace2.h"
 #include "fastgit.h"
 #include "lazyload.h"
 
+/* NativeCache.cs reads this version from the descriptor Git mapped.
+ * A path or trailing checksum alone is not a generation (index.skipHash). */
+struct index_version {
+	FILE_ID_INFO file;
+	int64_t changed, written, length;
+	int32_t entries, rawsz;
+	unsigned char digest[GIT_SHA256_RAWSZ];
+};
+
+struct cache_reply {
+	unsigned char token[16];
+	unsigned char *block;
+	int32_t len, dirty_len, hit, refs;
+};
+
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
-				  int, const char **, int);
-typedef int (__cdecl *execute_fn)(char *, int, const char *, const char *,
-				  const char **);
-typedef int (__cdecl *lookup_fn)(const char *, const char *, const char *, int,
-				 unsigned char *, int);
+				  int, const char **);
+typedef int (__cdecl *before_write_fn)(char *, int, const char *, const char *);
+typedef int (__cdecl *digest_fn)(const void *, int, unsigned char *);
+typedef int (__cdecl *begin_fn)(const char *, const char *, const char *,
+				const char *, const struct index_version *, int,
+				const void *, int, struct cache_reply *);
+typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
+				  const void *, int, const void *, int);
+typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
 typedef void (__cdecl *recheck_fn)(char *, int);
 typedef void (__cdecl *published_fn)(void);
-static execute_fn execute;
-static lookup_fn lookup;
+static before_write_fn before_write;
+static digest_fn index_digest;
+static begin_fn cache_begin;
+static publish_fn cache_publish;
+static free_fn cache_free;
 static const char *lookup_name;
 static lock_index_fn lock_index;
 static published_fn published;
 static recheck_fn recheck;
 static int writer;
-static int status_query;
 static int bypassed;
 static HANDLE index_protocol;
+static struct index_state *bound;
+static struct index_version version;
+static HANDLE index_read = INVALID_HANDLE_VALUE;
 int fastgit_active;
-int fastgit_check_others;
-static char others_map[64];
-static struct strbuf exclude_files = STRBUF_INIT;
-/* Keep in sync with IgnoreInputs.Capacity. Each path uses UTF-8. */
-#define EXCLUDE_MAP_SIZE (4 * 1024 * 1024)
-/* The last byte stays zero even when the client fills its buffer. */
-char fastgit_dirty_paths[16384 + 1];
-
-static void mark_worktree_path(struct index_state *istate,
-			       const char *name, unsigned int len)
-{
-	int pos = index_name_pos_sparse(istate, name, len);
-	unsigned int i;
-
-	/* The insertion point for stage zero also finds unmerged entries. */
-	for (i = pos < 0 ? -1 - pos : pos; i < istate->cache_nr; i++) {
-		struct cache_entry *ce = istate->cache[i];
-
-		if (strncmp(ce->name, name, len) ||
-		    (ce_namelen(ce) != len && name[len - 1] != '/'))
-			break;
-		ce->ce_flags |= CE_MATCHED;
-	}
-}
-
-void fastgit_read_worktree_paths(struct index_state *istate, const char *bytes)
-{
-	struct strbuf path = STRBUF_INIT;
-	unsigned int remaining;
-
-	if (!isdigit(*bytes) || strtoul_ui(bytes, 10, &remaining) || !remaining)
-		die("invalid internal worktree status request");
-	while (remaining) {
-		if (strbuf_getwholeline(&path, stdin, '\0') == EOF ||
-		    path.len < 2 || path.len > remaining || path.len > INT_MAX ||
-		    path.buf[path.len - 1] || !is_utf8(path.buf) ||
-		    is_absolute_path(path.buf) || strchr(path.buf, '\\') ||
-		    path.buf[path.len - 2] == '/' ||
-		    normalize_path_copy(path.buf, path.buf) ||
-		    strlen(path.buf) != path.len - 1)
-			die("invalid internal worktree status request");
-		remaining -= path.len;
-
-		/* "dir-file" can sort between "dir" and "dir/child". */
-		mark_worktree_path(istate, path.buf, path.len - 1);
-		path.buf[path.len - 1] = '/';
-		mark_worktree_path(istate, path.buf, path.len);
-	}
-	if (fgetc(stdin) != EOF || ferror(stdin))
-		die("invalid internal worktree status request");
-	strbuf_release(&path);
-}
-
-/* setup_revisions() leaves the private argument for the two worktree
- * diff builtins. Never restrict an object or user path comparison. */
-const char *fastgit_diff_paths(int *argc, const char **argv)
-{
-	const char *bytes;
-
-	if (*argc != 2 || !skip_prefix(argv[1], "--internal-worktree-paths=", &bytes))
-		return NULL;
-	(*argc)--;
-	return bytes;
-}
-
-void fastgit_preload_diff(struct rev_info *rev, const char *bytes)
-{
-	const char *bypass = getenv("FASTGIT_BYPASS");
-
-	if (!bypass || strcmp(bypass, "client") || use_optional_locks() ||
-	    rev->prefix || rev->pending.nr || rev->prune_data.nr ||
-	    rev->diffopt.pathspec.nr || rev->diffopt.flags.find_copies_harder)
-		die("invalid internal worktree diff request");
-
-	if (repo_read_index(rev->repo) < 0)
-		die_errno("repo_read_index_preload");
-	fastgit_read_worktree_paths(rev->repo->index, bytes);
-	/* The threaded preload and run_diff_files use separate pathspecs. */
-	rev->diffopt.pathspec.use_ce_matched = 1;
-	rev->prune_data.use_ce_matched = 1;
-	preload_index(rev->repo->index, &rev->diffopt.pathspec, 0);
-}
-
-void fastgit_begin_others(void)
-{
-	fastgit_check_others = !!others_map[0];
-}
-
-void fastgit_begin_exclude(int fd, const char *path, size_t size)
-{
-	HANDLE file = (HANDLE)_get_osfhandle(fd);
-	FILE_STANDARD_INFO info;
-	FILE_ID_INFO id;
-	FILE_BASIC_INFO basic;
-	size_t len = strlen(path) + 1;
-
-	/* mingw_fstat reports one link even for a file with other names. */
-	if (sizeof(uint32_t) + sizeof(id) + sizeof(basic.ChangeTime) +
-	    GIT_SHA256_RAWSZ + len > EXCLUDE_MAP_SIZE - exclude_files.len ||
-	    !GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) ||
-	    info.NumberOfLinks != 1 || info.DeletePending || info.Directory ||
-	    (uint64_t)info.EndOfFile.QuadPart != size ||
-	    !GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) ||
-	    !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
-		fastgit_check_others = 0;
-		return;
-	}
-
-	/* Capture the version before Git reads the file. */
-	strbuf_add(&exclude_files, &id, sizeof(id));
-	strbuf_add(&exclude_files, &basic.ChangeTime, sizeof(basic.ChangeTime));
-	if (!size)
-		fastgit_finish_exclude(path, "", 0);
-}
-
-void fastgit_finish_exclude(const char *path, const char *buf, size_t size)
-{
-	struct git_hash_ctx ctx;
-	unsigned char digest[GIT_SHA256_RAWSZ];
-
-	/* Hash the raw bytes before Git appends LF or skips a BOM. */
-	git_hash_init(&ctx, &hash_algos[GIT_HASH_SHA256]);
-	git_hash_update(&ctx, buf, size);
-	git_hash_final(digest, &ctx);
-	strbuf_add(&exclude_files, digest, sizeof(digest));
-	strbuf_add(&exclude_files, path, strlen(path) + 1);
-}
-
-/* IgnoreInputs.cs reads the byte count, including itself, after exit. */
-void fastgit_end_others(int complete)
-{
-	if (fastgit_check_others && complete) {
-		HANDLE map = OpenFileMappingA(FILE_MAP_WRITE, FALSE, others_map);
-
-		if (map) {
-			uint32_t *size = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0,
-						       EXCLUDE_MAP_SIZE);
-			if (size) {
-				memcpy(size + 1, exclude_files.buf, exclude_files.len);
-				*size = (uint32_t)(sizeof(*size) + exclude_files.len);
-				UnmapViewOfFile(size);
-			}
-			CloseHandle(map);
-		}
-	}
-	strbuf_release(&exclude_files);
-	fastgit_check_others = 0;
-}
+/* Reserve the hint buffer only for writers. Leave a final NUL even
+ * when the client uses the entire capacity. See WriterHints.cs. */
+#define WRITER_HINT_BYTES (4 * 1024 * 1024)
+/* add and merge can run without a client. stash can still ask for a
+ * full recheck ("/") in that case, so keep a writable empty list. */
+static char no_writer_hints[2];
+char *fastgit_dirty_paths = no_writer_hints;
 
 static HANDLE index_event(const char *name)
 {
@@ -257,7 +139,6 @@ static void restrict_to_efficiency_cores(void)
 void fastgit_initialize(void)
 {
 	const char *bypass = getenv("FASTGIT_BYPASS");
-	const char *others = getenv("FASTGIT_OTHERS_MAP");
 	const char *affinity = getenv("FASTGIT_AFFINITY");
 	DWORD priority = fastgit_priority();
 	char name[64];
@@ -269,13 +150,6 @@ void fastgit_initialize(void)
 	if (priority)
 		SetPriorityClass(GetCurrentProcess(), priority);
 	bypassed = bypass && *bypass;
-	/* A submodule or filter process must not answer for its parent. */
-	if (others && bypass && !strcmp(bypass, "client")) {
-		if (strlen(others) == 32 && strspn(others, "0123456789abcdef") == 32)
-			xsnprintf(others_map, sizeof(others_map),
-				  "Local\\FastGit.others.v3.%s", others);
-		unsetenv("FASTGIT_OTHERS_MAP");
-	}
 
 	/*
 	 * A bypassed Git skips the client, including waiting and recovery.
@@ -356,8 +230,7 @@ static const char *candidate_name(const char *cmd)
 		"read-tree", "merge", "rebase", "cherry-pick", "revert",
 		"pull", "am", "checkout-index", "sparse-checkout", "write-tree",
 		"merge-recursive", "merge-recursive-ours", "merge-recursive-theirs",
-		"merge-subtree", "rev-parse", "cat-file", "show",
-		"check-ignore", "check-attr"
+		"merge-subtree", "rev-parse", "cat-file", "show"
 	};
 
 	/* Match handle_builtin() before Git strips the executable suffix. */
@@ -398,26 +271,6 @@ static int single_index_object(const char *cmd, int argc, const char **argv)
 		    !starts_with(argv[i], "--short=") &&
 		    !(i == argc - 2 && !strcmp(argv[i], "--end-of-options")))
 			return 0;
-	return 1;
-}
-
-static int supported_options(int argc, const char **argv, const char *cmd)
-{
-	/* Git has already applied -C and -c. The client checks each key. */
-	for (int i = 0; i < argc; i++) {
-		if (!strcmp(argv[i], "-C") || !strcmp(argv[i], "-c"))
-			i++;
-		else if (!strcmp(argv[i], "--literal-pathspecs") &&
-			 (!strcmp(cmd, "status") || !strcmp(cmd, "ls-files")))
-			continue;
-		else if (!strcmp(argv[i], "--no-replace-objects") &&
-			 !strcmp(cmd, "ls-files"))
-			continue;
-		else if (strcmp(argv[i], "--no-optional-locks") &&
-			 strcmp(argv[i], "--no-pager") &&
-			 strcmp(argv[i], "-P"))
-			return 0;
-	}
 	return 1;
 }
 
@@ -467,19 +320,20 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		    int argc, const char **argv, int allow_client)
 {
 	static wchar_t path[MAX_LONG_PATH];
-	int management, kind, index_query;
+	int management, kind, index_query, reader;
 	const char *original = argv[0], *cmd;
 	HMODULE module;
 	prepare_fn prepare;
-	execute_fn run;
 
-	if (bypassed || !(cmd = candidate_name(original)) ||
-	    !supported_options(global_argc, global_argv, cmd))
+	if (bypassed || !(cmd = candidate_name(original)))
 		return -1;
 	index_query = !strcmp(cmd, "show") || !strcmp(cmd, "rev-parse") ||
 		!strcmp(cmd, "cat-file");
 	if (index_query && !single_index_object(cmd, argc, argv))
 		return -1;
+	reader = index_query || !strcmp(cmd, "status") || !strcmp(cmd, "ls-files") ||
+		!strcmp(cmd, "diff") || !strcmp(cmd, "diff-files") ||
+		!strcmp(cmd, "diff-index");
 	if (!strcmp(cmd, "checkout-index")) {
 		int i;
 
@@ -495,23 +349,12 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		if (i == argc)
 			return -1;
 	}
-	if (!strcmp(cmd, "check-ignore") || !strcmp(cmd, "check-attr")) {
-		int cached = 0;
-
-		/* Streaming clients may wait for a reply after each line. */
-		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++) {
-			if (!strcmp(argv[i], "--stdin") || !strcmp(argv[i], "--no-index"))
-				return -1;
-			if (!strcmp(argv[i], "--cached"))
-				cached = 1;
-		}
-		if (!cached && !strcmp(cmd, "check-attr"))
-			return -1;
-	}
 	fastgit_active = !index_query;
-	/* An inherited -c can disable IPC without disabling local
-	 * preload in child builtins such as "stash create". */
-	if (!allow_client)
+	/* Effective read options come from Git after repository setup. */
+	if (!allow_client && !reader)
+		return -1;
+	if (reader && (getenv("GIT_INDEX_FILE") || getenv("GIT_DIR") ||
+		       getenv("GIT_WORK_TREE") || getenv("GIT_COMMON_DIR")))
 		return -1;
 	management = !strcmp(cmd, "fastgit");
 	if (!management) {
@@ -527,115 +370,289 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	if (!module)
 		return -1;
 	prepare = (prepare_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_prepare_v2");
-	run = (execute_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_execute_v5");
+		GetProcAddress(module, "fastgit_prepare_v3");
+	if (!prepare)
+		return -1;
+	if (reader && prepare(path, 0, NULL, 0, NULL) != 1)
+		return -1;
+	if (reader || !strcmp(cmd, "update-index")) {
+		/* The cache never sees the command, arguments or output streams. */
+		index_digest = (digest_fn)(FARVOIDPROC)
+			GetProcAddress(module, "fastgit_index_digest_v1");
+		cache_publish = (publish_fn)(FARVOIDPROC)
+			GetProcAddress(module, "fastgit_cache_publish_v1");
+		cache_free = (free_fn)(FARVOIDPROC)
+			GetProcAddress(module, "fastgit_cache_free_v1");
+		if (cache_publish && cache_free && index_digest)
+			cache_begin = (begin_fn)(FARVOIDPROC)
+				GetProcAddress(module, "fastgit_cache_begin_v1");
+	}
+	if (reader) {
+		if (index_query)
+			lookup_name = argv[argc - 1];
+		return -1;
+	}
+	/* Preserve the original spelling for Git's alias and help dispatch. */
+	argv[0] = cmd;
+	kind = prepare(path, global_argc, global_argv, argc, argv);
+	argv[0] = original;
+	if (management)
+		return kind >= 256 && kind < 512 ? kind - 256 : -1;
+	if (kind != 2) {
+		cache_begin = NULL;
+		return -1;
+	}
+
+	before_write = (before_write_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_before_write_v1");
 	lock_index = (lock_index_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_lock_index_v1");
 	recheck = (recheck_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_recheck_v1");
 	published = (published_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_published_v1");
-	if (!prepare || !run || !lock_index || !published || !recheck)
-		return -1;
-	/* Preserve the original spelling for Git's alias and help dispatch. */
-	argv[0] = cmd;
-	kind = prepare(path, global_argc, global_argv, argc, argv, isatty(1));
-	argv[0] = original;
-	if (index_query) {
-		if (kind == 3) {
-			lookup = (lookup_fn)(FARVOIDPROC)
-				GetProcAddress(module, "fastgit_lookup_index_v1");
-			lookup_name = argv[argc - 1];
-		}
-		return -1;
-	}
-	if (kind != 1 && kind != 2)
-		return -1;
+	writer = before_write && lock_index && published && recheck;
+	return -1;
+}
 
-	writer = kind == 2;
-	status_query = !strcmp(cmd, "status");
-	execute = run;
-	return management ? fastgit_execute(NULL, NULL, NULL) : -1;
+static int get_index_version(struct repository *repo, HANDLE file, int entries,
+			     struct index_version *v)
+{
+	FILE_STANDARD_INFO info;
+	FILE_BASIC_INFO basic;
+
+	if (!GetFileInformationByHandleEx(file, FileIdInfo, &v->file, sizeof(v->file)) ||
+	    !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) ||
+	    !GetFileInformationByHandleEx(file, FileStandardInfo, &info, sizeof(info)) ||
+	    info.DeletePending || info.Directory || info.NumberOfLinks != 1)
+		return 0;
+	v->changed = basic.ChangeTime.QuadPart;
+	v->written = basic.LastWriteTime.QuadPart;
+	v->length = info.EndOfFile.QuadPart;
+	v->entries = entries;
+	v->rawsz = repo->hash_algo->rawsz;
+	return 1;
+}
+
+void fastgit_end_index(void)
+{
+	if (index_read != INVALID_HANDLE_VALUE) {
+		CloseHandle(index_read);
+		index_read = INVALID_HANDLE_VALUE;
+	}
+}
+
+/* Permit Git's normal lockfile rename. Exclude in-place writers only
+ * while hashing and decoding the mapping, never while running hooks. */
+void fastgit_bind_index(struct index_state *istate, const char *path,
+			int fd, unsigned int entries, const void *data, size_t len)
+{
+	int saved_errno = errno;
+	struct repository *repo = istate->repo;
+
+	bound = NULL;
+	if (!cache_begin || fd < 0 || entries > INT_MAX || len > INT_MAX ||
+	    !repo || repo->compat_hash_algo || !repo_get_work_tree(repo) ||
+	    strcmp(repo_get_index_file(repo), path))
+		return;
+	index_read = ReOpenFile((HANDLE)_get_osfhandle(fd), GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+	if (index_read != INVALID_HANDLE_VALUE &&
+	    get_index_version(repo, index_read, entries, &version) &&
+	    version.length == (int64_t)len &&
+	    index_digest(data, len, version.digest))
+		bound = istate;
+	errno = saved_errno;
+}
+
+/* A status refresh takes its optional lock after reading the index.
+ * With index.skipHash, two unrelated files have identical zero tails. */
+int fastgit_verify_index(const struct index_state *istate, int fd)
+{
+	struct index_version current = { 0 };
+	const void *data;
+	int same;
+
+	if (!cache_begin)
+		return 1;
+	if (bound != istate ||
+	    !get_index_version(istate->repo, (HANDLE)_get_osfhandle(fd),
+			       version.entries, &current) ||
+	    memcmp(&current, &version, offsetof(struct index_version, digest)))
+		return 0;
+	data = xmmap_gently(NULL, current.length, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (data == MAP_FAILED)
+		return 0;
+	same = index_digest(data, current.length, current.digest) &&
+		!memcmp(current.digest, version.digest, sizeof(current.digest));
+	munmap((void *)data, current.length);
+	return same;
+}
+
+int fastgit_cache_enabled(struct index_state *istate)
+{
+	return istate && bound == istate && istate->initialized &&
+		!istate->split_index && !istate->sparse_index;
+}
+
+static int read_view(struct repository *repo, const struct index_version *v,
+		     enum fastgit_cache_kind kind, const void *key, size_t key_len,
+		     struct fastgit_view *view)
+{
+	const char *root = repo_get_work_tree(repo);
+	struct cache_reply reply = { 0 };
+	int saved_errno = errno;
+	int ok = 0;
+
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct index_version) == 88);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 40);
+	if (!root || key_len > INT_MAX ||
+	    !cache_begin(root, repo_get_git_dir(repo), repo_get_common_dir(repo),
+			 repo_get_index_file(repo), v, kind, key, key_len, &reply))
+		goto done;
+	if ((unsigned int)reply.len > 64 * 1024 * 1024 ||
+	    (unsigned int)reply.dirty_len > 16 * 1024 * 1024 ||
+	    (!reply.block && (reply.len || reply.dirty_len)) ||
+	    (reply.dirty_len && reply.block[reply.len + reply.dirty_len - 1])) {
+		cache_free(reply.block);
+		goto done;
+	}
+	view->root = root;
+	view->data = reply.block;
+	view->len = reply.len;
+	view->dirty = reply.dirty_len ? (const char *)reply.block + reply.len : NULL;
+	view->dirty_len = reply.dirty_len;
+	view->hit = reply.hit;
+	view->refs = reply.refs;
+	view->volume = v->file.VolumeSerialNumber;
+	memcpy(view->token, reply.token, sizeof(view->token));
+	ok = 1;
+done:
+	errno = saved_errno;
+	return ok;
+}
+
+int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
+			const unsigned char key[32], struct fastgit_view *view)
+{
+	if (!fastgit_cache_enabled(istate) ||
+	    (kind == FASTGIT_TRACKED &&
+	     istate->cache_nr != (unsigned int)version.entries))
+		return 0;
+	if (!read_view(istate->repo, &version, kind, key, 32, view))
+		return 0;
+	if (kind == FASTGIT_DIRECTORY && view->dirty_len)
+		trace2_data_intmax("fastgit", istate->repo, "directory/dirty_bytes", view->dirty_len);
+	return 1;
+}
+
+int fastgit_cache_publish(struct fastgit_view *view, const void *data,
+			  size_t len, const void *extra, size_t extra_len)
+{
+	int saved_errno = errno;
+	int accepted = len <= INT_MAX && extra_len <= INT_MAX &&
+		cache_publish(view->root, view->token, data, len, extra, extra_len);
+
+	errno = saved_errno;
+	return accepted;
+}
+
+void fastgit_cache_release(struct fastgit_view *view)
+{
+	int saved_errno = errno;
+
+	cache_free(view->data);
+	memset(view, 0, sizeof(*view));
+	errno = saved_errno;
+}
+
+void fastgit_seed_index(struct index_state *istate)
+{
+	struct fastgit_view view;
+
+	if (fastgit_cache_enabled(istate) &&
+	    read_view(istate->repo, &version, FASTGIT_SEED, NULL, 0, &view))
+		fastgit_cache_release(&view);
 }
 
 int fastgit_lookup_index(struct repository *repo, const char *name,
 			 const char *path, int stage, struct object_id *oid,
 			 unsigned short *mode)
 {
-	lookup_fn run = lookup;
-	const char *root, *index_path;
-	unsigned char hash[GIT_MAX_RAWSZ];
-	int fd, result, threads;
+	struct index_version current = { 0 };
+	struct fastgit_view view;
+	struct strbuf key = STRBUF_INIT;
+	const char *query = lookup_name;
 	int saved_errno = errno;
+	int fd, result = 0, threads;
 
-	lookup = NULL;
-	if (!run || strcmp(name, lookup_name) || repo->compat_hash_algo ||
+	lookup_name = NULL;
+	if (!query || !cache_begin || strcmp(name, query) || repo->compat_hash_algo ||
 	    (repo->index && (repo->index->initialized || repo->index->cache)) ||
-	    !(root = repo_get_work_tree(repo)))
+	    !repo_get_work_tree(repo) ||
+	    !repo_config_get(repo, "core.usebuiltinfsmonitor") ||
+	    fsm_settings__get_mode(repo) != FSMONITOR_MODE_DISABLED)
 		return 0;
-	/* The legacy setting can enable FSMonitor and emit advice even
-	 * when the daemon sees no core.fsmonitor setting. */
-	if (!repo_config_get(repo, "core.usebuiltinfsmonitor"))
-		return 0;
-	/* Check access in this Git process, even for a hot daemon. */
-	index_path = repo_get_index_file(repo);
-	fd = open(index_path, O_RDONLY);
+	fd = open(repo_get_index_file(repo), O_RDONLY);
 	if (fd < 0)
-		return 0;
+		goto done;
+	if (!get_index_version(repo, (HANDLE)_get_osfhandle(fd), -1, &current))
+		goto close_file;
+	strbuf_addch(&key, stage);
+	strbuf_addstr(&key, path);
+	if (read_view(repo, &current, FASTGIT_LOOKUP, key.buf, key.len, &view)) {
+		if (view.hit && view.len == sizeof(uint32_t) + repo->hash_algo->rawsz) {
+			uint32_t value;
+
+			memcpy(&value, view.data, sizeof(value));
+			if (value == 0100644 || value == 0100755 ||
+			    value == 0120000 || value == 0160000) {
+				repo_config_get_index_threads(repo, &threads);
+				oidread(oid, view.data + sizeof(value), repo->hash_algo);
+				*mode = value;
+				result = 1;
+			}
+		}
+		fastgit_cache_release(&view);
+	}
+	strbuf_release(&key);
+close_file:
 	close(fd);
-	result = run(root, index_path, path, stage, hash, repo->hash_algo->rawsz);
+done:
 	errno = saved_errno;
-	if (!result)
-		return 0;
-	/* Preserve do_read_index()'s validation of index.threads. */
-	repo_config_get_index_threads(repo, &threads);
-	oidread(oid, hash, repo->hash_algo);
-	*mode = result;
-	return 1;
+	return result;
 }
 
 int fastgit_writer_pending(void)
 {
-	return writer && execute && !getenv("GIT_PAGER_IN_USE");
+	return writer && before_write && !getenv("GIT_PAGER_IN_USE");
 }
 
-int fastgit_execute(struct repository *repo, const char *prefix,
-		    const char **status_args)
+void fastgit_before_write(struct repository *repo)
 {
-	execute_fn run = execute;
-	const char *root = NULL, *index_path = NULL;
+	before_write_fn run = before_write;
+	const char *root;
 	int result;
 
-	execute = NULL;
-	if (!run || getenv("GIT_PAGER_IN_USE"))
-		return -1;
-	if (writer) {
-		if (!repo || !(root = repo_get_work_tree(repo)))
-			return -1;
-		index_path = repo_get_index_file(repo);
-	} else if (status_query && repo) {
-		/* cmd_status has verified whether the output uses the prefix. */
-		root = repo_get_work_tree(repo);
-		index_path = repo_get_index_file(repo);
-	} else if (prefix)
-		return -1;
-	result = run(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1,
-		     root, index_path, status_args);
-	/*
-	 * A sequencer can publish conflicts before returning nonzero or
-	 * calling exit(). Check the final file, once, even in those cases.
-	 */
-	/* A declined status measures its native work in the same callback. */
-	if ((writer || status_query) && result < 0)
+	if (!fastgit_writer_pending())
+		return;
+	before_write = NULL;
+	if (!(root = repo_get_work_tree(repo)))
+		return;
+	fastgit_dirty_paths = xcalloc(WRITER_HINT_BYTES + 1, 1);
+	result = run(fastgit_dirty_paths, WRITER_HINT_BYTES,
+		     root, repo_get_index_file(repo));
+	if (result > 0 && result <= 255)
+		exit(result);
+	/* A sequencer can publish conflicts even when the builtin fails. */
+	if (result < 0)
 		atexit(published);
-	return result >= 0 && result <= 255 ? result : -1;
 }
 
 void fastgit_recheck(void)
 {
-	if (writer && recheck)
-		recheck(fastgit_dirty_paths, sizeof(fastgit_dirty_paths) - 1);
+	if (writer && recheck && fastgit_dirty_paths != no_writer_hints)
+		recheck(fastgit_dirty_paths, WRITER_HINT_BYTES);
 }
 
 struct index_attempt {

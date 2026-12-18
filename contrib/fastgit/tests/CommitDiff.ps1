@@ -9,13 +9,16 @@ if (!$Exe) {
 	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
 }
 $client = $Exe = (Get-Item -LiteralPath $Exe).FullName
-if ([Path]::GetFileName($client) -eq 'git.exe') {
+$bundled = [Path]::GetFileName($client) -eq 'git.exe'
+if ($bundled) {
 	$root = Split-Path (Split-Path $client)
 	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 	if (!$Git) { $Git = $client }
 }
 if (!$Git) { $Git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }
 $Git = (Get-Item -LiteralPath $Git).FullName
+$settings = @{}
+if (!$bundled) { $settings.PATH = "$(Split-Path $Git);$env:PATH" }
 $utf8 = [Text.Encoding]::UTF8
 $names = 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z'
 $raw = 'diff', '--raw', '-z', '--no-renames', '--full-index', '--no-abbrev', 'HEAD', '--', 'Source', 'Plugins'
@@ -30,48 +33,82 @@ function Get-Revision([string]$Name) {
 	$utf8.GetString((Invoke-Native @('rev-parse', '--verify', $Name)).Stdout).Trim()
 }
 
-function Read-Diff([string[]]$Command, [hashtable]$Environment = @{}, [int]$Exit = 0) {
+function Read-Diff([string[]]$Command, [hashtable]$Environment = @{}, [int]$Exit = 0,
+	[switch]$Refresh, [byte[]]$StdinBytes = @()) {
+	# Git can refresh stat-only mismatches even with optional locks disabled.
+	# Both Git processes must see the same starting bytes and racy boundary.
 	$before = [File]::ReadAllBytes($index)
 	$time = [File]::GetLastWriteTimeUtc($index)
+	$copy = "$sandbox/reference.index"
+	[File]::WriteAllBytes($copy, $before)
+	[File]::SetLastWriteTimeUtc($copy, $time)
 	$query = @('--no-optional-locks') + $Command
-	$actual = Invoke-Program $client $query -Environment $Environment -ExpectedExit -1
-	$expected = Invoke-Native $query $Exit
-	Assert-ProgramEqual $actual $expected "$format $Command"
-	if ($time -ne [File]::GetLastWriteTimeUtc($index) -or
-		![Linq.Enumerable]::SequenceEqual($before, [File]::ReadAllBytes($index))) {
-		throw "Read changed the index on $Command"
+	$caller = $settings + $Environment
+	if ($bundled -or $Refresh) {
+		[File]::WriteAllText($trace, '')
+		$caller.GIT_TRACE2_EVENT = $trace.Replace('\', '/')
+		$caller.GIT_TRACE2_EVENT_NESTING = '8'
 	}
-	Get-Stats
+	$actual = Invoke-Program $client $query -Environment $caller `
+		-StdinBytes $StdinBytes -ExpectedExit -1
+	$reference = $Environment + @{ FASTGIT_BYPASS = '1'; GIT_INDEX_FILE = $copy }
+	$expected = Invoke-Program $Git $query -Environment $reference -StdinBytes $StdinBytes -ExpectedExit $Exit
+	Assert-ProgramEqual $actual $expected "$format $Command"
+	$published = [File]::ReadAllBytes($copy)
+	$changed = ![Linq.Enumerable]::SequenceEqual($before, $published)
+	if ($changed -ne $Refresh.IsPresent -or
+		(!$Refresh -and $time -ne [File]::GetLastWriteTimeUtc($index)) -or
+		[File]::Exists("$index.lock") -or
+		![Linq.Enumerable]::SequenceEqual($published, [File]::ReadAllBytes($index))) {
+		throw "Unexpected index update for $format $Command (refresh=$Refresh)"
+	}
+	if ($Refresh) {
+		$writes = @([File]::ReadLines($trace) | Where-Object { $_.Contains('"do_write_index"') } |
+			ConvertFrom-Json | Where-Object event -CEQ 'region_enter')
+		if ($writes.Count -ne 1) { throw "Expected one Git index write for $Command" }
+		if ($Command -notcontains '--' -and $utf8.GetString($actual.Stdout) -cne "other`0") {
+			throw 'Expected the racy same-size edit outside the narrower pathspecs'
+		}
+	}
+	if ($bundled) { Get-Stats }
 }
 
-function Assert-Warm([string[]]$Command, [int]$Exit = 0) {
-	# ReFS can deliver a delayed close during a later comparison. Verify
-	# the forced rescan, then require both hot reads on the same daemon.
+function Assert-Tracked([string[]]$Command, [int]$Exit = 0) {
+	# Git re-evaluates the revision and pathspecs on every invocation.
+	# Only matching clean entries can be reused across clients.
 	Invoke-MonitoredTrial {
 		$before = Read-Diff $Command -Exit $Exit
 		foreach ($caller in @{}, @{ GIT_EDITOR = 'other'; GIT_NO_LAZY_FETCH = '1' }) {
 			$after = Read-Diff $Command $caller $Exit
+			if (!$bundled) { continue }
 			Assert-ReadContinuity $before $after "$format $Command" -DeferredDelete
+			$reused = Get-FastGitTraceValue $trace 'tracked/hits'
 			if (!$after.running -or !$after.watching -or $before.pid -ne $after.pid -or
-				$after.hits -ne $before.hits + 1 -or $after.misses -ne $before.misses -or
-				$after.gitCalls -ne $before.gitCalls -or $after.forwarded -ne $before.forwarded -or
 				$after.overflows -ne $before.overflows -or
-				$after.fullScans -ne $before.fullScans -or $after.indexWrites) {
-				$data = @($before, $after) | ConvertTo-Json -Compress
-				throw "Expected a cached read without starting Git for $Command. $data"
+				($before.journal -and ($reused -lt 1 -or $after.trackedHits -ne $before.trackedHits + 1 -or
+				 $after.trackedMisses -ne $before.trackedMisses))) {
+				$data = @($before, $after) | Select-Object pid, journal, trackedHits, trackedMisses,
+					cleanEntries, overflows, lastGap, lastInvalidation | ConvertTo-Json -Compress
+				throw "Expected tracked stat reuse for $Command. $data"
 			}
 			$before = $after
 		}
 	}
 }
 
-function Assert-Uncached([string[]]$Command, [int]$Exit = 0) {
-	$before = Get-Stats
-	$null = Read-Diff $Command -Exit $Exit
-	$after = Read-Diff $Command -Exit $Exit
-	if ($after.hits -ne $before.hits -or $after.fullScans -ne $before.fullScans) {
-		throw "Unexpected cached diff for $Command"
+function Assert-NoLookup($Before, $After, [string]$Context) {
+	if ($bundled -and ($After.pid -ne $Before.pid -or
+		$null -ne (Get-FastGitTraceValue $trace 'tracked/checked') -or
+		$After.hits -ne $Before.hits -or $After.misses -ne $Before.misses)) {
+		throw "Unexpected cache lookup for $Context"
 	}
+}
+
+function Assert-WithoutWorktree([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinBytes = @()) {
+	$before = if ($bundled) { Get-Stats }
+	$null = Read-Diff $Command -Exit $Exit -StdinBytes $StdinBytes
+	$after = Read-Diff $Command -Exit $Exit -StdinBytes $StdinBytes
+	Assert-NoLookup $before $after "$Command"
 }
 
 function Test-DiffDrivers {
@@ -100,14 +137,14 @@ if test -f "$HOME/different"; then cat "$1"; else printf same; fi'.Replace("`r",
 			if ($exit) { [File]::WriteAllText($probe, '') }
 			else { [File]::Delete($probe) }
 			[File]::WriteAllText($calls, '')
-			$before = Get-Stats
+			$before = if ($bundled) { Get-Stats }
 			$after = Read-Diff $query -Exit $exit
-			if ([File]::ReadAllText($calls) -cne $expected -or
-				$after.hits -ne $before.hits -or $after.misses -ne $before.misses) {
-				throw "Cached or replayed $driver diff"
+			Assert-NoLookup $before $after "$driver diff"
+			if ([File]::ReadAllText($calls) -cne $expected) {
+				throw "Skipped or replayed $driver diff"
 			}
 		}
-		$null = Get-HotReadStats { Read-Diff (@('diff', '--no-ext-diff') + $query[1..($query.Length - 1)]) -Exit 1 }
+		Assert-WithoutWorktree (@('diff', '--no-ext-diff') + $query[1..($query.Length - 1)]) 1
 		$null = Invoke-Native @('config', '--unset', $key)
 	}
 	[File]::Delete($attributes)
@@ -122,38 +159,20 @@ function Test-StatOnlyDiff {
 	$stamp = [File]::GetLastWriteTimeUtc($other)
 	[File]::WriteAllText($other, 'Outside pathspecs')
 	[File]::SetLastWriteTimeUtc($other, $stamp)
-	[File]::SetLastWriteTimeUtc($index, $stamp)
-	$before = [File]::ReadAllBytes($index)
-	$time = [File]::GetLastWriteTimeUtc($index)
-	if (![Text.Encoding]::Latin1.GetString($before).Contains('UNTR')) {
+	if (![Text.Encoding]::Latin1.GetString([File]::ReadAllBytes($index)).Contains('UNTR')) {
 		throw 'Expected an index with an untracked cache'
 	}
 	$file = "$repo/Source/一.cpp"
-	[File]::SetLastWriteTimeUtc($file, [File]::GetLastWriteTimeUtc($file).AddHours(-1))
-
-	# Even --no-optional-locks lets Git refresh a stat-only change. Give
-	# the reference process its own index with the original timestamp.
-	$reference = @{ FASTGIT_BYPASS = '1'; GIT_INDEX_FILE = "$sandbox/reference.index" }
+	# Each shape gets a distinct stat-only change. Do not retry a writer.
 	foreach ($command in @($names, $tipDiff, $raw)) {
-		$query = @('--no-optional-locks') + $command
-		[File]::Copy($index, $reference.GIT_INDEX_FILE, $true)
-		$expected = Invoke-Program $Git $query -Environment $reference
-		if ([Linq.Enumerable]::SequenceEqual($before, [File]::ReadAllBytes($reference.GIT_INDEX_FILE))) {
-			throw "Expected Git to refresh the private index for $command"
-		}
-		$null = Get-HotReadStats {
-			$actual = Invoke-Program $client $query -ExpectedExit -1
-			Assert-ProgramEqual $actual $expected "$format stat-only $command"
-			if ([File]::Exists("$index.lock") -or $time -ne [File]::GetLastWriteTimeUtc($index) -or
-				![Linq.Enumerable]::SequenceEqual($before, [File]::ReadAllBytes($index))) {
-				throw "Stat-only diff changed the real index for $command"
-			}
-			Get-Stats
-		}
+		[File]::SetLastWriteTimeUtc($file, [File]::GetLastWriteTimeUtc($file).AddHours(-1))
+		[File]::SetLastWriteTimeUtc($index, $stamp)
+		$null = Read-Diff $command -Refresh
 	}
 }
 
 $sandbox = New-TestSandbox
+$trace = "$sandbox/commit-diff.jsonl"
 try {
 	foreach ($format in 'sha1', 'sha256') {
 		$repo = "$sandbox/diff $format"
@@ -161,14 +180,19 @@ try {
 		[void][Directory]::CreateDirectory("$repo/Source")
 		[void][Directory]::CreateDirectory("$repo/Plugins")
 		$null = Invoke-Native @('init', '-q', '-b', 'main', "--object-format=$format")
+		$old = [DateTime]::UnixEpoch.AddYears(50)
 		[File]::WriteAllText("$repo/Source/一.cpp", 'old')
 		[File]::WriteAllText("$repo/Plugins/base.txt", 'base')
 		[File]::WriteAllText("$repo/other", 'other')
+		[File]::SetLastWriteTimeUtc("$repo/Plugins/base.txt", $old)
 		$null = Invoke-Native @('add', '--', 'Source', 'Plugins', 'other')
 		$null = Invoke-Native ($commit + 'target')
 		$target = Get-Revision HEAD
 		[File]::WriteAllText("$repo/Source/一.cpp", 'new revision')
 		[File]::WriteAllText("$repo/other", 'outside pathspecs')
+		# Keep a non-racy clean entry inside every warmed pathspec.
+		[File]::SetLastWriteTimeUtc("$repo/Source/一.cpp", $old)
+		[File]::SetLastWriteTimeUtc("$repo/other", $old.AddDays(1))
 		$null = Invoke-Native @('add', '--', 'Source', 'other')
 		$null = Invoke-Native ($commit + 'tip')
 		$tip = Get-Revision HEAD
@@ -179,62 +203,64 @@ try {
 			throw 'Expected a different baseline and a filtered NUL listing'
 		}
 		[File]::WriteAllText("$repo/$target", 'same name as revision')
-		Assert-Warm $diff
-		Assert-Warm $tipDiff
-		Assert-Warm @('diff', '--name-status', '-z', $target, '--exit-code', '--', 'Source') 1
-		Assert-Warm @('diff', '--raw', '-z', '--no-abbrev', $target, '--', 'Source', 'other')
-		Assert-Warm @('diff', '-z', '--name-only', 'HEAD', '--', 'Source', 'Plugins')
-		Assert-Warm ($names + $target + '--')
-		Assert-Warm ($diff + (1..42 | ForEach-Object { ":(top,glob)unrelated/$_/**" }))
-		Assert-Warm $raw
+		Assert-Tracked $diff
+		Assert-Tracked $tipDiff
+		Assert-Tracked @('diff', '--name-status', '-z', $target, '--exit-code', '--', 'Source') 1
+		Assert-Tracked @('diff', '--raw', '-z', '--no-abbrev', $target, '--', 'Source', 'other')
+		Assert-Tracked @('diff', '-z', '--name-only', 'HEAD', '--', 'Source', 'Plugins')
+		Assert-Tracked ($names + $target + '--')
+		Assert-Tracked ($diff + (1..42 | ForEach-Object { ":(top,glob)unrelated/$_/**" }))
+		Assert-Tracked $raw
 		[File]::WriteAllText("$repo/Plugins/base.txt", 'working change')
-		Assert-Warm $diff
-		Assert-Warm $raw
+		Assert-Tracked $diff
+		Assert-Tracked $raw
 		[File]::WriteAllText("$repo/Plugins/new file", 'add')
 		$null = Invoke-Native @('add', '--', 'Plugins')
-		Assert-Warm $diff
-		Assert-Warm $raw
+		Assert-Tracked $diff
+		Assert-Tracked $raw
 		# Plumbing defaults to raw. Exercise inclusion, exclusion and
 		# all-or-none filters with staged and unstaged changes present.
 		$tree = Get-Revision 'HEAD^{tree}'
+		Assert-Tracked @('diff-files', '-z', '--diff-filter=d', '--')
+		Assert-Tracked @('diff-index', 'HEAD', '--name-only', '-z', '--')
 		foreach ($command in @(
-			@('diff-files', '-z', '--diff-filter=d', '--'),
 			@('diff-index', '--cached', 'HEAD', '--diff-filter=ACMR', '--'),
 			@('diff-index', '--cached', '-z', $target, '--', 'Source'),
 			@('diff', '--cached', '--name-status', '--diff-filter', 'A*', $tree, '--'),
 			@('diff', '--staged', '--raw', '-M50%', '--abbrev=10', $target, '--'),
 			@('diff', '--cached', '--name-only', '--find-renames=80%', '--diff-filter=AM', '--')
 		)) {
-			$null = Get-HotReadStats { Read-Diff $command }
+			Assert-WithoutWorktree $command
 		}
-		Assert-Uncached @('diff-files', '--diff-filter=Z') 129
+		Assert-WithoutWorktree @('diff-files', '--diff-filter=Z') 129
 
 		$null = Invoke-Native @('replace', $target, $tip)
-		Assert-Warm $diff
+		Assert-Tracked $diff
 		$null = Invoke-Native @('replace', '-d', $target)
-		Assert-Warm $diff
-		# Both a warning from a root ref and loss of the object must
-		# reach the caller, even when the previous response was cached.
+		Assert-Tracked $diff
+		# Git must resolve each object again, even with warm stat data.
 		[File]::WriteAllText("$repo/.git/$target", "$tip`n")
-		Assert-Uncached $diff
+		Assert-Tracked $diff
 		[File]::Delete("$repo/.git/$target")
-		Assert-Warm $diff
+		Assert-Tracked $diff
 		$object = "$repo/.git/objects/$($target.Substring(0, 2))/$($target.Substring(2))"
 		[File]::Move($object, "$sandbox/object")
-		try { Assert-Uncached $diff 128 }
+		try { Assert-WithoutWorktree $diff 128 }
 		finally { [File]::Move("$sandbox/object", $object) }
-		Assert-Warm $diff
+		Assert-Tracked $diff
 		$null = Invoke-Native @('repack', '-ad')
-		Assert-Warm $diff
+		Assert-Tracked $diff
 
 		# Git also accepts trees, a blob vs. a single file and two commits.
-		Assert-Uncached ($names + (Get-Revision 'HEAD^{tree}') + '--' + $paths)
-		Assert-Uncached ($names + (Get-Revision 'HEAD:other') + '--' + 'Plugins/base.txt')
-		Assert-Uncached ($names + $target + $tip + '--' + $paths)
-		Assert-Uncached ($names + $target.Substring(0, 12) + '--' + $paths)
+		Assert-Tracked ($names + (Get-Revision 'HEAD^{tree}') + '--' + $paths)
+		Assert-WithoutWorktree ($names + (Get-Revision 'HEAD:other') + '--' + 'Plugins/base.txt')
+		Assert-WithoutWorktree ($names + $target + $tip + '--' + $paths)
+		Assert-Tracked ($names + $target.Substring(0, 12) + '--' + $paths)
 		if ($format -eq 'sha256') {
-			Assert-Uncached ($names + $target.Substring(0, 40) + '--' + $paths)
+			Assert-Tracked ($names + $target.Substring(0, 40) + '--' + $paths)
 		}
+		Assert-WithoutWorktree @('diff', '--no-index', '--name-only', '-z', '--', '-', 'Source/一.cpp') `
+			-Exit 1 -StdinBytes $utf8.GetBytes("stdin`0bytes`n")
 		if ($format -eq 'sha1') { Test-DiffDrivers }
 		Test-StatOnlyDiff
 		Write-Host "$format commit diff, pathspecs and invalidation passed."

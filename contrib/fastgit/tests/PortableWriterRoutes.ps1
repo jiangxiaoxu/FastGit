@@ -39,12 +39,12 @@ function Assert-HotView {
 }
 
 function Assert-BusyWriter {
-	# Hold a real read until a writer finishes on a different file.
-	# Waiting indefinitely for the daemon would deadlock this pair.
+	# Hold the foreground status inside its filter. Other clients must
+	# still reach the daemon and the writer must not replay the read.
 	$filter = @'
 if test "$GIT_OPTIONAL_LOCKS" = 0 && test -f .git/hold-read
 then
-	: >.git/reading
+	printf x >>.git/reading
 	i=0
 	while test -f .git/hold-read; do
 		i=$((i + 1))
@@ -63,6 +63,12 @@ cat
 	$before = Get-Stats
 	[File]::WriteAllText("$repo/entry", 'later')
 	[File]::SetLastWriteTimeUtc("$repo/entry", [DateTime]::UnixEpoch)
+	# The blocked status has already read the index. Compare it with
+	# that version, then check the next status against the new index.
+	$want = Invoke-Program $git ($scan + $status) -Environment $bypass
+	if (!$utf8.GetString($want.Stdout).Contains("? loose`0")) {
+		throw 'Expected loose to be untracked before the concurrent add'
+	}
 	[File]::WriteAllText("$repo/.git/hold-read", '')
 	$actual = Invoke-Program $git $status -OnStarted {
 		param($reader)
@@ -85,13 +91,14 @@ cat
 			[File]::Delete("$repo/.git/hold-read")
 		}
 	}
-	$want = Invoke-Program $git ($scan + $status) -Environment $bypass
 	Assert-ProgramEqual $actual $want 'status concurrent with add'
 	$after = Get-Stats
 	if (!$after.running -or $after.pid -ne $before.pid -or
-		$after.writerChecks -ne $before.writerChecks -or
+		$after.writerChecks -ne $before.writerChecks + 1 -or
+		$after.indexHits -le $before.indexHits -or
+		[File]::ReadAllText("$repo/.git/reading") -cne 'x' -or
 		(Get-DiskText @('cat-file', 'blob', ':loose')) -cne 'main') {
-		throw 'Unexpected writer result with a busy daemon'
+		throw 'Expected one filter call and independent lookup and writer checks'
 	}
 	Assert-HotView
 }
@@ -147,7 +154,9 @@ function Assert-NativeRoutes {
 	if ((Get-Stats).writerChecks -ne $before.writerChecks) {
 		throw 'Native status overrides requested writer hints'
 	}
+	$before = Get-Stats
 	Assert-Read (@("--work-tree=$linked") + $status)
+	Assert-Read $stage @{ GIT_COMMON_DIR = "$repo/.git" }
 
 	# Stage the same path with different bytes in two alternate indexes.
 	foreach ($envMap in $copy, $redirect) {
@@ -160,7 +169,7 @@ function Assert-NativeRoutes {
 		Assert-Read $stage $envMap
 	}
 	$after = Get-Stats
-	foreach ($key in 'pid', 'hits', 'misses', 'forwarded', 'writerChecks') {
+	foreach ($key in 'pid', 'hits', 'misses', 'writerChecks') {
 		if ($after.$key -ne $before.$key) {
 			throw "Redirected command changed the root $key"
 		}
@@ -224,7 +233,8 @@ function Assert-AliasRoutes {
 	$null = Get-DiskText @('config', 'alias.deep', 'view')
 	$null = Get-DiskText @('config', 'alias.entries', 'ls-files -s -z')
 	$null = Get-DiskText @('config', 'alias.info', 'fastgit stats --full --json')
-	$null = Get-DiskText @('config', 'alias.shell-view', '!git status --porcelain=v2 -z -uall')
+	$null = Get-DiskText @('config', 'alias.shell-view',
+		'!printf x >>.git/shell-calls && git status --porcelain=v2 -z -uall')
 	$warm = Get-HotReadStats {
 		Assert-Read @('deep') $readOnly
 		Get-Stats
@@ -239,19 +249,26 @@ function Assert-AliasRoutes {
 	if (($utf8.GetString($stats.Stdout) | ConvertFrom-Json).pid -ne $warm.pid) {
 		throw 'Management alias selected a different service'
 	}
-	# Neither a shell alias nor a caller-supplied exec path is an
-	# ordinary builtin expansion. The original Git must run them.
+	# Git executes the shell once for each side of the comparison.
 	Assert-Read @('shell-view') $readOnly
-	Assert-Read $status @{ GIT_EXEC_PATH = "$Root/ucrt64/libexec/git-core" }
-	Assert-Read @('-c', 'alias.local=status -sb', 'local') $readOnly
+	if ([File]::ReadAllText("$repo/.git/shell-calls") -cne 'xx') {
+		throw 'Unexpected number of shell alias executions'
+	}
+	$null = Get-HotReadStats {
+		Assert-Read $status @{ GIT_EXEC_PATH = "$Root/ucrt64/libexec/git-core" }
+		Get-Stats
+	}
+	$null = Get-HotReadStats {
+		Assert-Read @('-c', 'alias.local=status -sb', 'local') $readOnly
+		Get-Stats
+	}
 	$loop = '-c', 'alias.fgloop=fastgit', '-c', 'alias.fastgit=fgloop', 'fgloop'
 	$original = Invoke-Program $git $loop -Environment $bypass -ExpectedExit 128
 	$result = Invoke-Program $git $loop -ExpectedExit 128 -TimeoutMs 3000
 	Assert-ProgramEqual $result $original 'disabled management alias loop'
 	$after = Get-Stats
-	if ($after.hits -ne $warm.hits -or $after.misses -ne $warm.misses -or
-		$after.forwarded -ne $warm.forwarded) {
-		throw 'A native alias or environment override reached the daemon'
+	if ($after.pid -ne $warm.pid -or $after.writerChecks -ne $warm.writerChecks) {
+		throw 'An alias read changed the service or requested writer hints'
 	}
 }
 
@@ -266,9 +283,20 @@ try {
 	$null = Get-DiskText @('config', 'core.autocrlf', 'false')
 	[File]::WriteAllText("$repo/entry", 'root')
 	[File]::WriteAllText("$repo/sub/entry", 'sub')
-	$null = Get-DiskText @('add', '--', 'entry', 'sub/entry')
+	$old = [DateTime]::UtcNow.AddHours(-1)
+	[File]::WriteAllText("$repo/stable", 'stable')
+	[File]::SetLastWriteTimeUtc("$repo/stable", $old)
+	$null = Get-DiskText @('add', '--', 'entry', 'sub/entry', 'stable')
 	$null = Get-DiskText @('commit', '-qm', 'base')
+	# An inherited configuration can leave stash without a writer client.
+	# It still asks for a full refresh even with an empty hint list.
+	$null = Invoke-Program $git @('-c', 'stash.showStat=false', 'stash', 'push', '-q')
+	if ((Get-DiskText @('stash', 'list')) -or (Get-Stats).running) {
+		throw 'A clean native stash created a stash or started FastGit'
+	}
 	$null = Get-DiskText @('worktree', 'add', '-q', '--detach', $linked)
+	[File]::SetLastWriteTimeUtc("$linked/stable", $old)
+	$null = Get-DiskText @('-C', $linked, 'update-index', '--refresh')
 	[File]::WriteAllText("$linked/loose", 'linked')
 	[File]::WriteAllText("$repo/loose", 'main')
 	[File]::WriteAllText("$repo/entry", 'new root')

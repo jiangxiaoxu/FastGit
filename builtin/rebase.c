@@ -37,6 +37,9 @@
 #include "trace2.h"
 #include "hook.h"
 #include "trailer.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static char const * const builtin_rebase_usage[] = {
 	N_("git rebase [-i] [options] [--exec <cmd>] "
@@ -1298,6 +1301,10 @@ int cmd_rebase(int argc,
 	argc = parse_options(argc, argv, prefix,
 			     builtin_rebase_options,
 			     builtin_rebase_usage, 0);
+#ifdef WITH_FASTGIT
+	if (options.action != ACTION_SHOW_CURRENT_PATCH)
+		fastgit_before_write(the_repository);
+#endif
 
 	if (options.trailer_args.nr) {
 		if (validate_trailer_args(&options.trailer_args))

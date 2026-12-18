@@ -825,6 +825,10 @@ static void wt_status_collect_untracked(struct wt_status *s)
 		dir.untracked = istate->untracked;
 	}
 
+#ifdef WITH_FASTGIT
+	if (s->fastgit_index_lock)
+		fastgit_enable_directory(&dir, istate, s->fastgit_index_lock);
+#endif
 	setup_standard_excludes(&dir);
 
 	fill_directory(&dir, istate, &s->pathspec);
@@ -867,18 +871,6 @@ void wt_status_collect(struct wt_status *s)
 	trace2_region_enter("status", "worktrees", s->repo);
 	wt_status_collect_changes_worktree(s);
 	trace2_region_leave("status", "worktrees", s->repo);
-
-#ifdef WITH_FASTGIT
-	/* A content check only needs the index-to-worktree result. */
-	if (s->worktree_only)
-		return;
-
-	/*
-	 * The daemon knows which files need a worktree check. Compare
-	 * the entire index with HEAD for staged changes and renames.
-	 */
-	s->pathspec.use_ce_matched = 0;
-#endif
 
 	if (s->is_initial) {
 		trace2_region_enter("status", "initial", s->repo);

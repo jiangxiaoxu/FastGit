@@ -122,7 +122,17 @@ function Test-Settings($Priority, $Affinity, $Expected, $Mask,
 	if ($Bypass) { return }
 
 	$null = Invoke-Program $git @('fastgit', 'restart') $repo $settings
+	$started = Get-Stats
+	# Exercise the process selected by a real data request, even when
+	# an explicit start has not initialized a worktree watch yet.
+	$list = Invoke-Program $git @('ls-files', '-z') $repo $settings
 	$stats = Get-Stats
+	if (!$started.running -or !$stats.running -or $stats.pid -ne $started.pid -or
+		$stats.indexEntries -ne 1 -or
+		$stats.indexHits + $stats.indexMisses -ne $started.indexHits + $started.indexMisses + 1 -or
+		$list.Stderr.Length -or [Text.Encoding]::UTF8.GetString($list.Stdout) -cne "seed`0") {
+		throw 'The scheduled daemon did not serve this index request'
+	}
 	$only = $null
 	if ($systemEfficiency) {
 		$bits = [Convert]::ToInt64($Mask, 16)
@@ -161,6 +171,9 @@ $repo = "$sandbox/repo"
 try {
 	[void][Directory]::CreateDirectory($repo)
 	$null = Invoke-Program $git @('init', '-q', '-b', 'main')
+	[File]::WriteAllText("$repo/seed", 'data')
+	[File]::SetLastWriteTimeUtc("$repo/seed", [DateTime]::UnixEpoch.AddYears(50))
+	$null = Invoke-Program $git @('add', '--', 'seed') -Environment @{ FASTGIT_BYPASS = '1' }
 	Test-Settings $null '' $default $inherited
 	Test-Settings '' '' $default $inherited
 	Test-Settings normal '' Normal $inherited

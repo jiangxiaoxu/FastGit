@@ -11,8 +11,7 @@ internal static class StatsDisplay
     [
         "pid", "root", "startedAt", "priorityClass", "processorAffinity",
         "efficiencyCoresOnly", "workingSetBytes", "watching", "journal",
-        "hits", "misses", "fullScans", "incrementalScans", "overflows",
-        "forwarded", "lastGap", "lastFallback"
+        "hits", "misses", "overflows", "lastGap"
     ];
 
     internal static Result Stopped(bool json) => json
@@ -59,7 +58,8 @@ internal static class StatsDisplay
             bool full = args.Contains("--full");
             if (args.Contains("--json")) return Json(root, daemon, full);
             var stats = root.Deserialize(Reports.Default.ServiceStats) ?? throw new JsonException();
-            return Text(stats with { DaemonVersion = daemon }, full, Program.Version);
+            return Text(stats with { DaemonVersion = daemon }, full, Program.Version,
+                root.TryGetProperty("directoryHits", out _));
         }
         catch (Exception e) when (e is JsonException or InvalidOperationException)
         {
@@ -97,7 +97,7 @@ internal static class StatsDisplay
                     foreach (string key in Summary)
                     {
                         if (!root.TryGetProperty(key, out var value) ||
-                            key is "lastFallback" or "lastGap" && value.ValueKind == JsonValueKind.Null)
+                            key == "lastGap" && value.ValueKind == JsonValueKind.Null)
                             continue;
                         writer.WritePropertyName(key);
                         value.WriteTo(writer);
@@ -110,12 +110,13 @@ internal static class StatsDisplay
         return Result.Ok(stream.ToArray());
     }
 
-    internal static Result Text(ServiceStats s, bool full, string? client = null)
+    internal static Result Text(ServiceStats s, bool full, string? client = null,
+        bool hasCacheDetails = true)
     {
         string daemon = $"daemon {s.DaemonVersion ?? "unknown"} (PID {s.Pid})";
         List<string> lines = [client == null ? $"FastGit {daemon}" : $"FastGit {client}   {daemon}"];
         if (client != null && s.DaemonVersion != null && client != s.DaemonVersion)
-            lines.Add("The next accelerated command will reload the daemon.");
+            lines.Add("The next cache request will reload the daemon.");
         string affinity = s.ProcessorAffinity == null ? "" : $"   mask {s.ProcessorAffinity}";
         if (!full && s.EfficiencyCoresOnly == true) affinity += " (E-cores only)";
         string watch = !s.Watching ? "inactive" :
@@ -130,44 +131,37 @@ internal static class StatsDisplay
             });
         Line("Working set", MiB(s.WorkingSetBytes));
         Line("Watch", $"{watch}   gaps {s.Overflows:N0}");
-        Line("Cache", $"hits {s.Hits:N0}   misses {s.Misses:N0}   forwarded {s.Forwarded:N0}");
-        Line("Scans", $"full {s.FullScans:N0}   incremental {s.IncrementalScans:N0}");
+        Line("Cache requests", $"hits {s.Hits:N0}   misses {s.Misses:N0}");
         Line("Last gap", s.LastGap);
-        Line("Last fallback", s.LastFallback);
         if (full)
         {
             lines.Add("");
             Line("Git", s.Git);
             Line("Index", s.IndexPath);
             Line("Observed", Local(s.ObservedAt));
-            Line("Verified", Local(s.VerifiedAt));
             Line("Invalidation", s.LastInvalidation);
-            Line("Gap detail", s.LastGapDetail);
-            Line("Renewal block", s.RenewalBlocker);
-            Line("Renewal detail", ActivityEntry.SafeRenewalDetail(
-                s.RenewalBlocker, s.RenewalDetail));
-            Line("Last expiry", s.LastRenewalBlocker);
-            Line("Expiry detail", ActivityEntry.SafeRenewalDetail(
-                s.LastRenewalBlocker, s.LastRenewalDetail));
-            Line("Scan fallback", s.ScanFallback);
-            if (s.CandidateLimit is { } limit) Line("Candidate limit", $"{limit:N0}");
-            if (s.MetadataCandidateLimit is { } total) Line("Total candidates", $"{total:N0}");
+            Line("Gap phase", s.LastGapPhase);
+            Line("Gap detail", ActivityEntry.SafeGapDetail(s.LastGapDetail));
+            if (hasCacheDetails)
+            {
+                lines.Add("");
+                Line("Tracked", $"hits {s.TrackedHits:N0}   misses {s.TrackedMisses:N0}" +
+                    $"   publishes {s.TrackedPublishes:N0}   clean entries {s.CleanEntries:N0}");
+                Line("Directory", $"hits {s.DirectoryHits:N0} ({s.DirectoryRefreshes:N0} partial)" +
+                    $"   misses {s.DirectoryMisses:N0}   publishes {s.DirectoryPublishes:N0}");
+                Line("Directory data", $"{s.DirectoryViews:N0} views   " +
+                    (s.DirectoryBytes < 1048576 ? $"{s.DirectoryBytes:N0} B" : MiB(s.DirectoryBytes)));
+                Line("Index cache", $"hits {s.IndexHits:N0}   misses {s.IndexMisses:N0}" +
+                    $"   entries {s.IndexEntries:N0}");
+                Line("Publishes", $"rejected {s.RejectedPublishes:N0}");
+            }
             lines.Add("");
-            Line("Snapshots", $"generation {s.Generation:N0}   baselines {s.BaselineStarts:N0}" +
-                $"   shared reads {s.SharedReads:N0}");
-            Line("Scan detail", $"native {s.NativeScans:N0}   stat {s.StatScans:N0}" +
-                $"   untracked {s.UntrackedScans:N0}" +
-                (s.FailedDiscoveries is { } failures ? $"   discovery fallbacks {failures:N0}" : ""));
-            Line("Tree", $"directories {s.ScannedDirectories:N0}" +
-                $"   untracked candidates {s.UntrackedCandidates:N0}");
-            Line("Scan batches", $"total {s.ScanBatches:N0}" +
-                (s.AbortedScans is { } n ? $"   stopped early {n:N0}" : ""));
+            Line("Watch history", $"generation {s.Generation:N0}   starts {s.BaselineStarts:N0}");
+            if (s.DeferredProbes is { } deferred)
+                Line("Deferred probes", $"{deferred:N0}");
             Line("Index activity", $"transitions {s.IndexTransitions:N0}" +
-                $"   writes {s.IndexWrites:N0}   prefetches {s.IndexPrefetches:N0}");
-            Line("Checks", $"writer {s.WriterChecks:N0}   background {s.BackgroundStats:N0}");
+                $"   prefetches {s.IndexPrefetches:N0}   writer checks {s.WriterChecks:N0}");
             Line("Events", $"batches {s.BackgroundBatches:N0}   coalesced {s.CoalescedEvents:N0}");
-            Line("USN", $"writes {s.JournalWrites:N0}   ignored {s.IgnoredWrites:N0}" +
-                $"   imported trees {s.ImportedTrees:N0}");
             if (s.RecoveredDeletes is { } recovered)
                 Line("USN recovery", $"late final deletes {recovered:N0}" +
                     (s.RecoveredDeletesFromMemory is { } saved
@@ -177,6 +171,8 @@ internal static class StatsDisplay
                 s.TransientDirectories is { } transient)
                 Line("USN scope", $"cached outside parents {parents:N0}   cache hits {hits:N0}" +
                     $"   verified transient directories {transient:N0}");
+            if (s.MatchedWriteParents is { } matched)
+                Line("USN writes", $"parents matched by file ID and notification {matched:N0}");
             if (s.NtfsUnlinks is { } unlinks)
                 Line("NTFS unlinks", $"verified {unlinks:N0}" +
                     (s.NtfsUnlinksFromHistory is { } history
@@ -188,15 +184,10 @@ internal static class StatsDisplay
                 $"   peak queue {s.PeakQueueBytes:N0} B");
             lines.Add("");
             Line("Memory", $"private {MiB(s.PrivateBytes)}   allocated {MiB(s.AllocatedBytes)}");
-            if (s.CachedReplies is { } replies && s.CachedReplyBytes is { } bytes &&
-                s.ReplyEvictions is { } evicted)
-                Line("Reply cache", $"{replies:N0} entries   {MiB(bytes)}   capacity evictions {evicted:N0}");
             if (s.IdleTimeoutMs is { } ms && s.IdleEvictions is { } evictions)
                 Line("Idle cache", ms == 0 ? "eviction disabled" :
                     $"timeout {TimeSpan.FromMilliseconds(ms):c}   evictions {evictions:N0}");
-            Line("CPU time", $"daemon {s.DaemonCpuSeconds:N2} s   Git {s.GitCpuSeconds:N2} s");
-            Line("Elapsed", $"Git {s.GitElapsedSeconds:N2} s (calls {s.GitCalls:N0})" +
-                $"   ignore {s.IgnoreSeconds:N2} s   tree {s.TreeScanSeconds:N2} s");
+            Line("CPU time", $"daemon {s.DaemonCpuSeconds:N2} s");
         }
         return Result.Text(string.Join('\n', lines));
 

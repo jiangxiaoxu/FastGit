@@ -38,6 +38,24 @@ public sealed class DeferredDeletesTests
         .. History[^2..]
     ];
 
+    private static readonly Entry[] Copied =
+    [
+        .. History[..2],
+        new(Child, Parent, 0x103),
+        new(Child, Parent, 0x8103),
+        new(Child, Parent, 0x80008103),
+        .. History[^2..]
+    ];
+
+    private static readonly Entry[] SparseCopy =
+    [
+        History[0],
+        new(Child, Parent, 0x8100, Attributes: 0x220),
+        new(Child, Parent, 0x8102, Attributes: 0x220),
+        new(Child, Parent, 0x8103, Attributes: 0x220),
+        .. Copied[4..]
+    ];
+
     private static long Usn(int index) => (1L << 36) + index * Size;
 
     private static byte[] Page(int start, params Entry[] records)
@@ -129,6 +147,65 @@ public sealed class DeferredDeletesTests
     }
 
     [Fact]
+    public void ActiveIndexNeedsASingleKnownNameBetweenPlacementAndUnlink()
+    {
+        var index = new FileIdentity(GitDir.Volume, Child);
+        var replacement = index with { Id = Child + 2 };
+        var observed = new IndexUnlinks(GitDir);
+        var end = Mark(8);
+        var closed = new DeferredDeletes();
+        Assert.True(closed.Add(Child, Usn(7)));
+        long position = Usn(0);
+        Assert.True(closed.Replay(Page(0, History), ref position, end.Next));
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        observed.Remember(index with { Volume = 1 }, Mark(6));
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        // A check before the final rename cannot prove which name was lost.
+        observed.Remember(index, Mark(5));
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        observed.Remember(index, Mark(7));
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        observed.Remember(index, Mark(6));
+        Assert.True(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, index));
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement with { Volume = 1 }));
+        Assert.False(closed.KnownMetadata(GitDir, null, end with { Journal = 2 }, observed, replacement));
+        Assert.False(closed.KnownMetadata(GitDir, null, end with { First = Usn(6) }, observed, replacement));
+        var other = new IndexUnlinks(CommonDir);
+        other.Remember(index, Mark(6));
+        Assert.False(closed.KnownMetadata(CommonDir, null, end, other, replacement));
+
+        var pending = Assert.IsType<DeferredDeletes>(Remember(History[..^1]).CopyExcept());
+        closed.Rewind();
+        Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        Assert.True(pending.Continue(Page(7, History[^1]), Usn(7), end.Next, closed));
+        Assert.True(closed.Restore(pending, Usn(7), end, MaxHistory));
+        Assert.True(closed.KnownMetadata(GitDir, null, end, observed, replacement));
+        for (int i = 0; i < InitialUnlinks.Limit; i++)
+            observed.Remember(index with { Id = Child + 3 + (uint)i }, Mark(i + 8));
+        Assert.False(closed.KnownMetadata(GitDir, null, Mark(32), observed, replacement));
+    }
+
+    [Fact]
+    public void OneKnownIndexCannotExplainAnotherMetadataClose()
+    {
+        var observed = new IndexUnlinks(GitDir);
+        var replacement = new FileIdentity(GitDir.Volume, Child + 10);
+        var close = new DeferredDeletes();
+        var other = Child + 2;
+        Assert.True(close.Add(Child, Usn(7)));
+        Assert.True(close.Add(other, Usn(15)));
+        var end = Mark(16);
+        long position = Usn(0);
+        Assert.True(close.Replay(Page(0, [.. History, .. History.Select(item =>
+            item with { Child = other })]), ref position, end.Next));
+        observed.Remember(new(GitDir.Volume, Child), Mark(6));
+        Assert.False(close.KnownMetadata(GitDir, null, end, observed, replacement));
+        observed.Remember(new(GitDir.Volume, other), Mark(14));
+        Assert.True(close.KnownMetadata(GitDir, null, end, observed, replacement));
+    }
+
+    [Fact]
     public void OnlyTheLastEventInAnExactMetadataDirectoryCanSeedProof()
     {
         var link = History[^2];
@@ -208,6 +285,10 @@ public sealed class DeferredDeletesTests
         var all = Assert.IsType<InitialUnlinks>(Capture(births, common: CommonDir));
         var first = Assert.IsType<InitialUnlinks>(Capture(births,
             (id, _, _) => id == Child, CommonDir));
+        var initial = Assert.IsType<InitialUnlinks>(Capture(History[..^1]));
+        var indexes = new IndexUnlinks(GitDir);
+        indexes.Remember(new(GitDir.Volume, other), Mark(13));
+        var replacement = new FileIdentity(GitDir.Volume, Child + 10);
         var end = Mark(16);
         var close = new DeferredDeletes();
         Assert.True(close.Add(Child, Usn(14)));
@@ -218,10 +299,10 @@ public sealed class DeferredDeletesTests
         CheckParents();
 
         close.Rewind();
-        Assert.False(close.PredatesLayout(GitDir, all, end));
+        Assert.False(close.KnownMetadata(GitDir, all, end));
         long position = Usn(0);
         Assert.True(close.Replay(Page(0, births), ref position, end.Next));
-        Assert.False(close.PredatesLayout(GitDir, all, end));
+        Assert.False(close.KnownMetadata(GitDir, all, end));
         Assert.True(close.Replay(Page(14, terminals), ref position, end.Next));
         CheckParents();
 
@@ -230,14 +311,17 @@ public sealed class DeferredDeletesTests
         position = Usn(0);
         var swapped = Page(0, [.. second, .. History[..^1], .. terminals]);
         Assert.True(close.Replay(swapped, ref position, end.Next));
-        Assert.False(close.PredatesLayout(GitDir, all, end));
+        Assert.False(close.KnownMetadata(GitDir, all, end));
 
         void CheckParents()
         {
-            Assert.True(close.PredatesLayout(GitDir, all, end));
-            Assert.Equal(!sameParent, close.PredatesLayout(CommonDir, all, end));
-            Assert.Equal(!sameParent, close.PredatesLayout(GitDir, first, end));
-            Assert.False(close.PredatesLayout(CommonDir, first, end));
+            Assert.True(close.KnownMetadata(GitDir, all, end));
+            Assert.Equal(!sameParent, close.KnownMetadata(CommonDir, all, end));
+            Assert.Equal(!sameParent, close.KnownMetadata(GitDir, first, end));
+            Assert.False(close.KnownMetadata(CommonDir, first, end));
+            Assert.True(close.KnownMetadata(GitDir, initial, end, indexes, replacement));
+            Assert.False(close.KnownMetadata(GitDir, null, end, indexes, replacement));
+            Assert.Equal(!sameParent, close.KnownMetadata(GitDir, initial, end, indexes, null));
         }
     }
 
@@ -247,11 +331,28 @@ public sealed class DeferredDeletesTests
     public void RememberedUnlinkCanOutliveTheLargestReadWindow(bool renamed)
     {
         Entry[] birth = renamed ? History[..^1] : [.. History[..3], History[^2]];
-        var pending = Remember(birth);
+        CheckLateClose(Remember(birth), birth.Length);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FileCopyCanCloseLongAfterItsWriteSpansPages(bool sparse)
+    {
+        var records = sparse ? SparseCopy : Copied;
+        Assert.True(Accepts(records));
+        Assert.Null(RememberPrefix(records[..^1], [records[^2]]));
+        var pending = Assert.IsType<DeferredDeletes>(RememberPrefix(
+            records[..2], records[2..4], records[4..^2], records[^2..^1]));
+        CheckLateClose(pending, records.Length - 1);
+    }
+
+    private static void CheckLateClose(DeferredDeletes pending, int start)
+    {
         const int far = 1 << 18; // 20 MiB of logical journal progress.
-        var filler = Page(birth.Length, new Entry(7, 8, 1));
+        var filler = Page(start, new Entry(7, 8, 1));
         WriteInt64LittleEndian(filler, Usn(far));
-        Assert.True(pending.Continue(filler, Usn(birth.Length), Usn(far), null));
+        Assert.True(pending.Continue(filler, Usn(start), Usn(far), null));
 
         // A scan probe must not consume the real reader's evidence.
         var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
@@ -554,7 +655,7 @@ public sealed class DeferredDeletesTests
         long position = Usn(3);
         Assert.False(deletes.Replay(Page(3, Reopened[3..]), ref position, Usn(8)));
         Assert.True(deletes.MissingStart);
-        foreach (var records in new[] { Reopened, History })
+        foreach (var records in new Entry[][] { Reopened, [new(7, 8, 1), .. Copied], History })
         {
             deletes.Rewind();
             Assert.False(deletes.MissingStart);
@@ -670,9 +771,30 @@ public sealed class DeferredDeletesTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void MissingOrAlteredRecordsCannotCertifyADelete(bool reopened)
+    public void MissingOrAlteredRecordsCannotCertifyADelete(bool reopened) =>
+        RejectChanges(reopened ? Reopened : History);
+
+    [Fact]
+    public void MissingOrAlteredFileCopyRecordsCannotCertifyADelete() => RejectChanges(Copied);
+
+    [Fact]
+    public void ATemporarySparseAttributeRequiresTheEntireCopySequence()
     {
-        var records = reopened ? Reopened : History;
+        RejectChanges(SparseCopy);
+        Assert.False(Accepts([.. SparseCopy[..^1], .. SparseCopy[^2..]]));
+        Assert.False(Accepts([.. SparseCopy[..^2], .. History[3..]]));
+        Assert.False(Accepts([.. SparseCopy[..2], .. Copied[2..]]));
+        foreach (var records in new[] { History, Reopened, Copied, SparseCopy })
+            for (int i = 0; i < records.Length; i++)
+            {
+                var altered = records.ToArray();
+                altered[i] = records[i] with { Attributes = records[i].Attributes ^ 0x200 };
+                Assert.False(Accepts(altered));
+            }
+    }
+
+    private static void RejectChanges(Entry[] records)
+    {
         Assert.False(Accepts([records[0] with { Parent = 0 }, .. records[1..]]));
         for (int i = 0; i < records.Length; i++)
         {
@@ -693,7 +815,7 @@ public sealed class DeferredDeletesTests
     }
 
     [Fact]
-    public void ReopenedFilesRequireTheExactWriteAndNoOtherLinkOrMove()
+    public void ReopenedAndCopiedFilesRequireTheExactWriteAndNoOtherLinkOrMove()
     {
         foreach (var records in new Entry[][]
         {
@@ -708,7 +830,13 @@ public sealed class DeferredDeletesTests
             [.. Reopened[..^1], .. Reopened[^2..]],
             [.. Reopened[..^1], new(Child, 0, 1), Reopened[^1]],
             [.. Reopened[..3], new(7, Child, 1), .. Reopened[3..]],
-            [.. Reopened[..3], new(7, 8, 0x1000, Attributes: 0x10), .. Reopened[3..]]
+            [.. Reopened[..3], new(7, 8, 0x1000, Attributes: 0x10), .. Reopened[3..]],
+            [.. Copied[..3], .. Copied[^2..]],
+            [.. Copied[..3], .. History[3..]],
+            [.. Copied[..3], .. Reopened[3..]],
+            [.. Reopened[..3], .. Copied[3..]],
+            [.. Copied[..^2], .. History[3..]],
+            [.. Copied[..^1], .. Copied[^2..]]
         })
         {
             Assert.False(Accepts(records));

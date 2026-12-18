@@ -32,6 +32,10 @@
 #include "symlinks.h"
 #include "fsmonitor.h"
 #include "write-or-die.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#include "preload-index.h"
+#endif
 
 /*
  * Default to not allowing changes to the list of files. The
@@ -735,6 +739,16 @@ static int refresh(struct refresh_params *o, unsigned int flag)
 {
 	setup_work_tree(the_repository);
 	repo_read_index(the_repository);
+#ifdef WITH_FASTGIT
+	/* Only reuse evidence for the index we locked and read. Earlier
+	 * callbacks may have changed its entries. --really-refresh can
+	 * itself change CE_VALID when core.ignoreStat is enabled. */
+	if (fastgit_cache_enabled(the_repository->index) &&
+	    !(the_repository->index->cache_changed &
+	      (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) &&
+	    (!(flag & REFRESH_REALLY) || !assume_unchanged))
+		fastgit_enable_preload(the_repository);
+#endif
 	*o->has_errors |= refresh_index(the_repository->index, o->flags | flag, NULL,
 					NULL, NULL);
 	if (has_racy_timestamp(the_repository->index)) {

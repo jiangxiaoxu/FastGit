@@ -1,9 +1,9 @@
 # FastGit for Windows
 
 FastGit is an independent Windows x64 build of [Git for Windows][upstream]
-by **jiangxiaoxu**. It keeps an in-memory view of the index and working
-tree so repeated `git status` and `git ls-files` queries can reuse earlier
-work in large repositories.
+by **jiangxiaoxu**. Its in-memory cache helps Git skip repeated file
+checks and directory walks in large repositories. Git parses each
+command, generates its output and handles every index write.
 
 Use the usual `git` commands. An editor or build tool can use the same
 cache by pointing at the same installation's `cmd\git.exe`. Git Bash,
@@ -30,14 +30,15 @@ $git = (Resolve-Path .\cmd\git.exe).Path
 $repo = 'D:\Repos\Example'
 & $git --version
 & $git -C $repo --no-optional-locks status --short -uall
-& $git -C $repo --no-optional-locks status --short -uall
 & $git -C $repo fastgit stats --json
+& $git -C $repo --no-optional-locks status --porcelain=v2 -uall
+& $git -C $repo fastgit stats --full --json
 ```
 
 The version string includes `(FastGit <version>)`. The first eligible
-query starts a daemon and builds a baseline. Repeat the same query in a
-quiet worktree and check that `hits` increases. A cold query may take
-several seconds on a large checkout.
+query starts a daemon and builds a baseline. In a quiet worktree,
+`hits` should increase even though the second command changes the
+output format. A cold query may take several seconds on a large checkout.
 
 For a new installation or a change of Git for Windows base, use the
 full installer. Close active Git operations first. To upgrade a
@@ -52,33 +53,34 @@ offline. The installer does not schedule automatic updates.
 
 ## What the cache does
 
-- **One worktree per daemon.** Linked worktrees have separate caches.
-  The daemon collects changes as you work and checks file metadata in
-  the background. It rechecks affected paths before returning a result.
-  Git applies ignore rules, attributes and content filters.
-- **Multiple clients can share a snapshot.** A terminal, an IDE and
-  Codex can query the same worktree. FastGit keeps formatted results
-  separate when terminal or language settings affect their output.
-- **Git owns staging.** `git add` and `git commit` still choose which
-  content enters the index and history. Ordinary `status` can refresh
-  verified file metadata. Use `--no-optional-locks` for read-only status.
+- **Git reuses data across commands.** For example, `git diff` can
+  reuse clean file checks from `git status`. A compatible
+  `git ls-files --others --exclude-standard` can reuse Git's directory
+  records. The cache never stores command output or exit codes.
+- **Each worktree has its own daemon.** It watches for changes and
+  invalidates affected records. Git checks the remaining paths, applies
+  ignore rules, attributes and content filters, and fills the cache
+  during the same invocation.
+- **Git owns staging.** Ordinary `status` can refresh verified file
+  metadata. Use `--no-optional-locks` for read-only status.
 - **Concurrent writers can queue.** Ordinary `add`, `stage`, `rm` and
   `mv` take turns acquiring the [index lock][locks]. Linked worktrees
   with different indexes can write independently.
-- **Results must stay verifiable.** A monitoring gap, an incompatible
-  configuration or an ambiguous directory change can require a new
-  scan or direct execution by Git. The daemon does not persist a second
-  copy of your worktree cache on disk.
+- **Reuse requires a valid baseline.** A monitoring gap or an
+  incompatible index can require a fresh scan. Git continues locally
+  if the cache is unavailable. The standalone `fastgit.exe` forwards
+  ordinary commands to the Git on PATH. With stock Git it runs without
+  a FastGit cache.
 
 Run these commands at a worktree root with FastGit on your PATH.
 
 | Command | When to use it |
 | --- | --- |
 | `git fastgit stats` | Compare client and daemon versions without starting or restarting the daemon. |
-| `git fastgit stats --json` | Check hits, scans and the last fallback. |
-| `git fastgit stats --full --json` | Read all available counters and diagnostics. |
-| `git fastgit logs` | See recent scans, slow requests and lock waits. |
-| `git fastgit report` | Summarize directory scans, monitoring gaps and time spent before fallback. |
+| `git fastgit stats --json` | Check hits, misses and the last monitoring gap. |
+| `git fastgit stats --full --json` | Inspect tracked, directory and index cache counters. |
+| `git fastgit logs` | See recent cache fills, slow requests and lock waits. |
+| `git fastgit report` | Summarize cache activity, monitoring gaps and lock waits. |
 | `git ls-files --others --exclude-standard` | List untracked files. |
 | `git fastgit verify --full` | Compare the index and status with Git. |
 | `git fastgit restart` | Reopen the service with the current environment. |

@@ -1,0 +1,276 @@
+using static System.Buffers.Binary.BinaryPrimitives;
+
+namespace FastGit;
+
+// Positions belong to one on-disk index and one native stat configuration.
+// Only a positive Git stat check can set a bit. Events can only clear bits.
+internal sealed class TrackedCache
+{
+    private const int RecordSize = 4 + 16;
+    private const int Ambiguous = int.MinValue;
+    private GitIndex index;
+    private UInt128[] ids;
+    private byte[] clean;
+    private readonly Dictionary<UInt128, int> verified = [];
+    private Dictionary<ReadOnlyMemory<char>, int>? paths;
+    private Dictionary<ReadOnlyMemory<char>, List<int>>? aliases;
+
+    public TrackedCache(GitIndex index)
+    {
+        this.index = index;
+        ids = new UInt128[index.Entries.Length];
+        clean = new byte[(ids.Length + 7) / 8];
+    }
+
+    public int Count => verified.Count;
+
+    // A pipe response can outlive this generation.
+    public byte[] Bitmap() => (byte[])clean.Clone();
+
+    // A case-folded match is sufficient for invalidation but cannot
+    // establish which name received a modification notification.
+    internal UInt128 VerifiedId(string path) =>
+        paths != null && paths.TryGetValue(path.AsMemory(), out int pos) &&
+        pos >= 0 && index.Entries[pos].Path == path ? ids[pos] : 0;
+
+    private sealed class PathComparer : IEqualityComparer<ReadOnlyMemory<char>>
+    {
+        public bool Equals(ReadOnlyMemory<char> x, ReadOnlyMemory<char> y) =>
+            x.Span.Equals(y.Span, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode(ReadOnlyMemory<char> value) =>
+            string.GetHashCode(value.Span, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Git orders each directory in one contiguous run. Point into the
+    // original names instead of allocating a string per directory.
+    private Dictionary<ReadOnlyMemory<char>, int> IndexPaths(IndexEntry[] entries)
+    {
+        var result = new Dictionary<ReadOnlyMemory<char>, int>(entries.Length, new PathComparer());
+        ReadOnlySpan<char> previous = [];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var name = entries[i].Path.AsMemory();
+            int shared = previous.CommonPrefixLength(name.Span);
+            for (int j = shared; j < name.Length; j++)
+                if (name.Span[j] == '/')
+                    Add(name[..j], ~i);
+            Add(name, i);
+            previous = name.Span;
+        }
+        return result;
+
+        void Add(ReadOnlyMemory<char> name, int position)
+        {
+            if (result.TryAdd(name, position)) return;
+            // Duplicate files have no usable slot. Directory aliases may
+            // have several disjoint runs, each starting at ~position.
+            aliases ??= new(result.Comparer);
+            if (!aliases.TryGetValue(name, out var starts))
+            {
+                aliases[name] = starts = [];
+                if (result[name] < 0) starts.Add(~result[name]);
+                result[name] = Ambiguous;
+            }
+            if (position < 0) starts.Add(~position);
+        }
+    }
+
+    public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
+        IReadOnlyList<PathChange>? concurrent = null)
+    {
+        // Git publishes unique positions in increasing order. Validate the
+        // entire message before withdrawing any previous evidence.
+        if (data.Length % RecordSize != 0) return false;
+        int previous = -1;
+        for (int i = 0; i < data.Length; i += RecordSize)
+        {
+            int position = ReadInt32LittleEndian(data[i..]);
+            if (position <= previous || position >= ids.Length) return false;
+            ref readonly var entry = ref index.Entries[position];
+            if ((entry.Stage != 0 || entry.Mode is not (0x81a4 or 0x81ed) ||
+                entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd) &&
+                ReadUInt128LittleEndian(data[(i + 4)..]) != 0)
+                return false;
+            previous = position;
+        }
+        if (data.IsEmpty) return true;
+
+        paths ??= IndexPaths(index.Entries);
+        // Drain already invalidated the live bitmap. Apply the same
+        // events only to incoming certifications. A faster reader can
+        // have rechecked those paths since this scan began.
+        byte[]? blocked = null;
+        if (concurrent is { Count: > 0 })
+        {
+            blocked = new byte[clean.Length];
+            if (!VisitChanges(concurrent, pos => blocked[pos >> 3] |= (byte)(1 << (pos & 7))))
+                Array.Fill(blocked, byte.MaxValue);
+        }
+        for (int i = 0; i < data.Length; i += RecordSize)
+        {
+            int position = ReadInt32LittleEndian(data[i..]);
+            if (Blocked(position) && ReadUInt128LittleEndian(data[(i + 4)..]) != 0) continue;
+            Clear(position);
+        }
+
+        verified.EnsureCapacity(Math.Min(ids.Length, Count + data.Length / RecordSize));
+        HashSet<UInt128>? collisions = null;
+        for (int i = 0; i < data.Length; i += RecordSize)
+        {
+            int position = ReadInt32LittleEndian(data[i..]);
+            UInt128 id = ReadUInt128LittleEndian(data[(i + 4)..]);
+            if (id == 0 || Blocked(position) || collisions?.Contains(id) == true) continue;
+            // Moving a directory need not change any child ID. A short
+            // index prefix cannot match a notification for the long name.
+            var name = index.Entries[position].Path;
+            if (name.Contains('~') && RepositoryLayout.ShortNameParent(Path.GetDirectoryName(name.AsSpan())) >= 0)
+                continue;
+            if (changedIds.Contains(id) || aliases?.ContainsKey(name.AsMemory()) == true ||
+                !verified.TryAdd(id, position))
+            {
+                // A second name also invalidates the first one. Do not
+                // accept a third occurrence later in the same publication.
+                Invalidate(id);
+                (collisions ??= []).Add(id);
+                continue;
+            }
+            Mark(position, id);
+        }
+        return true;
+
+        bool Blocked(int pos) => blocked != null && (blocked[pos >> 3] & (1 << (pos & 7))) != 0;
+    }
+
+    private void Mark(int position, UInt128 id)
+    {
+        ids[position] = id;
+        clean[position >> 3] |= (byte)(1 << (position & 7));
+    }
+
+    private void Clear(int position)
+    {
+        if (ids[position] != 0) Invalidate(ids[position]);
+    }
+
+    public void Invalidate(UInt128 id)
+    {
+        if (!verified.Remove(id, out int position)) return;
+        ids[position] = 0;
+        clean[position >> 3] &= (byte)~(1 << (position & 7));
+    }
+
+    public void Invalidate(IReadOnlyList<PathChange> changes)
+    {
+        if (paths == null || Count == 0) return;
+        if (VisitChanges(changes, Clear)) return;
+        verified.Clear();
+        Array.Clear(ids);
+        Array.Clear(clean);
+    }
+
+    private bool VisitChanges(IReadOnlyList<PathChange> changes, Action<int> visit)
+    {
+        foreach (var item in changes)
+        {
+            var name = item.Path.TrimEnd('/').AsMemory();
+            if (name.IsEmpty || name.Span is ".") return false;
+
+            // A new child can be the first notice of a file becoming
+            // a directory. Find the nearest tracked ancestor in that case.
+            for (int end = name.Length; end > 0; end = name.Span[..end].LastIndexOf('/'))
+            {
+                if (!paths!.TryGetValue(name[..end], out int first)) continue;
+                if (first >= 0)
+                    visit(first);
+                else if (end == name.Length && item.Kind != ChangeKind.Modified)
+                {
+                    if (first != Ambiguous)
+                        VisitDirectory(end, ~first);
+                    else
+                        foreach (int start in aliases![name])
+                            VisitDirectory(end, start);
+                }
+                break;
+            }
+        }
+        return true;
+
+        void VisitDirectory(int length, int first)
+        {
+            var prefix = index.Entries[first].Path.AsSpan(0, length + 1);
+            for (int i = first; i < ids.Length; i++)
+            {
+                if (!index.Entries[i].Path.AsSpan().StartsWith(prefix)) break;
+                visit(i);
+            }
+        }
+    }
+
+    // ReadChanged reports every changed persisted field, including stat
+    // fields and object IDs that are not exposed in IndexEntry.
+    public void Transition(GitIndex next, HashSet<string> changed)
+    {
+        var before = index;
+        index = next;
+        bool sameOrder = before.HashLength == next.HashLength &&
+            before.Entries.Length == next.Entries.Length;
+        if (sameOrder && changed.Count == 0) return;
+        if (sameOrder && before.Entries != next.Entries)
+        {
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (before.Entries[i].Path != next.Entries[i].Path)
+                {
+                    sameOrder = false;
+                    break;
+                }
+            }
+        }
+        if (!sameOrder)
+        {
+            var old = ids;
+            ids = new UInt128[next.Entries.Length];
+            clean = new byte[(ids.Length + 7) / 8];
+            paths = null;
+            aliases = null;
+            verified.Clear();
+            if (before.HashLength == next.HashLength)
+            {
+                for (int i = 0; i < old.Length; i++)
+                {
+                    if (old[i] == 0) continue;
+                    var path = before.Entries[i].Path;
+                    if (changed.Contains(path)) continue;
+                    paths ??= IndexPaths(next.Entries);
+                    if (paths.TryGetValue(path.AsMemory(), out int position) &&
+                        position >= 0 && next.Entries[position].Path == path)
+                    {
+                        verified.Add(old[i], position);
+                        Mark(position, old[i]);
+                    }
+                }
+            }
+            return;
+        }
+        if (paths == null) return;
+        foreach (string path in changed)
+            if (paths.TryGetValue(path.AsMemory(), out int position) && position >= 0)
+                Clear(position);
+    }
+
+    // These paths only add work to a writer's own checks.
+    public IEnumerable<string> UnverifiedPaths()
+    {
+        if (Count == ids.Length) yield break;
+        string? previous = null;
+        for (int b = 0; b < clean.Length; b++)
+        {
+            if (clean[b] == byte.MaxValue) continue;
+            int end = Math.Min(ids.Length, (b + 1) * 8);
+            for (int i = b * 8; i < end; i++)
+                if (ids[i] == 0 && index.Entries[i].Path != previous)
+                    yield return previous = index.Entries[i].Path;
+        }
+    }
+}

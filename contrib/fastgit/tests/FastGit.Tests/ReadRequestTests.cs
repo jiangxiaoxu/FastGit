@@ -1,137 +1,140 @@
+using System.Text;
+using static FastGit.IndexFixture;
+
 namespace FastGit;
 
 public sealed class ReadRequestTests
 {
     [Theory]
-    [InlineData("--name-only")]
-    [InlineData("--name-status")]
-    [InlineData("--raw")]
-    public void OneRevisionDisambiguatesTwoPaths(string format)
-    {
-        foreach (var revision in new[] { "HEAD", new string('a', 40), new string('B', 64) })
-        {
-            string[] args = [format, "-z", revision, "--no-renames", "--exit-code",
-                "--", ":(top,glob)**/Sources/*.h", "--cached"];
-            Assert.Equal(new DiffRequest(revision, false, true, true),
-                DiffRequest.Parse("diff", args, false));
-            Assert.Null(DiffRequest.Parse("diff", args, true));
-        }
-        Assert.Null(DiffRequest.Parse("diff", [format, "-z", "--", "a", "-"], false));
-    }
-
-    [Fact]
-    public void ObjectIdsRequireAnUnambiguousComparison()
-    {
-        string oid = new('a', 40);
-        string[] flags = ["--name-only", "-z"];
-        foreach (var args in new string[][] {
-            [.. flags, oid], [.. flags, "HEAD", oid, "--"],
-            [.. flags, oid[..12], "--"], [.. flags, oid + "b", "--"],
-            [.. flags, "--cached", oid], [.. flags, "--staged", oid, "file"],
-            [.. flags, oid, "--", ":(attr:lang)file"], [.. flags, oid, "--", "../outside"],
-            ["--name-only", oid, "--"], ["--quiet", "-z", oid, "--"]
-        })
-            Assert.Null(DiffRequest.Parse("diff", args, false));
-        Assert.Null(DiffRequest.Parse("diff-index", [.. flags, oid, "--"], false));
-        Assert.Null(DiffRequest.Parse("diff-files", [.. flags, oid, "--"], false));
-        Assert.Equal(new DiffRequest(oid, true, true, false),
-            DiffRequest.Parse("diff-index", ["--cached", "-z", oid, "--"], true));
-        Assert.Equal(new DiffRequest(oid, true, false, false),
-            DiffRequest.Parse("diff", ["--staged", "--name-status", oid, "--"], true));
-        Assert.Equal(new DiffRequest(null, true, false, false),
-            DiffRequest.Parse("diff", ["--cached", "--name-only", "--", "--exit-code"], true));
-    }
-
-    [Fact]
-    public void RawPlumbingAndFilterSetsKeepGitInChargeOfDiffcore()
-    {
-        Assert.Equal(new DiffRequest(null, false, false, false),
-            DiffRequest.Parse("diff-files", [], true));
-        Assert.Equal(new DiffRequest("HEAD", false, true, false),
-            DiffRequest.Parse("diff-index", ["--diff-filter=ACMR", "-z", "HEAD"], true));
-        Assert.Equal(new DiffRequest(null, false, false, true),
-            DiffRequest.Parse("diff", ["-M75%", "--diff-filter", "dR*", "--quiet"], false));
-        Assert.Null(DiffRequest.Parse("diff", ["-M", "--diff-filter=AM"], false));
-        Assert.Null(DiffRequest.Parse("diff-index", ["-z"], true));
-        Assert.Null(DiffRequest.Parse("diff-files", ["--cached"], true));
-        Assert.Null(DiffRequest.Parse("diff-files", ["--diff-filter=Q"], true));
-        Assert.Null(DiffRequest.Parse("diff-files", ["--find-copies-harder"], true));
-    }
-
-    [Theory]
-    [InlineData("--ignore-submodules=none")]
-    [InlineData("--ignore-submodules=untracked")]
-    [InlineData("--ignore-submodules=all")]
-    [InlineData("--ignore-submodules")]
-    public void WholeTreePoliciesNeedGitFormatting(string policy)
-    {
-        string[] args = ["--porcelain=v2", "-z", "-uall", policy];
-        var request = Assert.IsType<StatusRequest>(StatusRequest.Parse(args, false, false, false));
-        Assert.Equal(("all", StatusFormat.V2, true, StatusOutput.Exact),
-            (request.Mode, request.Format, request.Nul, request.Output));
-        Assert.True(request.Ordinary && request.ExplicitPolicy);
-        Assert.Null(StatusRequest.Parse(args, true, false, false));
-        Assert.Null(StatusRequest.Parse([.. args, "--", "a"], false, false, false));
-    }
-
-    [Fact]
-    public void ExplicitNoIgnoredKeepsTheFilterGuardButUsesOrdinaryRecords()
-    {
-        string[] args = ["--porcelain=2", "-z", "--ignored=traditional", "--ignored=no"];
-        foreach (bool optional in new[] { false, true })
-        {
-            var request = Assert.IsType<StatusRequest>(StatusRequest.Parse(args, optional, false, false));
-            Assert.Equal(StatusOutput.Records, request.Output);
-            Assert.True(request.ExplicitPolicy && request.Ordinary);
-            Assert.Equal(StatusOutput.Exact,
-                StatusRequest.Parse([.. args, "--", "one"], optional, false, false)!.Output);
-        }
-    }
-
-    [Fact]
-    public void FinalStatusFormatControlsDisplayAndWorkingTreeScope()
-    {
-        static StatusRequest? Parse(params string[] args) =>
-            StatusRequest.Parse(args, false, false, false, "all");
-
-        var mixed = Parse("-szbuno", "--porcelain=2", "--no-untracked-files")!;
-        Assert.Equal(StatusFormat.V2, mixed.Format);
-        Assert.Equal("all", mixed.Mode);
-        Assert.True(mixed.Nul && mixed.MachineReadable && mixed.Ordinary);
-        Assert.Equal(StatusOutput.WithHeaders, mixed.Output);
-        var shortForm = Parse("--porcelain=2", "-vsz", "--no-null")!;
-        Assert.False(shortForm.Nul || shortForm.MachineReadable);
-        Assert.Equal(StatusFormat.Short, shortForm.Format);
-        Assert.Equal(StatusOutput.Records, shortForm.Output);
-        var scoped = Parse("src", "-zuall", "--", "-uno")!;
-        Assert.True(scoped.HasPaths && scoped.Nul);
-        Assert.False(scoped.Ordinary);
-        Assert.Equal("all", scoped.Mode);
-        Assert.Equal(StatusOutput.Exact, scoped.Output);
-        Assert.Null(Parse("-usb"));
-        Assert.Null(Parse("-vv", "--long"));
-        Assert.Null(Parse("--long", "--null"));
-        Assert.Null(Parse("--ignore-submodules=invalid"));
-        Assert.Null(Parse("--unknown"));
-        Assert.Null(StatusRequest.Parse(["--column"], false, true, false));
-    }
-
-    [Fact]
-    public void LiteralWritersKeepTheirLockChecks()
-    {
-        var route = Route.Parse(["--literal-pathspecs", "add", "--", "[ab]"], false);
-        Assert.Equal(Operation.Forward, route.Operation);
-        Assert.True(IndexLock.MayWrite(route));
-    }
-
-    [Theory]
-    [InlineData("checkout-index", "-u")]
-    [InlineData("checkout-index", "--index")]
+    [InlineData("--version")]
+    [InlineData("--help")]
+    [InlineData("help", "status")]
+    [InlineData("-C", "dir", "-C", "", "status", "-szbuno", "--porcelain=2", "--")]
+    [InlineData("-C", "self", "status", "--", "--help")]
+    [InlineData("-c", "alias.test=status --short", "test")]
+    [InlineData("--no-optional-locks", "status", "--ignored=matching", "--", "self", "--")]
+    [InlineData("--literal-pathspecs", "add", "--", "[ab]")]
+    [InlineData("--no-replace-objects", "ls-files", "--stage", "-z", "--", "self")]
+    [InlineData("ls-files", "--others", "--exclude-standard", "--", "-oz", "dir/path")]
+    [InlineData("diff", "--name-status", "-z", "HEAD", "--", ":(top,glob)**/*.h", "--cached")]
+    [InlineData("diff-index", "--cached", "--diff-filter=ACMR", "-z", "HEAD")]
+    [InlineData("diff-files", "--find-copies-harder", "--quiet")]
+    [InlineData("check-attr", "--stdin", "-z", "--all")]
+    [InlineData("check-ignore", "--stdin", "--verbose")]
     [InlineData("checkout-index", "-fquz", "--stdin")]
-    [InlineData("checkout-index", "--ind", "--", "--no-index")]
-    [InlineData("checkout-index", "--no-index", "-u", "--prefix=")]
-    [InlineData("checkout-index", "--temp", "--no-temp", "-u")]
-    [InlineData("checkout-index", "-u", "--stage", "2")]
+    [InlineData("update-index", "--refresh", "--", "--really-refresh")]
+    [InlineData("rev-parse", "--sq-quote", "", "a \"b\"", "two words\\", "中文")]
+    [InlineData("hash-object", "--stdin")]
+    [InlineData("fastgit", "stats")]
+    public void OrdinaryGitKeepsEveryArgumentAndStream(params string[] args)
+    {
+        Assert.Null(Route.Parse(args));
+        var start = Git.ForwardInfo(@"C:\Tools\Git\cmd\git.exe", args);
+        Assert.Equal(args, start.ArgumentList);
+        Assert.Empty(start.WorkingDirectory);
+        Assert.False(start.UseShellExecute);
+        Assert.False(start.RedirectStandardInput);
+        Assert.False(start.RedirectStandardOutput);
+        Assert.False(start.RedirectStandardError);
+    }
+
+    [Fact]
+    public void GitHandlesMissingArgumentsAndInvalidDirectories()
+    {
+        Assert.Null(Route.Parse([]));
+        Assert.Null(Route.Parse(["-C"]));
+        Assert.Null(Route.Parse(["-C", "bad\0path", "status"]));
+        Assert.Null(Route.Parse(["-P", "--no-optional-locks"]));
+    }
+
+    [Fact]
+    public void OnlyManagementResolvesChainedDirectories()
+    {
+        var root = Path.GetFullPath(Path.GetTempPath());
+        var route = Assert.IsType<Route>(Route.Parse(["-C", root, "-P", "-C", "parent",
+            "--no-optional-locks", "-C", "", "-C", "../work tree", "self", "check", "--", "-h"]));
+        Assert.Equal(Path.Combine(root, "work tree"), route.Root);
+        Assert.Equal(new[] { "check", "--", "-h" }, route.Args);
+        Assert.False(route.Passive);
+        Assert.Null(Help.Local(route));
+    }
+
+    [Theory]
+    [InlineData("stats")]
+    [InlineData("status")]
+    [InlineData("stop")]
+    public void PassiveManagementWorksWithoutAnExistingRepository(string command)
+    {
+        string missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var route = Assert.IsType<Route>(Route.Parse(["-C", missing, "self", command]));
+        Assert.Equal(missing, route.Root);
+        Assert.True(route.Passive);
+        Assert.Null(Help.Local(route));
+    }
+
+    [Fact]
+    public void LocalHelpAndExplainDoNotExecuteGit()
+    {
+        var help = Assert.IsType<Route>(Route.Parse(["help", "self"]));
+        Assert.Contains("verify", Assert.IsType<Result>(Help.Local(help)).Utf8);
+        var route = Assert.IsType<Route>(Route.Parse(["self", "explain", "--", "status", "--help"]));
+        Assert.Contains("Native Git", Assert.IsType<Result>(Help.Local(route)).Utf8);
+        var invalid = Assert.IsType<Route>(Route.Parse(["self", "unknown"]));
+        Assert.Equal(2, Assert.IsType<Result>(Help.Local(invalid)).Code);
+    }
+
+    [Fact]
+    public void BuiltinAliasesOnlyAcceptTheCurrentInstallationsExecPath()
+    {
+        const string root = @"D:\Program Files\Git";
+        const string exec = "D:/Program Files/Git/ucrt64/libexec/git-core";
+        var env = new Dictionary<string, string?>
+        {
+            ["PATH"] = exec + ";" + root + @"\ucrt64\bin",
+            ["GIT_EXEC_PATH"] = exec
+        };
+        Assert.Equal(0, Git.AliasPrefix(env, root));
+        env["FASTGIT_BUILTIN_ALIAS"] = "1";
+        Assert.Equal(exec.Length + 1, Git.AliasPrefix(env, root));
+        Assert.Equal(0, Git.AliasPrefix(env, root + "-other"));
+        env["PATH"] = exec + "-other;" + env["PATH"];
+        Assert.Equal(0, Git.AliasPrefix(env, root));
+    }
+
+    [Fact]
+    public void ManagementNeedsTheMatchingInstallationLayout()
+    {
+        var dir = Directory.CreateTempSubdirectory("fastgit-cli-");
+        try
+        {
+            string CreateFile(string relative)
+            {
+                string file = Path.Combine(dir.FullName, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                File.WriteAllBytes(file, Array.Empty<byte>());
+                return file;
+            }
+
+            string launcher = CreateFile(@"cmd\git.exe");
+            Assert.Null(Git.BundleRoot(launcher));
+            CreateFile(@"ucrt64\bin\fastgit-client.dll");
+            string service = CreateFile(@"ucrt64\libexec\fastgit\fastgit-daemon.exe");
+            Assert.Null(Git.BundleRoot(launcher));
+            CreateFile(@"ucrt64\libexec\fastgit\fastgit-daemon.build");
+            Assert.Equal(dir.FullName, Git.BundleRoot(launcher));
+            Assert.Equal(dir.FullName, Git.BundleRoot(service));
+            foreach (string path in new[] { @"bin\git.exe", @"ucrt64\bin\git.exe",
+                @"ucrt64\libexec\git-core\git.exe" })
+                Assert.Equal(dir.FullName, Git.BundleRoot(CreateFile(path).Replace('\\', '/')));
+            Assert.Null(Git.BundleRoot(CreateFile(@"third-party\bin\git.exe")));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("add", "--", "[ab]")]
+    [InlineData("update-index", "--refresh")]
+    [InlineData("update-index", "--really-refresh", "--", "file")]
     [InlineData("sparse-checkout", "init")]
     [InlineData("sparse-checkout", "set")]
     [InlineData("sparse-checkout", "add")]
@@ -143,26 +146,16 @@ public sealed class ReadRequestTests
     [InlineData("merge-recursive-ours", "--", "HEAD", "topic")]
     [InlineData("merge-recursive-theirs", "--", "HEAD", "topic")]
     [InlineData("merge-subtree", "base", "--", "HEAD", "topic")]
-    public void IndexWritersKeepTheirLockChecks(params string[] args)
-    {
-        var route = Route.Parse(args, false);
-        Assert.Equal(Operation.Forward, route.Operation);
-        Assert.True(IndexLock.MayWrite(route));
-    }
+    public void ExplicitNativeWritersKeepTheirLockChecks(params string[] args) =>
+        Assert.True(IndexLock.MayWrite(args[0], args[1..]));
 
     [Theory]
-    [InlineData("checkout-index")]
-    [InlineData("checkout-index", "--", "-u", "--index")]
-    [InlineData("checkout-index", "-uf", "--no-index")]
-    [InlineData("checkout-index", "-u", "--no-ind")]
-    [InlineData("checkout-index", "-u", "--temp")]
-    [InlineData("checkout-index", "-u", "--prefix=dest/")]
-    [InlineData("checkout-index", "-u", "--prefix", "--no-prefix")]
-    [InlineData("checkout-index", "--prefix", "-u")]
-    [InlineData("checkout-index", "--stage=all", "-u")]
-    [InlineData("checkout-index", "-u", "--stage", "all")]
-    [InlineData("checkout-index", "-u", "--te")]
-    [InlineData("checkout-index", "-u", "--unknown")]
+    [InlineData("status")]
+    [InlineData("add", "-n", "--", "file")]
+    [InlineData("update-index", "--show-index-version")]
+    [InlineData("update-index", "--show-index-v")]
+    [InlineData("update-index", "--test-untracked-cache")]
+    [InlineData("update-index", "--test-u")]
     [InlineData("sparse-checkout", "list")]
     [InlineData("sparse-checkout", "check-rules")]
     [InlineData("sparse-checkout", "clean", "--dry-run")]
@@ -174,85 +167,90 @@ public sealed class ReadRequestTests
     [InlineData("merge-recursive", "--", "HEAD", "topic", "extra")]
     [InlineData("merge-recursive", "--unknown", "--", "HEAD", "topic")]
     [InlineData("merge-subtree", "--", "--", "HEAD", "topic")]
-    public void ReadOnlyIndexCommandsDoNotQueue(params string[] args)
+    public void ReadOnlyNativeCommandsDoNotQueue(params string[] args) =>
+        Assert.False(IndexLock.MayWrite(args[0], args[1..]));
+
+    [Theory]
+    [InlineData("--fsmonitor")]
+    [InlineData("--fsmonitor-v")]
+    [InlineData("--no-fsmonitor")]
+    [InlineData("--no-fsmonitor-valid")]
+    public void MonitorFlagEditsLeaveUnrelatedEntriesAlone(string option)
     {
-        var route = Route.Parse(args, false);
-        Assert.Equal(Operation.Forward, route.Operation);
-        Assert.False(IndexLock.MayWrite(route));
+        Assert.True(IndexLock.EditsMonitorFlags(["-q", option, "file"]));
+        Assert.False(IndexLock.EditsMonitorFlags(["--refresh", "--", option]));
+        Assert.False(IndexLock.EditsMonitorFlags(["--force-write-index", "--no-ignore-missing"]));
+    }
+
+    [Theory]
+    [InlineData(20)]
+    [InlineData(32)]
+    public void VerifyChecksEachGitIndexFieldAndTheCompleteListing(int size)
+    {
+        const string name = "dir/文件 [1]";
+        var index = GitIndex.Parse(Create(2, [Entry(name, hashLength: size, stage: 1),
+            Entry(name, hashLength: size, stage: 3, mode: 0x81ed)], size), size);
+        string id = Convert.ToHexStringLower(Enumerable.Range(1, size).Select(i => (byte)i).ToArray());
+        byte[] listing = Encoding.UTF8.GetBytes($"100644 {id} 1\t{name}\0" +
+            $"100755 {id} 3\t{name}\0");
+        Assert.True(Matches(index, listing));
+        Assert.False(Matches(index, listing[..^1]));
+        Assert.False(Matches(index, [.. listing, 0]));
+        Assert.False(Matches(index, []));
+        foreach (int pos in new[] { 0, 6, 7, 8, 7 + size * 2, 8 + size * 2, 9 + size * 2,
+            10 + size * 2, listing.Length - 2 })
+        {
+            listing[pos] ^= 1;
+            Assert.False(Matches(index, listing));
+            listing[pos] ^= 1;
+        }
     }
 
     [Fact]
-    public void OptionLikeFileNamesDoNotAffectTheRequest()
+    public void VerificationReadsLongUtf8PathsAcrossShortPipeReads()
     {
-        var request = Assert.IsType<StatusRequest>(StatusRequest.Parse(
-            ["-uno", "--", "-z", "-uall", "--ignored=no"], false, false, false));
-        Assert.Equal("no", request.Mode);
-        Assert.True(request.HasPaths);
-        Assert.False(request.Nul || request.Ordinary || request.ExplicitPolicy);
-        Assert.Equal(new WorktreeListing(null, false, false, true, false, false), WorktreeListing.Parse(
-            ["--others", "--exclude-standard", "--", "-z", "dir/file"]));
-        Assert.Equal(new WorktreeListing(null, false, false, true, false, false), WorktreeListing.Parse(
-            ["--others", "--", "--exclude-standard", "-oz"]));
-        Assert.Null(WorktreeListing.Parse(["--exclude-standard", "--", "-oz"]));
+        string path = string.Concat(Enumerable.Repeat("dir/", 300)) + "末尾";
+        var index = GitIndex.Parse(Create(4, [Entry(path, 4)], skipHash: true));
+        const string id = "0102030405060708090a0b0c0d0e0f1011121314";
+        byte[] listing = Encoding.UTF8.GetBytes($"100644 {id} 0\t{path}\0");
+        using var stream = new ShortReads(listing);
+        Assert.True(Inspection.MatchesIndex(index, stream));
     }
 
-    [Theory]
-    [InlineData("-oz")]
-    [InlineData("-zo")]
-    public void OnlyMatchingWholeTreeListingsCanShareStatus(string flags)
+    private sealed class ShortReads(byte[] bytes) : MemoryStream(bytes)
     {
-        var exact = new WorktreeListing(null, true, false, true, false, false);
-        Assert.Equal(exact, WorktreeListing.Parse([flags]));
-        Assert.Equal(exact, WorktreeListing.Parse([flags, "--exclude-standard", "--directory"]));
-        Assert.Equal(exact, WorktreeListing.Parse([flags, "--exclude-standard", "--", "dir"]));
-        Assert.Equal(new WorktreeListing("all", true, false, true, false, false), WorktreeListing.Parse(
-            [flags, "--exclude-standard", "--full-name"]));
-        Assert.Equal(new WorktreeListing("normal", true, false, true, false, false), WorktreeListing.Parse(
-            ["--directory", flags, "--no-empty-directory", "--exclude-standard"]));
-        Assert.Equal(new WorktreeListing(null, true, true, true, false, false), WorktreeListing.Parse(
-            [flags, "--", "dir/file", ":(top,glob)src/**"]));
-    }
-
-    [Theory]
-    [InlineData("-coz")]
-    [InlineData("-ioz")]
-    [InlineData("-otz")]
-    [InlineData("-ovz")]
-    public void MixedListingsKeepNativeOutput(string flags)
-    {
-        Assert.Equal(new WorktreeListing(null, true, false, true, false, false),
-            WorktreeListing.Parse([flags, "--exclude-standard"]));
-    }
-
-    [Theory]
-    [InlineData("-d", false, false, true)]
-    [InlineData("--deleted", false, false, true)]
-    [InlineData("-mdz", false, true, true)]
-    [InlineData("--modified", false, true, false)]
-    [InlineData("-k", true, false, false)]
-    [InlineData("--killed", true, false, false)]
-    [InlineData("-comz", true, true, false)]
-    [InlineData("-otdk", true, false, true)]
-    public void WorktreeListingsKeepTheirChecks(string flags, bool enumerate,
-        bool modified, bool deleted)
-    {
-        var request = Assert.IsType<WorktreeListing>(
-            WorktreeListing.Parse([flags, "--exclude-standard", "--", "-m"]));
-        Assert.Null(request.Mode);
-        Assert.Equal((enumerate, modified, deleted),
-            (request.Enumerate, request.Modified, request.Deleted));
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..Math.Min(7, buffer.Length)]);
     }
 
     [Fact]
-    public void UnsupportedListingInputsStayWithGit()
+    public void AVerifiedEmptyIndexCannotHideEntries()
     {
-        foreach (var args in new string[][] {
-            ["-io"], ["-cio", "--exclude-standard"], ["-of"], ["-oz", "-"],
-            ["-iom", "--exclude-standard"], ["-dci", "--exclude-standard"], ["-m", "--eol"],
-            ["-oz", "--exclude-from=file"], ["-o", "--exclude-per-directory=.rules"],
-            ["-o", "--exclude-standard", "--exclude-standard"], ["-oz", "--", "../file"],
-            ["-oz", "--", ":(attr:lang)file"], ["-oz", "--", ".git/config"]
-        })
-            Assert.Null(WorktreeListing.Parse(args));
+        Assert.True(Matches(null, []));
+        Assert.False(Matches(null, "file\0"u8.ToArray()));
+        var index = GitIndex.Parse(Create(2, []));
+        Assert.True(Matches(index, []));
+        Assert.False(Matches(index, "file\0"u8.ToArray()));
+    }
+
+    private static bool Matches(GitIndex? index, byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes);
+        return Inspection.MatchesIndex(index, stream);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(131072, true)]
+    [InlineData(131073, false)]
+    [InlineData(524288, false)]
+    public async Task InspectionDrainsBothSmallAndOversizedReplies(int size, bool fits)
+    {
+        const int limit = 131072;
+        using var source = new MemoryStream(new byte[size]);
+        using var output = new MemoryStream();
+        Assert.Equal(fits, await Git.Capture(source, output, limit));
+        Assert.Equal(source.Length, source.Position);
+        Assert.True(output.Length <= limit);
+        if (fits) Assert.Equal(source.Length, output.Length);
     }
 }

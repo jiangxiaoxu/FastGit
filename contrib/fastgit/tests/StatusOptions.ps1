@@ -27,72 +27,75 @@ function Invoke-Native([string[]]$Command, [int]$Exit = 0, [string]$IndexFile) {
 	Invoke-Program $Git $Command -Environment $envs -ExpectedExit $Exit
 }
 
-function Assert-Status([string[]]$Options, [string[]]$Config = @(), [string]$Pattern,
-	[switch]$Native, [int]$Exit = 0) {
+function Assert-NativeStatus([string[]]$Query, $Expected, [switch]$Write, [switch]$PassThru) {
+	$trace = "$sandbox/$([guid]::NewGuid()).jsonl"
+	$envs = $settings + @{ GIT_TRACE2_EVENT = $trace.Replace('\', '/') }
+	$actual = Invoke-Program $client $Query -Environment $envs -ExpectedExit -1
+	Assert-ProgramEqual $actual $Expected "$Query"
+	# Git must execute once, even when every cache request hits. Check
+	# rendering separately, since parse failures never reach the printer.
+	$events = [File]::ReadLines($trace) | ConvertFrom-Json
+	$commands = @($events | Where-Object event -CEQ 'cmd_name' | Where-Object name -CEQ 'status')
+	if ($commands.Count -ne 1) { throw "$Query ran $($commands.Count) times" }
+	$regions = $events | Where-Object event -CEQ 'region_enter' | Where-Object sid -CEQ $commands[0].sid
+	$prints = @($regions | Where-Object category -CEQ 'status' | Where-Object label -CEQ 'print')
+	$writes = @($regions | Where-Object category -CEQ 'index' | Where-Object label -CEQ 'do_write_index')
+	if ((!$Expected.ExitCode -and $prints.Count -ne 1) -or $writes.Count -ne [int]$Write.IsPresent) {
+		throw "$Query printed $($prints.Count) times and wrote $($writes.Count) indexes"
+	}
+	if ([File]::Exists("$index.lock") -or (!$Write -and
+		([File]::GetLastWriteTimeUtc($index) -ne $mtime -or
+		 ![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))))) {
+		throw "Unexpected index change or lock for $Query"
+	}
+	if ($PassThru) { $trace }
+}
+
+function Assert-Status([string[]]$Options, [string[]]$Config = @(), [string]$Pattern, [int]$Exit = 0) {
 	$query = @('--no-optional-locks') + $Config + 'status' + $Options
 	$expected = Invoke-Native $query $Exit
 	if ($Pattern -and $utf8.GetString($expected.Stdout) -cnotmatch $Pattern) {
 		throw "Unexpected Git fixture for $query. Expected /$Pattern/"
 	}
-	Invoke-MonitoredTrial {
-		$before = Get-Stats
-		foreach ($pass in 1, 2) {
-			$actual = Invoke-Program $client $query -Environment $settings -ExpectedExit -1
-			Assert-ProgramEqual $actual $expected "$query"
-			if ([File]::Exists("$index.lock") -or [File]::GetLastWriteTimeUtc($index) -ne $mtime -or
-				![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
-				throw "Read changed the index for $query"
-			}
-			$after = Get-Stats
-			if (!$after.running -or !$after.watching -or $after.indexWrites -or
-				($before.running -and $after.pid -ne $before.pid)) {
-				throw "Lost the read-only watch for $query"
-			}
-			if ($Native -or $Exit) {
-				if ($after.hits -ne $before.hits -or ($Native -and
-					($after.misses -ne $before.misses -or $after.gitCalls -ne $before.gitCalls))) {
-					throw "Unexpected daemon query for $query"
-				}
-			} elseif ($before.running -and $after.forwarded -ne $before.forwarded) {
-				throw "Unexpected fallback for $query. $($after.lastFallback)"
-			} elseif ($pass -eq 2) {
-				Assert-ReadContinuity $before $after "$query" -DeferredDelete
-				if ($after.hits -ne $before.hits + 1 -or $after.misses -ne $before.misses -or
-					$after.gitCalls -ne $before.gitCalls -or $after.overflows -ne $before.overflows -or
-					$after.fullScans -ne $before.fullScans) {
-					$data = @($before, $after) | ConvertTo-Json -Compress
-					throw "Expected a hot reply for $query. $data"
-				}
-			}
-			$before = $after
-		}
-	}
+	Assert-NativeStatus $query $expected
+	Assert-NativeStatus $query $expected
 }
 
-function Assert-EquivalentStatus([string[]]$Seed, [string[]]$Query) {
-	$expected = Invoke-Native $Seed
-	Assert-ProgramEqual (Invoke-Native $Query) $expected "Git options $Query"
-	Invoke-MonitoredTrial {
-		$before = Get-HotReadStats {
-			Assert-ProgramEqual (Invoke-Program $client $Seed -Environment $settings) $expected "$Seed"
-			Get-Stats
+function Assert-ReusedData([string[]]$Seed, [string[]]$Query, [switch]$Different, [switch]$NoUntracked) {
+	$first = Invoke-Native $Seed
+	$expected = Invoke-Native $Query
+	if ($Different) {
+		if ([Linq.Enumerable]::SequenceEqual($first.Stdout, $expected.Stdout)) {
+			throw "Git did not change the display for $Query"
 		}
-		Assert-ProgramEqual (Invoke-Program $client $Query -Environment $settings) $expected "$Query"
+	} else {
+		Assert-ProgramEqual $expected $first "Git options $Query"
+	}
+	Invoke-MonitoredTrial {
+		Assert-NativeStatus $Seed $first
+		if ($bundled) { $before = Get-Stats }
+		$trace = Assert-NativeStatus $Query $expected -PassThru
+		if (!$bundled) { return }
 		$after = Get-Stats
 		Assert-ReadContinuity $before $after "$Query" -DeferredDelete
-		if ($after.hits -ne $before.hits + 1 -or $after.gitCalls -ne $before.gitCalls -or
-			$after.misses -ne $before.misses -or $after.fullScans -ne $before.fullScans -or
-			$after.forwarded -ne $before.forwarded -or $after.indexWrites -or
-			[File]::GetLastWriteTimeUtc($index) -ne $mtime -or
-			![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
-			throw "Equivalent options did not share a read-only result for $Query"
+		# A server hit alone does not prove that Git used the data.
+		$tracked = Get-FastGitTraceValue $trace 'tracked/hits'
+		$directory = Get-FastGitTraceValue $trace 'directory/hit'
+		if (!$after.running -or !$after.watching -or $before.pid -ne $after.pid -or
+			$after.overflows -ne $before.overflows -or
+			($after.journal -and ($after.trackedHits -ne $before.trackedHits + 1 -or $tracked -lt 1)) -or
+			(!$NoUntracked -and $directory -ne 1) -or
+			$after.directoryHits -ne $before.directoryHits + [int](!$NoUntracked) -or
+			$after.directoryMisses -ne $before.directoryMisses) {
+			$data = @($before, $after) | Select-Object pid, journal, trackedHits, trackedMisses,
+				directoryHits, directoryMisses, overflows, lastGap | ConvertTo-Json -Compress
+			throw "Expected data reuse for $Query. Tracked $tracked, directory $directory. $data"
 		}
 	}
 }
 
 function Test-ObjectLoss {
-	# HEAD and the index never move. Exercise both the combined headers
-	# and a records-only view with no cached Git text.
+	# A warm worktree cannot hide a missing object under an unchanged HEAD.
 	$records = '--porcelain=v2', '-z'
 	Assert-Status $records
 	foreach ($case in 'tree', 'commit', 'overwrite') {
@@ -115,8 +118,7 @@ function Test-ObjectLoss {
 			}
 			$query = @('--no-optional-locks', 'status') + $options
 			$expected = Invoke-Native $query 128
-			$actual = Invoke-Program $client $query -Environment $settings -ExpectedExit -1
-			Assert-ProgramEqual $actual $expected "object loss ($case)"
+			Assert-NativeStatus $query $expected
 		} finally {
 			[File]::Move($saved, $object, $true)
 		}
@@ -125,7 +127,7 @@ function Test-ObjectLoss {
 }
 
 function Test-OptionalRefresh {
-	# One Git batch must distinguish same-length edits from stat-only
+	# Git must distinguish same-length edits from stat-only
 	# touches while retaining the unrelated staged changes in this repo.
 	[void][Directory]::CreateDirectory("$repo/.git/info")
 	[File]::WriteAllText("$repo/.git/info/attributes", "*.txt text eol=lf`n")
@@ -134,9 +136,6 @@ function Test-OptionalRefresh {
 	}
 	[File]::WriteAllText("$repo/second.txt", "edit`n")
 	[File]::SetLastWriteTimeUtc("$repo/second.txt", $stamp.AddMinutes(6))
-	# Ref transitions can leave a scoped view with no complete stat plan.
-	# Start a fresh read-only view before asking for an optional write.
-	$null = Invoke-Program $Exe @('self', 'cache', 'invalidate') -Environment $settings
 	Assert-Status @('-szbuall')
 	# Compare a single optional write with Git on an identical private index.
 	$query = 'status', '-szbuall'
@@ -144,18 +143,16 @@ function Test-OptionalRefresh {
 	[File]::Copy($index, $copy)
 	$staged = Invoke-Native @('ls-files', '--stage', '-z')
 	$expected = Invoke-Native $query -IndexFile $copy
-	$before = Get-Stats
-	$actual = Invoke-Program $client $query -Environment $settings
-	$after = Get-Stats
-	Assert-ProgramEqual $actual $expected "$query"
-	if ($after.gitCalls -ne $before.gitCalls + 2) {
-		throw 'Expected one attribute lookup and a single batched content check'
+	if ([Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($copy))) {
+		throw 'Expected Git to refresh a stat-only change'
 	}
-	if ($after.pid -ne $before.pid -or $after.indexWrites -ne $before.indexWrites + 1 -or
-		$after.forwarded -ne $before.forwarded -or [File]::Exists("$index.lock")) {
-		$data = @($before, $after) | Select-Object pid, hits, misses, forwarded, gitCalls,
-			statScans, indexTransitions, indexWrites, lastFallback, lastInvalidation | ConvertTo-Json -Compress
-		throw "Expected one daemon index write for $query. $data"
+	if ($bundled) { $before = Get-Stats }
+	Assert-NativeStatus $query $expected -Write
+	if ($bundled) {
+		$after = Get-Stats
+		if ($after.pid -ne $before.pid -or $after.writerChecks -ne $before.writerChecks) {
+			throw 'Optional status entered the explicit writer queue or restarted the service'
+		}
 	}
 	$debug = 'ls-files', '--debug'
 	Assert-ProgramEqual (Invoke-Native $debug) (Invoke-Native $debug -IndexFile $copy) 'refreshed stat'
@@ -215,9 +212,9 @@ try {
 	$options = $utf8.GetString($list.Stdout).Trim() -split '\s+' -cne '--'
 	if ($options.Count -lt 27) { throw "Incomplete status option list: $options" }
 	foreach ($option in $options) {
-		Assert-Status $option -Native:($option -ceq '--verbose')
+		Assert-Status $option
 	}
-	Assert-Status @('-vv', '--long') -Native -Pattern 'diff --git'
+	Assert-Status @('-vv', '--long') -Pattern 'diff --git'
 	Assert-Status @('-vvs', '--branch', '--no-ahead-behind')
 	Assert-Status @('-vv', '--porcelain=1', '--null', '-uall')
 	Assert-Status @('-szbuall') -Pattern '\?\? loose/一\0'
@@ -247,41 +244,44 @@ try {
 	Assert-Status @('-zuall') -Config @('-c', 'status.showUntrackedFiles=no') -Pattern 'loose/一\0'
 	Assert-Status @('--porcelain=2', '-uall') -Config @('-c', 'core.quotePath=false') -Pattern '\? loose/一\n'
 
-	$plain = '--no-optional-locks', 'status', '--porcelain=v2', '-zuall'
-	Assert-EquivalentStatus $plain ($plain + '--ignored=no')
-	Assert-EquivalentStatus $plain (@('-c', 'status.showUntrackedFiles=all',
+	# Git alone interprets abbreviations and aliases. Reuse the same
+	# metadata across both equivalent spellings and distinct printers.
+	$read = '--no-optional-locks', 'status'
+	$plain = $read + @('--porcelain=v2', '-zuall')
+	Assert-ReusedData $plain ($plain + '--ignored=no')
+	Assert-ReusedData $plain (@('-c', 'status.showUntrackedFiles=all',
 		'-c', 'status.branch=true', '--literal-pathspecs', '--no-optional-locks',
 		'status', '--porcelain=2', '--null'))
-	Assert-EquivalentStatus $plain (@('-c', 'core.quotePath=false') + $plain)
-	if ($bundled) {
-		# Only Git determines which abbreviations are valid. The first
-		# request for an equivalent spelling must already be a hit.
-		$read = '--no-optional-locks', 'status'
-		Assert-EquivalentStatus $plain ($read + @('--porc=2', '--untr=all',
-			'--no-bra', '--null', '--no-show-stash'))
-		Assert-EquivalentStatus ($plain + @('-b', '--no-ahead-behind')) ($read +
-			@('-zbuall', '--porc=v2', '--ahead-behind', '--no-ahead'))
-		Assert-EquivalentStatus ($read + @('--porcelain=2', '-unormal')) ($read +
-			@('--porc=2', '--untr=2'))
-		Assert-EquivalentStatus ($read + @('-sb', '-uall')) ($read +
-			@('--shor', '--no-bra', '--bran', '-u'))
-		Assert-Status @('--sho') -Exit 129
-	}
+	Assert-ReusedData $plain (@('-c', 'core.quotePath=false') + $plain)
+	Assert-ReusedData $plain ($read + @('--porc=2', '--untr=all',
+		'--no-bra', '--null', '--no-show-stash'))
+	Assert-ReusedData ($plain + @('-b', '--no-ahead-behind')) ($read +
+		@('-zbuall', '--porc=v2', '--ahead-behind', '--no-ahead'))
+	Assert-ReusedData ($read + @('--porcelain=2', '-unormal')) ($read +
+		@('--porc=2', '--untr=2'))
+	Assert-ReusedData ($read + @('-sb', '-uall')) ($read +
+		@('--shor', '--no-bra', '--bran', '-u'))
+	Assert-ReusedData $plain ($read + @('-vv', '--long', '-uall')) -Different
+	Assert-ReusedData ($plain + '-uno') ($read + @('-sb', '-uno')) -Different -NoUntracked
+	Assert-Status @('--sho') -Exit 129
 
 	# Move each ref independently, then remove a non-tip stash entry.
 	$headers = '--porcelain=2', '--branch', '--show-stash', '--ahead-behind', '-z'
-	$null = Invoke-Program $Exe @('self', 'cache', 'invalidate') -Environment $settings
 	Assert-Status @('--porcelain=v2', '-z')
 	Assert-Status $headers -Pattern '# branch.ab \+1 -1\0# stash 2\0'
-	$prior = Get-Stats
+	if ($bundled) { $prior = Get-Stats }
 	$null = Invoke-Native @('update-ref', 'refs/heads/upstream', 'HEAD^')
 	Assert-Status $headers -Pattern '# branch.ab \+1 -0\0# stash 2\0'
-	$next = Get-Stats
-	if ($bundled -and $next.overflows -eq $prior.overflows -and
-		($next.gitCalls -ne $prior.gitCalls + 1 -or
-		 $next.indexTransitions -ne $prior.indexTransitions -or
-		 $next.fullScans -ne $prior.fullScans -or $next.statScans -ne $prior.statScans)) {
-		throw 'An upstream-only update did more than recompute the status headers'
+	if ($bundled) {
+		$next = Get-Stats
+		if (Test-ReadReset $prior $next -DeferredDelete) {
+			Assert-ReusedData ($read + $headers) ($read + $headers)
+		} elseif ($next.pid -ne $prior.pid -or $next.overflows -ne $prior.overflows -or
+			$next.indexTransitions -ne $prior.indexTransitions -or
+			$next.directoryHits -ne $prior.directoryHits + 2 -or
+			($next.journal -and $next.trackedHits -ne $prior.trackedHits + 2)) {
+			throw 'An upstream-only update invalidated cached worktree data'
+		}
 	}
 	$null = Invoke-Native @('update-ref', 'refs/heads/main', 'upstream')
 	Assert-Status $headers -Pattern '# branch.ab \+0 -0\0# stash 2\0'
@@ -310,14 +310,20 @@ try {
 	[File]::AppendAllText("$repo/.git/config", "[color]`nstatus=never`n")
 	Assert-Status @('-vs') -Pattern '\A[^\e]*\z'
 	Test-OptionalRefresh
-	# Internal status readers disable FSMonitor. They must not hide a
-	# diagnostic from the deprecated setting that Git would have read.
+	# Git must diagnose the legacy setting even after warm status reads.
 	[File]::AppendAllText("$repo/.git/config", "[core]`nuseBuiltinFSMonitor=invalid`n")
 	$legacy = '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-z'
-	if ($bundled) { $legacy = @('-C', 'src') + $legacy }
-	$expected = Invoke-Native $legacy 128
-	Assert-ProgramEqual (Invoke-Program $client $legacy -Environment $settings -ExpectedExit 128) `
-		$expected 'legacy FSMonitor diagnostics'
+	foreach ($query in $legacy, (@('-C', 'src') + $legacy)) {
+		$expected = Invoke-Native $query 128
+		Assert-ProgramEqual (Invoke-Program $client $query -Environment $settings -ExpectedExit 128) `
+			$expected 'legacy FSMonitor diagnostics'
+	}
+	if (!$bundled) {
+		$stats = Invoke-Program $Exe @('self', 'stats', '--json') -Environment $settings
+		if (($utf8.GetString($stats.Stdout) | ConvertFrom-Json).running) {
+			throw 'Stock Git unexpectedly started a cache service'
+		}
+	}
 	Write-Host "Status passed for $($options.Count) public options, combinations, refs and refresh."
 } finally {
 	Remove-TestSandbox @($repo)

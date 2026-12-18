@@ -24,8 +24,9 @@ $listing = '--no-optional-locks', 'ls-files', '--others', '--exclude-standard', 
 
 function Read-View([string]$Context, $Before, [string]$Pattern, [switch]$Hit, [switch]$Others) {
 	$command = if ($Others) { $listing } else { $status }
-	$actual = Invoke-Program $client $command
-	$expected = Invoke-Program $Git $command
+	$trace = "$sandbox/$([guid]::NewGuid()).jsonl"
+	$actual = Invoke-Program $client $command -Environment @{ GIT_TRACE2_EVENT = $trace }
+	$expected = Invoke-Program $Git $command -Environment @{ FASTGIT_BYPASS = '1' }
 	Assert-ProgramEqual $actual $expected $Context
 	if ([File]::GetLastWriteTimeUtc($index) -ne $stamp -or
 		![Linq.Enumerable]::SequenceEqual([File]::ReadAllBytes($index), $initial)) {
@@ -36,20 +37,28 @@ function Read-View([string]$Context, $Before, [string]$Pattern, [switch]$Hit, [s
 		throw "Unexpected Git output for $Context. [$text]"
 	}
 	$after = Get-Stats
-	if (!$after.running -or !$after.watching -or (!$Others -and !$after.observedAt) -or
-		!$after.journal -or $after.forwarded -or
+	if (!$after.running -or !$after.watching -or !$after.journal -or
 		($Before -and ($after.pid -ne $Before.pid -or
-			$after.hits + $after.misses -le $Before.hits + $Before.misses))) {
+			$after.directoryHits + $after.directoryMisses -ne
+				$Before.directoryHits + $Before.directoryMisses + 1 -or
+			$after.trackedHits + $after.trackedMisses -ne
+				$Before.trackedHits + $Before.trackedMisses + [int](!$Others)))) {
 		throw "$Context lost journal monitoring. $($after | ConvertTo-Json -Compress)"
 	}
-	if ($Hit -and ($after.hits -le $Before.hits -or
-		$after.misses -ne $Before.misses -or $after.overflows -ne $Before.overflows -or
-		$after.baselineStarts -ne $Before.baselineStarts -or
-		$after.fullScans -ne $Before.fullScans -or $after.statScans -ne $Before.statScans)) {
-		$data = @($Before, $after) | Select-Object hits, misses, overflows,
-			fullScans, statScans, baselineStarts, lastGap, lastGapDetail, lastInvalidation,
+	if (!$Others -and $text.StartsWith('1 ') -and
+		(Get-FastGitTraceValue $trace 'tracked/checked') -lt 1) {
+		throw "$Context did not recheck the changed tracked file"
+	}
+	if ($Hit -and ($after.directoryHits -ne $Before.directoryHits + 1 -or
+		$after.overflows -ne $Before.overflows -or $after.baselineStarts -ne $Before.baselineStarts -or
+		(!$Others -and $Before.cleanEntries -gt 0 -and
+			($after.trackedHits -ne $Before.trackedHits + 1 -or
+				(Get-FastGitTraceValue $trace 'tracked/hits') -lt 1)) -or
+		($Others -and (Get-FastGitTraceValue $trace 'directory/hit') -ne 1))) {
+		$data = @($Before, $after) | Select-Object trackedHits, trackedMisses, directoryHits,
+			directoryMisses, cleanEntries, overflows, baselineStarts, lastGap, lastGapDetail, lastInvalidation,
 			recoveredDeletes, transientDirectories | ConvertTo-Json -Compress
-		throw "$Context lost the warm snapshot. $data"
+		throw "$Context lost validated cache data. $data"
 	}
 	$after
 }
@@ -102,13 +111,73 @@ function Test-MetadataClose([string]$Case) {
 		if ($delta -lt 1) { throw "Missing deferred close in $Case metadata" }
 	} else {
 		$detail = if ($Case -eq 'active') { 'delete in Git metadata' } else { 'delete history mismatch' }
-		if ($delta -or $after.fullScans -le $before.fullScans -or
+		if ($delta -or $after.directoryMisses -ne $before.directoryMisses + 1 -or
+			$after.directoryPublishes -ne $before.directoryPublishes + 1 -or
 			$after.overflows -le $before.overflows -or $after.baselineStarts -le $before.baselineStarts -or
 			$after.lastGap -cne 'USN missing parent' -or $after.lastGapDetail -cne $detail) {
 			throw "Expected a rebuild for $Case metadata. $($after | ConvertTo-Json -Compress)"
 		}
 	}
 	Write-Output "ReFS metadata close ($Case) passed. Recovered $delta."
+}
+
+function Test-IndexClose([string]$Case) {
+	$repo = "$sandbox/$Case"
+	Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
+	$index = "$repo/.git/index"
+	# Give the watched index Git's lock-and-rename history, even though
+	# the rest of the fixture was copied. Only the shadow uses File.Copy.
+	[File]::Delete($index)
+	$null = Invoke-Program $Git @('config', 'index.skipHash', 'true')
+	$null = Invoke-Program $Git @('add', '--', 'tracked.txt', 'anchor', 'leaf', 'Code')
+	$old = $initial = [File]::ReadAllBytes($index)
+	$stamp = [File]::GetLastWriteTimeUtc($index)
+	[File]::WriteAllText("$repo/tracked.txt", 'changed')
+	$before = Get-HotReadStats { Read-Status "$Case warmup" -Modified }
+	if (!$before.cleanEntries) { throw "No clean entries before $Case" }
+
+	[File]::WriteAllText("$repo/Code/stage.txt", 'new')
+	[File]::SetLastWriteTimeUtc("$repo/Code/stage.txt", [DateTime]::UnixEpoch.AddYears(50))
+	$add = 'add', '--', 'Code/stage.txt'
+	$target = $index
+	$program = $client
+	$options = @{}
+	if ($Case -eq 'shadow') {
+		$target = "$outside/shadow.index"
+		[File]::Copy($index, $target)
+		$program = $Git
+		$options.GIT_INDEX_FILE = $target
+	}
+	$reader = [File]::OpenHandle($target, [FileMode]::Open,
+		[FileAccess]::Read, [FileShare]'ReadWrite, Delete')
+	try {
+		$actual = Invoke-Program $program $add -Environment $options
+		$written = [File]::ReadAllBytes($target)
+		if ($Case -eq 'shadow') {
+			$pattern = '^1 \.M [^\0]+ tracked\.txt\0\? Code/stage\.txt\0$'
+		} else {
+			$initial = $written
+			$stamp = [File]::GetLastWriteTimeUtc($index)
+			$pattern = '^1 A\. [^\0]+ Code/stage\.txt\x001 \.M [^\0]+ tracked\.txt\0$'
+		}
+		# Consume the unlink while the old file is still open.
+		$held = Read-View "$Case replacement" $before $pattern -Hit
+	} finally { $reader.Dispose() }
+	$after = Read-View "$Case last close" $held $pattern -Hit
+	if ($after.recoveredDeletes -le $held.recoveredDeletes) {
+		throw "Missing deferred close after $Case index replacement"
+	}
+
+	# Keep the oracle's own replacement out of the two measured drains.
+	$copy = "$outside/$Case.reference"
+	[File]::WriteAllBytes($copy, $old)
+	$expected = Invoke-Program $Git $add -Environment @{ GIT_INDEX_FILE = $copy }
+	Assert-ProgramEqual $actual $expected "$Case add"
+	if (![Linq.Enumerable]::SequenceEqual($written, [File]::ReadAllBytes($copy)) -or
+		![Linq.Enumerable]::SequenceEqual($written, [File]::ReadAllBytes($target))) {
+		throw "Unexpected index bytes after $Case add"
+	}
+	Write-Output "ReFS index replacement ($Case) passed."
 }
 
 $sandbox = New-TestSandbox
@@ -123,9 +192,12 @@ try {
 	[void][Directory]::CreateDirectory("$seed/Code")
 	[void][Directory]::CreateDirectory($outside)
 	$null = Invoke-Program $Git @('init', '-q', '-b', 'main') $seed
-	[File]::WriteAllText("$seed/tracked.txt", 'base')
-	foreach ($path in 'anchor', 'leaf', 'Code/anchor', 'Code/leaf') {
+	# Copying the fixture changes creation times. Keep stable, non-racy
+	# entries outside the paths that each late close must invalidate.
+	$null = Invoke-Program $Git @('config', 'core.trustctime', 'false') $seed
+	foreach ($path in 'tracked.txt', 'anchor', 'leaf', 'Code/anchor', 'Code/leaf') {
 		[File]::WriteAllText("$seed/$path", 'base')
+		[File]::SetLastWriteTimeUtc("$seed/$path", [DateTime]::UnixEpoch.AddYears(50))
 	}
 	$null = Invoke-Program $Git @('add', '--', 'tracked.txt', 'anchor', 'leaf', 'Code') $seed
 	$null = Invoke-Program $Git @('-c', 'user.name=Test', '-c',
@@ -134,8 +206,9 @@ try {
 	$initial = [File]::ReadAllBytes($index)
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 	$before = Get-HotReadStats { Read-Status 'warmup' }
+	if (!$before.cleanEntries) { throw 'No clean tracked files in the ReFS fixture' }
 
-	foreach ($case in 'batch', 'split', 'wide', 'overflow', 'worktree', 'link') {
+	foreach ($case in 'batch', 'split', 'wide', 'large-copy', 'overflow', 'worktree', 'link') {
 		$parent = if ($case -eq 'worktree') { $repo } else { $outside }
 		$held = [Collections.Generic.List[IDisposable]]::new()
 		try {
@@ -146,14 +219,21 @@ try {
 				'batch' { 65 }
 				'split' { 128 }
 				'wide' { 129 }
+				'large-copy' { 1 }
 				'overflow' { 513 }
 				default { 4 }
 			}
 			foreach ($i in 1..$count) {
 				$tmp = "$parent/$case-$i.tmp"
 				$name = "$parent/$case-$i.bin"
-				[File]::WriteAllBytes($tmp, [byte[]](1, 2, 3, 4))
-				[File]::Move($tmp, $name)
+				if ($case -eq 'large-copy') {
+					# CopyFile can temporarily set SparseFile on a large index copy.
+					[File]::WriteAllText($tmp, 'x' * 327887)
+					[File]::Copy($tmp, $name)
+				} else {
+					[File]::WriteAllBytes($tmp, [byte[]](1, 2, 3, 4))
+					[File]::Move($tmp, $name)
+				}
 				$held.Add([File]::OpenHandle($name, [FileMode]::Open,
 					[FileAccess]::Read, [FileShare]'ReadWrite, Delete'))
 				[File]::Delete($name)
@@ -163,10 +243,10 @@ try {
 					$before = Read-Status "before closing $i files" $before -Hit
 				}
 			}
-			if ($case -eq 'split') {
+			if ($case -in 'split', 'large-copy') {
 				$before = Read-Status 'before last close' $before -Hit
 			}
-			if ($case -in 'split', 'wide', 'overflow') {
+			if ($case -in 'split', 'wide', 'large-copy', 'overflow') {
 				[File]::WriteAllText($tracked, 'edit')
 			} elseif ($case -eq 'worktree') {
 				[File]::WriteAllText($tracked, 'in-tree edit')
@@ -181,13 +261,15 @@ try {
 		} finally {
 			foreach ($handle in $held) { $handle.Dispose() }
 		}
-		$recover = $case -in 'batch', 'split', 'wide'
+		$recover = $case -in 'batch', 'split', 'wide', 'large-copy'
 		$after = Read-Status $case $before -Hit:$recover -Modified:($case -ne 'batch')
 		$delta = $after.recoveredDeletes - $before.recoveredDeletes
 		if ($recover -and $delta -lt $count) {
 			throw "$case recovered only $delta of $count deferred deletes"
 		}
-		if ($case -eq 'overflow' -and ($after.fullScans -ne $before.fullScans + 1 -or
+		if ($case -eq 'overflow' -and ($after.baselineStarts -ne $before.baselineStarts + 1 -or
+			$after.directoryMisses -ne $before.directoryMisses + 1 -or
+			$after.directoryPublishes -ne $before.directoryPublishes + 1 -or
 			$after.overflows -ne $before.overflows + 1 -or $delta -ne 0 -or
 			$after.lastGap -cne 'USN missing parent' -or
 			$after.lastGapDetail -cne 'delete file limit')) {
@@ -245,13 +327,9 @@ try {
 			$before = Read-View "before edit $leaf" $before $pattern
 			[File]::AppendAllText($file, ' edit')
 			if (!$others) { $pattern = "^1 \.M [^\0]+ $leaf\0$" }
-			$before = Get-HotReadStats { Read-View "edited $leaf" $before $pattern }
+			$before = Get-HotReadStats { Read-View "edited $leaf" $null $pattern }
 			if ($others) {
-				$shared = Read-View "shared $leaf" $before "^$leaf\0$" -Others -Hit
-				if (!$shared.observedAt -or $shared.untrackedScans -ne $before.untrackedScans) {
-					throw "Listing did not reuse the status snapshot for $leaf"
-				}
-				$before = $shared
+				$before = Read-View "shared $leaf" $before "^$leaf\0$" -Others -Hit
 			}
 
 			$changed = "^1 \.M [^\0]+ $anchor\x00"
@@ -277,7 +355,10 @@ try {
 	foreach ($case in 'main', 'active', 'named', 'common') {
 		Test-MetadataClose $case
 	}
+	foreach ($case in 'native', 'shadow') {
+		Test-IndexClose $case
+	}
 } finally {
 	Remove-TestSandbox @($repo, "$sandbox/main", "$sandbox/active",
-		"$sandbox/named", "$sandbox/linked")
+		"$sandbox/named", "$sandbox/linked", "$sandbox/native", "$sandbox/shadow")
 }

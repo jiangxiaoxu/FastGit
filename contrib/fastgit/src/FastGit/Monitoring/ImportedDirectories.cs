@@ -5,7 +5,7 @@ namespace FastGit;
 // Moving an initialized directory into a watch reports its name, but
 // not the individual writes made before the move. The volume journal
 // still reports those parents at their new locations. This evidence is
-// only good for one continuous read and one fully ignored root.
+// only good for one continuous read and one verified destination tree.
 internal sealed class ImportedDirectories
 {
     internal const int RecordLimit = 4096;
@@ -61,11 +61,22 @@ internal sealed class ImportedDirectories
         batch = journal.Batch;
     }
 
-    public bool CanRelist(JournalFence journal, IgnoredDirectories ignored,
-        List<PathChange> paths, HashSet<string> unmatched) =>
-        source == journal && batch == journal.Batch &&
-        !journal.LinksChanged && journal.Watches(ignored.Root) &&
-        Matches(paths, unmatched, ignored.VerifyRoot, journal.ResolveChild);
+    public bool CanRelist(JournalFence journal, string root,
+        List<PathChange> paths, HashSet<string> unmatched)
+    {
+        FileIdentity? original = null;
+        bool SameDirectory(string name)
+        {
+            if (FileIdentity.At(Path.Combine(root, name)) is not { } id)
+                return false;
+            original ??= id;
+            return original == id;
+        }
+
+        return source == journal && batch == journal.Batch &&
+            !journal.LinksChanged && journal.Watches(root) &&
+            Matches(paths, unmatched, SameDirectory, journal.ResolveChild);
+    }
 
     internal bool Matches(List<PathChange> paths, HashSet<string> unmatched,
         Func<string, bool> verifyRoot,
@@ -75,16 +86,16 @@ internal sealed class ImportedDirectories
             paths.Count is 0 or > ChildLimit) return false;
         string first = unmatched.First();
         int slash = first.IndexOf('/');
-        if (slash < 1 || !IgnoredDirectories.ValidPath(first)) return false;
+        if (slash < 1 || !RepositoryLayout.OrdinaryPath(first)) return false;
         string root = first[..slash];
         if (!verifyRoot(root)) return false;
         string prefix = root + "/";
         bool Inside(string path) => (path == root ||
             path.StartsWith(prefix, StringComparison.Ordinal)) &&
-            IgnoredDirectories.ValidPath(path);
+            RepositoryLayout.OrdinaryPath(path);
 
         // Reconstruct the original (case-sensitive) match. A second
-        // parent outside the ignored tree is unsafe even if the watch
+        // parent outside the imported tree is unsafe even if the watch
         // has already consumed a matching notification for it.
         var missing = new HashSet<string>(StringComparer.Ordinal);
         foreach (var parent in locations.Values)

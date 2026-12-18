@@ -87,6 +87,7 @@ try {
 	foreach ($name in 'old', 'outer', 'inner', 'later') {
 		[File]::WriteAllText("$repo/$name", $name)
 	}
+	[File]::SetLastWriteTimeUtc("$repo/old", [DateTime]::UtcNow.AddHours(-1))
 	$null = Invoke-Program $Git @('add', '--', 'old')
 	$seed = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
 		'commit', '-qm', 'base'

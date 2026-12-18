@@ -4,6 +4,18 @@ namespace FastGit;
 
 public sealed class DaemonProcessTests
 {
+    [Fact]
+    public void PrivateImagePathDoesNotDependOnTheCallersLongPathManifest()
+    {
+        var local = @"C:\" + new string('d', 257);
+        var share = @"\\server\share\" + new string('d', 245);
+        Assert.Equal(local[..259], DaemonProcess.ImagePath(local[..259]));
+        Assert.Equal(@"\\?\" + local, DaemonProcess.ImagePath(local));
+        Assert.Equal(@"\\?\" + local, DaemonProcess.ImagePath(local.Replace('\\', '/')));
+        Assert.Equal(@"\\?\UNC\" + share[2..], DaemonProcess.ImagePath(share));
+        Assert.Equal(@"\\?\" + local, DaemonProcess.ImagePath(@"\\?\" + local));
+    }
+
     [Theory]
     [InlineData(null, 1800000, 7200000)]
     [InlineData("", 1800000, 7200000)]

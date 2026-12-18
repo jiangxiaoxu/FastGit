@@ -29,10 +29,8 @@ public sealed class GitIndexTests
         Assert.True(index.ChecksumPresent);
         Assert.Empty(index.Extensions);
         Assert.Collection(index.Entries,
-            e => Assert.Equal(new IndexEntry("a", 12, 0x81a4, 0, true, version != 2, false,
-                0x87654321, 123456789, 0xfedcba98), e),
-            e => Assert.Equal(new IndexEntry("bb", 12 + firstSize, 0x81ed, 0, false, false, version != 2,
-                0x87654321, 123456789, 0xfedcba98), e));
+            e => Assert.Equal(new IndexEntry("a", 12, 0x81a4, 0, true, version != 2, false), e),
+            e => Assert.Equal(new IndexEntry("bb", 12 + firstSize, 0x81ed, 0, false, false, version != 2), e));
         Assert.Equal(Enumerable.Range(1, hashLength).Select(i => (byte)i), index.ObjectId(index.Entries[1]).ToArray());
     }
 
@@ -44,8 +42,6 @@ public sealed class GitIndexTests
         {
             var data = Create(2, [Entry("sample")], skipHash: true);
             File.WriteAllBytes(file, data);
-            Assert.True(GitIndex.WithinEntryLimit(file, 1));
-            Assert.False(GitIndex.WithinEntryLimit(file, 0));
             var index = GitIndex.Read(file);
             Assert.False(index.ChecksumPresent);
             Assert.Equal("sample", Assert.Single(index.Entries).Path);
@@ -56,41 +52,6 @@ public sealed class GitIndexTests
             File.Delete(file);
         }
         Assert.Throws<FileNotFoundException>(() => GitIndex.Read(file));
-    }
-
-    [Fact]
-    public void ScopedStatusAdmitsUnflaggedStageZeroSymlinks()
-    {
-        static bool CanScope(byte[] entry) =>
-            GitIndex.Parse(Create(3, [Entry("file", 3), entry])).CanScopeStatus;
-
-        Assert.True(CanScope(Entry("link", 3, mode: 0xa000)));
-        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, stage: 2)));
-        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, assumeValid: true)));
-        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, extra: 0x4000)));
-        Assert.False(CanScope(Entry("link", 3, mode: 0xa000, extra: 0x2000)));
-        Assert.False(CanScope(Entry("sub", 3, mode: 0xe000)));
-        Assert.True(CanScope(Entry("ordinary", 3, stage: 2)));
-    }
-
-    [Fact]
-    public void ChecksTheEntryLimitFromTheHeaderOnly()
-    {
-        string file = Path.GetTempFileName();
-        try
-        {
-            Assert.False(GitIndex.WithinEntryLimit(file, 4096));
-            byte[] header = "DIRC\0\0\0\x04\0\0\x10\0"u8.ToArray();
-            File.WriteAllBytes(file, header);
-            Assert.True(GitIndex.WithinEntryLimit(file, 4096));
-            header[11]++;
-            File.WriteAllBytes(file, header);
-            Assert.False(GitIndex.WithinEntryLimit(file, 4096));
-            header[0] = 0;
-            File.WriteAllBytes(file, header);
-            Assert.False(GitIndex.WithinEntryLimit(file, 4097));
-        }
-        finally { File.Delete(file); }
     }
 
     [Fact]

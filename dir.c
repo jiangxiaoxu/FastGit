@@ -36,28 +36,12 @@
 #include "trace2.h"
 #include "tree.h"
 #include "hex.h"
-#ifdef WITH_FASTGIT
-#include "compat/win32/fastgit.h"
-#endif
 
  /*
   * The maximum size of a pattern/exclude file. If the file exceeds this size
   * we will ignore it.
   */
 #define PATTERN_MAX_FILE_SIZE (100 * 1024 * 1024)
-
-/*
- * Tells read_directory_recursive how a file or directory should be treated.
- * Values are ordered by significance, e.g. if a directory contains both
- * excluded and untracked files, it is listed as untracked because
- * path_untracked > path_excluded.
- */
-enum path_treatment {
-	path_none = 0,
-	path_recurse,
-	path_excluded,
-	path_untracked
-};
 
 /*
  * Support data structure for our opendir/readdir/closedir wrappers
@@ -297,10 +281,6 @@ int fill_directory(struct dir_struct *dir,
 	/* Read the directory and prune it */
 	read_directory(dir, istate, prefix_len ? matched_prefix : "",
 		       prefix_len, pathspec);
-#ifdef WITH_FASTGIT
-	fastgit_end_others(!dir->untracked &&
-			   (dir->internal.visited_directories || prefix_len));
-#endif
 
 	return prefix_len;
 }
@@ -1203,9 +1183,19 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 	 */
 	if (NOT_CONSTANT(is_fscache_enabled(fname))) {
 		if (lstat(fname, &st) < 0) {
+#ifdef WITH_FASTGIT
+			if (!is_missing_file_error(errno))
+				fastgit_check_others = 0;
+#endif
 			fd = -1;
 		} else {
 			fd = open(fname, O_RDONLY);
+#ifdef WITH_FASTGIT
+			/* The uncached open_nofollow() path would reject this
+			 * input. Do not share the result between both readers. */
+			if (fd < 0 || ((flags & PATTERN_NOFOLLOW) && S_ISLNK(st.st_mode)))
+				fastgit_check_others = 0;
+#endif
 			if (fd < 0)
 				warn_on_fopen_errors(fname);
 			else if (S_ISLNK(st.st_mode) && fstat(fd, &st) < 0) {
@@ -1221,6 +1211,10 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 			fd = open(fname, O_RDONLY);
 
 		if (fd < 0 || fstat(fd, &st) < 0) {
+#ifdef WITH_FASTGIT
+			if (fd >= 0 || !is_missing_file_error(errno))
+				fastgit_check_others = 0;
+#endif
 			if (fd < 0)
 				warn_on_fopen_errors(fname);
 			else {
@@ -2010,6 +2004,33 @@ static enum exist_status directory_exists_in_index(struct index_state *istate,
 	return index_nonexistent;
 }
 
+/* A nested repository must not be the immediate parent of our own
+ * gitdir, which can happen with a manually configured worktree (t2205). */
+int is_nested_repository(const char *dirname)
+{
+	struct strbuf sb = STRBUF_INIT;
+	int nested;
+
+	strbuf_addstr(&sb, dirname);
+	nested = is_nonbare_repository_dir(&sb);
+	if (nested) {
+		char *real_dirname, *real_gitdir;
+		strbuf_addstr(&sb, ".git");
+		real_dirname = real_pathdup(sb.buf, 1);
+		real_gitdir = real_pathdup(the_repository->gitdir, 1);
+
+		nested = !!strcmp(real_dirname, real_gitdir);
+		free(real_gitdir);
+		free(real_dirname);
+#ifdef WITH_FASTGIT
+		if (fastgit_check_others)
+			fastgit_record_nested(dirname, nested);
+#endif
+	}
+	strbuf_release(&sb);
+	return nested;
+}
+
 /*
  * When we find a directory when traversing the filesystem, we
  * have three distinct cases:
@@ -2086,39 +2107,13 @@ static enum path_treatment treat_directory(struct dir_struct *dir,
 	}
 
 
-	if ((dir->flags & DIR_SKIP_NESTED_GIT) ||
-		!(dir->flags & DIR_NO_GITLINKS)) {
-		/*
-		 * Determine if `dirname` is a nested repo by confirming that:
-		 * 1) we are in a nonbare repository, and
-		 * 2) `dirname` is not an immediate parent of `the_repository->gitdir`,
-		 *    which could occur if the git_dir or worktree location was
-		 *    manually configured by the user; see t2205 testcases 1-3 for
-		 *    examples where this matters
-		 */
-		int nested_repo;
-		struct strbuf sb = STRBUF_INIT;
-		strbuf_addstr(&sb, dirname);
-		nested_repo = is_nonbare_repository_dir(&sb);
-
-		if (nested_repo) {
-			char *real_dirname, *real_gitdir;
-			strbuf_addstr(&sb, ".git");
-			real_dirname = real_pathdup(sb.buf, 1);
-			real_gitdir = real_pathdup(the_repository->gitdir, 1);
-
-			nested_repo = !!strcmp(real_dirname, real_gitdir);
-			free(real_gitdir);
-			free(real_dirname);
-		}
-		strbuf_release(&sb);
-
-		if (nested_repo) {
-			if ((dir->flags & DIR_SKIP_NESTED_GIT) ||
-				(matches_how == MATCHED_RECURSIVELY_LEADING_PATHSPEC))
-				return path_none;
-			return excluded ? path_excluded : path_untracked;
-		}
+	if (((dir->flags & DIR_SKIP_NESTED_GIT) ||
+	     !(dir->flags & DIR_NO_GITLINKS)) &&
+	    is_nested_repository(dirname)) {
+		if ((dir->flags & DIR_SKIP_NESTED_GIT) ||
+		    matches_how == MATCHED_RECURSIVELY_LEADING_PATHSPEC)
+			return path_none;
+		return excluded ? path_excluded : path_untracked;
 	}
 
 	if (!(dir->flags & DIR_SHOW_OTHER_DIRECTORIES)) {
@@ -2522,6 +2517,12 @@ static enum path_treatment treat_path(struct dir_struct *dir,
 	strbuf_addstr(path, cdir->d_name);
 	if (simplify_away(path->buf, path->len, pathspec))
 		return path_none;
+#ifdef WITH_FASTGIT
+	/* With core.ignoreCase=false a physical .GIT can survive the .git
+	 * check above. Its contents are outside the worktree watch. */
+	if (fastgit_check_others && !baselen && is_ntfs_dotgit(cdir->d_name))
+		fastgit_check_others = 0;
+#endif
 
 	dtype = resolve_dtype(cdir->d_type, istate, path->buf, path->len);
 
@@ -2630,6 +2631,14 @@ static int valid_cached_dir(struct dir_struct *dir,
 	if (untracked->check_only != !!check_only)
 		return 0;
 
+#ifdef WITH_FASTGIT
+	/* A fill will reopen even an otherwise valid directory. Let the
+	 * normal walk read its rules after clearing the valid bit instead
+	 * of assuming a previously absent .gitignore is still absent. */
+	if (fastgit_directory_refreshing(dir))
+		return 1;
+#endif
+
 	/*
 	 * prep_exclude will be called eventually on this directory,
 	 * but it's called much later in last_matching_pattern(). We
@@ -2659,12 +2668,25 @@ static int open_cached_dir(struct cached_dir *cdir,
 
 	memset(cdir, 0, sizeof(*cdir));
 	cdir->untracked = untracked;
-	if (valid_cached_dir(dir, untracked, istate, path, check_only))
-		return 0;
+	if (valid_cached_dir(dir, untracked, istate, path, check_only)) {
+#ifdef WITH_FASTGIT
+		if (fastgit_directory_refreshing(dir)) {
+			/* Collect missing rule and nested-repository evidence.
+			 * This alone does not justify rewriting the index. */
+			dir->internal.fastgit_reopened++;
+			untracked->valid = 0;
+		} else
+#endif
+			return 0;
+	}
 	c_path = path->len ? path->buf : ".";
 	cdir->fdir = opendir(c_path);
-	if (!cdir->fdir)
+	if (!cdir->fdir) {
+#ifdef WITH_FASTGIT
+		fastgit_check_others = 0;
+#endif
 		warning_errno(_("could not open directory '%s'"), c_path);
+	}
 	if (dir->untracked) {
 		invalidate_directory(dir->untracked, untracked);
 		dir->untracked->dir_opened++;
@@ -2679,8 +2701,16 @@ static int read_cached_dir(struct cached_dir *cdir)
 	struct dirent *de;
 
 	if (cdir->fdir) {
+#ifdef WITH_FASTGIT
+		if (fastgit_check_others)
+			errno = 0;
+#endif
 		de = readdir_skip_dot_and_dotdot(cdir->fdir);
 		if (!de) {
+#ifdef WITH_FASTGIT
+			if (errno)
+				fastgit_check_others = 0;
+#endif
 			cdir->d_name = NULL;
 			cdir->d_type = DT_UNKNOWN;
 			return -1;
@@ -2788,7 +2818,18 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 	struct cached_dir cdir;
 	enum path_treatment state, subdir_state, dir_state = path_none;
 	struct strbuf path = STRBUF_INIT;
+#ifdef WITH_FASTGIT
+	int start_nr = dir->nr;
+	int record_check = check_only && !stop_at_first_file &&
+		dir->flags == (DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES) &&
+		fastgit_directory_refreshing(dir);
 
+	/* This is the native return value for this exact check, including the
+	 * distinction between an empty directory and one with ignored files.
+	 * treat_directory() still applies the normal parent-side decisions. */
+	if (record_check && fastgit_reuse_subtree(dir, base, untracked, &dir_state))
+		return dir_state;
+#endif
 	strbuf_add(&path, base, baselen);
 
 	if (open_cached_dir(&cdir, dir, untracked, istate, &path, check_only))
@@ -2814,6 +2855,13 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 					      untracked,
 					      path.buf + baselen,
 					      path.len - baselen);
+#ifdef WITH_FASTGIT
+			/* A check-only walk needs the actual dir_state. Preserve
+			 * the native child but never promote its UNTR valid bit. */
+			if (!check_only && dir->internal.fastgit &&
+			    fastgit_reuse_subtree(dir, path.buf, ud, NULL))
+				continue;
+#endif
 			subdir_state =
 				read_directory_recursive(dir, istate, path.buf,
 							 path.len, ud,
@@ -2866,6 +2914,14 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 						    pathspec, state);
 	}
 	close_cached_dir(&cdir);
+#ifdef WITH_FASTGIT
+	if (record_check || (!check_only && baselen && pathspec && pathspec->nr &&
+			     dir->nr == start_nr && fastgit_directory_refreshing(dir))) {
+		/* The leading base may point into a longer pathspec item. */
+		strbuf_setlen(&path, baselen);
+		fastgit_record_walk(dir, path.buf, dir_state, check_only);
+	}
+#endif
  out:
 	strbuf_release(&path);
 
@@ -3212,6 +3268,17 @@ static void emit_traversal_statistics(struct dir_struct *dir,
 			   "opendir", dir->untracked->dir_opened);
 }
 
+int should_write_untracked_cache(struct index_state *istate)
+{
+	static int force_untracked_cache = -1;
+
+	if (force_untracked_cache < 0)
+		force_untracked_cache = git_env_bool("GIT_FORCE_UNTRACKED_CACHE", -1);
+	if (force_untracked_cache < 0)
+		force_untracked_cache = istate->repo->settings.core_untracked_cache == UNTRACKED_CACHE_WRITE;
+	return force_untracked_cache;
+}
+
 int read_directory(struct dir_struct *dir, struct index_state *istate,
 		   const char *path, int len, const struct pathspec *pathspec)
 {
@@ -3233,25 +3300,35 @@ int read_directory(struct dir_struct *dir, struct index_state *istate,
 		 * e.g. prep_exclude()
 		 */
 		dir->untracked = NULL;
+#ifdef WITH_FASTGIT
+	if (fastgit_load_directory(dir, istate, path, len, pathspec))
+		goto complete;
+	if (!dir->untracked)
+		untracked = NULL;
+#endif
 	if (!len || treat_leading_path(dir, istate, path, len, pathspec))
 		read_directory_recursive(dir, istate, path, len, untracked, 0, 0, pathspec);
 	QSORT(dir->entries, dir->nr, cmp_dir_entry);
 	QSORT(dir->ignored, dir->ignored_nr, cmp_dir_entry);
 
+#ifdef WITH_FASTGIT
+	fastgit_store_directory(dir);
+complete:
+	fastgit_clear_directory(dir);
+#endif
 	emit_traversal_statistics(dir, istate->repo, path, len);
 
 	trace2_region_leave("dir", "read_directory", istate->repo);
 	if (dir->untracked) {
-		static int force_untracked_cache = -1;
+		int opened = dir->untracked->dir_opened;
 
-		if (force_untracked_cache < 0)
-			force_untracked_cache =
-				git_env_bool("GIT_FORCE_UNTRACKED_CACHE", -1);
-		if (force_untracked_cache < 0)
-			force_untracked_cache = (istate->repo->settings.core_untracked_cache == UNTRACKED_CACHE_WRITE);
-		if (force_untracked_cache &&
-			dir->untracked == istate->untracked &&
-		    (dir->untracked->dir_opened ||
+#ifdef WITH_FASTGIT
+		opened -= dir->internal.fastgit_reopened;
+#endif
+
+		if (should_write_untracked_cache(istate) &&
+		    dir->untracked == istate->untracked &&
+		    (opened ||
 		     dir->untracked->gitignore_invalidated ||
 		     dir->untracked->dir_invalidated))
 			istate->cache_changed |= UNTRACKED_CHANGED;
@@ -3571,7 +3648,7 @@ void setup_standard_excludes(struct dir_struct *dir)
 	const char *excludes_file = repo_excludes_file(the_repository);
 
 #ifdef WITH_FASTGIT
-	fastgit_begin_others();
+	fastgit_begin_others(dir);
 #endif
 	dir->exclude_per_dir = ".gitignore";
 
@@ -3587,6 +3664,9 @@ void setup_standard_excludes(struct dir_struct *dir)
 			add_patterns_from_file_1(dir, path,
 						 dir->untracked ? &dir->internal.ss_info_exclude : NULL);
 	}
+#ifdef WITH_FASTGIT
+	fastgit_end_others(dir);
+#endif
 }
 
 char *get_sparse_checkout_filename(void)
@@ -3641,6 +3721,9 @@ void dir_clear(struct dir_struct *dir)
 	struct exclude_stack *stk;
 	struct dir_struct new = DIR_INIT;
 
+#ifdef WITH_FASTGIT
+	fastgit_clear_directory(dir);
+#endif
 	for (i = EXC_CMDL; i <= EXC_FILE; i++) {
 		group = &dir->internal.exclude_list_group[i];
 		for (j = 0; j < group->nr; j++) {

@@ -22,8 +22,24 @@ public sealed class StatsDisplayTests
         Assert.False(summary.TryGetProperty("processorAffinity", out _));
         Assert.Contains("daemon unknown (PID 42)", Display(old).Utf8);
         Assert.DoesNotContain("Idle cache", Display(old, "--full").Utf8);
-        Assert.DoesNotContain("Reply cache", Display(old, "--full").Utf8);
+        Assert.DoesNotContain("Index cache", Display(old, "--full").Utf8);
         Assert.DoesNotContain("USN scope", Display(old, "--full").Utf8);
+    }
+
+    [Fact]
+    public void DeferredProbesAreDistinctFromMonitoringGaps()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"deferredProbes":3,"overflows":1,
+             "lastGap":"USN time limit","lastGapPhase":"prefetch"}
+            """;
+        string full = Display(payload, "--full").Utf8;
+        Assert.Matches(@"Deferred probes +3\n", full);
+        Assert.Matches(@"Gap phase +prefetch\n", full);
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        Assert.Equal(1, summary.RootElement.GetProperty("overflows").GetInt32());
+        Assert.False(summary.RootElement.TryGetProperty("deferredProbes", out _));
+        Assert.False(summary.RootElement.TryGetProperty("lastGapPhase", out _));
     }
 
     [Fact]
@@ -112,17 +128,14 @@ public sealed class StatsDisplayTests
     }
 
     [Theory]
-    [InlineData("renewalBlocker", "renewalDetail", "Renewal detail", "Expiry detail")]
-    [InlineData("lastRenewalBlocker", "lastRenewalDetail", "Expiry detail", "Renewal detail")]
-    public void RenewalDetailsOnlyAppearInFullStats(string blocker, string detail,
-        string label, string other)
+    [InlineData("renewalBlocker", "renewalDetail")]
+    [InlineData("lastRenewalBlocker", "lastRenewalDetail")]
+    public void LegacyRenewalDetailsOnlyAppearInFullJson(string blocker, string detail)
     {
         string payload = $$"""
             {"running":true,"pid":42,"{{blocker}}":"lfs","{{detail}}":"temporary name"}
             """;
-        string full = Display(payload, "--full").Utf8;
-        Assert.Matches($@"{label} +temporary name\n", full);
-        Assert.DoesNotContain(other, full);
+        Assert.DoesNotContain("temporary name", Display(payload, "--full").Utf8);
         using var doc = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
         Assert.Equal("temporary name", doc.RootElement.GetProperty(detail).GetString());
         Assert.DoesNotContain("temporary name", Display(payload).Utf8);
@@ -141,18 +154,38 @@ public sealed class StatsDisplayTests
     }
 
     [Fact]
-    public void ReplyCapacityIsReportedOnlyInFullStats()
+    public void DataCountersAndDirectoryCapacityOnlyAppearInFullStats()
     {
         const string payload = """
-            {"running":true,"pid":42,"cachedReplies":9,
-             "cachedReplyBytes":1048576,"replyEvictions":3}
+            {"running":true,"pid":42,"hits":9,"misses":4,"trackedHits":3,
+             "trackedMisses":1,"trackedPublishes":2,"cleanEntries":7,
+             "directoryHits":5,"directoryMisses":2,"directoryRefreshes":3,
+             "directoryPublishes":1,"directoryViews":4,"directoryBytes":1048576,
+             "indexHits":1,"indexMisses":1,"indexEntries":8,"rejectedPublishes":2}
             """;
         var full = Display(payload, "--full").Utf8;
-        Assert.Contains("Reply cache", full);
-        Assert.Contains("9 entries", full);
-        Assert.Contains("capacity evictions 3", full);
-        Assert.DoesNotContain("Reply cache", Display(payload).Utf8);
-        Assert.DoesNotContain("cachedReplies", Display(payload, "--json").Utf8);
+        Assert.Contains("hits 3   misses 1   publishes 2   clean entries 7", full);
+        Assert.Contains("hits 5 (3 partial)   misses 2   publishes 1", full);
+        Assert.Contains($"4 views   {1.0:N1} MiB", full);
+        Assert.Contains("hits 1   misses 1   entries 8", full);
+        Assert.Contains("rejected 2", full);
+        Assert.DoesNotContain("forwarded", full);
+        Assert.DoesNotContain("Scans", full);
+        var brief = Display(payload).Utf8;
+        Assert.Contains("hits 9   misses 4", brief);
+        Assert.DoesNotContain("Directory data", brief);
+        using var details = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        foreach (var field in details.RootElement.EnumerateObject())
+        {
+            if (field.Name is "running" or "pid" or "hits" or "misses" or
+                "clientVersion" or "daemonVersion") continue;
+            Assert.False(summary.RootElement.TryGetProperty(field.Name, out _));
+        }
+        Assert.Equal(3, details.RootElement.GetProperty("directoryRefreshes").GetInt32());
+        Assert.Equal(1048576, details.RootElement.GetProperty("directoryBytes").GetInt64());
+        Assert.Contains("4 views   128 B",
+            Display(payload.Replace("1048576", "128"), "--full").Utf8);
     }
 
     [Theory]
@@ -173,7 +206,7 @@ public sealed class StatsDisplayTests
     {
         const string newer = """
             {"running":true,"pid":43,"daemonVersion":"9.2.3","root":"Z:\\工作树",
-             "clientVersion":"stale","lastGap":null,"lastFallback":"snapshot expired",
+             "clientVersion":"stale","lastGap":"USN missing parent",
              "hits":9223372036854775807,"futureCounter":100}
             """;
         using var doc = JsonDocument.Parse(Display(newer, "--json").Output);
@@ -181,8 +214,7 @@ public sealed class StatsDisplayTests
         Assert.Equal(Program.Version, summary.GetProperty("clientVersion").GetString());
         Assert.Equal("9.2.3", summary.GetProperty("daemonVersion").GetString());
         Assert.Equal(long.MaxValue, summary.GetProperty("hits").GetInt64());
-        Assert.False(summary.TryGetProperty("lastGap", out _));
-        Assert.Equal("snapshot expired", summary.GetProperty("lastFallback").GetString());
+        Assert.Equal("USN missing parent", summary.GetProperty("lastGap").GetString());
         Assert.False(summary.TryGetProperty("futureCounter", out _));
         var full = Display(newer, "--full", "--json");
         Assert.Contains("工作树", full.Utf8);
@@ -190,9 +222,27 @@ public sealed class StatsDisplayTests
         Assert.EndsWith("}\n", full.Utf8);
         using var detail = JsonDocument.Parse(full.Output);
         Assert.Equal(100, detail.RootElement.GetProperty("futureCounter").GetInt32());
-        Assert.Equal(JsonValueKind.Null, detail.RootElement.GetProperty("lastGap").ValueKind);
+        Assert.Equal("USN missing parent", detail.RootElement.GetProperty("lastGap").GetString());
         Assert.Single(detail.RootElement.EnumerateObject(), p => p.Name == "clientVersion");
         Assert.Contains("will reload the daemon", Display(newer).Utf8);
+    }
+
+    [Fact]
+    public void SummaryOmitsEmptyGapAndOldCommandRouting()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"lastGap":null,"lastFallback":"snapshot expired",
+             "forwarded":3,"fullScans":7,"incrementalScans":2,"cachedReplies":9}
+            """;
+        using var brief = JsonDocument.Parse(Display(payload, "--json").Output);
+        using var full = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        foreach (string name in new[] { "lastGap", "lastFallback", "forwarded",
+            "fullScans", "incrementalScans", "cachedReplies" })
+        {
+            Assert.False(brief.RootElement.TryGetProperty(name, out _));
+            Assert.True(full.RootElement.TryGetProperty(name, out _));
+        }
+        Assert.Equal(JsonValueKind.Null, full.RootElement.GetProperty("lastGap").ValueKind);
     }
 
     [Theory]

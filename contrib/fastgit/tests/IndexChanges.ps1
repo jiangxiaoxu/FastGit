@@ -1,23 +1,16 @@
 #requires -Version 7.2
-param([string]$Exe, [string]$Git)
+param([Parameter(Mandatory)][string]$Exe, [string]$Git)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Commands.ps1"
-if (!$Exe) {
-	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
+$client = (Get-Item -LiteralPath $Exe).FullName
+$root = Split-Path (Split-Path $client)
+$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+if ([IO.Path]::GetFileName($client) -ne 'git.exe' -or ![IO.File]::Exists($Exe)) {
+	throw 'Expected -Exe <FastGit>/cmd/git.exe'
 }
-$client = $Exe = (Get-Item -LiteralPath $Exe).FullName
-if ([IO.Path]::GetFileName($client) -eq 'git.exe') {
-	# Commands.ps1 uses the independent manager for stats and cleanup.
-	$root = Split-Path (Split-Path $client)
-	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
-	if (!$Git) { $Git = $client }
-}
-if (!$Git) {
-	$Git = (Get-Command git.exe -CommandType Application |
-		Select-Object -First 1).Source
-}
+if (!$Git) { $Git = $client }
 $Git = (Get-Item -LiteralPath $Git).FullName
 $scan = @('-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
 	'-c', 'core.fscache=false')
@@ -25,6 +18,7 @@ $status = @('status', '--porcelain=v2', '-z')
 $all = $status + '-uall'
 $normal = $status + '-unormal'
 $stage = @('ls-files', '--stage', '-z')
+$oldTime = [DateTimeOffset]::FromUnixTimeSeconds(1600000000).UtcDateTime
 
 function Invoke-Native([string[]]$Arguments) {
 	# The portable reference can be the same Git with no acceleration.
@@ -38,16 +32,33 @@ function Get-IndexState {
 
 function Assert-Query(
 	[string]$Action, [string[]]$Command, [string]$Pattern, $Before,
-	[switch]$AfterStatus, [string]$State
+	[switch]$AfterStatus, [string]$State, [switch]$IndexChanged, [switch]$RefOnly
 ) {
 	if ($AfterStatus) { $prior = Get-Stats }
 	if (!$State) { $State = Get-IndexState }
 	$read = @('--no-optional-locks') + $Command
-	$actual = Invoke-Program $client $read -ExpectedExit -1
+	if ($Command[0] -eq 'diff') {
+		# diff.autoRefreshIndex can write even with --no-optional-locks.
+		$read = @('-c', 'diff.autoRefreshIndex=false') + $read
+	}
+	$trace = "$sandbox/changes.jsonl".Replace('\', '/')
+	[IO.File]::WriteAllText($trace, '')
+	$actual = Invoke-Program $client $read -ExpectedExit -1 `
+		-Environment @{ GIT_TRACE2_EVENT = $trace }
 	$expected = Invoke-Native ($scan + $read)
 	Assert-ProgramEqual $actual $expected "$Action ($Command)"
 	if ((Get-IndexState) -cne $State) {
 		throw "$Action changed the index during a read-only query"
+	}
+	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+	$top = $events | Where-Object event -eq 'cmd_name' | Select-Object -First 1
+	if (!$top -or $top.name -cne $Command[0]) { throw "$Action did not run $Command" }
+	$own = $events | Where-Object sid -eq $top.sid
+	$writes = @($own | Where-Object event -eq 'data' | Where-Object key -eq 'write/cache_nr')
+	$prints = @($own | Where-Object event -eq 'region_enter' |
+		Where-Object category -eq 'status' | Where-Object label -eq 'print')
+	if ($writes.Count -or $prints.Count -ne [int]($Command[0] -eq 'status')) {
+		throw "$Action unexpectedly wrote the index or skipped native status output"
 	}
 	$text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
 	if ($Pattern -and $text -cnotmatch $Pattern) {
@@ -63,15 +74,24 @@ function Assert-Query(
 	if (!$after.running -or $after.pid -ne $Before.pid) {
 		throw "$Action lost the daemon"
 	}
-	if ($after.overflows -gt $Before.overflows) {
-		Write-Host "$Action saw a notification gap: $($after.lastGap)"
+	if (Test-ReadReset $Before $after) {
+		Write-Host "$Action reopened the watch after $($after.lastGap)"
+		$hot = Get-HotReadStats {
+			Assert-Query $Action $Command $Pattern -State $State
+			Get-Stats
+		}
+		if ($hot.pid -ne $Before.pid) { throw "$Action restarted the service" }
 		return
 	}
-	if ($after.indexTransitions -le $Before.indexTransitions -or
-		$after.fullScans -ne $Before.fullScans -or
-		$after.forwarded -ne $Before.forwarded) {
+	if ($after.baselineStarts -ne $Before.baselineStarts -or
+		$after.overflows -ne $Before.overflows -or
+		($IndexChanged -and $after.indexTransitions -le $Before.indexTransitions) -or
+		($RefOnly -and $after.indexTransitions -ne $Before.indexTransitions) -or
+		($Command[0] -eq 'status' -and $Before.journal -and
+			($after.trackedHits -le $Before.trackedHits -or
+			 [int](Get-FastGitTraceValue $trace 'tracked/hits') -lt 1))) {
 		$stats = @($Before, $after) | ConvertTo-Json -Compress
-		throw "Missing incremental transition for $Action. $stats"
+		throw "Lost verified index or worktree data for $Action. $stats"
 	}
 }
 
@@ -82,17 +102,16 @@ function Test-FsCache {
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
 	$null = Invoke-Native @('config', 'core.filemode', 'false')
 	$null = Invoke-Native @('config', 'core.fscache', 'true')
-	# Make the effective option observable without depending on stale
-	# directory entries. A clean view narrows formatting to a.txt alone.
+	# The filter sees the effective setting on every foreground command.
 	$null = Invoke-Native @('config', 'filter.probe.clean',
 		'cat >/dev/null && git config --get core.fscache')
 	[IO.File]::WriteAllText("$repo/.git/info/attributes", 'z.txt filter=probe')
 	$old = [DateTimeOffset]::FromUnixTimeSeconds(1600000000).UtcDateTime
-	foreach ($file in 'a.txt', 'z.txt') {
+	foreach ($file in 'a.txt', 'z.txt', 'anchor') {
 		[IO.File]::WriteAllText("$repo/$file", "true`n")
 		[IO.File]::SetLastWriteTimeUtc("$repo/$file", $old)
 	}
-	$null = Invoke-Native @('add', '--', 'a.txt', 'z.txt')
+	$null = Invoke-Native @('add', '--', 'a.txt', 'z.txt', 'anchor')
 	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
 		'user.email=test@example.invalid', 'commit', '-qm', 'base')
 	foreach ($file in 'a.txt', 'z.txt') {
@@ -117,16 +136,18 @@ function Test-FsCache {
 	$upper = @('-c', 'core.fscache=TRUE') + $read
 	Assert-ProgramEqual (Invoke-Program $client $upper) (Invoke-Native $upper) 'literal override'
 	Assert-ProgramEqual (Invoke-Program $client $read) $clean 'unchanged baseline'
-	if ((Get-IndexState) -cne $state -or (Get-Stats).forwarded -ne $before.forwarded) {
-		throw 'FSCache overrides wrote the index or bypassed the daemon'
+	$after = Get-Stats
+	if ((Get-IndexState) -cne $state -or $after.pid -ne $before.pid -or
+		($before.journal -and $after.trackedHits -le $before.trackedHits)) {
+		throw 'FSCache overrides wrote the index or lost the untouched anchor'
 	}
-	$manager = if ($client -eq $Exe) { 'self' } else { 'fastgit' }
-	$verify = Invoke-Program $client @($manager, 'verify', '--full') -ExpectedExit 1
-	if ($utf8.GetString($verify.Stderr) -notmatch 'Git status comparison failed') {
-		throw 'Verification missed the discrepancy with uncached Git'
+	foreach ($attempt in 1, 2) {
+		$verify = Invoke-Program $client @('fastgit', 'verify', '--full') -ExpectedExit 1
+		if ($utf8.GetString($verify.Stderr) -notmatch 'Git status comparison failed' -or
+			(Get-IndexState) -cne $state) {
+			throw "Verification $attempt missed the discrepancy or modified the index"
+		}
 	}
-	# A cold verification after the reset must not seed the next query.
-	$null = Invoke-Program $client @($manager, 'verify', '--full')
 	Assert-ProgramEqual (Invoke-Program $client $read) $clean 'status after verification'
 
 	# A private -c or --literal-pathspecs would hide a same-size edit.
@@ -151,12 +172,13 @@ function Test-FsCache {
 	Assert-ProgramEqual (Invoke-Program $client $all -Environment $locks) $clean 'literal lock setting'
 	$command = 'update-index', '--refresh'
 	$expected = Invoke-Program $Git $command -Environment $copy -ExpectedExit 1
-	$before = Get-Stats
+	$before = Get-IndexState
 	$refresh = Invoke-Program $client $command -ExpectedExit 1
-	$after = Get-Stats
 	Assert-ProgramEqual $refresh $expected 'custom filter refresh'
 	if ($utf8.GetString($refresh.Stdout).TrimEnd() -cne 'z.txt: needs update' -or
-		$after.indexWrites -ne $before.indexWrites -or $after.forwarded -ne $before.forwarded + 1) {
+		(Get-IndexState) -ceq $before -or [IO.File]::Exists("$index.lock") -or
+		![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($index),
+			[IO.File]::ReadAllBytes($copy.GIT_INDEX_FILE))) {
 		throw 'Expected Git to refresh with the original filter environment'
 	}
 	$entries = 'ls-files', '--debug'
@@ -175,8 +197,10 @@ function Test-ReplacedAliases {
 	foreach ($dir in 'A', 'B') {
 		[void][IO.Directory]::CreateDirectory("$seed/$dir")
 		[IO.File]::WriteAllText("$seed/$dir/anchor", 'base')
+		[IO.File]::SetLastWriteTimeUtc("$seed/$dir/anchor", $oldTime)
 	}
 	[IO.File]::WriteAllText("$seed/A/file", 'base')
+	[IO.File]::SetLastWriteTimeUtc("$seed/A/file", $oldTime)
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
 	$null = Invoke-Native @('add', '--', 'A', 'B')
 	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
@@ -187,6 +211,7 @@ function Test-ReplacedAliases {
 		$repo = "$sandbox/alias-$action"
 		Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
 		$index = "$repo/.git/index"
+		$null = Invoke-Native @('update-index', '--refresh')
 		$state = Get-IndexState
 		$alias = if ($action -eq 'external') { "$sandbox/outside/external" } else { "$repo/B/alias" }
 		$target = "$repo/A/file"
@@ -217,18 +242,20 @@ function Test-ReplacedAliases {
 		[IO.File]::AppendAllText("$repo/A/anchor", ' edit')
 		Assert-Query "alias $action" $all ($changed + '$') -State $state
 		$after = Get-Stats
-		if (!$before.observedAt -or !$after.running -or !$after.watching -or
-			$after.pid -ne $before.pid -or $after.forwarded -ne $before.forwarded -or
-			$after.hits + $after.misses -le $before.hits + $before.misses) {
+		if (!$after.running -or !$after.watching -or $after.pid -ne $before.pid -or
+			$after.trackedHits + $after.trackedMisses -le
+				$before.trackedHits + $before.trackedMisses -or
+			($before.journal -and !$before.cleanEntries)) {
 			throw "Alias $action bypassed or restarted PID $($before.pid)"
 		}
 		Assert-Query "listing after alias $action" $stage ' 0\tA/file\0' -State $state
 	}
 
-	# A diff alone can have an ID table but no parsed status records.
-	# A subsequent add must register the newly tracked alias as well.
+	# diff-files can seed clean positions without a status command.
+	# A subsequent add must not certify the new multi-link entry.
 	$external = "$sandbox/outside/late"
 	[IO.File]::WriteAllText($external, 'base')
+	[IO.File]::SetLastWriteTimeUtc($external, $oldTime)
 	$repo = "$sandbox/alias-late"
 	Copy-Item -LiteralPath $seed -Destination $repo -Recurse -Force
 	$index = "$repo/.git/index"
@@ -240,9 +267,12 @@ function Test-ReplacedAliases {
 	foreach ($phase in 'before', 'after') {
 		if ($phase -eq 'after') { $null = Invoke-Native @('add', '--', 'A/late') }
 		$state = Get-IndexState
-		$null = Get-HotReadStats {
+		$hot = Get-HotReadStats {
 			Assert-Query "$phase adding the alias" $names '^$' -State $state
 			Get-Stats
+		}
+		if ($hot.journal -and ($hot.cleanEntries -ne 3 -or !$hot.trackedHits)) {
+			throw "Unexpected clean entries $phase adding the multi-link file"
 		}
 	}
 	[IO.File]::AppendAllText($external, ' edit')
@@ -261,18 +291,30 @@ function Test-GitAlias(
 	if ($Replacement.Length -ne $original.Length) {
 		throw "Alias edit would change the size of $Path"
 	}
-	$null = New-Item -ItemType HardLink -Path $alias -Target $Path
+	# Warm a real single-link index before introducing its second name.
+	# For worktree files, retain a pre-existing alias across the cold read.
+	$isIndex = $Path -ceq $index
+	if (!$isIndex) { $null = New-Item -ItemType HardLink -Path $alias -Target $Path }
 	try {
-		# Begin monitoring after link creation. The write alone must
-		# invalidate the cached result despite its unrelated name.
-		$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
-		$null = Get-HotReadStats {
+		$null = Invoke-Program $client @('fastgit', 'cache', 'invalidate')
+		$hot = Get-HotReadStats {
 			Assert-Query "before alias edit of $Path" $Query $Initial
 			Get-Stats
+		}
+		if ($isIndex) {
+			$null = New-Item -ItemType HardLink -Path $alias -Target $Path
+			Assert-Query 'linked index before edit' $Query $Initial
 		}
 		[IO.File]::WriteAllBytes($alias, $Replacement)
 		[IO.File]::SetLastWriteTimeUtc($alias, $mtime)
 		Assert-Query "alias edit of $Path" $Query $Changed
+		if ($isIndex) {
+			Assert-Query 'lookup after linked index write' @('rev-parse', '--verify', ':tracked.txt')
+			$after = Get-Stats
+			if ($after.indexHits -ne $hot.indexHits -or $after.indexMisses -ne $hot.indexMisses) {
+				throw 'An index with multiple hard links entered the cache'
+			}
+		}
 	} finally {
 		[IO.File]::Delete($alias)
 		[IO.File]::WriteAllBytes($Path, $original)
@@ -296,6 +338,8 @@ function Test-LinkedInputs([string]$Repo, [string]$Common) {
 	$null = Invoke-Native @('config', 'core.excludesFile', $exclude)
 	$null = Invoke-Native @('config', 'include.path', $include)
 	$null = Invoke-Native @('config', 'diff.orderFile', $order)
+	[IO.File]::SetLastWriteTimeUtc("$repo/stable/1.txt", $oldTime)
+	$null = Invoke-Native @('update-index', '--refresh')
 
 	# Leave the input's size and timestamps unchanged.
 	function Update-Rule([string]$Path, [string]$Text) {
@@ -390,6 +434,7 @@ try {
 	[IO.File]::WriteAllText("$repo/old.txt", "rename me`n")
 	foreach ($i in 1..24) {
 		[IO.File]::WriteAllText("$repo/stable/$i.txt", "fixed $i`n")
+		[IO.File]::SetLastWriteTimeUtc("$repo/stable/$i.txt", $oldTime)
 	}
 	$null = Invoke-Native @('add', '-A')
 	# Keep a tracked symlink across ordinary writes and ref changes.
@@ -406,12 +451,12 @@ try {
 	$before = Get-Stats
 	[IO.File]::WriteAllText($tracked, "listed only`n")
 	$null = Invoke-Program $client @('add', '--', 'tracked.txt')
-	Assert-Query 'index-only update' $stage -Before $before
+	Assert-Query 'index-only update' $stage -Before $before -IndexChanged
 	$listed = Get-Stats
-	if ($listed.fullScans -or
-		($listed.overflows -eq $before.overflows -and
-		 $listed.gitCalls -ne $before.gitCalls)) {
-		throw 'An index-only client triggered worktree queries'
+	if ($listed.indexEntries -ne 27 -or $listed.trackedHits -or $listed.trackedMisses -or
+		$listed.directoryHits -or $listed.directoryMisses -or $listed.cleanEntries -or
+		$listed.directoryViews) {
+		throw 'An index-only update queried or populated worktree data'
 	}
 	$null = Invoke-Native @('checkout', 'HEAD', '--', 'tracked.txt')
 	Assert-Query 'baseline' $all '^$'
@@ -419,14 +464,14 @@ try {
 	$before = Get-Stats
 	$null = Invoke-Native @('update-ref',
 		'refs/prefetch/remotes/origin/main', 'HEAD')
-	Assert-Query 'prefetch with a tracked symlink' $all '^$' $before
+	Assert-Query 'prefetch with a tracked symlink' $all '^$' $before -RefOnly
 
 	# No intervening status between publishing the index and editing again.
 	$before = Get-Stats
 	[IO.File]::WriteAllText($tracked, "staged`n")
 	$null = Invoke-Program $client @('add', '--', 'tracked.txt')
 	[IO.File]::WriteAllText($tracked, "worktree edit`n")
-	Assert-Query 'add then edit' $all '^1 MM ' $before
+	Assert-Query 'add then edit' $all '^1 MM ' $before -IndexChanged
 	Assert-Query 'new staged object' $stage -AfterStatus
 	$before = Get-Stats
 	$null = Invoke-Program $client @('commit', '-qm', 'staged')
@@ -437,7 +482,7 @@ try {
 	Assert-Query 'path commit listing' $stage -AfterStatus
 	$before = Get-Stats
 	$null = Invoke-Program $client @('checkout', '-q', 'old')
-	Assert-Query 'checkout' $all '^$' $before
+	Assert-Query 'checkout' $all '^$' $before -IndexChanged
 	Assert-Query 'checkout listing' $stage -AfterStatus
 	$null = Invoke-Program $client @('merge', '-q', '--ff-only', 'main')
 	Assert-Query 'fast-forward' $all '^$'
@@ -448,10 +493,10 @@ try {
 	$before = Get-Stats
 	$null = Invoke-Native @('update-ref', 'HEAD', 'main^')
 	if ($state -cne (Get-IndexState)) { throw 'update-ref changed index' }
-	Assert-Query 'external HEAD change' $all '^1 M\. ' $before
+	Assert-Query 'external HEAD change' $all '^1 M\. ' $before -RefOnly
 	$before = Get-Stats
 	$null = Invoke-Native @('update-ref', 'HEAD', 'main')
-	Assert-Query 'restore HEAD' $all '^$' $before
+	Assert-Query 'restore HEAD' $all '^$' $before -RefOnly
 
 	# Reflog expiry can change the detached HEAD description without
 	# changing the ref, index or any working tree file.
@@ -464,7 +509,7 @@ try {
 		Get-Stats
 	}
 	$null = Invoke-Native @('reflog', 'expire', '--expire=all', 'HEAD')
-	Assert-Query 'expired HEAD log' $plain '^Not currently on any branch' $before
+	Assert-Query 'expired HEAD log' $plain '^Not currently on any branch' $before -RefOnly
 	$null = Invoke-Native @('switch', '-q', 'old')
 	Assert-Query 'back on branch' $all '^$'
 
@@ -474,7 +519,7 @@ try {
 	Assert-Query 'changed link target' $all '^1 \.M .* stable-link\0$'
 	$before = Get-Stats
 	$null = Invoke-Native @('add', '--', 'stable-link')
-	Assert-Query 'staged link target' $all '^1 M\. .* stable-link\0$' $before
+	Assert-Query 'staged link target' $all '^1 M\. .* stable-link\0$' $before -IndexChanged
 	Assert-Query 'link mode' $stage '120000 [a-f0-9]{40} 0\tstable-link\0'
 	[IO.File]::Delete($link)
 	Assert-Query 'missing link' $all '^1 MD .* stable-link\0$'
@@ -488,6 +533,7 @@ try {
 
 	# Equal-length index files, zero checksums and no worktree events.
 	foreach ($rev in 'main^', 'main') {
+		$before = Get-Stats
 		$blob = Invoke-Native @('rev-parse', "${rev}:tracked.txt")
 		$oid = $utf8.GetString($blob.Stdout).Trim()
 		$null = Invoke-Native @('-c', 'index.skipHash=true',
@@ -498,12 +544,17 @@ try {
 		if ($rev -eq 'main^') {
 			$stagedIndex = $data
 			$stagedOid = $oid
-			Assert-Query 'external skipHash stage' $all '^1 MM '
+			Assert-Query 'external skipHash stage' $all '^1 MM ' $before -IndexChanged
 		} else {
 			if ($data.Length -ne $stagedIndex.Length) {
 				throw 'skipHash index size changed'
 			}
-			Assert-Query 'external skipHash restore' $all '^$'
+			Assert-Query 'external skipHash restore' $all '^$' $before -IndexChanged
+		}
+		$seeded = Get-Stats
+		Assert-Query 'skipHash index lookup' @('rev-parse', '--verify', ':tracked.txt') "^$oid\n$"
+		if ((Get-Stats).indexHits -ne $seeded.indexHits + 1) {
+			throw "The status did not seed a lookup of $rev"
 		}
 	}
 	Test-GitAlias $index $stagedIndex $stage "$oid 0\ttracked\.txt\0" `

@@ -41,6 +41,9 @@
 #include "pager.h"
 #include "path.h"
 #include "pretty.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 /**
  * Returns the length of the first line of msg.
@@ -2456,6 +2459,10 @@ int cmd_am(int argc,
 		am_load(&state);
 
 	argc = parse_options(argc, argv, prefix, options, usage, 0);
+#ifdef WITH_FASTGIT
+	if (resume_mode != RESUME_SHOW_PATCH_RAW && resume_mode != RESUME_SHOW_PATCH_DIFF)
+		fastgit_before_write(the_repository);
+#endif
 
 	if (binary >= 0)
 		fprintf_ln(stderr, _("The -b/--binary option has been a no-op for long time, and\n"

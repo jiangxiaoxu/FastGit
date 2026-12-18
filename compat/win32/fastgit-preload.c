@@ -1,0 +1,497 @@
+#define USE_THE_REPOSITORY_VARIABLE
+
+#include "../../git-compat-util.h"
+#include "../../environment.h"
+#include "../../fsmonitor.h"
+#include "../../preload-index.h"
+#include "../../read-cache.h"
+#include "../../repository.h"
+#include "../../symlinks.h"
+#include "../../trace2.h"
+#include "../win32.h"
+#include "fastgit.h"
+#include "fastgit-preload.h"
+#include "lazyload.h"
+#include "wsl.h"
+
+/*
+ * FileStatBasicByNameInfo supplies both the stat and the full ReFS ID
+ * in a single lookup. Its SDK declaration requires a Windows 11 target.
+ */
+struct file_stat_by_name {
+	uint64_t legacy_id;
+	FILETIME created, accessed, written, changed;
+	LARGE_INTEGER allocation, size;
+	DWORD attributes, tag, links, device, characteristics, reserved;
+	uint64_t volume;
+	unsigned char id[16];
+};
+
+typedef BOOL (WINAPI *stat_by_name_fn)(LPCWSTR, int, void *, ULONG);
+
+/* Also the wire format. A zero ID revokes an earlier clean bit. */
+struct tracked_entry {
+	uint32_t pos;
+	unsigned char id[16];
+};
+
+struct fastgit_listing {
+	struct index_state *index;
+	struct fastgit_view view;
+	stat_by_name_fn stat_by_name;
+	struct tracked_entry *entries;
+	size_t alloc;
+	unsigned int full_nr, next_pos;
+	unsigned int nr, hits, checked;
+	int ticket, filtered;
+	struct cache_def leading;
+};
+
+static struct repository *requested;
+static const struct index_state *direct;
+static struct cache_entry **direct_entries;
+static struct fastgit_listing *serial;
+static struct {
+	struct cache_entry **entries;
+	unsigned int nr;
+	unsigned char *bits;
+} notified;
+
+void fastgit_enable_preload(struct repository *repo)
+{
+	if (fastgit_active)
+		requested = repo;
+}
+
+int fastgit_direct_stat(const struct index_state *istate)
+{
+	return istate && istate == direct && istate->cache == direct_entries;
+}
+
+/* A clean filter can change another file before Git reaches its entry. */
+void fastgit_before_filter(void)
+{
+	if (serial)
+		serial->filtered = 1;
+}
+
+/* An explicit notification wins even if our observer still has a hit.
+ * An unset FSMN bit alone is common without an on-disk extension. */
+void fastgit_note_fsmonitor(struct index_state *istate, unsigned int pos)
+{
+	if (istate != the_repository->index || !fastgit_cache_enabled(istate) ||
+	    pos >= istate->cache_nr)
+		return;
+	if (notified.entries != istate->cache || notified.nr != istate->cache_nr) {
+		free(notified.bits);
+		CALLOC_ARRAY(notified.bits, DIV_ROUND_UP((size_t)istate->cache_nr, 8));
+		notified.entries = istate->cache;
+		notified.nr = istate->cache_nr;
+	}
+	notified.bits[pos / 8] |= 1u << (pos % 8);
+}
+
+static int regular_entry(const struct cache_entry *ce)
+{
+	return (ce->ce_mode == 0100644 || ce->ce_mode == 0100755) && !ce_stage(ce) &&
+		!(ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE | CE_INTENT_TO_ADD |
+				  CE_REMOVE | CE_UPDATE | CE_ADDED));
+}
+
+static int bit_set(const struct fastgit_listing *scan, unsigned int pos)
+{
+	return scan->view.hit && (scan->view.data[pos / 8] & (1u << (pos % 8)));
+}
+
+static int clean_hit(struct fastgit_listing *scan, unsigned int pos,
+		     const struct cache_entry *ce)
+{
+	struct index_state *istate = scan->index;
+
+	if (scan->filtered || !bit_set(scan, pos) || is_racy_timestamp(istate, ce) ||
+	    (!ce->ce_stat_data.sd_size &&
+	     !is_empty_blob_oid(&ce->oid, istate->repo->hash_algo)) ||
+	    (notified.entries == istate->cache && pos < notified.nr &&
+	     (notified.bits[pos / 8] & (1u << (pos % 8)))))
+		return 0;
+	scan->hits++;
+	return 1;
+}
+
+static struct fastgit_listing *begin_scan(struct index_state *istate)
+{
+	DECLARE_PROC_ADDR(kernel32.dll, BOOL, WINAPI, GetFileInformationByName,
+			  LPCWSTR, int, void *, ULONG);
+	int saved_errno = errno;
+	const struct repo_config_values *cfg = repo_config_values(istate->repo);
+	unsigned char key[32] = {
+		1, !!cfg->check_stat, !!cfg->trust_ctime, !!cfg->trust_executable_bit,
+		!!cfg->ignore_case, !!cfg->has_symlinks, !!are_long_paths_enabled(),
+		!!are_wsl_compatible_mode_bits_enabled()
+	};
+	struct fastgit_listing *scan;
+
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct file_stat_by_name) == 104);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct file_stat_by_name, id) == 88);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct tracked_entry) == 20);
+	CALLOC_ARRAY(scan, 1);
+	scan->index = istate;
+	scan->full_nr = istate->cache_nr;
+	strbuf_init(&scan->leading.path, 0);
+	/* Keep the native path for WSL mode bits and transformed indexes. */
+	if (!are_wsl_compatible_mode_bits_enabled() && !cfg->apply_sparse_checkout &&
+	    !(istate->cache_changed & (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) &&
+	    fastgit_cache_enabled(istate) && INIT_PROC_ADDR(GetFileInformationByName)) {
+		scan->stat_by_name = GetFileInformationByName;
+		scan->ticket = fastgit_cache_begin(istate, FASTGIT_TRACKED, key, &scan->view);
+		if (scan->ticket && scan->view.hit &&
+		    (!scan->view.data || scan->view.len != DIV_ROUND_UP((size_t)istate->cache_nr, 8))) {
+			fastgit_cache_release(&scan->view);
+			scan->ticket = 0;
+		}
+	}
+	if (!scan->ticket) {
+		scan->stat_by_name = NULL;
+		scan->view.hit = 0;
+	}
+	/* No leading-path result from before the ticket can certify a file. */
+	flush_fscache();
+	invalidate_lstat_cache();
+	errno = saved_errno;
+	return scan;
+}
+
+static int has_id(const struct tracked_entry *entry)
+{
+	static const unsigned char zero[16];
+	return memcmp(entry->id, zero, sizeof(zero)) != 0;
+}
+
+static int read_stat(const struct fastgit_listing *scan, const char *path,
+		     struct stat *st, unsigned char *id)
+{
+	struct file_stat_by_name info;
+	wchar_t name[MAX_LONG_PATH];
+
+	if (!scan->stat_by_name || xutftowcs_long_path(name, path) < 0 ||
+	    !scan->stat_by_name(name, 3, &info, sizeof(info)) ||
+	    (info.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+	    info.links != 1 || info.volume != scan->view.volume)
+		return mingw_lstat(path, st);
+
+	/* Match mingw_lstat, including creation time as ctime. */
+	memset(st, 0, sizeof(*st));
+	st->st_nlink = 1;
+	st->st_mode = file_attr_to_st_mode(info.attributes, 0, path);
+	st->st_size = info.size.QuadPart;
+	filetime_to_timespec(&info.accessed, &st->st_atim);
+	filetime_to_timespec(&info.written, &st->st_mtim);
+	filetime_to_timespec(&info.created, &st->st_ctim);
+	memcpy(id, info.id, sizeof(info.id));
+	return 0;
+}
+
+static int match_entry(struct fastgit_listing *scan, const struct cache_entry *ce,
+		       struct tracked_entry *entry,
+		       struct stat *st, int *err)
+{
+	*err = read_stat(scan, ce->name, st, entry->id);
+	if (*err || ie_match_stat(scan->index, ce, st,
+				  CE_MATCH_RACY_IS_DIRTY | CE_MATCH_IGNORE_FSMONITOR)) {
+		memset(entry->id, 0, sizeof(entry->id));
+		return 0;
+	}
+	return 1;
+}
+
+static void append_entry(struct fastgit_listing *scan, const struct tracked_entry *entry)
+{
+	ALLOC_GROW(scan->entries, scan->nr + 1, scan->alloc);
+	scan->entries[scan->nr++] = *entry;
+}
+
+struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
+					     const struct pathspec *pathspec,
+					     int preload,
+					     unsigned int *pending, int *limit)
+{
+	struct fastgit_listing *scan;
+
+	if (direct == istate)
+		direct = NULL;
+	if (!requested || requested != istate->repo || requested->index != istate)
+		return NULL;
+	requested = NULL;
+	if (!istate->cache_nr)
+		return NULL;
+
+	direct = istate;
+	direct_entries = istate->cache;
+	refresh_fsmonitor(istate);
+	/* Attribute lookups can diagnose invalid rules. Leave their number
+	 * and order, including --quiet early exits, to the native traversal. */
+	if (pathspec && (pathspec->magic & PATHSPEC_ATTR))
+		return NULL;
+	scan = begin_scan(istate);
+	if (!preload) {
+		/* Preserve Git's ordering and early exits when it would not
+		 * have started any preload workers. */
+		serial = scan;
+		return NULL;
+	}
+	if (!scan->view.hit && (!pathspec || !pathspec->nr)) {
+		scan->alloc = istate->cache_nr;
+		ALLOC_ARRAY(scan->entries, scan->alloc);
+	}
+	for (unsigned int i = 0; i < istate->cache_nr; i++) {
+		struct cache_entry *ce = istate->cache[i];
+		struct tracked_entry entry = { .pos = i };
+
+		if (!regular_entry(ce) || ce_uptodate(ce) ||
+		    (pathspec && pathspec->nr && !ce_path_match(istate, ce, pathspec, NULL)))
+			continue;
+		if (clean_hit(scan, i, ce)) {
+			ce_mark_uptodate(ce);
+			mark_fsmonitor_valid(istate, ce);
+			continue;
+		}
+		append_entry(scan, &entry);
+	}
+	*pending = scan->nr;
+	*limit = !scan->ticket || scan->view.refs ? 4 : 16;
+	return scan;
+}
+
+static int check_entry(struct fastgit_listing *scan, struct cache_def *cache,
+		       struct tracked_entry *entry)
+{
+	struct cache_entry *ce = scan->index->cache[entry->pos];
+	struct stat st;
+	int err;
+
+	if (threaded_has_symlink_leading_path(cache, ce->name, ce_namelen(ce)))
+		return 0;
+	if (match_entry(scan, ce, entry, &st, &err))
+		ce_mark_uptodate(ce);
+	return 1;
+}
+
+static void update_monitor(struct fastgit_listing *scan, struct cache_entry *ce)
+{
+	if (ce_uptodate(ce))
+		mark_fsmonitor_valid(scan->index, ce);
+	else if (ce->ce_flags & CE_FSMONITOR_VALID)
+		mark_fsmonitor_invalid(scan->index, ce);
+}
+
+void fastgit_check_serial(struct index_state *istate, const struct cache_entry *ce,
+			  int pos)
+{
+	struct tracked_entry entry;
+	struct cache_entry *actual;
+
+	if (!serial || serial->index != istate || !fastgit_direct_stat(istate) ||
+	    !regular_entry(ce) || ce_uptodate(ce))
+		return;
+	/* diff-index walks a tree as well. Only an actual index entry can
+	 * claim a position in the bitmap, never a synthetic tree entry. */
+	if (pos < 0) {
+		if (serial->next_pos < istate->cache_nr &&
+		    istate->cache[serial->next_pos] == ce)
+			pos = serial->next_pos;
+		else
+			pos = index_name_pos_sparse(istate, ce->name, ce_namelen(ce));
+	}
+	if (pos < 0 || (unsigned int)pos < serial->next_pos ||
+	    (unsigned int)pos >= serial->full_nr ||
+	    (unsigned int)pos >= istate->cache_nr || istate->cache[pos] != ce)
+		return;
+
+	serial->next_pos = (unsigned int)pos + 1;
+	actual = istate->cache[pos];
+	if (clean_hit(serial, pos, ce)) {
+		ce_mark_uptodate(actual);
+	} else {
+		serial->checked++;
+		if (!serial->ticket)
+			return;
+		entry = (struct tracked_entry){ .pos = pos };
+		check_entry(serial, &serial->leading, &entry);
+		if (has_id(&entry) || bit_set(serial, pos))
+			append_entry(serial, &entry);
+	}
+	update_monitor(serial, actual);
+}
+
+void fastgit_end_serial(struct index_state *istate)
+{
+	if (serial && serial->index == istate && fastgit_direct_stat(istate))
+		fastgit_end_listing(serial);
+}
+
+/* Each worker owns a disjoint slice. Do not merge a directory listing
+ * predating a later untracked-cache query into the main thread. */
+int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
+			   unsigned int count)
+{
+	struct cache_def cache = CACHE_DEF_INIT;
+	int checked = 0;
+
+	if (offset >= scan->nr)
+		return 0;
+	if (count > scan->nr - offset)
+		count = scan->nr - offset;
+	for (unsigned int i = offset; i < offset + count; i++)
+		checked += check_entry(scan, &cache, scan->entries + i);
+	cache_def_clear(&cache);
+	return checked;
+}
+
+void fastgit_end_preload(struct fastgit_listing *scan)
+{
+	unsigned int added = 0;
+
+	/* Only the main thread may update the index's shared FSMN state. */
+	scan->checked = scan->nr;
+	for (unsigned int i = 0; i < scan->nr; i++) {
+		struct tracked_entry *entry = scan->entries + i;
+		struct cache_entry *ce = scan->index->cache[entry->pos];
+
+		update_monitor(scan, ce);
+		if (has_id(entry) || bit_set(scan, entry->pos))
+			scan->entries[added++] = *entry;
+	}
+	scan->nr = added;
+	fastgit_end_listing(scan);
+}
+
+struct fastgit_listing *fastgit_begin_listing(struct index_state *istate)
+{
+	if (!fastgit_active || istate != the_repository->index || !istate->cache_nr)
+		return NULL;
+	refresh_fsmonitor(istate);
+	serial = begin_scan(istate);
+	return serial;
+}
+
+int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
+			  const struct cache_entry *ce,
+			  const char *path, struct stat *st, int *stat_err)
+{
+	struct tracked_entry entry = { .pos = pos };
+	int clean, saved_errno;
+
+	if (!scan) {
+		*stat_err = lstat(path, st);
+		return 0;
+	}
+	if (pos >= scan->full_nr || !regular_entry(ce) || strcmp(path, ce->name)) {
+		*stat_err = mingw_lstat(path, st);
+		return 0;
+	}
+	if (clean_hit(scan, pos, ce))
+		return 1;
+	scan->checked++;
+	clean = match_entry(scan, ce, &entry, st, stat_err);
+	saved_errno = errno;
+	/* ls-files checks the leaf directly. Only export matches which
+	 * would also pass the worktree diff's leading path check. */
+	if (has_id(&entry) && threaded_has_symlink_leading_path(&scan->leading,
+							      ce->name, ce_namelen(ce)))
+		memset(entry.id, 0, sizeof(entry.id));
+	if (has_id(&entry) || bit_set(scan, pos))
+		append_entry(scan, &entry);
+	errno = saved_errno;
+	return clean;
+}
+
+/* A pathspec can exclude a notified file. Git may still save its newer
+ * FSMonitor token, so withdraw that proof without stat'ing the file. */
+static void revoke_skipped(struct fastgit_listing *scan)
+{
+	unsigned int src = scan->nr, dst = src;
+
+	if (!scan->view.hit || notified.entries != scan->index->cache ||
+	    notified.nr != scan->full_nr)
+		return;
+	for (unsigned int i = 0; i < src; i++) {
+		unsigned int pos = scan->entries[i].pos;
+		notified.bits[pos / 8] &= ~(1u << (pos % 8));
+	}
+	for (size_t i = 0; i < scan->view.len; i++) {
+		unsigned int bits = notified.bits[i] &= scan->view.data[i];
+		for (; bits; bits &= bits - 1)
+			dst++;
+	}
+	if (src == dst)
+		return;
+	/* Merge backwards so the publication stays in index order. */
+	ALLOC_GROW(scan->entries, dst, scan->alloc);
+	scan->nr = dst;
+	for (unsigned int i = notified.nr; i && dst > src; ) {
+		unsigned int pos = --i;
+		if (!(notified.bits[pos / 8] & (1u << (pos % 8))))
+			continue;
+		while (src && scan->entries[src - 1].pos > pos)
+			scan->entries[--dst] = scan->entries[--src];
+		scan->entries[--dst] = (struct tracked_entry){ .pos = pos };
+	}
+}
+
+/* Keep all revocations ahead of optional additions in the frame budget,
+ * preserving index order. Later calls can fill the remaining positions. */
+static unsigned int fit_frame(struct fastgit_listing *scan)
+{
+	const unsigned int limit = (64u * 1024 * 1024) / sizeof(*scan->entries);
+	unsigned int room = limit, nr = 0;
+
+	if (scan->nr <= limit)
+		return scan->nr;
+	for (unsigned int i = 0; i < scan->nr; i++) {
+		if (has_id(scan->entries + i))
+			continue;
+		/* An empty publication clears the entire bitmap. */
+		if (!room)
+			return 0;
+		room--;
+	}
+	for (unsigned int i = 0; i < scan->nr && nr < limit; i++) {
+		if (has_id(scan->entries + i)) {
+			if (!room)
+				continue;
+			room--;
+		}
+		scan->entries[nr++] = scan->entries[i];
+	}
+	return nr;
+}
+
+void fastgit_end_listing(struct fastgit_listing *scan)
+{
+	int saved_errno = errno;
+
+	if (!scan)
+		return;
+	if (scan == serial)
+		serial = NULL;
+	trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
+	trace2_data_intmax("fastgit", scan->index->repo, "tracked/checked", scan->checked);
+	if (scan->ticket) {
+		revoke_skipped(scan);
+		if (scan->nr) {
+			unsigned int nr = fit_frame(scan);
+			size_t len = st_mult(nr, sizeof(*scan->entries));
+			int ok = fastgit_cache_publish(&scan->view, scan->entries, len, NULL, 0);
+
+			trace2_data_intmax("fastgit", scan->index->repo, "tracked/published",
+					   ok ? nr : 0);
+		}
+		fastgit_cache_release(&scan->view);
+	}
+	cache_def_clear(&scan->leading);
+	free(scan->entries);
+	free(scan);
+	free(notified.bits);
+	memset(&notified, 0, sizeof(notified));
+	errno = saved_errno;
+}

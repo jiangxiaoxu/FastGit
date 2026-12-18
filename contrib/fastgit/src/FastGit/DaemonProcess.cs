@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -25,6 +26,18 @@ internal static unsafe partial class DaemonProcess
             "HIGH" => ProcessPriorityClass.High,
             _ => null
         };
+
+    // The private runtime image includes a full SHA-256 directory name.
+    // Its path can exceed MAX_PATH even for a short worktree name.
+    internal static string ImagePath(string path)
+    {
+        if (path.Length < 260) return path;
+        // An extended-length path bypasses Win32 slash normalization.
+        path = path.Replace('/', '\\');
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+        return path.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
+    }
 
     public static bool Start(ProcessStartInfo start)
     {
@@ -57,10 +70,10 @@ internal static unsafe partial class DaemonProcess
         if (Priority(value) is { } priority) flags |= (uint)priority;
         fixed (char* line = buffer, block = environment)
         {
-            if (CreateProcessW(start.FileName, line, 0, 0, inheritHandles: 0,
+            if (CreateProcessW(ImagePath(start.FileName), line, 0, 0, inheritHandles: 0,
                 flags, block,
                 start.WorkingDirectory, &startup, out var info) == 0)
-                return false;
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
             CloseHandle(info.Thread);
             CloseHandle(info.Process);
             return true;
@@ -84,7 +97,7 @@ internal static unsafe partial class DaemonProcess
         public uint ProcessId, ThreadId;
     }
 
-    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial int CreateProcessW(string application, char* command,
         nint processAttributes, nint threadAttributes, int inheritHandles,
         uint flags, char* environment, string directory, StartupInfo* startup,

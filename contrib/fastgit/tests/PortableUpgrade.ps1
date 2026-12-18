@@ -52,42 +52,60 @@ function Test-LiveUpgrade($Before) {
 			throw 'Upgrade did not restore the packaged build'
 		}
 		# The release ID changed, but both binaries have the same version.
-		# Reading stats must leave the previous daemon and snapshot intact.
-		$stats = (Invoke-GitText @('fastgit', 'stats', '--json')) | ConvertFrom-Json
+		# Reading stats must leave the previous daemon and its data intact.
+		$stats = (Invoke-GitText @('fastgit', 'stats', '--full', '--json')) | ConvertFrom-Json
 		if ($old.HasExited -or !$stats.running -or $stats.pid -ne $OldId -or
 			$stats.clientVersion -cne $names.Tag -or $stats.daemonVersion -cne $names.Tag -or
-			$stats.fullScans -ne $Before.fullScans) {
+			$stats.hits -ne $Before.hits -or $stats.misses -ne $Before.misses -or
+			$stats.generation -ne $Before.generation -or $stats.cleanEntries -ne $Before.cleanEntries -or
+			$stats.directoryViews -ne $Before.directoryViews) {
 			throw "Expected daemon $OldId to survive extraction and stats. $stats"
 		}
 		# The first status after extraction must handle the change.
-		$newId = (Get-HotReadStats { Get-StatusStats }).pid
-		if ($newId -eq $OldId -or !$old.WaitForExit(5000)) {
-			throw "Daemon did not retire. Old $OldId, new $newId"
+		$new = Get-HotReadStats { Get-StatusStats }
+		if ($new.pid -eq $OldId -or !$old.WaitForExit(5000)) {
+			throw "Daemon did not retire. Old $OldId, new $($new.pid)"
 		}
-		Write-Host "Live upgrade passed. PID $OldId -> $newId."
+		foreach ($view in $Before, $new) {
+			if ($view.indexEntries -ne 2 -or $view.directoryHits -lt 1 -or
+				($view.journal -and ($view.cleanEntries -ne 1 -or $view.trackedHits -lt 1))) {
+				throw "Expected reusable worktree data on both builds. $view"
+			}
+		}
+		Write-Host "Live upgrade passed. PID $OldId -> $($new.pid)."
 	} finally {
 		$old.Dispose()
 	}
 }
 
 function Test-StatusLock {
-	# In this private extraction, hide the executable used for
-	# rev-parse. The other Git entry point already knows its index.
+	# Hide the other native binary. The foreground Git must handle the
+	# read and the explicit writer without a second Git invocation.
 	$reader = "$root/ucrt64/bin/git.exe"
 	$builtin = "$root/ucrt64/libexec/git-core/git.exe"
 	$lock = "$repo/.git/index.lock"
 	$wait = $isolated + @{ FASTGIT_LOCK_TIMEOUT_MS = '100' }
 	$cmd = 'status', '--porcelain=v2', '-z'
+	$hash = (Get-FileHash -LiteralPath "$repo/.git/index").Hash
+	$modified = [File]::GetLastWriteTimeUtc("$repo/.git/index")
 	[File]::Move($reader, "$reader.saved")
 	try {
 		$gate = [File]::Open($lock, 'CreateNew', 'Write', 'None')
 		try {
-			$result = Invoke-Program $builtin $cmd $repo $wait `
+			$reference = Invoke-Program $builtin $cmd $repo $native
+			$result = Invoke-Program $builtin $cmd $repo $wait -TimeoutMs 5000
+			Assert-ProgramEqual $result $reference 'optional status lock'
+			$result = Invoke-Program $builtin @('update-index', '--refresh') $repo $wait `
 				-ExpectedExit 75 -TimeoutMs 5000
 			$text = [Text.Encoding]::UTF8.GetString($result.Stderr)
 			$prefix = '^fastgit: timed out waiting for '
 			if ($result.Stdout.Length -or $text -cnotmatch $prefix) {
-				throw 'Expected a status lock timeout'
+				throw 'Expected an explicit refresh lock timeout'
+			}
+			if (![File]::Exists($lock) -or $gate.Length -or
+				(Get-FileHash -LiteralPath "$repo/.git/index").Hash -ne $hash -or
+				[File]::GetLastWriteTimeUtc("$repo/.git/index") -ne $modified) {
+				throw 'A contended status or refresh modified the index or live lock'
 			}
 		} finally {
 			$gate.Dispose()
@@ -95,6 +113,10 @@ function Test-StatusLock {
 		}
 	} finally {
 		[File]::Move("$reader.saved", $reader)
+	}
+	$stats = (Invoke-GitText @('fastgit', 'stats', '--full', '--json')) | ConvertFrom-Json
+	if (!$stats.running -or !$stats.watching -or $stats.indexEntries -ne 2) {
+		throw 'The remaining Git entry point did not initialize the cache'
 	}
 }
 
@@ -127,12 +149,17 @@ try {
 	try {
 		$files = $source.Entries.FullName
 		foreach ($file in 'COPYING', 'git.c', 'compat/win32/fastgit.c',
+			'compat/win32/fastgit-dir.c',
+			'compat/win32/fastgit-preload.c',
 			'compat/win32/fastgit-lfs.c',
 			'compat/win32/fastgit-lfs.h',
 			'contrib/fastgit/lfs/filter-process.patch',
 			'contrib/fastgit/lfs/local-transfer.patch',
 			'contrib/fastgit/scripts/Build-Lfs.ps1',
 			'contrib/fastgit/src/FastGit/NativeClient.cs',
+			'contrib/fastgit/src/FastGit/NativeCache.cs',
+			'contrib/fastgit/src/FastGit/CacheProtocol.cs',
+			'contrib/fastgit/src/FastGit/Index/TrackedCache.cs',
 			'contrib/fastgit/scripts/Build-NativeGit.ps1') {
 			if ($files -cnotcontains "$($names.SourceRoot)/$file") {
 				throw "Missing release source: $file"
@@ -146,7 +173,9 @@ try {
 	$init = 'init', '-q', '-b', 'main'
 	$null = Invoke-Program $git $init $repo $native
 	[File]::WriteAllText("$repo/tracked.txt", 'before')
-	$null = Invoke-Program $git @('add', 'tracked.txt') $repo $native
+	[File]::WriteAllText("$repo/clean.txt", 'clean')
+	[File]::SetLastWriteTimeUtc("$repo/clean.txt", [DateTime]::UnixEpoch.AddYears(50))
+	$null = Invoke-Program $git @('add', 'tracked.txt', 'clean.txt') $repo $native
 	$commit = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
 		'commit', '-qm', 'base'
 	$null = Invoke-Program $git $commit $repo $native
@@ -179,7 +208,8 @@ try {
 		$null = Invoke-GitText @('fastgit', 'stop')
 	}
 
-	Test-StatusLock
+	try { Test-StatusLock }
+	finally { $null = Invoke-GitText @('fastgit', 'stop') }
 	[File]::Delete("$root/ucrt64/bin/fastgit-client.dll")
 	$fallback = Invoke-Program $git $query $repo $isolated
 	Assert-ProgramEqual $fallback $expected 'status without client DLL'

@@ -1,0 +1,420 @@
+using static System.Buffers.Binary.BinaryPrimitives;
+using static FastGit.IndexFixture;
+
+namespace FastGit;
+
+public sealed class TrackedCacheTests
+{
+    private static GitIndex Index(params string[] paths) =>
+        GitIndex.Parse(Create(2, paths.Select(name => Entry(name)).ToArray()));
+
+    private static byte[] Records(params (int Position, UInt128 Id)[] entries)
+    {
+        byte[] data = new byte[20 * entries.Length];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            WriteInt32LittleEndian(data.AsSpan(i * 20), entries[i].Position);
+            WriteUInt128LittleEndian(data.AsSpan(i * 20 + 4), entries[i].Id);
+        }
+        return data;
+    }
+
+    private static TrackedCache Verified(GitIndex index)
+    {
+        var cache = new TrackedCache(index);
+        var records = Enumerable.Range(0, index.Entries.Length)
+            .Select(i => (i, (UInt128)(i + 1))).ToArray();
+        Assert.True(cache.Apply(Records(records), []));
+        return cache;
+    }
+
+    [Fact]
+    public void ReplacesAndRevokesOnlyTheReportedPositions()
+    {
+        var cache = new TrackedCache(Index("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"));
+        UInt128 high = (UInt128)1 << 100;
+        Assert.True(cache.Apply(Records((0, 1u), (2, 2u), (7, 3u), (8, high + 1), (9, high)), []));
+        var snapshot = cache.Bitmap();
+        Assert.Equal(new byte[] { 0x85, 3 }, snapshot);
+        Assert.Equal(5, cache.Count);
+        Assert.Equal(new[] { "b", "d", "e", "f", "g" }, cache.UnverifiedPaths());
+
+        Assert.True(cache.Apply(Records((2, 0u), (7, high + 3)), []));
+        cache.Invalidate((UInt128)3);
+        cache.Invalidate(high + 1);
+        Assert.Equal(new byte[] { 0x81, 2 }, cache.Bitmap());
+        Assert.Equal(new byte[] { 0x85, 3 }, snapshot);
+        cache.Invalidate(high + 3);
+        Assert.Equal(new byte[] { 1, 2 }, cache.Bitmap());
+        Assert.Equal(2, cache.Count);
+    }
+
+    [Fact]
+    public void RejectsMalformedBatchesWithoutChangingAnyBitOrId()
+    {
+        var cache = Verified(Index("a", "b", "c"));
+        foreach (var data in new[]
+        {
+            Records((0, 0u), (1, 4u))[..^1],
+            Records((0, 0u), (3, 4u)),
+            Records((0, 0u), (-1, 4u)),
+            Records((2, 0u), (1, 4u)),
+            Records((0, 0u), (0, 4u))
+        })
+        {
+            Assert.False(cache.Apply(data, []));
+            Assert.Equal(3, cache.Count);
+            Assert.Equal(new byte[] { 7 }, cache.Bitmap());
+        }
+        cache.Invalidate((UInt128)1);
+        Assert.Equal(new byte[] { 6 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void UnmergedFlaggedAndNonRegularEntriesStayWithGit()
+    {
+        var index = GitIndex.Parse(Create(3, [
+            Entry("a"), Entry("b", assumeValid: true), Entry("c", extra: 0x4000),
+            Entry("d", extra: 0x2000), Entry("e", stage: 1), Entry("e", stage: 2),
+            Entry("f", mode: 0xa000), Entry("g", mode: 0xe000)
+        ]));
+        var cache = new TrackedCache(index);
+        Assert.True(cache.Apply(Records((0, 1u)), []));
+        for (int i = 1; i < index.Entries.Length; i++)
+            Assert.False(cache.Apply(Records((0, 0u), (i, 2u)), []));
+        Assert.Equal(new[] { "b", "c", "d", "e", "f", "g" }, cache.UnverifiedPaths());
+        Assert.Equal(new byte[] { 1 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void WriterHintsUseTheActualUtf8LengthAndScaleWithIndexSize()
+    {
+        Assert.Empty(Repository.EncodeWriterHints(3, []));
+        Assert.Equal("a\0目录/文件\0"u8.ToArray(), Repository.EncodeWriterHints(3, ["a", "目录/文件"]));
+        var paths = Enumerable.Range(0, 5161).Select(i => $"Assets/{i:D4}").ToArray();
+        Assert.Equal(4096 * 12, Repository.EncodeWriterHints(65536, paths[..4096]).Length);
+        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(65536, paths[..4097]));
+        Assert.Equal(5160 * 12, Repository.EncodeWriterHints(515915, paths[..5160]).Length);
+        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(515915, paths));
+        // 341 code points of three UTF-8 bytes and a NUL per path.
+        string name = new('文', 341);
+        string[] large = Enumerable.Repeat(name, 4096).ToArray();
+        Assert.Equal(4 * 1024 * 1024, Repository.EncodeWriterHints(65536, large).Length);
+        large[^1] += "x";
+        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(65536, large));
+    }
+
+    [Fact]
+    public void AWriteDuringVerificationCannotBeOverwrittenByThePublication()
+    {
+        UInt128 edited = (UInt128)1 << 95;
+        var cache = Verified(Index("a", "b", "c"));
+        cache.Invalidate((UInt128)1);
+        Assert.True(cache.Apply(Records((0, 1u), (1, edited), (2, 4u)), [1u, edited]));
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+        Assert.Equal(new[] { "a", "b" }, cache.UnverifiedPaths());
+        Assert.True(cache.Apply(Records((1, edited)), []));
+        cache.Invalidate((UInt128)2);
+        Assert.Equal(new byte[] { 6 }, cache.Bitmap());
+        cache.Invalidate(edited);
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void ShortDirectoryNamesDoNotCertifyTrackedChildren()
+    {
+        var cache = Verified(Index("A/ASSET~12/file", "A/FOLDER~1.EXT/file",
+            "A/keep", "B/file~1", "C/tilde~1long/file", "D/~tmp/file"));
+        Assert.Equal(new byte[] { 0x3c }, cache.Bitmap());
+        Assert.Equal(new[] { "A/ASSET~12/file", "A/FOLDER~1.EXT/file" }, cache.UnverifiedPaths());
+    }
+
+    [Theory]
+    [InlineData("A/LONGDI~1", (int)ChangeKind.RenamedFrom)]
+    [InlineData("A/LONGDI~1/sub/file", (int)ChangeKind.Modified)]
+    public void ShortNotificationsInvalidateTheParentIncludingPendingFills(string name, int kind)
+    {
+        var cache = Verified(Index("A/LongDirectory/file", "B/keep"));
+        var directories = new DirectoryCache();
+        Assert.True(directories.Put("warm", [1], []));
+        PathChange[] delta = [Observation.ScopeShortName(new(name, (ChangeKind)kind))];
+        Assert.Equal(new PathChange("A", ChangeKind.Removed), delta[0]);
+        cache.Invalidate(delta);
+        directories.Invalidate(delta);
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((0, 1), (1, 2)), [], delta));
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        Assert.True(directories.Put("pending", [2], delta));
+        foreach (var key in new[] { "warm", "pending" })
+        {
+            Assert.NotNull(directories.Get(key, out var dirty));
+            Assert.Equal("A\0"u8.ToArray(), dirty);
+        }
+
+        PathChange[] root = [Observation.ScopeShortName(new("LONGDI~1", ChangeKind.Removed))];
+        cache.Invalidate(root);
+        directories.Invalidate(root);
+        Assert.Equal(0, cache.Count);
+        Assert.Equal(0, directories.Count);
+        Assert.False(directories.Put("pending", [3], root));
+    }
+
+    [Fact]
+    public void OnlyAnExactNotificationForACleanOrdinaryFileCanMatchAWrite()
+    {
+        var cache = Verified(Index(".gitignore", "Dir/A", "Dir/B", "Dir/C"));
+        UInt128 id = ((UInt128)1 << 96) | 5;
+        Assert.True(cache.Apply(Records((1, id), (3, 0)), []));
+        var parent = new JournalFence.ParentId(77, true) { FirstChild = id, RuleWrite = true };
+        var events = Enumerable.Repeat(new PathChange("Dir/A", ChangeKind.Modified), 128).ToArray();
+        Assert.Null(JournalFence.TrackedWrites.Capture(cache, events));
+        foreach (var other in new PathChange[]
+        {
+            new(".gitignore", ChangeKind.Modified), new("dir/A", ChangeKind.Modified),
+            new("Dir/C", ChangeKind.Modified), new("Dir/A", ChangeKind.RenamedTo)
+        })
+            Assert.Null(JournalFence.TrackedWrites.Capture(cache, Enumerable.Repeat(other, 129).ToArray()));
+
+        var writes = JournalFence.TrackedWrites.Capture(cache, [.. events, events[0]])!;
+        cache.Invalidate(id);
+        Assert.False(writes.Matches(parent));
+        writes.Observe(parent, id, 1, FileAttributes.Archive);
+        writes.Observe(parent, id, 0x80008001, FileAttributes.Archive);
+        Assert.True(writes.Matches(parent));
+        Assert.False(writes.Matches(parent with { FirstChild = 5 }));
+        Assert.False(writes.Matches(parent with { FirstChild = 3 }));
+        Assert.False(writes.Matches(parent with { Ambiguous = true }));
+        Assert.False(writes.Matches(parent with { DeletedSubtree = true }));
+        Assert.False(writes.Matches(parent with { RuleWrite = false }));
+        Assert.False(writes.Matches(parent with { LinkChanged = true }));
+        writes.Observe(new(78, true), id, 1, FileAttributes.Archive);
+        Assert.False(writes.Matches(parent));
+        Assert.Equal((UInt128)0, cache.VerifiedId("Dir/A"));
+    }
+
+    [Theory]
+    [InlineData(0x100u, false, true)]
+    [InlineData(0x200u, false, true)]
+    [InlineData(0x1000u, false, true)]
+    [InlineData(0x10000u, false, false)]
+    [InlineData(0x80002000u, true, false)]
+    [InlineData(0x80000200u, true, false)]
+    public void NamespaceChangesRevokeBatchWriteEvidence(uint reason, bool directory, bool sameFile)
+    {
+        var cache = Verified(Index("a"));
+        var writes = JournalFence.TrackedWrites.Capture(cache,
+            Enumerable.Repeat(new PathChange("a", ChangeKind.Modified), 129).ToArray())!;
+        var parent = new JournalFence.ParentId(77, true) { FirstChild = 1, RuleWrite = true };
+        writes.Observe(parent, 1, 1, FileAttributes.Archive);
+        writes.Observe(parent, sameFile ? 1u : 2u, reason,
+            directory ? FileAttributes.Directory : FileAttributes.Archive);
+        writes.Observe(parent, 1, 0x80000001, FileAttributes.Archive);
+        Assert.False(writes.Matches(parent));
+    }
+
+    [Fact]
+    public void ATemporaryTreeCannotRevokeCleanSiblingsOrResurrectALateFill()
+    {
+        var cache = Verified(Index("Assets/Actual/file", "Assets/Generated/group/file",
+            "Assets/Keep", "Assets/generated/alias", "Other/file"));
+        var fills = new CacheFills();
+        var token = fills.Begin(123, CacheKind.Tracked, "stat", false);
+
+        // The watch can describe an earlier, same-sized removal. USN
+        // still supplies the actual file ID before collapsing its parent.
+        cache.Invalidate((UInt128)1);
+        fills.Observe((UInt128)1);
+        List<PathChange> changes =
+        [
+            new("Assets/Generated", ChangeKind.Added),
+            new("Assets/Generated/group", ChangeKind.Added),
+            new("Assets/Generated/group/file", ChangeKind.Added),
+            new("Assets/Generated/group/file", ChangeKind.Removed),
+            new("Assets/Generated/group", ChangeKind.Removed),
+            new("Assets/Generated", ChangeKind.Removed)
+        ];
+        bool rules = false;
+        Assert.True(Observation.ScopeDeletions([new("Assets", 3, Created: 3)], changes, ref rules));
+        Assert.False(rules);
+        cache.Invalidate(changes);
+        fills.Observe(changes);
+        Assert.Equal(new byte[] { 0x14 }, cache.Bitmap());
+
+        var directories = new DirectoryCache();
+        Assert.True(directories.Put("all", [1], []));
+        directories.Invalidate(changes);
+        Assert.NotNull(directories.Get("all", out var dirty));
+        Assert.Contains("Assets", System.Text.Encoding.UTF8.GetString(dirty).Split('\0'));
+
+        Assert.NotNull(fills.Take(123, token, out var ids, out var delta));
+        Assert.True(cache.Apply(Records((0, 1u), (1, 2u), (3, 4u)), ids, delta));
+        Assert.Equal(new byte[] { 0x14 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void SlowReaderCannotUndoNewerCleanChecksByReplayingChanges()
+    {
+        var cache = Verified(Index("Assets/a", "Assets/b", "Assets/c", "other"));
+        List<PathChange> delta = [new("Assets", ChangeKind.RenamedFrom)];
+        cache.Invalidate(delta);
+        Assert.True(cache.Apply(Records((0, 10u), (1, 11u), (2, 12u)), []));
+        // The older reader saw a and c before the move. Preserve the
+        // new proof for a and b but still apply an explicit revocation.
+        Assert.True(cache.Apply(Records((0, 1u), (2, 0u), (3, 13u)), [1u], delta));
+        Assert.Equal(new byte[] { 0x0b }, cache.Bitmap());
+        cache.Invalidate((UInt128)10);
+        cache.Invalidate((UInt128)13);
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void DuplicateIdsInvalidateEveryAliasWithinAndAcrossPublications()
+    {
+        var cache = new TrackedCache(Index("a", "b", "c", "d", "e", "f"));
+        Assert.True(cache.Apply(Records((0, 1u), (1, 2u), (2, 2u), (3, 2u), (4, 3u)), []));
+        Assert.Equal(new byte[] { 0x11 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((5, 1u)), []));
+        Assert.Equal(new byte[] { 0x10 }, cache.Bitmap());
+        Assert.Equal(1, cache.Count);
+        Assert.True(cache.Apply(Records((0, 3u), (4, 4u)), []));
+        cache.Invalidate((UInt128)3);
+        Assert.Equal(new byte[] { 0x10 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void CaseAliasesNeverCertifyTheSamePathAndBothDirectoryRunsAreInvalidated()
+    {
+        var cache = Verified(Index("Dir/A", "Dir/a", "Dir/sub/file", "Other", "dir/b", "dir2/c", "z"));
+        Assert.Equal(new byte[] { 0x7c }, cache.Bitmap());
+        cache.Invalidate([new("dIR", ChangeKind.Modified)]);
+        Assert.Equal(5, cache.Count);
+        cache.Invalidate([new("dIR/", ChangeKind.Removed)]);
+        Assert.Equal(new byte[] { 0x68 }, cache.Bitmap());
+        cache.Invalidate([new("DIR2/C", ChangeKind.Modified), new("z/new", ChangeKind.Added)]);
+        Assert.Equal(new byte[] { 8 }, cache.Bitmap());
+        cache.Invalidate([new("/", ChangeKind.Removed)]);
+        Assert.Equal(0, cache.Count);
+        Assert.Equal(new byte[] { 0 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void InvalidatesBothEndsOfARenameWithoutTouchingSiblingPrefixes()
+    {
+        var cache = Verified(Index("dst/a", "dst/b", "src-other", "src/a", "src/sub/b", "src0"));
+        cache.Invalidate([new("SRC", ChangeKind.RenamedFrom), new("dst", ChangeKind.RenamedTo)]);
+        Assert.Equal(new byte[] { 0x24 }, cache.Bitmap());
+        cache.Invalidate([new("untracked/other", ChangeKind.Removed)]);
+        Assert.Equal(new byte[] { 0x24 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void RemapsUnchangedEntriesAndIdsAfterInsertionRemovalAndCaseRename()
+    {
+        var cache = Verified(Index("a", "b", "c", "e", "f"));
+        var next = Index("B", "c", "d", "e", "f", "z");
+        cache.Transition(next, ["a", "b", "B", "d", "e", "z"]);
+        Assert.Equal(new byte[] { 0x12 }, cache.Bitmap());
+        cache.Invalidate((UInt128)3);
+        cache.Invalidate([new("F", ChangeKind.Removed)]);
+        Assert.Equal(0, cache.Count);
+        Assert.True(cache.Apply(Records((5, 1u)), []));
+        Assert.Equal(new byte[] { 0x20 }, cache.Bitmap());
+        cache.Transition(Index(), ["B", "c", "d", "e", "f", "z"]);
+        Assert.Empty(cache.Bitmap());
+        Assert.Empty(cache.UnverifiedPaths());
+    }
+
+    [Fact]
+    public void ANewCaseAliasRevokesTheUnchangedOriginal()
+    {
+        var cache = Verified(Index("A", "z"));
+        cache.Transition(Index("A", "a", "z"), ["a"]);
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((0, 1u), (1, 3u)), []));
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void DirectoryViewSurvivesStatAndObjectUpdatesOnlyForOrdinaryInputs()
+    {
+        var old = Index("a", "b", "dir/.gitignore");
+        var cache = Verified(old);
+        var a = Entry("a", mode: 0x81ed);
+        a[8] ^= 1;
+        var b = Entry("b");
+        b[40] ^= 1;
+        var rule = Entry("dir/.gitignore");
+        var next = GitIndex.Parse(Create(2, [a, b, rule]));
+        Assert.Empty(old.DirectoryChanges(next, ["a", "b"])!);
+        cache.Transition(next, ["a", "b"]);
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+        cache.Transition(next, []);
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+        rule[40] ^= 1;
+        var updated = GitIndex.Parse(Create(2, [a, b, rule]));
+        Assert.Equal(new PathChange("dir/.gitignore", ChangeKind.Modified),
+            Assert.Single(next.DirectoryChanges(updated, ["dir/.gitignore"])!));
+        cache.Transition(updated, ["dir/.gitignore"]);
+        Assert.Equal(0, cache.Count);
+    }
+
+    [Theory]
+    [InlineData(20)]
+    [InlineData(32)]
+    public void SharedEntryArrayDoesNotHideObjectAndTimestampChanges(int hashLength)
+    {
+        byte[][] entries = [Entry("a", hashLength: hashLength), Entry("b", hashLength: hashLength),
+            Entry("c", hashLength: hashLength)];
+        byte[] Image() => Create(2, entries, hashLength, skipHash: true);
+        var old = GitIndex.Parse(Image(), hashLength);
+        var cache = Verified(old);
+        entries[0][40 + hashLength - 1] ^= 1;
+        entries[2][8] ^= 1;
+
+        using var file = new FileStream(Path.GetTempFileName(), FileMode.Open,
+            FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.DeleteOnClose);
+        file.Write(Image());
+        var next = GitIndex.Read(file, hashLength, old, null, out var changed);
+        Assert.Same(old.Entries, next.Entries);
+        Assert.Empty(old.DirectoryChanges(next, changed!)!);
+        cache.Transition(next, changed!);
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        Assert.Equal(new[] { "a", "c" }, cache.UnverifiedPaths());
+    }
+
+    [Fact]
+    public void StageTypeAndFlagChangesInvalidateTheDirectoryView()
+    {
+        foreach (var entry in new[]
+        {
+            Entry("a", stage: 1), Entry("a", mode: 0xa000), Entry("a", mode: 0xe000),
+            Entry("a", assumeValid: true), Entry("a", extra: 0x4000), Entry("a", extra: 0x2000)
+        })
+        {
+            var old = Index("a", "b");
+            var cache = Verified(old);
+            var next = GitIndex.Parse(Create(3, [entry, Entry("b")]));
+            Assert.Equal(new PathChange("a", ChangeKind.Modified),
+                Assert.Single(old.DirectoryChanges(next, ["a"])!));
+            cache.Transition(next, ["a"]);
+            Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        }
+    }
+
+    [Fact]
+    public void PositionsAboveSixteenBitsSurviveDenseAndIncrementalUpdates()
+    {
+        var index = Index(Enumerable.Range(0, 65537).Select(i => $"file-{i:D5}").ToArray());
+        var cache = Verified(index);
+        Assert.Equal(65537, cache.Count);
+        Assert.Empty(cache.UnverifiedPaths());
+        Assert.Equal(8193, cache.Bitmap().Length);
+        Assert.True(cache.Apply(Records((65536, 0u)), []));
+        Assert.Equal("file-65536", Assert.Single(cache.UnverifiedPaths()));
+        Assert.True(cache.Apply(Records((65536, UInt128.MaxValue)), []));
+        Assert.Equal(1, cache.Bitmap()[^1]);
+        cache.Invalidate(UInt128.MaxValue);
+        Assert.Equal(0, cache.Bitmap()[^1]);
+        Assert.Equal(65536, cache.Count);
+    }
+}

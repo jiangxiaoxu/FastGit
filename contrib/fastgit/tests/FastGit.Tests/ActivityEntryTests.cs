@@ -1,47 +1,53 @@
-using System.Diagnostics;
 using System.Text.Json;
 
 namespace FastGit;
 
 public sealed class ActivityEntryTests
 {
-    [Fact]
-    public void DifferencesAndRefreshReportsAreNotFailures()
+    [Theory]
+    [InlineData("cache", "tracked", "cold fill")]
+    [InlineData("cache", "directory", "partial fill")]
+    [InlineData("cache", "index", "stale fill")]
+    [InlineData("cache", "tracked", "slow request")]
+    [InlineData("gap", "watch", "USN missing parent")]
+    [InlineData("lock", "add", "index lock timeout")]
+    [InlineData("lock", "lock", "stale lock preserved")]
+    public void EventsIdentifyDataRequestsAndWriters(string kind, string command, string reason)
     {
-        Assert.False(ActivityEntry.IsError(Operation.Diff, 1));
-        Assert.False(ActivityEntry.IsError(Operation.PathQuery, 1));
-        Assert.False(ActivityEntry.IsError(Operation.Refresh, 1));
-        Assert.False(ActivityEntry.IsError(Operation.Refresh,
-            Service.WaitForIndex));
-        Assert.False(ActivityEntry.IsError(Operation.Status, 0));
-        Assert.True(ActivityEntry.IsError(Operation.Status, 1));
-        Assert.True(ActivityEntry.IsError(Operation.Diff, 128));
-        Assert.True(ActivityEntry.IsError(Operation.PathQuery, 128));
-        Assert.True(ActivityEntry.IsError(Operation.Refresh, 128));
+        var entry = new ActivityEntry(kind, command, 12.25, reason)
+        {
+            ClientPid = 42, Journal = true, IndexEntries = 100
+        };
+        var json = JsonSerializer.SerializeToElement(entry, ActivityJson.Default.ActivityEntry);
+        Assert.Equal(kind, json.GetProperty("kind").GetString());
+        Assert.Equal(command, json.GetProperty("command").GetString());
+        Assert.Equal(reason, json.GetProperty("reason").GetString());
+        Assert.Equal(42, json.GetProperty("clientPid").GetInt32());
+        Assert.Equal(100, json.GetProperty("indexEntries").GetInt32());
+        Assert.Equal(12.25, json.GetProperty("elapsedMs").GetDouble());
+        Assert.True(json.GetProperty("journal").GetBoolean());
+        Assert.False(json.TryGetProperty("gap", out _));
+        Assert.False(json.TryGetProperty("context", out _));
     }
 
-    [Fact]
-    public void ClientFailuresNeverPersistExceptionDetails()
+    [Theory]
+    [InlineData("cache")]
+    [InlineData("gap")]
+    [InlineData("lock")]
+    [InlineData("private-kind")]
+    public void UntrustedNamesAndDetailsNeverReachTheLog(string kind)
     {
-        const string secret = "private-path";
-        Check(new EndOfStreamException(secret), "incomplete response");
-        Check(new InvalidDataException(secret), "invalid response");
-        Check(new IOException(secret), "client I/O failure");
-        Check(new UnauthorizedAccessException(secret), "client access denied");
-        Check(new TimeoutException(secret), "client timeout");
-        Check(new Exception(secret), "client failure");
-
-        static void Check(Exception error, string reason)
+        var entry = new ActivityEntry(kind, "private-path", 1, "cold fill: private")
         {
-            var entry = ActivityEntry.StatusFailure(
-                Stopwatch.GetTimestamp(), error);
-            Assert.Equal("error", entry.Kind);
-            Assert.Equal("status", entry.Command);
-            Assert.Equal(reason, entry.Reason);
-            string json = JsonSerializer.Serialize(entry,
-                ActivityJson.Default.ActivityEntry);
-            Assert.DoesNotContain(secret, json);
-        }
+            Gap = "USN parent open failed: 87 private",
+            GapDetail = "delete parent in scope: private"
+        };
+        string json = JsonSerializer.Serialize(entry, ActivityJson.Default.ActivityEntry);
+        Assert.DoesNotContain("private", json);
+        Assert.Equal("other", entry.Command);
+        Assert.Equal("other", entry.Reason);
+        Assert.Equal("other", entry.Gap);
+        Assert.Null(entry.GapDetail);
     }
 
     [Theory]
@@ -57,6 +63,10 @@ public sealed class ActivityEntryTests
     [InlineData("unresolved worktree link")]
     [InlineData("worktree links changed")]
     [InlineData("worktree changed during query")]
+    [InlineData("cold fill")]
+    [InlineData("partial fill")]
+    [InlineData("stale fill")]
+    [InlineData("slow request")]
     public void OnlyAcceptsExactReasons(string reason)
     {
         Assert.Equal(reason, ActivityEntry.SafeReason(reason));

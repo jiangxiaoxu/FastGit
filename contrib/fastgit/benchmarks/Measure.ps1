@@ -3,13 +3,14 @@
 .SYNOPSIS
     只读对比 Git 和 FastGit 的原始输出及 CLI 端到端耗时.
 .EXAMPLE
-    ./benchmarks/Measure.ps1 -Repository D:\repo -Iterations 30 -Trace
+    ./benchmarks/Measure.ps1 -Repository D:\repo -Exe D:\FastGit\cmd\git.exe -ReferenceGit D:\PortableGit\cmd\git.exe -Iterations 30 -Trace
 .EXAMPLE
     ./benchmarks/Measure.ps1 -Repository D:\repo -Mode normal,all -BaselineOnly -Output ./artifacts/baseline.json
 .NOTES
     从工作树根执行. 首次查询单列, 不重启已有 daemon, 不清空系统文件缓存.
     预热和正式测量每轮交替执行顺序. Trace2 在全部计时完成后单独运行.
     正式计时通过 Windows Job Object 统计命令及子进程的 CPU. daemon 计数器单列.
+    独立版 fastgit.exe 转发给选定的 stock Git, 不启动 daemon.
     若存在未退出的子进程, 该轮进程树 CPU 和该模式 CPU 总量记为 null.
     -DiskReference 以关缓存 Git 的前后两次对照验收 status. 保留同参数差异数, 结果不同时不计算加速比.
 #>
@@ -31,6 +32,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'This benchmark requires Windows.' }
+. "$PSScriptRoot/Benchmark.ps1"
 
 $project = [IO.Path]::GetFullPath("$PSScriptRoot/..")
 $artifacts = [IO.Path]::Combine($project, 'artifacts')
@@ -38,12 +40,14 @@ $runId = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fffffff')
 if (-not $Output) { $Output = [IO.Path]::Combine($artifacts, "benchmark-$runId.json") }
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 $root = (Get-Item -LiteralPath $Repository).FullName
-$git = if ($ReferenceGit) { (Get-Item -LiteralPath $ReferenceGit).FullName }
-else { (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }
+$git = Resolve-BenchmarkGit $ReferenceGit
+$standalone = $false
 if (-not $BaselineOnly) {
     $Exe = (Get-Item -LiteralPath $Exe).FullName
     if ($Exe -eq $git) { throw 'Select the stock Git using -ReferenceGit.' }
-    $management = if ([IO.Path]::GetFileName($Exe) -eq 'git.exe') { 'fastgit' } else { 'self' }
+    $standalone = [IO.Path]::GetFileName($Exe) -ne 'git.exe'
+    $management = if ($standalone) { 'self' } else { 'fastgit' }
+    $statsQuery = $management, 'stats', '--full', '--json'
 }
 $cases = @($Mode -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)
 foreach ($name in $cases) {
@@ -70,6 +74,11 @@ function Invoke-BenchProcess {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Program
     [void] $start.Environment.Remove('FASTGIT_BYPASS')
+    if ($standalone -and $Program -eq $Exe) {
+        $start.Environment['PATH'] = "$([IO.Path]::GetDirectoryName($git));$env:PATH"
+    }
+    $start.Environment['GIT_NO_LAZY_FETCH'] = '1'
+    $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
     $start.WorkingDirectory = $Directory
     foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
     foreach ($key in @($start.Environment.Keys -like 'GIT_TRACE*')) {
@@ -133,24 +142,7 @@ function Get-IndexState {
 
 function Get-DaemonStats {
     if ($BaselineOnly) { return $null }
-    $stats = Read-BenchText $Exe $statsQuery | ConvertFrom-Json -AsHashtable
-    if ($stats.running) {
-        $daemon = Get-Process -Id $stats.pid -ErrorAction SilentlyContinue
-        if ($daemon) { $stats.privateBytes = $daemon.PrivateMemorySize64 }
-    }
-    return $stats
-}
-
-function Get-DaemonDelta($Before, $After) {
-    if (-not $Before -or -not $Before.running -or -not $After.running -or $Before.pid -ne $After.pid) {
-        return $null
-    }
-    $delta = [ordered]@{}
-    foreach ($key in 'hits', 'misses', 'gitCalls', 'overflows', 'fullScans', 'nativeScans', 'incrementalScans', 'generation',
-            'indexWrites', 'daemonCpuSeconds', 'gitCpuSeconds') {
-        if ($Before.Contains($key) -and $After.Contains($key)) { $delta[$key] = $After[$key] - $Before[$key] }
-    }
-    return $delta
+    Read-BenchText $Exe $statsQuery | ConvertFrom-Json -AsHashtable
 }
 
 function Get-TimingSummary($Samples, [string] $Engine) {
@@ -233,7 +225,7 @@ function Measure-BenchCase([string] $Name) {
         $summary.fastgit = Get-TimingSummary $timed 'fastgit'
         $summary.mismatchedPairs = $mismatches
         $summary.referenceFailures = $referenceFailures
-        if ($failures -eq 0 -and $mismatches -eq 0 -and $summary.nativeStdoutVariants -eq 1) {
+        if (!$failures -and !$mismatches -and !$referenceFailures -and $summary.nativeStdoutVariants -eq 1) {
             $summary.p50Speedup = [math]::Round($summary.git.p50Ms / $summary.fastgit.p50Ms, 3)
         }
     }
@@ -250,6 +242,11 @@ function Measure-BenchCase([string] $Name) {
 }
 
 try {
+    $gitVersion = Read-BenchText $git @('--version')
+    if (!$BaselineOnly) {
+        $clientVersion = Read-BenchText $Exe @('--version')
+        Assert-BenchmarkGit $gitVersion $clientVersion -Standalone:$standalone
+    }
     $paths = (Read-BenchText $git @('--no-optional-locks', 'rev-parse', '--path-format=absolute',
         '--show-toplevel', '--git-dir', '--git-common-dir', '--git-path', 'index')) -split '\r?\n'
     if ($paths.Count -ne 4) { throw 'Unable to resolve Git worktree and index paths.' }
@@ -271,7 +268,7 @@ try {
     }
     $dotnet = Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $report = [ordered]@{
-        schemaVersion = 3
+        schemaVersion = 4
         startedUtc = [DateTime]::UtcNow.ToString('o')
         repository = $root
         indexPath = $indexPath
@@ -284,27 +281,22 @@ try {
             dotnetSdk = if ($dotnet) { Read-BenchText $dotnet.Source @('--version') -Directory $project -Optional }
         }
         git = $git
-        gitVersion = Read-BenchText $git @('--version')
+        gitVersion = $gitVersion
         gitLfsVersion = Read-BenchText $git @('lfs', 'version') -Optional
         fastgit = if (-not $BaselineOnly) { $Exe }
         fastgitVersion = if (-not $BaselineOnly) { Read-BenchText $Exe @($management, 'version') }
+        standalone = $standalone
         config = $config
         inheritedGitOptionalLocks = $env:GIT_OPTIONAL_LOCKS
         baselineOnly = $BaselineOnly.IsPresent
         diskReference = $DiskReference.IsPresent
         warmups = $Warmups
         iterations = $Iterations
-        cpuScope = 'Timed CLI process tree (Windows job). Null if a descendant remains active. Launcher CPU is included. Existing services are excluded. Daemon and its Git counters are separate.'
+        cpuScope = 'Timed CLI process tree (Windows job). Null if a descendant remains active. Launcher CPU is included. Existing services are excluded. Daemon CPU and cache requests are separate.'
         firstQuery = 'First per mode. Existing daemon and OS cache retained. Index hashed before measurements.'
         indexBefore = Get-IndexState
         cases = [Collections.Generic.List[object]]::new()
         ok = $true
-    }
-    if (-not $BaselineOnly) {
-        $statsQuery = @($management, 'stats')
-        $version = $report.fastgitVersion -replace '^FastGit ', ''
-        if ([version]$version -ge [version]'0.5.8') { $statsQuery += '--full' }
-        $statsQuery += '--json'
     }
     foreach ($name in $cases) {
         Write-Host "Measuring $name ($Iterations timed queries per executable)..."
@@ -313,12 +305,16 @@ try {
         if (-not $case.ok) { $report.ok = $false }
         Write-Host ($case.summary | ConvertTo-Json -Depth 4 -Compress)
     }
-    if ($IdleSeconds -gt 0 -and -not $BaselineOnly) {
+    if ($IdleSeconds -gt 0 -and !$BaselineOnly) {
         $before = Get-DaemonStats
-        Start-Sleep -Seconds $IdleSeconds
-        $after = Get-DaemonStats
-        $report.idle = [ordered]@{
-            seconds = $IdleSeconds; before = $before; after = $after; delta = Get-DaemonDelta $before $after
+        if ($before.running) {
+            Start-Sleep -Seconds $IdleSeconds
+            $after = Get-DaemonStats
+            $report.idle = [ordered]@{
+                seconds = $IdleSeconds; before = $before; after = $after; delta = Get-DaemonDelta $before $after
+            }
+        } else {
+            $report.idle = [ordered]@{ seconds = 0; reason = 'No running daemon.' }
         }
     }
     [void] [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Output))
@@ -328,6 +324,13 @@ try {
             $traceRun = Invoke-BenchProcess $git $case.arguments -TraceFile $traceFile
             $case.trace2 = [ordered]@{ file = $traceFile; git = $traceRun }
             if ($traceRun.exitCode -ne 0 -or -not [IO.File]::Exists($traceFile)) { $report.ok = $false }
+            if (!$BaselineOnly) {
+                $traceFile = "$Output.$runId.$($case.mode).fastgit.perf"
+                $traceRun = Invoke-BenchProcess $Exe $case.arguments -TraceFile $traceFile
+                $case.trace2.fastgitFile = $traceFile
+                $case.trace2.fastgit = $traceRun
+                if ($traceRun.exitCode -ne 0 -or ![IO.File]::Exists($traceFile)) { $report.ok = $false }
+            }
         }
     }
     $report.indexAfter = Get-IndexState

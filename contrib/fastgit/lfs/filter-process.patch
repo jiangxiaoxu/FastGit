@@ -666,7 +666,7 @@ index 000000000000..dcdfecce300f
 +var reOpenFile = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
 +
 +// FastGitFilesEnabled matches Git's decision to offer whole files.
-+// Daemon queries bypass the IPC client but keep LFS block cloning.
++// A client-only bypass leaves LFS block cloning enabled.
 +func FastGitFilesEnabled() bool {
 +	bypass := os.Getenv("FASTGIT_BYPASS")
 +	return (bypass == "" || bypass == "client") && os.Getenv("FASTGIT_LFS_COW") != "0"

@@ -6,7 +6,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace FastGit;
 
-// 在前端等待, daemon 仍可服务只读请求. 进入 Git 子进程之后绝不重放命令.
+// Wait in the calling Git process so the daemon can keep serving readers.
 internal static partial class IndexLock
 {
     private const int ObservationMs = 1000;
@@ -30,6 +30,7 @@ internal static partial class IndexLock
         internal Result? Check(string command)
         {
             name = command;
+            if (WaitLimit() == 0) return null;
             early = EarlyLock(command);
             return early ? null : Preflight();
         }
@@ -39,7 +40,7 @@ internal static partial class IndexLock
                 queueMs, TimedOut || code == 75, Recovered);
 
         private Result? Preflight() =>
-            File.Exists(path + ".lock") ? Wait(path, false, this) : null;
+            File.Exists(path + ".lock") ? Wait(path, this) : null;
 
         // The callback returns zero on success, one on EEXIST, or a
         // negative value for a terminal native error. A null callback
@@ -78,7 +79,7 @@ internal static partial class IndexLock
                 int code = attempt();
                 if (code != 1) return code == 0 ? Granted : null;
                 Observed = false;
-                if (Wait(path, false, this) is { } failure) return failure;
+                if (Wait(path, this) is { } failure) return failure;
                 // Stop if Git reports a lock we repeatedly cannot see.
                 if (missed && !Observed) return null;
                 missed = !Observed;
@@ -86,64 +87,44 @@ internal static partial class IndexLock
         }
     }
 
-    public static Result? Before(Route route, NativeIndex? nativeIndex = null)
+    public static Result? Before(Route route)
     {
-        if (route.Operation == Operation.Self)
-        {
-            if (route.Args is not ["lock", "status" or "wait"]) return null;
-            var path = Resolve(route.Root);
-            if (path == null) return Result.Failure("cannot confirm this worktree's index path.");
-            return route.Args[1] == "status"
-                ? Result.Text($"{State(path)}: {path}.lock")
-                : Wait(path, true, root: route.Root, command: "lock");
-        }
-
-        bool writer = route.Operation == Operation.Forward;
-        // Native writers have already passed Prepare and any builtin
-        // option checks. Do not second-guess Git's checkout-index parser.
-        if ((nativeIndex == null && !MayWrite(route)) || Route.ContextBlocker(writer) != null ||
-            Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
-            return null;
-        if (nativeIndex != null) return nativeIndex.Check(route.Command);
-        // Do not walk above a caller's repository discovery boundary.
-        var env = Git.CallerEnvironment;
-        if ((env.ContainsKey("GIT_CEILING_DIRECTORIES") ||
-             env.ContainsKey("GIT_DISCOVERY_ACROSS_FILESYSTEM")) &&
-            !Route.IsRoot(route.Root))
-            return null;
-        string? root = FindLockedRoot(route.Root);
-        if (root == null) return null;
-        string? index = null;
-#if FASTGIT_CLIENT
-        if (route.Operation == Operation.Status)
-            index = NativeClient.ConfirmStatusIndex(root);
-#endif
-        index ??= Resolve(root);
-        return index == null ? null :
-            Wait(index, false, root: root, command: route.Command);
+        if (route.Args is not ["lock", "status" or "wait"]) return null;
+        var path = Resolve(route.Root);
+        if (path == null) return Result.Failure("cannot confirm this worktree's index path.");
+        return route.Args[1] == "status"
+            ? Result.Text($"{State(path)}: {path}.lock")
+            : Wait(path, root: route.Root);
     }
 
-    internal static bool MayWrite(Route route)
+    // update-index reads its index before parsing options and paths in
+    // order. Leave possible abbreviations to Git, including ambiguous ones.
+    private static bool PossibleOption(string arg, string name) =>
+        arg.Length > 2 && name.StartsWith(arg, StringComparison.Ordinal);
+
+    internal static bool EditsMonitorFlags(string[] args) =>
+        args.TakeWhile(arg => arg != "--").Any(arg =>
+            PossibleOption(arg, "--fsmonitor-valid") || PossibleOption(arg, "--no-fsmonitor-valid"));
+
+    internal static bool MayWrite(string command, string[] args)
     {
-        var options = route.Args.TakeWhile(x => x != "--");
+        var options = args.TakeWhile(x => x != "--");
         if (options.Any(x => x is "-h" or "--help" or "--dry-run")) return false;
-        return route.Command switch
+        return command switch
         {
-            "status" => route.OptionalLocks,
             "add" or "stage" or "rm" or "mv" => !options.Contains("-n"),
-            "apply" => options.Any(x => x is "--index" or "--cached" or "--3way" or "-3"),
             // With options and no subcommand Git assumes "stash push".
-            "stash" => route.Args is [] or
+            "stash" => args is [] or
                 ["push" or "pop" or "apply" or "save" or "branch" or "create", ..] ||
-                route.Args[0].StartsWith('-'),
-            "update-index" => !options.Any(x => x is "--show-index-version" or "--test-untracked-cache"),
-            "checkout-index" => CheckoutIndexWrites(route.Args),
-            "sparse-checkout" => route.Args is
+                args[0].StartsWith('-'),
+            "update-index" => !options.Any(x => PossibleOption(x, "--show-index-version") ||
+                PossibleOption(x, "--test-untracked-cache")),
+            "sparse-checkout" => args is
                 ["init" or "set" or "add" or "reapply" or "disable", ..],
             "merge-recursive" or "merge-recursive-ours" or "merge-recursive-theirs"
-                or "merge-subtree" => MergeStrategyWrites(route.Args),
+                or "merge-subtree" => MergeStrategyWrites(args),
             "restore" or "reset" or "commit" or "checkout" or "switch" or "read-tree" or "write-tree"
-                or "merge" or "rebase" or "cherry-pick" or "revert" or "pull" or "am" => true,
+                or "merge" or "cherry-pick" or "revert" or "pull" => true,
             _ => false
         };
     }
@@ -156,60 +137,6 @@ internal static partial class IndexLock
         return args is [.., "--", var head, var remote] && Revision(head) && Revision(remote) &&
             args.Take(args.Length - 3).All(arg =>
                 Revision(arg) || arg is "--ours" or "--theirs" or "--subtree");
-    }
-
-    // Standalone preflight and "explain" only. Leave unfamiliar options
-    // to Git, especially those that may consume an option-like argument.
-    private static bool CheckoutIndexWrites(string[] args)
-    {
-        bool update = false, temp = false, prefix = false, allStages = false;
-        for (int i = 0; i < args.Length; i++)
-        {
-            string arg = args[i];
-            if (arg == "--") break;
-            if (arg.Length < 2 || arg[0] != '-') continue;
-            if (arg[1] != '-')
-            {
-                var flags = arg.AsSpan(1);
-                if (flags.ContainsAnyExcept("afqnuz")) return false;
-                update |= flags.Contains('u');
-                continue;
-            }
-
-            if (arg is "--prefix" or "--stage" && i + 1 < args.Length)
-                arg += "=" + args[++i];
-            switch (arg)
-            {
-                case "--in" or "--ind" or "--inde" or "--index": update = true; break;
-                case "--no-in" or "--no-ind" or "--no-inde" or "--no-index": update = false; break;
-                case "--temp": temp = true; break;
-                case "--no-temp": temp = false; break;
-                case "--stage=all": allStages = true; break;
-                case "--stage=1" or "--stage=2" or "--stage=3": allStages = false; break;
-                case "--no-prefix" or "--prefix=": prefix = false; break;
-                case "--all" or "--force" or "--quiet" or "--no-create"
-                    or "--stdin" or "--ignore-skip-worktree-bits": break;
-                default:
-                    if (!arg.StartsWith("--prefix=", StringComparison.Ordinal)) return false;
-                    prefix = true;
-                    break;
-            }
-        }
-        return update && !temp && !prefix && !allStages;
-    }
-
-    // 无竞争时只做路径探测. 真正等待和备份前必须由 Git 确认当前工作树的 index.
-    private static string? FindLockedRoot(string cwd)
-    {
-        for (DirectoryInfo? d = new(cwd); d != null; d = d.Parent)
-        {
-            string dotGit = Path.Combine(d.FullName, ".git");
-            if (!Directory.Exists(dotGit) && !File.Exists(dotGit)) continue;
-            var path = DefaultIndex(d.FullName);
-            return path != null && File.Exists(path + ".lock")
-                ? d.FullName : null;
-        }
-        return null;
     }
 
     internal static string? DefaultIndex(string root)
@@ -264,9 +191,7 @@ internal static partial class IndexLock
             $"{timer.ElapsedMilliseconds} ms. No index changes were made.",
             75);
 
-    private static Result? Wait(string index, bool explain,
-        NativeIndex? target = null, string? root = null,
-        string command = "lock")
+    private static Result? Wait(string index, NativeIndex? target = null, string? root = null)
     {
         // Reset before a native command can write, even if an observer
         // still holds its copy of the event.
@@ -277,7 +202,7 @@ internal static partial class IndexLock
         Result? result;
         try
         {
-            result = WaitForRelease(index, explain, marker, timer, target,
+            result = WaitForRelease(index, marker, timer, target,
                 out recovered);
         }
         finally
@@ -287,7 +212,7 @@ internal static partial class IndexLock
         }
         if (target != null) target.Recovered |= recovered;
         else if (root != null)
-            ActivityEntry.Lock(root, command, timer.ElapsedMilliseconds,
+            ActivityEntry.Lock(root, "lock", timer.ElapsedMilliseconds,
                 0, result?.Code == 75, recovered);
         return result;
     }
@@ -320,9 +245,8 @@ internal static partial class IndexLock
         }
     }
 
-    private static Result? WaitForRelease(string index, bool explain,
-        EventWaitHandle? marker, Stopwatch timer, NativeIndex? target,
-        out bool recovered)
+    private static Result? WaitForRelease(string index, EventWaitHandle? marker,
+        Stopwatch timer, NativeIndex? target, out bool recovered)
     {
         recovered = false;
         string path = index + ".lock";
@@ -346,7 +270,9 @@ internal static partial class IndexLock
                 if (target != null && timeout > 0 && timer.ElapsedMilliseconds >= timeout)
                     return TimedOut(index, timer);
                 if (missing)
-                    return explain ? Result.Text(backup == null ? "ready" : $"recovered: {backup}") : null;
+                    return target == null
+                        ? Result.Text(backup == null ? "ready" : $"recovered: {backup}")
+                        : null;
                 if (target != null) target.Observed = true;
                 if (local && !file.IsInvalid)
                     sample = new(Identify(file), Stamp.Read(index), Stamp.Read(owner));
@@ -578,31 +504,10 @@ internal static partial class IndexLock
         new(FileIdentity.Read(file), RandomAccess.GetLength(file),
             File.GetCreationTimeUtc(file), File.GetLastWriteTimeUtc(file));
 
-    internal static SafeFileHandle? TryCreate(string path, out bool busy)
+    private static unsafe void RenameOpenFile(SafeFileHandle file, string destination)
     {
-        const uint write = 0x40000000, delete = 0x10000;
-        var file = CreateFileW(path, write | delete, FileShare.None,
-            0, FileMode.CreateNew, 0, 0);
-        busy = false;
-        if (!file.IsInvalid) return file;
-        int error = Marshal.GetLastPInvokeError();
-        file.Dispose();
-        busy = error is 80 or 183 or 32 or 33;
-        return null;
-    }
-
-    internal static unsafe void Discard(SafeFileHandle file)
-    {
-        byte delete = 1; // FILE_DISPOSITION_INFO.DeleteFile
-        if (SetFileInformationByHandle(file, 4, &delete, 1) == 0)
-            throw new IOException("cannot discard the index lock", new Win32Exception(Marshal.GetLastPInvokeError()));
-    }
-
-    internal static unsafe void RenameOpenFile(SafeFileHandle file, string destination, bool replace = false)
-    {
-        // FILE_RENAME_INFO (x64). RootDirectory=NULL. 只有发布索引才允许覆盖目标.
+        // FILE_RENAME_INFO (x64). Never replace an existing backup.
         byte[] info = new byte[24 + Encoding.Unicode.GetByteCount(destination)];
-        info[0] = replace ? (byte)1 : (byte)0;
         BitConverter.TryWriteBytes(info.AsSpan(16), Encoding.Unicode.GetBytes(destination, info.AsSpan(20)));
         fixed (byte* pointer = info)
             if (SetFileInformationByHandle(file, 3, pointer, info.Length) == 0)

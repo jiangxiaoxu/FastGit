@@ -30,6 +30,7 @@
 #include "hex.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
+#include "preload-index.h"
 #endif
 
 
@@ -61,6 +62,10 @@ static const char *with_tree;
 static int exc_given;
 static int exclude_args;
 static const char *format;
+#ifdef WITH_FASTGIT
+static struct fastgit_listing *listing;
+static unsigned int listing_offset;
+#endif
 
 static const char *tag_cached = "";
 static const char *tag_unmerged = "";
@@ -403,21 +408,19 @@ static void construct_fullname(struct strbuf *out, const struct repository *repo
 
 static void show_files(struct repository *repo, struct dir_struct *dir)
 {
-	int i;
+	int i, match_flags = 0;
 	struct strbuf fullname = STRBUF_INIT;
 
 	/* For cached/deleted files we don't need to even do the readdir */
 	if (show_others || show_killed) {
+#ifdef WITH_FASTGIT
+		/* --debug exposes CE_HASHED, including the side effect of
+		 * initializing the name hash during a directory walk. */
+		if (debug_mode && (show_cached || show_stage || show_deleted || show_modified))
+			fastgit_clear_directory(dir);
+#endif
 		if (!show_others)
 			dir->flags |= DIR_COLLECT_KILLED_ONLY;
-#ifdef WITH_FASTGIT
-		/*
-		 * Even without exclude rules a nested gitfile can affect
-		 * the listing. Never restart a failed standard rule check.
-		 */
-		if (!exc_given)
-			fastgit_begin_others();
-#endif
 		fill_directory(dir, repo->index, &pathspec);
 		if (show_others)
 			show_other_files(repo->index, dir);
@@ -427,6 +430,11 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 
 	if (!(show_cached || show_stage || show_deleted || show_modified))
 		return;
+
+#ifdef WITH_FASTGIT
+	if (listing)
+		match_flags = CE_MATCH_IGNORE_FSMONITOR;
+#endif
 
 	for (i = 0; i < repo->index->cache_nr; i++) {
 		const struct cache_entry *ce = repo->index->cache[i];
@@ -475,7 +483,13 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 				    S_ISDIR(ce->ce_mode) ||
 				    S_ISGITLINK(ce->ce_mode)))
 			continue;
+#ifdef WITH_FASTGIT
+		if (fastgit_listing_clean(listing, listing_offset + i, ce, fullname.buf,
+					  &st, &stat_err))
+			continue;
+#else
 		stat_err = lstat(fullname.buf, &st);
+#endif
 		if (stat_err && (errno != ENOENT && errno != ENOTDIR))
 			error_errno("cannot lstat '%s'", fullname.buf);
 		if (stat_err && show_deleted) {
@@ -484,7 +498,7 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 				goto skip_to_next_name;
 		}
 		if (show_modified &&
-		    (stat_err || ie_modified(repo->index, ce, &st, 0))) {
+		    (stat_err || ie_modified(repo->index, ce, &st, match_flags))) {
 			show_ce(repo, dir, ce, fullname.buf, tag_modified);
 			if (skipping_duplicates)
 				goto skip_to_next_name;
@@ -530,6 +544,9 @@ static void prune_index(struct index_state *istate,
 		}
 		last = next;
 	}
+#ifdef WITH_FASTGIT
+	listing_offset = pos;
+#endif
 	MOVE_ARRAY(istate->cache, istate->cache + pos, last - pos);
 	istate->cache_nr = last - pos;
 }
@@ -579,7 +596,13 @@ static int option_parse_exclude_from(const struct option *opt,
 	BUG_ON_OPT_NEG(unset);
 
 	exc_given = 1;
+#ifdef WITH_FASTGIT
+	fastgit_begin_others(dir);
+#endif
 	add_patterns_from_file(dir, arg);
+#ifdef WITH_FASTGIT
+	fastgit_end_others(dir);
+#endif
 
 	return 0;
 }
@@ -692,6 +715,10 @@ int cmd_ls_files(int argc,
 	if (repo_read_index(repo) < 0)
 		die("index file corrupt");
 
+#ifdef WITH_FASTGIT
+	/* --exclude-standard reads its files while parsing the options. */
+	fastgit_enable_directory(&dir, repo->index, NULL);
+#endif
 	argc = parse_options(argc, argv, prefix, builtin_ls_files_options,
 			ls_files_usage, 0);
 	pl = add_pattern_list(&dir, EXC_CMDL, "--exclude option");
@@ -744,6 +771,12 @@ int cmd_ls_files(int argc,
 		       PATHSPEC_PREFER_CWD,
 		       prefix, argv);
 
+#ifdef WITH_FASTGIT
+	if (!show_others && !show_killed && !show_modified && !show_deleted &&
+	    !with_tree && !recurse_submodules)
+		fastgit_seed_index(repo->index);
+#endif
+
 	/*
 	 * Find common prefix for all pathspec's
 	 * This is used as a performance optimization which unfortunately cannot
@@ -758,6 +791,13 @@ int cmd_ls_files(int argc,
 		max_prefix = common_prefix(&pathspec);
 	max_prefix_len = get_common_prefix_len(max_prefix);
 
+#ifdef WITH_FASTGIT
+	/* The bitmap and FSMonitor notifications both use full-index positions. */
+	listing_offset = 0;
+	if ((show_modified || show_deleted) && !with_tree &&
+	    !recurse_submodules && repo->index->sparse_index == INDEX_EXPANDED)
+		listing = fastgit_begin_listing(repo->index);
+#endif
 	prune_index(repo->index, max_prefix, max_prefix_len);
 
 	/* Treat unmatching pathspec elements as errors */
@@ -776,6 +816,9 @@ int cmd_ls_files(int argc,
 		show_cached = 1;
 
 	if (with_tree) {
+#ifdef WITH_FASTGIT
+		fastgit_clear_directory(&dir);
+#endif
 		/*
 		 * Basic sanity check; show-stages and show-unmerged
 		 * would not make any sense with this option.
@@ -786,6 +829,10 @@ int cmd_ls_files(int argc,
 	}
 
 	show_files(repo, &dir);
+#ifdef WITH_FASTGIT
+	fastgit_end_listing(listing);
+	listing = NULL;
+#endif
 
 	if (show_resolve_undo)
 		show_ru_info(repo, repo->index);

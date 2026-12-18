@@ -21,6 +21,7 @@
 #include "merge-ll.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit-lfs.h"
+#include "compat/win32/fastgit-preload.h"
 #endif
 
 /*
@@ -1044,6 +1045,10 @@ static int apply_filter(const char *path, const char *src, size_t len,
 	else if ((wanted_capability & CAP_SMUDGE) && !drv->process && drv->smudge)
 		cmd = drv->smudge;
 
+#ifdef WITH_FASTGIT
+	if ((cmd && *cmd) || (drv->process && *drv->process))
+		fastgit_before_filter();
+#endif
 	if (cmd && *cmd)
 		return apply_single_file_filter(path, src, len, fd, dst, cmd);
 	else if (drv->process && *drv->process)

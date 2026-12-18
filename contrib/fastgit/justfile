@@ -7,63 +7,27 @@ default:
 build:
     dotnet build FastGit.slnx -c Release --nologo; exit $LASTEXITCODE
 
-# 运行单元测试和隔离工作树差分测试
-test: build
+# 运行单元测试, 并用官方 Git 验证独立入口
+test: build _units (_entry "src/FastGit/bin/Release/net10.0/fastgit.exe")
+
+_units:
     dotnet test FastGit.slnx -c Release --no-build --nologo; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Integration.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Stats.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/ClientReuse.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/SubmoduleReuse.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/CommitDiff.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/WorktreeDiff.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/StatusOptions.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/PathQueries.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Listings.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/WarmStatus.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/IndexChanges.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/IndexRenewal.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Formats.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Monitor.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Discovery.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Refresh.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Lock.ps1; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Stress.ps1; exit $LASTEXITCODE
+
+_entry exe:
+    $names = & ./scripts/Get-PackageNames.ps1; \
+    $git = "../../artifacts/portable-base/Portable$($names.SourceRoot)/cmd/git.exe"; \
+    if (!(Test-Path -LiteralPath $git)) { $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }; \
+    foreach ($name in 'Integration', 'Formats', 'PathQueries', 'CommitDiff', 'StatusOptions', 'WorktreeDiff', 'Listings', 'Refresh') { \
+        pwsh -NoProfile -File "tests/$name.ps1" -Exe '{{exe}}' -Git $git; \
+        if ($LASTEXITCODE) { exit $LASTEXITCODE } \
+    }
 
 # 发布独立 Windows x64 NativeAOT 可执行文件
 publish:
     dotnet publish src/FastGit/FastGit.csproj -c Release -r win-x64 -p:PublishAot=true -o artifacts/publish --nologo; exit $LASTEXITCODE
 
 # 验收独立发布版
-test-publish: publish
-    pwsh -NoProfile -File tests/Integration.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Stats.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/ClientReuse.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/SubmoduleReuse.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/CommitDiff.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/WorktreeDiff.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/StatusOptions.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/PathQueries.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Listings.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/WarmStatus.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/IndexChanges.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/IndexRenewal.ps1 \
-        -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Formats.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Monitor.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Discovery.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Refresh.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Lock.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
-    pwsh -NoProfile -File tests/Stress.ps1 -Exe artifacts/publish/fastgit.exe; exit $LASTEXITCODE
+test-publish: publish (_entry "artifacts/publish/fastgit.exe")
 
 # 安装到当前用户目录并加入用户 PATH
 install: publish
@@ -76,10 +40,6 @@ uninstall:
 # 只读对照原生 Git, 可传目标工作树根目录和计时轮数
 benchmark $repository=justfile_directory() $iterations="30": publish
     pwsh -NoProfile -File benchmarks/Measure.ps1 -Repository $env:repository -Iterations $env:iterations -Exe artifacts/publish/fastgit.exe -DiskReference; exit $LASTEXITCODE
-
-# 在自动生成的隔离仓库中测量连续编辑延迟
-benchmark-edit $iterations="30" $files="2000": publish
-    pwsh -NoProfile -File benchmarks/Edit.ps1 -Iterations $env:iterations -Files $env:files; exit $LASTEXITCODE
 
 # 隔离对照 index 无变化检查和 stat 写回
 benchmark-refresh $iterations="30" $files="20000": publish

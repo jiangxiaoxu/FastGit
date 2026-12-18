@@ -51,6 +51,20 @@ internal readonly partial record struct FileIdentity(ulong Volume, UInt128 Id)
         catch (Win32Exception) { return null; }
     }
 
+    // Match fastgit_bind_index() on the very handle used by GitIndex.Read.
+    internal static unsafe IndexVersion IndexVersionOf(FileStream file, int hashLength)
+    {
+        Span<byte> data = stackalloc byte[40];
+        var handle = file.SafeFileHandle;
+        fixed (byte* p = data)
+            if (GetFileInformationByHandleEx(handle, 0, p, data.Length) == 0)
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+        if (Inspect(handle) != Links.Single)
+            throw new NotSupportedException("Cannot verify index identity.");
+        return new(Read(handle), BinaryPrimitives.ReadInt64LittleEndian(data[24..]),
+            BinaryPrimitives.ReadInt64LittleEndian(data[16..]), file.Length, -1, hashLength);
+    }
+
     internal enum Links { Unknown, Single, Multiple }
 
     public static Links Inspect(string path)

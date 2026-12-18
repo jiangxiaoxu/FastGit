@@ -19,6 +19,9 @@
 #include "symlinks.h"
 #include "trace2.h"
 #include "config.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit-preload.h"
+#endif
 
 static struct fscache *fscache;
 
@@ -44,6 +47,9 @@ struct thread_data {
 	struct progress_data *progress;
 	int offset, nr;
 	int t2_nr_lstat;
+#ifdef WITH_FASTGIT
+	struct fastgit_listing *scan;
+#endif
 };
 
 static void *preload_thread(void *_data)
@@ -54,6 +60,12 @@ static void *preload_thread(void *_data)
 	struct cache_entry **cep = index->cache + p->offset;
 	struct cache_def cache = CACHE_DEF_INIT;
 
+#ifdef WITH_FASTGIT
+	if (p->scan) {
+		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
+		return NULL;
+	}
+#endif
 	nr = p->nr;
 	if (nr + p->offset > index->cache_nr)
 		nr = index->cache_nr - p->offset;
@@ -111,31 +123,49 @@ void preload_index(struct index_state *index,
 		   const struct pathspec *pathspec,
 		   unsigned int refresh_flags)
 {
-	int threads, i, work, offset;
+	int threads = 0, i, work, offset;
 	struct thread_data data[MAX_PARALLEL];
 	struct progress_data pd;
 	int t2_sum_lstat = 0;
 	int core_preload_index = 1;
+	unsigned int entries = index->cache_nr;
+	int max_parallel = MAX_PARALLEL;
+#ifdef WITH_FASTGIT
+	struct fastgit_listing *scan;
+#endif
 
 	repo_config_get_bool(index->repo, "core.preloadindex", &core_preload_index);
 
-	if (!HAVE_THREADS || !core_preload_index)
-		return;
-
-	fscache = getcache_fscache();
-	threads = index->cache_nr / THREAD_COST;
-	if ((index->cache_nr > 1) && (threads < 2) && git_env_bool("GIT_TEST_PRELOAD_INDEX", 0))
-		threads = 2;
+	if (HAVE_THREADS && core_preload_index) {
+		threads = entries / THREAD_COST;
+		if (entries > 1 && threads < 2 && git_env_bool("GIT_TEST_PRELOAD_INDEX", 0))
+			threads = 2;
+	}
+#ifdef WITH_FASTGIT
+	scan = fastgit_begin_preload(index, pathspec, threads >= 2, &entries, &max_parallel);
+	if (scan) {
+		/* The queue contains only matching entries without a proof. */
+		pathspec = NULL;
+		threads = entries / THREAD_COST;
+		if (threads < 2) {
+			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries);
+			fastgit_end_preload(scan);
+			trace2_data_intmax("index", NULL, "preload/sum_lstat", t2_sum_lstat);
+			return;
+		}
+	}
+#endif
 	if (threads < 2)
 		return;
 
+	fscache = getcache_fscache();
 	trace2_region_enter("index", "preload", NULL);
 
 	trace_performance_enter();
-	if (threads > MAX_PARALLEL)
-		threads = MAX_PARALLEL;
+	if (threads > max_parallel)
+		threads = max_parallel;
 	offset = 0;
-	work = DIV_ROUND_UP(index->cache_nr, threads);
+	work = DIV_ROUND_UP(entries, threads);
 	memset(&data, 0, sizeof(data));
 
 	memset(&pd, 0, sizeof(pd));
@@ -151,6 +181,9 @@ void preload_index(struct index_state *index,
 		int err;
 
 		p->index = index;
+#ifdef WITH_FASTGIT
+		p->scan = scan;
+#endif
 		if (pathspec)
 			copy_pathspec(&p->pathspec, pathspec);
 		p->offset = offset;
@@ -170,6 +203,10 @@ void preload_index(struct index_state *index,
 		t2_sum_lstat += p->t2_nr_lstat;
 	}
 	stop_progress(&pd.progress);
+#ifdef WITH_FASTGIT
+	if (scan)
+		fastgit_end_preload(scan);
+#endif
 
 	if (pathspec) {
 		/* earlier we made deep copies for each thread to work with */

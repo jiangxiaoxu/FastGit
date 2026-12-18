@@ -1,13 +1,22 @@
 #requires -Version 7.2
 param(
-    [string]$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
+    [string]$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe",
+    [string]$Git
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$Exe = (Get-Item -LiteralPath $Exe).FullName
-$git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
 . "$PSScriptRoot/Commands.ps1"
+$client = $Exe = (Get-Item -LiteralPath $Exe).FullName
+$bundled = [IO.Path]::GetFileName($client) -eq 'git.exe'
+if ($bundled) {
+    $root = Split-Path (Split-Path $client)
+    $Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
+}
+if (!$Git) { $Git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source }
+$Git = (Get-Item -LiteralPath $Git).FullName
+$originalPath = $env:PATH
+$utf8 = [Text.Encoding]::UTF8
 $sandbox = New-TestSandbox
 $repo = "$sandbox/主仓库 with spaces"
 $linked = "$sandbox/linked worktree"
@@ -18,47 +27,73 @@ function Assert-Parity {
     param(
         [string[]]$Arguments, [string]$Directory = $repo,
         [hashtable]$Environment, [byte[]]$StdinBytes, [switch]$ExpectFailure,
-        [switch]$Bypass
+        [switch]$Bypass, [string]$Pattern
     )
-    # 写文件后先调用 FastGit, 避免 Git 刷新索引掩盖通知延迟.
-    [void]$PSBoundParameters.Remove('ExpectFailure')
-    [void]$PSBoundParameters.Remove('Bypass')
-    if ($Bypass) { $before = Get-Stats }
-    $actual = Invoke-Program $Exe @PSBoundParameters -ExpectedExit -1
-    $expected = Invoke-Program $git @PSBoundParameters -ExpectedExit -1
+    # Query the client first so a reference refresh cannot hide stale data.
+    foreach ($key in 'ExpectFailure', 'Bypass', 'Pattern') { [void]$PSBoundParameters.Remove($key) }
+    if ($bundled -and $Bypass) { $before = Get-Stats }
+    $actual = Invoke-Program $client @PSBoundParameters -ExpectedExit -1
+    $expected = Invoke-Program $Git @PSBoundParameters -ExpectedExit -1
     Assert-ProgramEqual $actual $expected "$Arguments in $Directory"
     if (($expected.ExitCode -ne 0) -ne $ExpectFailure.IsPresent) {
-        throw "Unexpected Git exit $($expected.ExitCode) for $Arguments. $([Text.Encoding]::UTF8.GetString($expected.Stderr))"
+        throw "Unexpected Git exit $($expected.ExitCode) for $Arguments. $($utf8.GetString($expected.Stderr))"
     }
-    if ($Bypass) {
+    if ($Pattern -and $utf8.GetString($expected.Stdout) -cnotmatch $Pattern) {
+        throw "Unexpected Git fixture for $Arguments. Expected /$Pattern/"
+    }
+    if ($bundled -and $Bypass) {
         $after = Get-Stats
         if (!$after.running -or $after.pid -ne $before.pid -or
-            $after.hits -ne $before.hits -or
-            $after.misses -ne $before.misses -or
-            $after.forwarded -ne $before.forwarded) {
-            throw "Expected native bypass for $($Environment.Keys)"
+            $after.hits -ne $before.hits -or $after.misses -ne $before.misses) {
+            throw "Unexpected cache interaction for $Arguments"
         }
     }
     $script:comparisons++
 }
 
-function Assert-EnvironmentFallback {
-    param(
-        [hashtable]$Environment,
-        [string]$Reason = 'Git environment changed',
-        [string[]]$Arguments = $readOnly
-    )
-    $before = Get-Stats
-    Assert-Parity $Arguments -Environment $Environment
-    # Inspect from the client whose request the daemon just declined.
-    $stats = 'self', 'stats', '--json'
-    $result = Invoke-Program $Exe $stats -Environment $Environment
-    $after = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
-    if ($after.pid -ne $before.pid -or $after.hits -ne $before.hits -or
-        $after.forwarded -ne $before.forwarded + 1 -or
-        !$after.lastFallback.StartsWith($Reason) -or
-        $after.lastFallback.Contains($sandbox)) {
-        throw "Expected one visible delegation for $Reason"
+function Assert-DataReuse([hashtable]$Environment = @{}, [switch]$IndexOnly) {
+    $query = if ($IndexOnly) { 'ls-files', '-z' } else { $readOnly }
+    Invoke-MonitoredTrial {
+        Assert-Parity $query
+        if ($bundled) { $before = Get-Stats }
+        Assert-Parity $query -Environment $Environment
+        if (!$bundled) { return }
+        $after = Get-Stats
+        Assert-ReadContinuity $before $after "$query" -IndexOnly:$IndexOnly -DeferredDelete
+        if (!$after.running -or !$after.watching -or $after.pid -ne $before.pid -or
+            $after.overflows -ne $before.overflows -or
+            ($IndexOnly -and $after.indexHits -ne $before.indexHits + 1) -or
+            (!$IndexOnly -and ($after.directoryHits -ne $before.directoryHits + 1 -or
+                ($after.journal -and $after.trackedHits -ne $before.trackedHits + 1)))) {
+            $data = @($before, $after) | Select-Object pid, journal, trackedHits, directoryHits,
+                indexHits, overflows, lastGap | ConvertTo-Json -Compress
+            throw "Expected warm data across caller environments for $query. $data"
+        }
+    }
+}
+
+function Test-Management {
+    $help = Invoke-Program $Exe @('self', '--help')
+    if ($utf8.GetString($help.Stdout) -notmatch 'verify') { throw 'Missing verify in self help' }
+    $explain = Invoke-Program $Exe @('self', 'explain', '--', 'branch', 'not-created')
+    if ($utf8.GetString($explain.Stdout) -cnotmatch 'Native Git') { throw 'Expected native command handling' }
+    $null = Invoke-Program $Git @('show-ref', '--verify', '--quiet', 'refs/heads/not-created') -ExpectedExit 1
+    if ($bundled) {
+        $null = Invoke-Program $Exe @('self', 'start')
+        if (!(Get-Stats).running) { throw 'Daemon did not start' }
+    } else {
+        foreach ($argsList in @('start'), @('restart'), @('cache', 'rebuild')) {
+            $errorResult = Invoke-Program $Exe (@('self') + $argsList) -ExpectedExit 1
+            if ($errorResult.Stdout.Length -or $utf8.GetString($errorResult.Stderr) -cnotmatch 'FastGit-enabled Git') {
+                throw "Missing stock Git diagnostic for self $argsList"
+            }
+        }
+        $report = Invoke-Program $Exe @('self', 'doctor', '--json')
+        $doctor = $utf8.GetString($report.Stdout) | ConvertFrom-Json
+        if ($doctor.running -or (Get-Stats).running -or $doctor.git -ne $Git -or
+            $doctor.indexPath -ne [IO.Path]::GetFullPath("$repo/.git/index")) {
+            throw 'A standalone process reported the wrong Git, index or service state'
+        }
     }
 }
 
@@ -67,51 +102,42 @@ function Test-ServiceContext {
         GIT_EDITOR = 'base'
         GIT_SEQUENCE_EDITOR = 'sequence-editor'
     }
-    $null = Get-HotReadStats {
-        Assert-Parity $readOnly -Environment $editors
-        Get-Stats
+    Assert-DataReuse $editors
+    Assert-DataReuse @{
+        GIT_TERMINAL_PROMPT = '1'
+        LC_ALL = 'POSIX'
+        PATH = "$env:PATH;$sandbox"
     }
-    $null = Get-HotReadStats {
-        Assert-Parity $readOnly -Environment @{
-            GIT_TERMINAL_PROMPT = '1'
-            LC_ALL = 'POSIX'
-            PATH = "$env:PATH;$sandbox"
-        }
-        Get-Stats
-    }
-    # Unrecognized display settings require the original environment.
+    # Locale, display and configuration belong to the foreground Git.
     $language = @{ LC_ALL = 'fr_FR.UTF-8' }
-    Assert-EnvironmentFallback $language -Arguments @('status')
+    Assert-Parity @('status') -Environment $language
     foreach ($option in '--short', '-s', '-sb', '-bs') {
-        Assert-EnvironmentFallback $language -Arguments @(
-            '--no-optional-locks', 'status', $option, '-z')
+        Assert-Parity @('--no-optional-locks', 'status', $option, '-z') -Environment $language
     }
-    Assert-EnvironmentFallback @{ GIT_CONFIG_GLOBAL = "$sandbox/other" }
+    [IO.File]::WriteAllText("$sandbox/other", "[status]`nshowUntrackedFiles = no`n")
+    [IO.File]::WriteAllText("$repo/extra", 'untracked')
+    $plain = '--no-optional-locks', 'status', '-z'
+    Assert-Parity $plain -Pattern '^\?\? extra\0$'
+    Assert-Parity $plain -Environment @{ GIT_CONFIG_GLOBAL = "$sandbox/other" } -Pattern '\A\z'
+    Assert-Parity $plain -Pattern '^\?\? extra\0$'
+    [IO.File]::Delete("$repo/extra")
     $policy = @{ GIT_ATTR_NOSYSTEM = '1' }
-    Assert-EnvironmentFallback $policy
+    Assert-Parity $readOnly -Environment $policy
     $null = Invoke-Program $Exe @('self', 'stop')
-    $null = Get-HotReadStats {
-        Assert-Parity $readOnly -Environment $policy
-        Get-Stats
-    }
-    Assert-EnvironmentFallback @{}
-    $null = Invoke-Program $Exe @('self', 'stop')
-    Assert-Parity $readOnly
-    $null = Get-HotReadStats {
-        Assert-Parity @('ls-files', '-z') -Environment $editors
-        Get-Stats
-    }
+    Assert-Parity $readOnly -Environment $policy
+    Assert-DataReuse
+    Assert-DataReuse $editors -IndexOnly
     # Git only parses the attribute policy when it needs attributes.
     # A stat mismatch forces a content check even on a clean checkout.
     $tracked = "$repo/tracked.txt"
     $stamp = [IO.File]::GetLastWriteTimeUtc($tracked)
     [IO.File]::SetLastWriteTimeUtc($tracked, $stamp.AddMinutes(-5))
-    Assert-Parity $readOnly -Bypass -ExpectFailure -Environment @{
+    Assert-Parity $readOnly -ExpectFailure -Environment @{
         GIT_ATTR_NOSYSTEM = 'invalid'
     }
     [IO.File]::SetLastWriteTimeUtc($tracked, $stamp)
     foreach ($name in 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0') {
-        Assert-Parity $readOnly -Bypass -Environment @{
+        Assert-Parity $readOnly -Environment @{
             GIT_CONFIG_COUNT = '0'
             $name = 'test'
         }
@@ -124,22 +150,19 @@ function Test-ServiceContext {
     $null = Invoke-Program $git @(
         'update-index', '--add', '--cacheinfo', "160000,$head,nested"
     )
-    $null = Get-HotReadStats {
-        Assert-Parity $readOnly
-        Get-Stats
-    }
-    Assert-EnvironmentFallback $editors 'status requires'
+    Assert-Parity $readOnly
+    Assert-Parity $readOnly -Environment $editors
     $local = @{ GIT_NO_LAZY_FETCH = '1' }
     $others = 'ls-files', '--others', '--exclude-standard'
-    Assert-EnvironmentFallback $local 'status requires' $others
+    Assert-Parity $others -Environment $local
     $null = Invoke-Program $git @('update-index', '--force-remove', 'nested')
 
     # Use a complete local object store. No network access is needed.
     $key = 'remote.local.promisor'
     $null = Invoke-Program $git @('config', $key, 'true')
     Assert-Parity $readOnly
-    Assert-EnvironmentFallback $editors 'status requires'
-    Assert-EnvironmentFallback $local 'status requires'
+    Assert-Parity $readOnly -Environment $editors
+    Assert-Parity $readOnly -Environment $local
     $null = Invoke-Program $git @('config', '--unset', $key)
 
     $attr = "$repo/.git/info/attributes"
@@ -149,28 +172,37 @@ function Test-ServiceContext {
     $null = Invoke-Program $git @('config', $key, $clean)
     [IO.File]::SetLastWriteTimeUtc(
         "$repo/tracked.txt", [DateTime]::UtcNow.AddHours(-1))
-    Assert-Parity $readOnly
-    Assert-EnvironmentFallback $editors 'external filter environment changed'
+    # Do not let a clean result under one caller hide the next filter run.
+    $dirty = '^1 \.M [^\0]+ tracked\.txt\0$'
+    Assert-Parity $readOnly -Pattern $dirty
+    Assert-Parity $readOnly -Environment $editors -Pattern '\A\z'
+    Assert-Parity $readOnly -Environment @{ GIT_EDITOR = 'another caller' } -Pattern $dirty
     [IO.File]::Delete($attr)
     $null = Invoke-Program $git @('config', '--unset', $key)
     $key = 'lfs.extension.test.clean'
     $null = Invoke-Program $git @('config', $key, 'test-clean')
     Assert-Parity $readOnly
-    Assert-EnvironmentFallback @{ GIT_LFS_SKIP_SMUDGE = '1' } `
-        'external filter environment changed'
+    Assert-Parity $readOnly -Environment @{ GIT_LFS_SKIP_SMUDGE = '1' }
     $null = Invoke-Program $git @('config', '--unset', $key)
-    $null = Get-HotReadStats {
-        Assert-Parity $readOnly -Environment $editors
-        Get-Stats
-    }
+    Assert-DataReuse $editors
 }
 
 try {
+    if (!$bundled) { $env:PATH = "$(Split-Path $Git);$originalPath" }
     [void][IO.Directory]::CreateDirectory("$repo/Script")
     $null = Invoke-Program $git @('init', '-q', '-b', 'main')
     $null = Invoke-Program $git @('config', 'user.name', 'FastGit Test')
     $null = Invoke-Program $git @('config', 'user.email', 'test@example.invalid')
-    Assert-Parity @('--version')
+    if ($bundled) {
+        $official = $utf8.GetString((Invoke-Program $Git @('--version')).Stdout).TrimEnd()
+        $tag = $utf8.GetString((Invoke-Program $Exe @('self', 'version')).Stdout).TrimEnd()
+        $version = Invoke-Program $client @('--version')
+        if ($version.Stderr.Length -or $utf8.GetString($version.Stdout).TrimEnd() -cne "$official ($tag)") {
+            throw 'Unexpected bundled Git version'
+        }
+    } else {
+        Assert-Parity @('--version')
+    }
     Assert-Parity @('rev-parse', '--sq-quote', '', 'a "b"', 'two words\', '中文')
     Assert-Parity @('status', '--unknown-fastgit-option') -ExpectFailure
     $branchStatus = @('--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-z')
@@ -183,46 +215,43 @@ try {
     [IO.File]::WriteAllText("$repo/Script/脚本 [01].as", 'example')
     $binary = [byte[]](0, 255, 10, 13, 10, 128, 0, 26)
     [IO.File]::WriteAllBytes("$repo/raw.bin", $binary)
-    $null = Invoke-Program $git @('add', '-A')
+    # Keep regular clean entries outside the racy timestamp window.
+    foreach ($name in 'tracked.txt', 'raw.bin', 'Script/脚本 [01].as') {
+        [IO.File]::SetLastWriteTimeUtc("$repo/$name", [DateTime]::UtcNow.Date.AddDays(-1))
+    }
+    $null = Invoke-Program $git @('--literal-pathspecs', 'add', '--', '.gitignore', 'partial.txt', 'tracked.txt',
+        'move me.txt', 'Script/脚本 [01].as', 'raw.bin')
     $null = Invoke-Program $git @('commit', '-qm', 'initial')
     Assert-Parity @('cat-file', 'blob', 'HEAD:raw.bin')
     Assert-Parity @('hash-object', '--stdin') -StdinBytes $binary
     Assert-Parity @('-c', 'alias.quick=status --short', 'quick')
 
-    $help = Invoke-Program $Exe @('self', '--help')
-    if ([Text.Encoding]::UTF8.GetString($help.Stdout) -notmatch 'verify') { throw 'Missing verify in self help' }
-    $null = Invoke-Program $Exe @('self', 'explain', '--', 'branch', 'not-created')
-    $null = Invoke-Program $git @('show-ref', '--verify', '--quiet', 'refs/heads/not-created') -ExpectedExit 1
-    $null = Invoke-Program $Exe @('self', 'start')
-    $before = Get-Stats
-    if (!$before.running) { throw 'Daemon did not start' }
-    Assert-Parity $readOnly
-    Assert-Parity $readOnly
-    $after = Get-Stats
-    if (!$after.running -or $after.hits -le $before.hits) {
-        $samples = @($before, $after) | ConvertTo-Json -Compress
-        throw "No status cache hit. $samples"
-    }
-    Assert-Parity $readOnly -Environment @{ CALLER_REQUEST_ID = 'another call' }
-    if ((Get-Stats).hits -le $after.hits) { throw 'Unrelated request ID prevented cache reuse' }
+    Test-Management
+    Assert-DataReuse @{ CALLER_REQUEST_ID = 'another call' }
     Test-ServiceContext
 
-    # Stash headers belong to user output, never the internal records.
+    # Both snapshot and ordinary status must consult Git for fresh headers.
+    $normal = @('--no-optional-locks', 'status', '--porcelain=v2', '-z')
     $null = Invoke-Program $git @('config', 'status.showStash', 'true')
     [IO.File]::AppendAllText("$repo/tracked.txt", 'save')
     $null = Invoke-Program $git @('stash', 'push', '-q')
-    Assert-Parity $readOnly
+    Assert-Parity $readOnly -Pattern '^# stash 1\0'
+    Assert-ProgramEqual (Invoke-Program $Exe @('self', 'snapshot')) (Invoke-Program $Git $normal) 'stash'
     $null = Invoke-Program $Exe @('self', 'verify', '--full')
-    $before = Get-Stats
+    if ($bundled) { $before = Get-Stats }
     [IO.File]::WriteAllText("$repo/partial.txt", 'staged with stash')
     $null = Invoke-Program $git @('add', 'partial.txt')
-    Assert-Parity $readOnly
+    Assert-Parity $readOnly -Pattern '^# stash 1\0[1] M\. [^\0]+ partial\.txt\0$'
+    Assert-ProgramEqual (Invoke-Program $Exe @('self', 'snapshot')) (Invoke-Program $Git $normal) 'staged with stash'
     $null = Invoke-Program $Exe @('self', 'verify', '--full')
-    $after = Get-Stats
-    if ($after.forwarded -ne $before.forwarded -or
-        $after.baselineStarts -ne $before.baselineStarts -and
-        !(Test-JournalFallback $before $after)) {
-        throw 'Stash header prevented an index transition'
+    if ($bundled) {
+        $after = Get-Stats
+        if (Test-ReadReset $before $after -DeferredDelete) {
+            Assert-DataReuse
+        } elseif ($after.pid -ne $before.pid -or $after.baselineStarts -ne $before.baselineStarts -or
+            $after.indexTransitions -le $before.indexTransitions) {
+            throw 'Stash header prevented a monitored index transition'
+        }
     }
     $null = Invoke-Program $git @(
         'restore', '--staged', '--worktree', '--', 'partial.txt')
@@ -250,22 +279,24 @@ try {
     # Compare Git's own folding and ignore rules in each mode.
     $bytes = [IO.File]::ReadAllBytes($index)
     $mtime = [IO.File]::GetLastWriteTimeUtc($index)
-    $normal = @('--no-optional-locks', 'status', '--porcelain=v2', '-z')
     $others = @('ls-files', '--others', '--exclude-standard', '-z')
     # Both -uall and ls-files retain the trailing slash of a nested
     # repository. Alternating between them must leave the view intact.
     $child = 'nested repository'
     $null = Invoke-Program $git @('init', '-q', '-b', 'main', $child)
-    $null = Get-HotReadStats { Assert-Parity $readOnly; Get-Stats }
-    $before = Get-Stats
-    Assert-Parity $others
-    Assert-Parity @('ls-files', '--others', '--exclude-standard')
-    Assert-Parity $readOnly
-    $after = Get-Stats
-    if ($after.forwarded -ne $before.forwarded -or
-        ($after.hits -lt $before.hits + 3 -and
-        !(Test-JournalFallback $before $after))) {
-        throw 'Nested repository invalidated an all-files view'
+    Invoke-MonitoredTrial {
+        Assert-Parity $readOnly -Pattern '\? nested repository/\0'
+        if ($bundled) { $before = Get-Stats }
+        Assert-Parity $others -Pattern '^nested repository/\0$'
+        Assert-Parity @('ls-files', '--others', '--exclude-standard')
+        Assert-Parity $readOnly
+        if (!$bundled) { return }
+        $after = Get-Stats
+        Assert-ReadContinuity $before $after 'nested repository' -DeferredDelete
+        if ($after.pid -ne $before.pid -or $after.overflows -ne $before.overflows -or
+            $after.directoryHits -ne $before.directoryHits + 3) {
+            throw 'Nested repository invalidated an all-files view'
+        }
     }
     [IO.Directory]::Move("$repo/$child", "$sandbox/nested")
     [IO.File]::Delete("$repo/tracked.txt")
@@ -278,7 +309,7 @@ try {
     Assert-Parity $others
     $null = Invoke-Program $Exe @('self', 'verify', '--full')
     $null = Invoke-Program $Exe @('self', 'check', '--', 'tracked.txt')
-    $null = Get-HotReadStats { Assert-Parity $readOnly; Get-Stats }
+    Assert-DataReuse
 
     # Moving the whole directory may not notify its individual children.
     [IO.Directory]::Move("$repo/tracked.txt", "$sandbox/was-directory")
@@ -328,33 +359,30 @@ try {
     Assert-Parity @('status', '--porcelain=v1', '-z', '-uno')
     Assert-Parity @('status', '--porcelain=v2', '-z', '--branch', '-uall')
     Assert-Parity @('status', '--short', '--ignored=matching', '--no-renames', '-unormal')
-    Assert-Parity ($readOnly + @('--renames', '--', 'Script/'))
-    $queryStart = Get-Stats
-    Assert-Parity ($readOnly + @('--renames', '--', 'Script/'))
+    $scope = $readOnly + @('--renames', '--', 'Script/')
     $filesChanged = @('--no-optional-locks', 'diff', '--name-status', '--no-renames', '-z', '--')
-    Assert-Parity $filesChanged
-    Assert-Parity $filesChanged
-    Assert-Parity @('diff', '--cached', '--name-only', '-z', '--')
-    Assert-Parity @('diff-index', '--cached', 'HEAD', '--raw', '-z', '--no-renames', '--full-index', '--no-abbrev', '--diff-filter=ADMTU', '--ita-invisible-in-index')
+    Invoke-MonitoredTrial {
+        # Preload both views. The next pair must reuse tracked data
+        # across commands while Git still computes each diff itself.
+        Assert-Parity $scope
+        Assert-Parity $filesChanged
+        if ($bundled) { $before = Get-Stats }
+        Assert-Parity $scope
+        Assert-Parity $filesChanged
+        if (!$bundled) { return }
+        $after = Get-Stats
+        Assert-ReadContinuity $before $after 'scoped status and diff' -DeferredDelete
+        if ($after.pid -ne $before.pid -or $after.overflows -ne $before.overflows -or
+            ($after.journal -and $after.trackedHits -ne $before.trackedHits + 2) -or
+            $after.directoryHits -ne $before.directoryHits + 1) {
+            throw 'Expected shared worktree data for scoped status and diff'
+        }
+    }
+    Assert-Parity @('diff', '--cached', '--name-only', '-z', '--') -Bypass
+    Assert-Parity @('diff-index', '--cached', 'HEAD', '--raw', '-z', '--no-renames',
+        '--full-index', '--no-abbrev', '--diff-filter=ADMTU', '--ita-invisible-in-index') -Bypass
     Assert-Parity @('diff-files', '--name-only', '-z', '--')
     Assert-Parity @('--no-optional-locks', 'diff', '--quiet') -ExpectFailure
-    $queryEnd = Get-Stats
-    if ($queryEnd.hits -lt $queryStart.hits + 2 -and
-        $queryEnd.overflows -gt $queryStart.overflows) {
-        # A volume gap must evict both entries. Check reuse again on
-        # the replacement baseline, without relaxing output parity.
-        $scope = $readOnly + @('--renames', '--', 'Script/')
-        Assert-Parity $scope
-        Assert-Parity $filesChanged
-        $queryStart = Get-Stats
-        Assert-Parity $scope
-        Assert-Parity $filesChanged
-        $queryEnd = Get-Stats
-    }
-    if ($queryEnd.hits -lt $queryStart.hits + 2) {
-        $samples = @($queryStart, $queryEnd) | ConvertTo-Json -Compress
-        throw "No cache reuse for scoped status and diff. $samples"
-    }
     Assert-Parity @('-C', 'Script', 'status', '--short', '--', '.')
     Assert-Parity @('diff', '--quiet') -ExpectFailure
     Assert-Parity @('ls-files')
@@ -369,14 +397,22 @@ try {
     Assert-Parity $stage -Bypass -Environment $alternate
     Assert-Parity $readOnly -Bypass -Environment $alternate
     Assert-Parity $stage -Bypass -Environment @{ GIT_DIR = "$repo/.git" }
+    Assert-Parity $readOnly -Bypass -Environment @{ GIT_WORK_TREE = $repo }
+    Assert-Parity $readOnly -Bypass -Environment @{ GIT_COMMON_DIR = "$repo/.git" }
+    Assert-Parity $readOnly -Bypass -Environment @{ FASTGIT_BYPASS = '1' }
     $explain = 'self', 'explain', '--', 'status', '--porcelain=v2'
     $result = Invoke-Program $Exe $explain -Environment $alternate
-    $route = [Text.Encoding]::UTF8.GetString($result.Stdout)
-    if (!$route.Contains('Environment override: GIT_INDEX_FILE') -or
+    $route = $utf8.GetString($result.Stdout)
+    if (!$route.Contains('Native Git') -or !$route.Contains('Environment override: GIT_INDEX_FILE') -or
         $route.Contains($sandbox) -or $result.Stderr.Length) {
-        throw 'Expected only the name of the blocked environment override'
+        throw 'Expected native Git handling without disclosing the alternate index'
     }
-    Assert-Parity @('ls-files') -Bypass -Environment @{
+    $blocked = Invoke-Program $Exe @('self', 'verify') -Environment $alternate -ExpectedExit 1
+    $message = $utf8.GetString($blocked.Stderr)
+    if (!$message.Contains('GIT_INDEX_FILE') -or $message.Contains($sandbox) -or $blocked.Stdout.Length) {
+        throw 'Expected only the name of the blocked management override'
+    }
+    Assert-Parity @('ls-files') -Environment @{
         GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'core.quotePath'; GIT_CONFIG_VALUE_0 = 'false'
     }
     $null = Invoke-Program $Exe @('self', 'verify')
@@ -406,18 +442,19 @@ try {
     Assert-Parity @('status', '--short', '--branch')
     Assert-Parity @('ls-files', '-u', '-z')
     Assert-Parity $stage
+    $null = Invoke-Program $Exe @('self', 'index', 'verify')
     Assert-Parity $readOnly $linked
     $null = Invoke-Program $Exe @('self', 'stop')
     if ((Get-Stats).running) { throw 'Daemon still running after self stop' }
     $side = Get-Stats $linked
-    if (!$side.running) { throw 'Linked worktree daemon unavailable' }
+    if ($side.running -ne $bundled) { throw 'Unexpected linked worktree service state' }
 
     # A move should release the watcher even without another request.
-    $process = Get-Process -Id $side.pid
+    $process = if ($bundled) { Get-Process -Id $side.pid }
     try {
         $move = 'worktree', 'move', $linked, "$sandbox/relocated"
         $null = Invoke-Program $git $move
-        if (!$process.WaitForExit(10000)) {
+        if ($process -and !$process.WaitForExit(10000)) {
             throw 'Moved worktree daemon did not retire'
         }
         Assert-Parity @('-C', $linked, 'status') -ExpectFailure
@@ -428,10 +465,11 @@ try {
             throw 'Passive status revived a moved worktree'
         }
     } finally {
-        $process.Dispose()
+        if ($process) { $process.Dispose() }
         $null = Invoke-Program $Exe @('-C', $linked, 'self', 'stop')
     }
     Write-Host "Integration passed. $comparisons Git comparisons."
 } finally {
-    Remove-TestSandbox @($linked, $repo)
+    try { Remove-TestSandbox @($linked, $repo, "$sandbox/relocated") }
+    finally { $env:PATH = $originalPath }
 }

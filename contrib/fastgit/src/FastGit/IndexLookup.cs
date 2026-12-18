@@ -1,22 +1,24 @@
 using System.Buffers.Binary;
-using System.ComponentModel;
+using System.Text;
 
 namespace FastGit;
 
 internal sealed partial class Repository
 {
-    // A probe must never construct an index, run a filter, renew a watch
-    // or consume invalidations needed by the next foreground command.
-    public Result? LookupIndex(string file, int hashLength, int stage, string path)
+    // Only an existing, unchanged snapshot can satisfy a single :path.
+    // Git handles all misses, extension diagnostics and object access.
+    private bool CanLookup(CacheRequest request) =>
+        index != null && !checkIndex && request.Version == version.Metadata &&
+        !index.Extensions.Any(ext => ext.Signature is not ("TREE" or "UNTR" or "IEOT" or "EOIE"));
+
+    private CacheReply? LookupIndex(CacheRequest request)
     {
-        if (index == null || watch == null || !watch.HasCurrentBaseline ||
-            file != layout.IndexPath || index.HashLength != hashLength ||
-            layout.MonitorConfigured || layout.RefDependentConfig ||
-            pending is { Index: true } or { Metadata: true } or { Lost: true } ||
-            index.Extensions.Any(ext => ext.Signature is not
-                ("TREE" or "UNTR" or "IEOT" or "EOIE")))
+        // The drain after CanLookup can still invalidate that index.
+        if (index == null || !CurrentIndex(layout!))
             return null;
 
+        int stage = request.Key[0];
+        string path = Encoding.UTF8.GetString(request.Key.AsSpan(1));
         int first = 0, last = index.Entries.Length - 1;
         while (first <= last)
         {
@@ -28,25 +30,11 @@ internal sealed partial class Repository
             else if (order > 0) last = middle - 1;
             else
             {
-                byte[] data = new byte[sizeof(uint) + hashLength];
+                byte[] data = new byte[sizeof(uint) + index.HashLength];
                 BinaryPrimitives.WriteUInt32LittleEndian(data, entry.Mode);
                 index.ObjectId(entry).CopyTo(data.AsSpan(sizeof(uint)));
-                try
-                {
-                    var changes = DrainChanges();
-                    pending = changes.Any ? changes : null;
-                    if (changes.Index || changes.Metadata || changes.Lost ||
-                        !watch.HasCurrentBaseline)
-                        return null;
-                }
-                catch (Exception e) when (e is IOException or Win32Exception or
-                    UnauthorizedAccessException or NotSupportedException)
-                {
-                    Reset();
-                    return null;
-                }
-                hits++;
-                return Result.Ok(data);
+                indexHits++;
+                return new(default, true, false, data, []);
             }
         }
         return null;

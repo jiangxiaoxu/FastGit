@@ -37,8 +37,18 @@ function Test-Index([int]$Version, [string]$Backend, [switch]$SkipHash) {
 		$context = "$label v$Version --$action"
 		$write = $options + 'update-index' + $edit
 		$want = Invoke-Program $git $write -Environment $native
-		$got = Invoke-Program $git ($extra + $write)
+		$trace = "$sandbox/write.jsonl".Replace('\', '/')
+		[File]::WriteAllText($trace, '')
+		$got = Invoke-Program $git ($extra + $write) `
+			-Environment @{ GIT_TRACE2_EVENT = $trace }
 		Assert-ProgramEqual $got $want $context
+		$writes = @(Get-Content -LiteralPath $trace | ConvertFrom-Json |
+			Where-Object event -eq 'data' | Where-Object category -eq 'index' |
+			Where-Object key -eq 'write/cache_nr')
+		if ($writes.Count -ne 1 -or [int]$writes[0].value -ne $names.Count -or
+			[File]::Exists("$index.lock")) {
+			throw "Expected one native index write for $context"
+		}
 		$data = [File]::ReadAllBytes($index)
 		$ref = [File]::ReadAllBytes($native.GIT_INDEX_FILE)
 		if (![Linq.Enumerable]::SequenceEqual($data, $ref)) {
@@ -68,6 +78,12 @@ function Test-Index([int]$Version, [string]$Backend, [switch]$SkipHash) {
 		}
 		$read = $options + @('ls-files', '-t', '--stage', '-z')
 		$result = Invoke-Program $git $read -Environment $bypass
+		Assert-ProgramEqual (Invoke-Program $git $read) $result "$context native listing"
+		$watch = Get-Stats
+		if (!$watch.watching -or $watch.indexEntries -ne $names.Count -or
+			$watch.cleanEntries -or $watch.directoryViews) {
+			throw "Expected only index data after $context"
+		}
 		if ($result.Stderr.Length -or
 			![Linq.Enumerable]::SequenceEqual($result.Stdout,
 				$listing)) {
@@ -126,25 +142,41 @@ function Test-WorktreePaths {
 	$literal = '-[x] 文件'
 	$selected = 'a/one', 'a/sub/two', $literal, 'last'
 	$outside = 'a-', 'a0', '-x 文件', 'Case', 'staged'
-	$files = $selected + $outside + 'old'
-	foreach ($name in $files) { [File]::WriteAllText("$repo/$name", $name) }
+	$files = $selected + $outside + @('old', 'anchor', 'a/sub/clean')
+	foreach ($name in $files) {
+		[File]::WriteAllText("$repo/$name", $name)
+		[File]::SetLastWriteTimeUtc("$repo/$name", [DateTime]::UnixEpoch.AddYears(50))
+	}
 	$null = Invoke-Program $git (@('--literal-pathspecs', 'add', '--') + $files) `
 		-Environment $bypass
-	$status = '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c',
-		'core.untrackedCache=false', '-c', 'core.fscache=false',
-		'--literal-pathspecs', 'status', '--porcelain=v2', '-z', '--no-show-stash', '-uno'
-	$option = '--internal-worktree-paths'
-	$one = $utf8.GetBytes("a`0")
+	$status = '--no-optional-locks', '--literal-pathspecs', 'status',
+		'--porcelain=v2', '-z', '--no-show-stash', '-uno'
 	$index = "$repo/.git/index"
+	$trace = "$sandbox/scope.jsonl".Replace('\', '/')
 	function Get-ScopeIndexState {
 		$ticks = [File]::GetLastWriteTimeUtc($index).Ticks
 		"$ticks " + [Convert]::ToBase64String([File]::ReadAllBytes($index))
 	}
-	$before = Get-ScopeIndexState
-	$want = Invoke-Program $git $status -Environment $bypass
-	$got = Invoke-Program $git ($status + "$option=2") -Environment $bypass -StdinBytes $one
-	Assert-ProgramEqual $got $want 'initial staged paths outside the worktree scope'
-	if ((Get-ScopeIndexState) -cne $before) { throw 'Initial status changed the index' }
+	function Read-Scope([string[]]$Paths = @(), [switch]$Hot) {
+		$read = $status
+		if ($Paths.Count) { $read = $read + '--' + $Paths }
+		$before = Get-ScopeIndexState
+		$want = Invoke-Program $git $read -Environment $bypass
+		[File]::WriteAllText($trace, '')
+		$got = Invoke-Program $git $read -Environment @{ GIT_TRACE2_EVENT = $trace }
+		Assert-ProgramEqual $got $want "literal status $Paths"
+		if ((Get-ScopeIndexState) -cne $before) { throw 'Status changed the index' }
+		$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+		$prints = @($events | Where-Object event -eq 'region_enter' |
+			Where-Object category -eq 'status' | Where-Object label -eq 'print')
+		if ($prints.Count -ne 1 -or ($Hot -and (Get-Stats).journal -and
+			[int](Get-FastGitTraceValue $trace 'tracked/hits') -lt 1)) {
+			throw "Expected a native status print and reuse of clean paths for $read"
+		}
+		$utf8.GetString($got.Stdout)
+	}
+	$null = Read-Scope
+	$null = Read-Scope -Paths @('a', $literal) -Hot
 
 	$null = Invoke-Program $git @('-c', 'user.name=Test', '-c',
 		'user.email=a@test.invalid', 'commit', '-qm', 'base') -Environment $bypass
@@ -158,60 +190,55 @@ function Test-WorktreePaths {
 		-Environment $bypass -StdinBytes $utf8.GetBytes((-join $stages))
 	[File]::WriteAllText("$repo/conflict", 'unmerged')
 
-	# The full reference includes only the selected worktree edits. Later
-	# edits outside the scope must leave the staged entries unchanged.
+	# Git owns both pathspec selection and the staged side of a rename.
 	foreach ($name in $selected) { [File]::AppendAllText("$repo/$name", ' edit') }
-	$want = Invoke-Program $git $status -Environment $bypass
-	$text = $utf8.GetString($want.Stdout)
-	if (!$text.Contains(" new/dest`0old`0") -or !$text.Contains('u UU ')) {
+	$globalView = Read-Scope
+	if (!$globalView.Contains(" new/dest`0old`0") -or !$globalView.Contains('u UU ')) {
 		throw 'Expected a staged rename and three conflict stages'
 	}
 	foreach ($name in $outside + 'new/dest') { [File]::AppendAllText("$repo/$name", ' edit') }
-	$before = Get-ScopeIndexState
-	# Removed index paths can be absent. Put a real match beyond 32K.
-	$missing = foreach ($n in 1..2048) { "removed-from-index-$n" }
-	$paths = @('a', $literal, 'case', 'conflict') + $missing + 'last'
-	$payload = $utf8.GetBytes(($paths -join "`0") + "`0")
-	$got = Invoke-Program $git ($status + "$option=$($payload.Length)") `
-		-Environment $bypass -StdinBytes $payload
-	Assert-ProgramEqual $got $want 'literal worktree scope with global staged changes'
-
-	# A filter batch must not repeat the global rename or unrelated
-	# conflict. A staged file in the batch only contributes its Y column.
-	$batch = $utf8.GetBytes((($selected + 'staged') -join "`0") + "`0")
-	$check = $status + '--no-renames' + '--internal-worktree-only'
-	$got = Invoke-Program $git ($check + "$option=$($batch.Length)") `
-		-Environment @{ FASTGIT_BYPASS = 'client' } -StdinBytes $batch
-	$rows = $utf8.GetString($got.Stdout).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)
-	if ($got.Stderr.Length -or $rows.Count -ne $selected.Count + 1 -or
-		($rows -cnotmatch '^1 \.M N\.\.\. ') -or
-		(Compare-Object ($selected + 'staged') ($rows -creplace '^1 \.M (?:\S+ ){6}', '') -CaseSensitive)) {
-		throw 'Expected only the selected worktree modifications'
+	$paths = 'a', $literal, 'conflict', 'missing', 'last'
+	$scoped = Read-Scope -Paths $paths -Hot
+	foreach ($name in $selected + 'conflict') {
+		if (!$scoped.Contains(" $name`0")) { throw "Missing path $name" }
+	}
+	foreach ($name in $outside + 'new/dest') {
+		if ($scoped.Contains(" $name`0")) { throw "Unexpected path $name" }
+	}
+	$complete = Read-Scope -Hot
+	if (!$complete.Contains('1 MM ') -or !$complete.Contains('2 RM ')) {
+		throw 'A scoped read lost unrelated worktree edits'
 	}
 
-	function Assert-RejectedScope([string]$Length, [byte[]]$Data,
-		[string[]]$Command = $status, [string[]]$Extra = @()) {
-		$read = $Command + "$option=$Length" + $Extra
-		$result = Invoke-Program $git $read -Environment $bypass `
-			-StdinBytes $Data -ExpectedExit -1
-		if (!$result.ExitCode -or $result.Stdout.Length -or
-			!$utf8.GetString($result.Stderr).Contains('invalid internal worktree status request')) {
-			throw "Expected rejection of $read with stdin $([Convert]::ToHexString($Data))"
+	# Exercise the public NUL-delimited pathspec reader, including failure
+	# before publication and a literal match beyond the Windows argv limit.
+	$add = '--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'
+	$state = Get-ScopeIndexState
+	foreach ($inputText in "`0", "../outside`0", "a/one`0missing`0") {
+		$bytes = $utf8.GetBytes($inputText)
+		$want = Invoke-Program $git $add -Environment $bypass -StdinBytes $bytes -ExpectedExit -1
+		$got = Invoke-Program $git $add -StdinBytes $bytes -ExpectedExit -1
+		Assert-ProgramEqual $got $want 'invalid add pathspec'
+		if (!$got.ExitCode -or !$got.Stderr.Length -or (Get-ScopeIndexState) -cne $state -or
+			[File]::Exists("$index.lock")) {
+			throw 'Rejected pathspec changed the index or left a lock'
 		}
 	}
-	Assert-RejectedScope 0 @()
-	Assert-RejectedScope '2x' $one
-	Assert-RejectedScope 3 $one
-	Assert-RejectedScope 1 $utf8.GetBytes('a')
-	Assert-RejectedScope 3 $utf8.GetBytes("a`0`0")
-	Assert-RejectedScope 2 $utf8.GetBytes("a`0b`0")
-	Assert-RejectedScope 2 @(0xff, 0)
-	Assert-RejectedScope 5 $utf8.GetBytes("../a`0")
-	Assert-RejectedScope 2 $one -Extra @('--', 'a')
-	Assert-RejectedScope 2 $one -Command ($status -ne '--no-optional-locks')
-	Assert-RejectedScope 2 $one -Command $check
-	if ((Get-ScopeIndexState) -cne $before) {
-		throw 'Worktree scope changed the index'
+	$bytes = $utf8.GetBytes(("a/sub/two`0" * 4096) + "$literal`0last`0")
+	$ref = $bypass + @{ GIT_INDEX_FILE = "$sandbox/pathspec.index" }
+	[File]::Copy($index, $ref.GIT_INDEX_FILE)
+	$want = Invoke-Program $git $add -Environment $ref -StdinBytes $bytes
+	$got = Invoke-Program $git $add -StdinBytes $bytes
+	Assert-ProgramEqual $got $want 'wide add pathspec'
+	if ((Get-ScopeIndexState) -ceq $state -or
+		![Linq.Enumerable]::SequenceEqual([File]::ReadAllBytes($index),
+		[File]::ReadAllBytes($ref.GIT_INDEX_FILE)) -or [File]::Exists("$index.lock")) {
+		throw 'Wide pathspec staged different index entries'
+	}
+	$remaining = Read-Scope
+	if (!$remaining.Contains('u UU ') -or !$remaining.Contains('2 RM ') -or
+		$remaining -cnotmatch '1 M\. [^\0]+ last\0') {
+		throw 'Staging lost a conflict, rename or trailing path'
 	}
 }
 
@@ -271,13 +298,24 @@ try {
 		$check = 'fastgit', 'doctor', '--json'
 		$result = Invoke-Program $git $check
 		$watch = $utf8.GetString($result.Stdout) | ConvertFrom-Json
-		if ($watch.watchBufferBytes -ne 16MB -or
+		if (!$watch.running -or $watch.indexEntries -or
 			[File]::Exists("$repo/.git/index")) {
-			throw 'Missing full watch before the first index'
+			throw 'Doctor should report the service without creating an index'
 		}
 		$null = Invoke-Program $git @('fastgit', 'stop')
 	}
 	Test-TrackedAdd
+	$listing = 'ls-files', '--stage', '-z'
+	$want = Invoke-Program $git $listing -Environment $bypass
+	$hot = Get-HotReadStats {
+		Assert-ProgramEqual (Invoke-Program $git $listing) $want 'staged clean filter result'
+		Get-Stats
+	}
+	if ($hot.indexEntries -ne 1 -or
+		([DriveInfo]::new($repo).DriveType -eq [DriveType]::Fixed -and
+		$hot.watchBufferBytes -ne 16MB)) {
+		throw 'Expected a full watch on the first real index'
+	}
 	$repo = "$sandbox/worktree paths"
 	$repos += $repo
 	Test-WorktreePaths

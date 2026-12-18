@@ -12,4 +12,23 @@ int repo_read_index_preload(struct repository *,
 			    const struct pathspec *pathspec,
 			    unsigned refresh_flags);
 
+#ifdef WITH_FASTGIT
+struct cache_entry;
+
+/* Opt in just the next worktree preload, never a later writer's read. */
+void fastgit_enable_preload(struct repository *repo);
+int fastgit_direct_stat(const struct index_state *istate);
+void fastgit_check_serial(struct index_state *istate, const struct cache_entry *ce,
+			  int pos);
+void fastgit_end_serial(struct index_state *istate);
+
+/* ls-files also exposes the in-memory flags. Do not change them here. */
+struct fastgit_listing;
+struct fastgit_listing *fastgit_begin_listing(struct index_state *istate);
+int fastgit_listing_clean(struct fastgit_listing *listing, unsigned int pos,
+			  const struct cache_entry *ce,
+			  const char *path, struct stat *st, int *stat_err);
+void fastgit_end_listing(struct fastgit_listing *listing);
+#endif
+
 #endif /* PRELOAD_INDEX_H */

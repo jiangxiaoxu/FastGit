@@ -28,8 +28,9 @@ function Remove-HeldFile([string]$Path) {
 }
 
 function Read-Status([string]$Context, $Before, [int]$Unlinks = -1, [string]$Change) {
-	$actual = Invoke-Program $client $status
-	$expected = Invoke-Program $Git $status
+	$trace = "$sandbox/$([guid]::NewGuid()).jsonl"
+	$actual = Invoke-Program $client $status -Environment @{ GIT_TRACE2_EVENT = $trace }
+	$expected = Invoke-Program $Git $status -Environment @{ FASTGIT_BYPASS = '1' }
 	Assert-ProgramEqual $actual $expected $Context
 	if ([File]::GetLastWriteTimeUtc($index) -ne $stamp -or
 		![Linq.Enumerable]::SequenceEqual([File]::ReadAllBytes($index), $initial)) {
@@ -45,21 +46,26 @@ function Read-Status([string]$Context, $Before, [int]$Unlinks = -1, [string]$Cha
 		throw "Unexpected Git status for $Context. [$text]"
 	}
 	$after = Get-Stats
-	if (!$after.running -or !$after.watching -or !$after.observedAt -or
-		$after.forwarded -or (!$Before -and !$after.journal) -or
+	if (!$after.running -or !$after.watching -or (!$Before -and !$after.journal) -or
 		($Before -and ($after.pid -ne $Before.pid -or
-			$after.hits + $after.misses -le $Before.hits + $Before.misses))) {
+			$after.directoryHits + $after.directoryMisses -ne
+				$Before.directoryHits + $Before.directoryMisses + 1))) {
 		throw "$Context lost monitoring. $($after | ConvertTo-Json -Compress)"
 	}
-	if ($Unlinks -ge 0 -and (!$after.journal -or $after.hits -ne $Before.hits + 1 -or
-		$after.misses -ne $Before.misses -or $after.overflows -ne $Before.overflows -or
+	if ($Change -in 'M', 'D' -and (Get-FastGitTraceValue $trace 'tracked/checked') -lt 1) {
+		throw "$Context did not recheck the changed tracked file"
+	}
+	if ($Unlinks -ge 0 -and (!$after.journal -or
+		$after.trackedHits -ne $Before.trackedHits + 1 -or
+		$after.directoryHits -ne $Before.directoryHits + 1 -or
+		(Get-FastGitTraceValue $trace 'tracked/hits') -lt 1 -or
+		(Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
+		$after.overflows -ne $Before.overflows -or
 		$after.baselineStarts -ne $Before.baselineStarts -or
-		$after.fullScans -ne $Before.fullScans -or $after.statScans -ne $Before.statScans -or
-		$after.incrementalScans -ne $Before.incrementalScans -or
 		$after.ntfsUnlinks -ne $Before.ntfsUnlinks + $Unlinks)) {
-		$data = @($Before, $after) | Select-Object journal, hits, misses, overflows,
-			fullScans, statScans, incrementalScans, baselineStarts, lastGap,
-			lastGapDetail, lastInvalidation, renewalBlocker, renewalDetail,
+		$data = @($Before, $after) | Select-Object journal, trackedHits, trackedMisses,
+			directoryHits, directoryMisses, overflows, baselineStarts, lastGap,
+			lastGapDetail, lastInvalidation, cleanEntries,
 			ntfsUnlinks, ntfsUnlinksFromHistory | ConvertTo-Json -Compress
 		throw "$Context expected a warm hit with $Unlinks new NTFS unlinks. $data"
 	}
@@ -89,7 +95,10 @@ try {
 	$null = Invoke-Program $Git @('config', 'filter.lfs.process', 'git-lfs filter-process')
 	[void][Directory]::CreateDirectory("$repo/.git/lfs/tmp")
 	[File]::WriteAllText($tracked, 'base')
-	$null = Invoke-Program $Git @('add', '--', 'tracked.txt')
+	[File]::SetLastWriteTimeUtc($tracked, [DateTime]::UnixEpoch.AddYears(50))
+	[File]::WriteAllText("$repo/anchor", 'stable')
+	[File]::SetLastWriteTimeUtc("$repo/anchor", [DateTime]::UnixEpoch.AddYears(50))
+	$null = Invoke-Program $Git @('add', '--', 'tracked.txt', 'anchor')
 	$null = Invoke-Program $Git @('-c', 'user.name=Test', '-c',
 		'user.email=test@example.invalid', 'commit', '-qm', 'base')
 	$initial = [File]::ReadAllBytes($index)
@@ -108,7 +117,7 @@ try {
 	foreach ($handle in $held) { $handle.Dispose() }
 	$held.Clear()
 	$before = Read-Status 'LFS close after startup' $before -Unlinks 0
-	if ($before.renewalBlocker -or $before.ntfsUnlinksFromHistory) {
+	if ($before.ntfsUnlinksFromHistory) {
 		throw 'A pre-existing LFS unlink affected the current batch'
 	}
 	Write-Output 'NTFS LFS close after startup passed.'
@@ -121,9 +130,10 @@ try {
 	$after = Read-Status 'unverified closed unlink' $before
 	if ($before.ntfsUnlinks -or $after.ntfsUnlinks -or
 		$after.lastGap -cne 'USN parent open failed: 5' -or
-		!(Test-ReadReset $before $after) -or $after.misses -ne $before.misses + 1 -or
+		!(Test-ReadReset $before $after) -or
 		$after.baselineStarts -ne $before.baselineStarts + 1 -or
-		$after.fullScans -ne $before.fullScans + 1) {
+		$after.directoryMisses -ne $before.directoryMisses + 1 -or
+		$after.directoryPublishes -ne $before.directoryPublishes + 1) {
 		throw "Expected a rebuild without prior evidence. $($after | ConvertTo-Json -Compress)"
 	}
 	Write-Output 'NTFS unverified closed unlink rebuilt safely.'
@@ -131,9 +141,6 @@ try {
 	$null = Invoke-Program $Exe @('self', 'stop')
 
 	$before = Get-HotReadStats { Read-Status 'warmup' }
-	if ($before.renewalBlocker) {
-		throw "LFS warmup blocked: $($before.renewalBlocker) $($before.renewalDetail)"
-	}
 
 	[File]::WriteAllText("$outside/one", 'one')
 	Remove-HeldFile "$outside/one"
@@ -179,10 +186,7 @@ try {
 	$before = Read-Status 'LFS unlink' $before -Unlinks 1
 	$held[-1].Dispose()
 	$before = Read-Status 'LFS final close' $before -Unlinks 0
-	if ($before.renewalBlocker) {
-		throw "LFS renewal blocked: $($before.renewalBlocker) $($before.renewalDetail)"
-	}
-	Write-Output 'NTFS deferred LFS renewal passed.'
+	Write-Output 'NTFS deferred LFS close passed.'
 
 	# Even an established destination cannot replace a live check for
 	# a file from Git metadata. The LFS exception is per file.
@@ -195,7 +199,9 @@ try {
 		$after.lastGapDetail -cne 'delete in Git metadata' -or
 		$after.ntfsUnlinks -ne $before.ntfsUnlinks -or
 		$after.ntfsUnlinksFromHistory -ne $before.ntfsUnlinksFromHistory -or
-		$after.fullScans -ne $before.fullScans + 1) {
+		$after.baselineStarts -ne $before.baselineStarts + 1 -or
+		$after.directoryMisses -ne $before.directoryMisses + 1 -or
+		$after.directoryPublishes -ne $before.directoryPublishes + 1) {
 		throw "Expected a rebuild for a closed LFS file. $($after | ConvertTo-Json -Compress)"
 	}
 	Write-Output 'NTFS closed LFS unlink rebuilt safely.'
@@ -236,7 +242,12 @@ try {
 		$new.LastWriteTimeUtc -ne $old.LastWriteTimeUtc) {
 		throw 'External excludes replacement changed the file stamp'
 	}
-	$null = Read-Status 'external excludes replacement' $before -Change '?'
+	$after = Read-Status 'external excludes replacement' $before -Change '?'
+	if ($after.directoryMisses -ne $before.directoryMisses + 1) {
+		throw 'Reused a directory view with different external excludes'
+	}
+	$held[-1].Dispose()
+	$null = Read-Status 'external excludes after close' $after -Change '?'
 	Write-Output 'NTFS external excludes replacement passed.'
 } finally {
 	foreach ($handle in $held) { $handle.Dispose() }

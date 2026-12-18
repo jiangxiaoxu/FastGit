@@ -89,8 +89,7 @@ public sealed class LogCommandTests
 	{
 		string missing = Path.Combine(Path.GetTempPath(),
 			Guid.NewGuid().ToString("N"));
-		var route = Route.Parse(["-C", missing, "self", topic, .. args],
-			false);
+		var route = Assert.IsType<Route>(Route.Parse(["-C", missing, "self", topic, .. args]));
 		return Assert.IsType<Result>(Help.Local(route));
 	}
 
@@ -162,17 +161,16 @@ public sealed class LogCommandTests
 	[Fact]
 	public void OnlyKnownLfsDetailsAccompanyExpiryLogs()
 	{
-		var expiry = new ActivityEntry("baseline", "status", 250, "snapshot expired")
-		{
-			Invalidation = "snapshot expired", RenewalBlocker = "lfs",
-			RenewalDetail = "temporary name"
-		};
 		string[] lines =
 		[
-			JsonSerializer.Serialize(expiry, ActivityJson.Default.ActivityEntry),
+			"""
+			{"kind":"baseline","command":"status","elapsedMs":250,"reason":"snapshot expired",
+			 "invalidation":"snapshot expired","renewalBlocker":"lfs","renewalDetail":"temporary name"}
+			""",
 			"""{"reason":"snapshot expired","renewalBlocker":"lfs"}""",
 			"""{"renewalBlocker":"lfs","renewalDetail":".git/lfs/tmp/private"}""",
 			"""{"renewalBlocker":"index","renewalDetail":"temporary name"}""",
+			"""{"renewalBlocker":"private","renewalDetail":"temporary name"}""",
 			"""{"renewalDetail":"temporary name"}""",
 			"""{"renewalBlocker":"lfs","renewalDetail":12345678901234}"""
 		];
@@ -180,7 +178,9 @@ public sealed class LogCommandTests
 		Assert.Contains("snapshot expired  renewalBlocker=lfs (temporary name)", text);
 		Assert.DoesNotContain("private", text);
 		Assert.DoesNotContain("12345678901234", text);
-		using var doc = JsonDocument.Parse(LogCommand.Format(lines, true).Output);
+		var json = LogCommand.Format(lines, true);
+		Assert.DoesNotContain("private", json.Utf8);
+		using var doc = JsonDocument.Parse(json.Output);
 		Assert.Equal(lines.Length, doc.RootElement.GetArrayLength());
 		var row = Assert.Single(doc.RootElement.EnumerateArray(),
 			r => r.TryGetProperty("renewalDetail", out _));

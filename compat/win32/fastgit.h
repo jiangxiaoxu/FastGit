@@ -3,20 +3,44 @@
 
 /* Eligible builtin in this process, with acceleration enabled. */
 extern int fastgit_active;
-extern char fastgit_dirty_paths[];
-extern int fastgit_check_others;
-void fastgit_begin_others(void);
-void fastgit_begin_exclude(int fd, const char *path, size_t size);
-void fastgit_finish_exclude(const char *path, const char *buf, size_t size);
-void fastgit_end_others(int complete);
+extern char *fastgit_dirty_paths;
 struct lock_file;
 struct object_id;
 struct repository;
 struct index_state;
-struct rev_info;
-void fastgit_read_worktree_paths(struct index_state *istate, const char *bytes);
-const char *fastgit_diff_paths(int *argc, const char **argv);
-void fastgit_preload_diff(struct rev_info *rev, const char *bytes);
+
+enum fastgit_cache_kind {
+	FASTGIT_TRACKED = 1,
+	FASTGIT_DIRECTORY,
+	FASTGIT_SEED,
+	FASTGIT_LOOKUP
+};
+
+/* Borrowed until fastgit_cache_release(). A miss can still carry a
+ * publication ticket. Each builtin always produces its own output. */
+struct fastgit_view {
+	const unsigned char *data;
+	size_t len;
+	const char *dirty;
+	size_t dirty_len;
+	int hit;
+	int refs;
+	uint64_t volume;
+	unsigned char token[16];
+	const char *root;
+};
+
+void fastgit_bind_index(struct index_state *istate, const char *path,
+			int fd, unsigned int entries, const void *data, size_t len);
+void fastgit_end_index(void);
+int fastgit_verify_index(const struct index_state *istate, int fd);
+int fastgit_cache_enabled(struct index_state *istate);
+int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
+			const unsigned char key[32], struct fastgit_view *view);
+int fastgit_cache_publish(struct fastgit_view *view, const void *data,
+			  size_t len, const void *extra, size_t extra_len);
+void fastgit_cache_release(struct fastgit_view *view);
+void fastgit_seed_index(struct index_state *istate);
 int fastgit_lookup_index(struct repository *repo, const char *name,
 			 const char *path, int stage, struct object_id *oid,
 			 unsigned short *mode);
@@ -28,15 +52,10 @@ void fastgit_lock_index_before_read(struct repository *repo,
 void fastgit_initialize(void);
 HANDLE fastgit_index_owner(const char *path);
 
-/*
- * Prepare before repository setup changes the environment and directory.
- * Only "git fastgit" runs immediately. Both hooks return -1 to continue in
- * Git, or an exit code when the client handled the command.
- */
+/* Only "git fastgit" runs here. Writers wait after repository setup. */
 int fastgit_prepare(int global_argc, const char **global_argv,
 		    int argc, const char **argv, int allow_client);
 int fastgit_writer_pending(void);
-int fastgit_execute(struct repository *repo, const char *prefix,
-		    const char **status_args);
+void fastgit_before_write(struct repository *repo);
 
 #endif

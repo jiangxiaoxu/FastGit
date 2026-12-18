@@ -11,30 +11,45 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Commands.ps1"
 $Root = (Get-Item -LiteralPath $Root).FullName
 $Git = (Get-Item -LiteralPath $Git).FullName
-$client = "$Root/ucrt64/bin/git.exe"
+$client = "$Root/cmd/git.exe"
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 $utf8 = [Text.Encoding]::UTF8
 $listing = 'ls-files', '--stage', '-z'
 
-function Assert-Query([string[]]$Command, [switch]$Hit,
+function Assert-Query([string[]]$Command, [switch]$Hit, [switch]$NoIndex,
 	[int]$Code = 0, [hashtable]$EnvVars = @{}, [byte[]]$Bytes = @()) {
 	$before = Get-Stats
-	$options = @{ Environment = $EnvVars; StdinBytes = $Bytes; ExpectedExit = $Code }
-	$want = Invoke-Program $Git $Command @options
-	$got = Invoke-Program $client $Command @options
+	$state = Get-IndexState
+	$options = @{ StdinBytes = $Bytes; ExpectedExit = $Code }
+	$want = Invoke-Program $Git $Command -Environment $EnvVars @options
+	$trace = "$sandbox/lookup.jsonl".Replace('\', '/')
+	[File]::WriteAllText($trace, '')
+	$got = Invoke-Program $client $Command @options `
+		-Environment ($EnvVars + @{ GIT_TRACE2_EVENT = $trace })
 	Assert-ProgramEqual $got $want "$format $Command"
+	if ((Get-IndexState) -cne $state) { throw "$Command modified the index" }
+
+	# A hit replaces only the index load. The builtin must still run
+	# exactly once, including when Git diagnoses a missing stage or path.
+	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+	$builtins = @($events | Where-Object event -eq 'cmd_name')
+	$data = @($events | Where-Object event -eq 'data' | Where-Object category -eq 'index')
+	$reads = @($data | Where-Object key -eq 'read/cache_nr')
+	if ($builtins.Count -ne 1 -or $Command -cnotcontains $builtins[0].name -or
+		$reads.Count -ne [int](!$Hit -and !$NoIndex) -or
+		($data | Where-Object key -eq 'write/cache_nr')) {
+		throw "Unexpected native execution for $Command (hit=$Hit, reads=$($reads.Count))"
+	}
 	$after = Get-Stats
 	if (!$before.running) {
 		if ($after.running -or $Hit) { throw "Cold $Command started a daemon" }
 		return
 	}
 	if (!$after.running -or $after.pid -ne $before.pid -or
-		$after.hits -ne $before.hits + [int]$Hit.IsPresent -or
-		$after.gitCalls -ne $before.gitCalls -or
+		$after.indexHits -ne $before.indexHits + [int]$Hit.IsPresent -or
 		$after.writerChecks -ne $before.writerChecks -or
-		$after.indexWrites -ne $before.indexWrites -or
-		$after.fullScans -ne $before.fullScans -or
-		$after.statScans -ne $before.statScans -or
+		$after.trackedPublishes -ne $before.trackedPublishes -or
+		$after.directoryPublishes -ne $before.directoryPublishes -or
 		$after.baselineStarts -ne $before.baselineStarts) {
 		$stats = @($before, $after) | ConvertTo-Json -Compress
 		throw "Unexpected lookup counters for $format $Command (hit=$Hit). $stats"
@@ -43,9 +58,12 @@ function Assert-Query([string[]]$Command, [switch]$Hit,
 
 function Initialize-Listing {
 	$want = Invoke-Program $Git $listing
-	$null = Get-HotReadStats {
+	$hot = Get-HotReadStats {
 		Assert-ProgramEqual (Invoke-Program $client $listing) $want "$format listing"
 		Get-Stats
+	}
+	if ($hot.indexEntries -ne 5 -or !$hot.indexHits) {
+		throw 'Expected two regular entries and three conflict stages in the hot index'
 	}
 }
 
@@ -100,24 +118,27 @@ function Test-Lookup([string]$format) {
 	Assert-Query @('cat-file', '-t', ':4:clash') -Code 128
 	Assert-Query @('cat-file', '-t', ':Entry') -Code 128
 	Assert-Query @('rev-parse', '--verify', '-q', ':missing') -Code 1
-	Assert-Query @('rev-parse', 'HEAD')
-	Assert-Query @('rev-parse', ':/base')
+	Assert-Query @('rev-parse', 'HEAD') -NoIndex
+	Assert-Query @('rev-parse', ':/base') -NoIndex
 	Assert-Query @('rev-parse', ':entry', ':1:clash')
 	Assert-Query @('show', ':entry', ':2:clash')
 	Assert-Query @('show', '--textconv', ':entry')
 	Assert-Query @('cat-file', '--batch') `
 		-Bytes $utf8.GetBytes(":entry`n:2:clash`n:missing`n")
-	Assert-Query @('-c', 'core.fsmonitor=false', 'show', ':entry')
+	Assert-Query @('-c', 'core.fsmonitor=false', 'show', ':entry') -Hit
+	Assert-Query @('-c', 'core.useBuiltinFSMonitor=false', 'show', ':entry')
+	Assert-Query @('show', ':entry') -EnvVars @{ LOOKUP_TEST = 'changed' } -Hit
 	Assert-Query @('show', ':entry') -EnvVars @{ FASTGIT_BYPASS = '1' }
 	Assert-Query @('show', ':entry') -EnvVars @{ GIT_DIR = "$repo/.git" }
-	Assert-Query @('show', ':entry') -EnvVars @{ LOOKUP_TEST = 'changed' }
+	Assert-Query @('show', ':entry') -EnvVars @{ GIT_INDEX_FILE = $index }
 
 	# An alternate index has a different staged object for the same name.
 	$alternate = @{ GIT_INDEX_FILE = "$sandbox/$format.other" }
 	[File]::Copy($index, $alternate.GIT_INDEX_FILE)
-	$null = Invoke-Program $Git @('-c', $skip, 'update-index',
+	$null = Invoke-Program $client @('-c', $skip, 'update-index',
 		'--cacheinfo', "100755,$($ids[1]),entry") -Environment $alternate
 	Assert-Query @('cat-file', 'blob', ':entry') -EnvVars $alternate
+	Assert-Query @('cat-file', 'blob', ':entry') -Hit
 	if ((Get-IndexState) -cne $original) { throw 'A lookup modified the index' }
 
 	# An in-flight edit belongs to the next status. An index replacement

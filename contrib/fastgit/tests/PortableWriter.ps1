@@ -111,6 +111,15 @@ function Assert-Writer($Before, [string]$Action, [switch]$Prefetch) {
 	throw "No index prefetch after $Action. $stats"
 }
 
+function Assert-IdleService([string]$Action) {
+	$idle = Get-Stats
+	if (!$idle.running -or $idle.watching -or $idle.generation -or
+		$idle.hits -or $idle.misses -or $idle.indexEntries -or
+		$idle.writerChecks -or $idle.indexPrefetches) {
+		throw "$Action activated the idle daemon"
+	}
+}
+
 function Get-StashWriterStats($Reference, [bool]$Cold) {
 	if ($Cold) {
 		$null = Invoke-Program $git @('fastgit', 'stop')
@@ -248,11 +257,7 @@ try {
 	$null = Invoke-Program $git @('commit', '-qam', 'other')
 	$null = Invoke-Program $git @('switch', '-q', 'main')
 	[File]::SetLastWriteTimeUtc("$repo/conflict", $old)
-	$idle = Get-Stats
-	if (!$idle.running -or $idle.watching -or $idle.generation -or
-		$idle.gitCalls -or $idle.indexPath) {
-		throw 'Writers activated the idle daemon'
-	}
+	Assert-IdleService 'Switch and commit'
 
 	# Only return a V2 token. Prime FSMN on the clean tree.
 	$hook = '#!/bin/sh', '[ "$1" = "2" ] || exit 1', "printf 'frozen\0'", ''
@@ -268,9 +273,10 @@ try {
 	# no service is available to supply a list of dirty files.
 	$null = Invoke-Program $git @('fastgit', 'stop')
 	$bits = 'ls-files', '-f', '--', 'f', 'g'
-	foreach ($flag in '--no-fsmonitor-valid', '--fsmonitor-valid') {
+	foreach ($flag in '--no-fsmonitor-valid', '--fsmonitor-valid',
+		'--no-fsmonitor-v', '--fsmonitor-v') {
 		$null = Invoke-Program $git @('update-index', $flag, 'f')
-		$tag = if ($flag -eq '--fsmonitor-valid') { 'h' } else { 'H' }
+		$tag = if ($flag.StartsWith('--no-')) { 'H' } else { 'h' }
 		if ((Get-NativeText $bits) -cne "$tag f`nh g`n") {
 			throw "Unexpected monitor flags after $flag"
 		}
@@ -311,7 +317,7 @@ try {
 	$null = Get-NativeText ($scan + @('checkout', 'HEAD', '--', 'f'))
 	Initialize-FrozenIndex
 
-	# Warm only the exact output cache before the first writer.
+	# Plain status must find the edit before the next writer.
 	$plain = '--no-optional-locks', 'status'
 	[File]::WriteAllText("$repo/only-exact", 'plain edit')
 	$want = Invoke-Program $git ($scan + $plain) -Environment $bypass
@@ -444,7 +450,9 @@ try {
 		} elseif ($case -eq 'listing-stash') {
 			$want = Invoke-Program $git $stage -Environment $bypass
 			$before = Get-HotQuery $stage $want
-			if ($before.observedAt -or $before.fullScans) {
+			if (!$before.indexHits -or $before.indexEntries -ne $files.Count -or
+				$before.cleanEntries -or $before.directoryViews -or
+				$before.trackedMisses -or $before.directoryMisses) {
 				throw 'Expected only the index to be cached'
 			}
 		}
@@ -460,10 +468,7 @@ try {
 			}
 			'idle-add' {
 				$null = Invoke-Program $git $add
-				$idle = Get-Stats
-				if (!$idle.running -or $idle.watching -or $idle.gitCalls) {
-					throw 'Add activated the empty service'
-				}
+				Assert-IdleService 'Add'
 				$tree = ''
 			}
 			'listing-stash' {

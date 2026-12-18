@@ -13,6 +13,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../tests/Commands.ps1"
+. "$PSScriptRoot/Benchmark.ps1"
 $Root = (Get-Item -LiteralPath $Root).FullName
 $git = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
@@ -32,13 +33,8 @@ $writers = [ordered]@{
 }
 $samples = [Collections.Generic.List[object]]::new()
 $services = [Collections.Generic.List[object]]::new()
-$totals = [ordered]@{
-	writerChecks = 0
-	indexTransitions = 0
-	indexPrefetches = 0
-	fullScans = 0
-	overflows = 0
-}
+$totals = [ordered]@{}
+foreach ($key in $cacheCounters) { $totals[$key] = 0 }
 
 function Invoke-Native([string[]]$Arguments) {
 	Invoke-Program $git $Arguments -Environment $bypass -TimeoutMs 600000
@@ -158,8 +154,8 @@ function Measure-Trial([string]$Mode, [int]$Round) {
 	[File]::WriteAllText("$repo/action.txt", $edit)
 	$samples.Add((Measure-Reads 'preheat'))
 	$before = Get-Stats
-	if ($hot -ne $before.running -or
-		($hot -and (!$before.watching -or !$before.hits))) {
+	if ($hot -ne $before.running -or ($hot -and (!$before.watching -or
+		(!$before.trackedHits -and !$before.directoryHits)))) {
 		throw "Wrong daemon state before $Mode $Round"
 	}
 	foreach ($name in $writers.Keys) {
@@ -179,13 +175,12 @@ function Measure-Trial([string]$Mode, [int]$Round) {
 		if ($after.running) { throw 'Bypass started FastGit' }
 		return
 	}
-	if (!$after.running -or $before.pid -ne $after.pid -or
-		$after.writerChecks -le $before.writerChecks -or
-		$after.indexWrites -ne $before.indexWrites) {
+	$delta = Get-DaemonDelta $before $after
+	if (!$delta -or !$delta.writerChecks) {
 		throw "Unexpected daemon state after $Mode $Round"
 	}
-	foreach ($key in @($totals.Keys)) {
-		$totals[$key] += $after.$key - $before.$key
+	foreach ($key in $cacheCounters) {
+		$totals[$key] += $delta[$key]
 	}
 	$services.Add($after)
 	$null = Invoke-Program $git @('fastgit', 'stop')

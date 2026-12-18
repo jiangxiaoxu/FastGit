@@ -39,6 +39,9 @@
 #include "symlinks.h"
 #include "wildmatch.h"
 #include "ws.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 struct gitdiff_data {
 	struct strbuf *root;
@@ -4968,14 +4971,19 @@ static int apply_patch(struct apply_state *state,
 
 	state->update_index = (state->check_index || state->ita_only) && state->apply;
 	if (state->update_index && !is_lock_file_locked(&state->lock_file)) {
-		if (state->index_file)
+		if (state->index_file) {
 			repo_hold_lock_file_for_update(state->repo,
 						       &state->lock_file,
 						       state->index_file,
 						       LOCK_DIE_ON_ERROR);
-		else
+		} else {
+#ifdef WITH_FASTGIT
+			/* Only a parsed patch can require the default index lock. */
+			fastgit_before_write(state->repo);
+#endif
 			repo_hold_locked_index(state->repo, &state->lock_file,
 					       LOCK_DIE_ON_ERROR);
+		}
 	}
 
 	if ((state->check_index || state->update_index) && read_apply_cache(state) < 0) {

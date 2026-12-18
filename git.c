@@ -472,7 +472,7 @@ static int handle_alias(struct strvec *args, struct string_list *expanded_aliase
 
 static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct repository *repo)
 {
-	int status = -1, help;
+	int status, help;
 	int no_repo = 1;
 	struct stat st;
 	const char *prefix;
@@ -511,12 +511,12 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 
 	validate_cache_entries(repo->index);
 #ifdef WITH_FASTGIT
-	/* These builtins decide after parsing their own options. */
-	if (!help && p->fn != cmd_status && p->fn != cmd_checkout_index)
-		status = fastgit_execute(no_repo ? NULL : repo, prefix, NULL);
+	/* Some builtins decide whether to lock after parsing their input. */
+	if (!help && !no_repo && p->fn != cmd_checkout_index &&
+	    p->fn != cmd_apply && p->fn != cmd_am && p->fn != cmd_rebase)
+		fastgit_before_write(repo);
 #endif
-	if (status < 0)
-		status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
+	status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
 	validate_cache_entries(repo->index);
 
 	if (status)
@@ -983,8 +983,7 @@ int cmd_main(int argc, const char **argv)
 		strvec_push(&args, cmd);
 		strvec_pushv(&args, argv + 1);
 #ifdef WITH_FASTGIT
-		/* Dashed builtins enter here without the normal command dispatch.
-		 * Give the daemon route the same first chance as `git <command>`. */
+		/* Dashed builtins skip the normal command dispatch. */
 		{
 			int allow_client = !inherited_config && use_pager != 1;
 			int result = fastgit_prepare(0, argv + 1, argc, args.v,

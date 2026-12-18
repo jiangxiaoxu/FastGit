@@ -23,17 +23,17 @@ function Get-DiskText([string[]]$Command) {
 	$utf8.GetString($result.Stdout).TrimEnd("`n")
 }
 
-function Get-CheckedRead([string]$Action, [string[]]$Command) {
+function Get-CheckedRead([string]$Action, [string[]]$Command, [hashtable]$Environment = @{}) {
 	$read = @('--no-optional-locks') + $Command
-	$actual = Invoke-Program $git $read
+	$actual = Invoke-Program $git $read -Environment $Environment
 	$disk = Invoke-Program $git ($scan + $read) -Environment $bypass
 	Assert-ProgramEqual $actual $disk "$Action ($Command)"
 	$utf8.GetString($disk.Stdout)
 }
 
-function Assert-View([string]$Action, [string]$Tracked = '') {
+function Assert-View([string]$Action, [string]$Tracked = '', [hashtable]$Environment = @{}) {
 	$query = 'status', '--porcelain=v1', '-uall', '-z'
-	$status = Get-CheckedRead $Action $query
+	$status = Get-CheckedRead $Action $query $Environment
 	if (!$status.Equals($Tracked + "?? loose/draft`0") -or
 		[File]::ReadAllText("$repo/loose/draft") -cne 'mine') {
 		throw "Unexpected worktree after $Action [$status]"
@@ -73,7 +73,13 @@ function Invoke-Writer(
 	}
 	$null = Invoke-Program $git $Command -Environment $Environment `
 		-ExpectedExit $ExitCode
-	$after = Assert-View "$Command" $Tracked
+	$readEnvironment = @{}
+	if ($Incremental) {
+		$trace = "$sandbox/sequencer.jsonl"
+		[File]::WriteAllText($trace, '')
+		$readEnvironment.GIT_TRACE2_EVENT = $trace.Replace('\', '/')
+	}
+	$after = Assert-View "$Command" $Tracked $readEnvironment
 	if (!$after.running -or $after.pid -ne $daemonPid -or
 		$after.writerChecks -lt $before.writerChecks + $Checks) {
 		$stats = @($before, $after) | ConvertTo-Json -Compress
@@ -90,11 +96,14 @@ function Invoke-Writer(
 		Write-Host "$Command saw a gap: $($after.lastGap)"
 		return
 	}
+	# The first status must see the new index and reuse at least the
+	# unchanged file even if the sequencer introduced conflict stages.
+	$hits = Get-FastGitTraceValue $trace 'tracked/hits'
 	if ($after.indexTransitions -le $before.indexTransitions -or
-		$after.fullScans -ne $before.fullScans -or
-		$after.forwarded -ne $before.forwarded) {
+		$after.baselineStarts -ne $before.baselineStarts -or
+		$after.trackedHits -le $before.trackedHits -or $hits -lt 1) {
 		$stats = @($before, $after) | ConvertTo-Json -Compress
-		throw "Expected incremental status after $Command. $stats"
+		throw "Expected incremental status after $Command. Tracked hits [$hits]. $stats"
 	}
 }
 
@@ -137,7 +146,9 @@ try {
 	$null = Get-DiskText @('config', 'core.autocrlf', 'false')
 	[File]::WriteAllText("$repo/shared", "base`n")
 	[File]::WriteAllText("$repo/local", "base`n")
-	$null = Get-DiskText @('add', '--', 'shared', 'local')
+	[File]::WriteAllText("$repo/stable", "stable`n")
+	[File]::SetLastWriteTimeUtc("$repo/stable", [DateTime]::UtcNow.AddHours(-1))
+	$null = Get-DiskText @('add', '--', 'shared', 'local', 'stable')
 	$null = Get-DiskText @('commit', '-qm', 'base')
 	[File]::WriteAllText("$repo/shared", "upstream`n")
 	$null = Get-DiskText @('commit', '-qam', 'upstream')
@@ -231,6 +242,19 @@ try {
 
 	Invoke-Writer @('switch', '-q', 'topic')
 	Start-Conflict
+	# Showing the stopped patch must not wait for an unrelated writer.
+	$lock = "$repo/.git/index.lock"
+	$gate = [File]::Open($lock, 'CreateNew', 'Write', 'ReadWrite, Delete')
+	try {
+		$show = 'rebase', '--show-current-patch'
+		$want = Invoke-Program $git $show -Environment $bypass
+		$got = Invoke-Program $git $show -Environment @{ FASTGIT_LOCK_TIMEOUT_MS = '100' }
+		Assert-ProgramEqual $got $want "$show"
+		if (!$want.Stdout.Length) { throw 'Missing stopped patch' }
+	} finally {
+		$gate.Dispose()
+		[File]::Delete($lock)
+	}
 	Invoke-Writer @('rebase', '--abort')
 	Assert-Head 'topic' $original
 	Start-Conflict

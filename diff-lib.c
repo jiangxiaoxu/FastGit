@@ -25,6 +25,9 @@
 #include "dir.h"
 #include "fsmonitor.h"
 #include "commit-reach.h"
+#ifdef WITH_FASTGIT
+#include "preload-index.h"
+#endif
 
 /*
  * diff-files
@@ -39,10 +42,16 @@
  * exists for ce that is a submodule -- it is a submodule that is not
  * checked out).  Return negative for an error.
  */
-static int check_removed(const struct cache_entry *ce, struct stat *st)
+static int check_removed(const struct cache_entry *ce, struct stat *st,
+			 unsigned int ce_option MAYBE_UNUSED)
 {
 	int stat_err;
 
+#ifdef WITH_FASTGIT
+	if (ce_option & CE_MATCH_IGNORE_FSMONITOR)
+		stat_err = mingw_lstat(ce->name, st);
+	else
+#endif
 	if (!(ce->ce_flags & CE_FSMONITOR_VALID))
 		stat_err = lstat(ce->name, st);
 	else
@@ -121,6 +130,10 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 	diff_set_mnemonic_prefix(&revs->diffopt, "i/", "w/");
 
 	refresh_fsmonitor(istate);
+#ifdef WITH_FASTGIT
+	if (fastgit_direct_stat(istate))
+		ce_option |= CE_MATCH_IGNORE_FSMONITOR;
+#endif
 
 	if (diff_unmerged_stage < 0)
 		diff_unmerged_stage = 2;
@@ -158,7 +171,7 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 			int num_compare_stages = 0;
 			struct stat st;
 
-			changed = check_removed(ce, &st);
+			changed = check_removed(ce, &st, ce_option);
 			if (!changed)
 				wt_mode = ce_mode_from_stat(revs->repo, ce, st.st_mode);
 			else {
@@ -226,6 +239,9 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 				continue;
 		}
 
+#ifdef WITH_FASTGIT
+		fastgit_check_serial(istate, ce, i);
+#endif
 		if (ce_uptodate(ce) || ce_skip_worktree(ce)) {
 			if (revs->diffopt.flags.find_copies_harder)
 				diff_same(&revs->diffopt, ce->ce_mode,
@@ -243,13 +259,15 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 		 * we do not have to stat to see if the path has been removed
 		 * or modified.
 		 */
-		if (ce->ce_flags & (CE_VALID | CE_FSMONITOR_VALID)) {
+		if ((ce->ce_flags & CE_VALID) ||
+		    (!(ce_option & CE_MATCH_IGNORE_FSMONITOR) &&
+		     (ce->ce_flags & CE_FSMONITOR_VALID))) {
 			changed = 0;
 			newmode = ce->ce_mode;
 		} else {
 			struct stat st;
 
-			changed = check_removed(ce, &st);
+			changed = check_removed(ce, &st, ce_option);
 			if (changed) {
 				if (changed < 0) {
 					perror(ce->name);
@@ -291,6 +309,9 @@ void run_diff_files(struct rev_info *revs, unsigned int option)
 			    ce->name, 0, dirty_submodule);
 
 	}
+#ifdef WITH_FASTGIT
+	fastgit_end_serial(istate);
+#endif
 	diffcore_std(&revs->diffopt);
 	diff_flush(&revs->diffopt);
 	trace_performance_since(start, "diff-files");
@@ -321,10 +342,20 @@ static int get_stat_data(const struct cache_entry *ce,
 	const struct object_id *oid = &ce->oid;
 	unsigned int mode = ce->ce_mode;
 
+#ifdef WITH_FASTGIT
+	if (!cached)
+		fastgit_check_serial(diffopt->repo->index, ce, -1);
+#endif
 	if (!cached && !ce_uptodate(ce)) {
 		int changed;
 		struct stat st;
-		changed = check_removed(ce, &st);
+		unsigned int ce_option = 0;
+
+#ifdef WITH_FASTGIT
+		if (fastgit_direct_stat(diffopt->repo->index))
+			ce_option |= CE_MATCH_IGNORE_FSMONITOR;
+#endif
+		changed = check_removed(ce, &st, ce_option);
 		if (changed < 0)
 			return -1;
 		else if (changed) {
@@ -336,7 +367,7 @@ static int get_stat_data(const struct cache_entry *ce,
 			return -1;
 		}
 		changed = match_stat_with_submodule(diffopt, ce, &st,
-						    0, dirty_submodule);
+						    ce_option, dirty_submodule);
 		if (changed) {
 			mode = ce_mode_from_stat(diffopt->repo, ce, st.st_mode);
 			oid = null_oid(the_hash_algo);
@@ -660,6 +691,10 @@ void run_diff_index(struct rev_info *revs, unsigned int option)
 	if (diff_cache(revs, &oid, name, cached))
 		exit(128);
 
+#ifdef WITH_FASTGIT
+	if (!cached)
+		fastgit_end_serial(istate);
+#endif
 	diff_set_mnemonic_prefix(&revs->diffopt, "c/", cached ? "i/" : "w/");
 	diffcore_fix_diff_index();
 	diffcore_std(&revs->diffopt);

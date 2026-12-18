@@ -5,19 +5,73 @@ namespace FastGit;
 public sealed class ReportTests
 {
 	[Fact]
-	public void CountsRequestsAcrossVersionsAndSeparatesOverlappingReasons()
+	public void CountsDataRequestsIndependentlyOfCommandsAndLockWaits()
 	{
-		var current = new ActivityEntry("fallback", "status", 1500,
-			"worktree changed during query")
-		{
-			Context = "shared", TreeMs = 20.75, FullScans = 2,
-			Forwarded = 1, Gaps = 2, Gap = JournalFence.DeletedDirectory,
-			GapDetail = "mixed deletion", Invalidation = "snapshot expired",
-			RenewalBlocker = "index", ScanFallback = "special index entries"
-		};
+		string Cold(string name) => JsonSerializer.Serialize(
+			new ActivityEntry("cache", name, 1.25, "cold fill") { ClientPid = 42 },
+			ActivityJson.Default.ActivityEntry);
 		string[] lines =
 		[
-			JsonSerializer.Serialize(current, ActivityJson.Default.ActivityEntry),
+			Cold("tracked"), Cold("directory"), Cold("tracked"),
+			"""{"kind":"cache","command":"directory","reason":"partial fill","elapsedMs":7}""",
+			"""
+			{"kind":"gap","command":"watch","gap":"USN missing parent",
+			 "gapDetail":"delete history incomplete","elapsedMs":20}
+			""",
+			"""{"kind":"lock","command":"add","reason":"index lock timeout","elapsedMs":500}"""
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		var report = doc.RootElement;
+		Assert.Equal(6, report.GetProperty("loggedEvents").GetInt32());
+		Assert.Equal(4, report.GetProperty("cacheEvents").GetInt32());
+		Assert.Equal(1, report.GetProperty("gapEvents").GetInt32());
+		Assert.Equal(1, report.GetProperty("lockEvents").GetInt32());
+		Assert.Equal(10.75m, report.GetProperty("cacheMs").GetDecimal());
+		Assert.Equal(0, report.GetProperty("statusScans").GetInt32());
+		var reasons = report.GetProperty("eventReasons");
+		Assert.Equal(5, reasons.GetArrayLength());
+		Assert.Equal("tracked", reasons[0].GetProperty("command").GetString());
+		Assert.Equal(2, reasons[0].GetProperty("events").GetInt32());
+		Assert.Equal("cold fill", reasons[0].GetProperty("reason").GetString());
+		var summary = ActivityReport.Format(lines, 100, false).Utf8;
+		Assert.Contains("USN missing parent (delete history incomplete)", summary);
+		Assert.Contains("index lock timeout", summary);
+		Assert.DoesNotContain("Forwarded", summary);
+	}
+
+	[Fact]
+	public void UntrustedCacheDetailsAndInvalidTimesDoNotReachReports()
+	{
+		string[] lines =
+		[
+			"""{"kind":"cache","command":"tracked","reason":"private","elapsedMs":-1}""",
+			"""{"kind":"cache","command":"index","reason":"slow request","elapsedMs":1e300}""",
+			"""{"kind":"cache","command":"private","reason":"private","elapsedMs":1}""",
+			"""{"kind":"gap","command":"watch","gap":"private","gapDetail":"delete in Git metadata: private"}""",
+			"""{"kind":"lock","command":"private","reason":"private"}"""
+		];
+		foreach (bool json in new[] { false, true })
+		{
+			var result = ActivityReport.Format(lines, 100, json);
+			Assert.DoesNotContain("private", result.Utf8);
+			Assert.Contains("other", result.Utf8);
+			if (!json) continue;
+			using var doc = JsonDocument.Parse(result.Output);
+			Assert.Equal(0m, doc.RootElement.GetProperty("cacheMs").GetDecimal());
+		}
+	}
+
+	[Fact]
+	public void CountsRequestsAcrossVersionsAndSeparatesOverlappingReasons()
+	{
+		string[] lines =
+		[
+			"""
+			{"kind":"fallback","command":"status","elapsedMs":1500,"reason":"worktree changed during query",
+			 "context":"shared","treeMs":20.75,"fullScans":2,"forwarded":1,"gaps":2,
+			 "gap":"USN ambiguous or deleted worktree directory","gapDetail":"mixed deletion",
+			 "invalidation":"snapshot expired","renewalBlocker":"index","scanFallback":"special index entries"}
+			""",
 			"""
 			{"version":"0.5.6","command":"status","context":"original",
 			 "treeMs":0.25,"gaps":1,"gap":"USN ambiguous or deleted worktree directory",
@@ -115,13 +169,9 @@ public sealed class ReportTests
 	[Fact]
 	public void CountsLoggedRecoveriesEvenWithoutStatusScans()
 	{
-		var hit = new ActivityEntry("recovery", "ls-files", 1, "USN delete history verified")
-		{
-			Context = "shared", RecoveredDeletes = 4
-		};
 		string[] lines =
 		[
-			JsonSerializer.Serialize(hit, ActivityJson.Default.ActivityEntry),
+			"""{"kind":"recovery","command":"ls-files","context":"shared","recoveredDeletes":4}""",
 			"""{"command":"status","context":"original","kind":"slow","treeMs":0,"recoveredDeletes":2}""",
 			"""
 			{"command":"status","context":"original","kind":"gap","treeMs":10,
@@ -167,6 +217,8 @@ public sealed class ReportTests
 		using var doc = JsonDocument.Parse(ActivityReport.Format([], 1000, true).Output);
 		var report = doc.RootElement;
 		Assert.Equal(0, report.GetProperty("loggedEvents").GetInt32());
+		Assert.Equal(0, report.GetProperty("cacheEvents").GetInt32());
+		Assert.Empty(report.GetProperty("eventReasons").EnumerateArray());
 		Assert.Equal(0, report.GetProperty("loggedRecoveredDeletes").GetInt64());
 		Assert.False(report.GetProperty("atLimit").GetBoolean());
 		Assert.Equal(0, report.GetProperty("statusScans").GetInt32());

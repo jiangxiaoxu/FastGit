@@ -24,7 +24,7 @@ internal sealed class DeferredDeletes
         "delete history changed" or "delete parent in scope" or
         "delete parent unavailable";
 
-    private const uint Overwrite = 1, Extend = 2, Truncate = 4;
+    private const uint Overwrite = 1, Extend = 2, Truncate = 4, Basic = 0x8000;
     private const uint Create = 0x100, Delete = 0x200;
     private const uint OldName = 0x1000, NewName = 0x2000;
     private const uint Link = 0x10000, Close = 0x80000000;
@@ -41,26 +41,62 @@ internal sealed class DeferredDeletes
         Truncate | Extend | Overwrite, Truncate | Extend | Overwrite | Close,
         Link | Close, Delete | Close
     ];
+    // CopyFile can overwrite allocated data and restore timestamps on
+    // the creating handle. Require that whole sequence before the unlink.
+    private static ReadOnlySpan<uint> CopiedSequence =>
+    [
+        Create, Create | Extend, Create | Extend | Overwrite,
+        Create | Extend | Overwrite | Basic, Create | Extend | Overwrite | Basic | Close,
+        Link | Close, Delete | Close
+    ];
+    // For a large copy ReFS can set SparseFile before extending the
+    // destination, then clear it when the creating handle closes.
+    private static ReadOnlySpan<uint> SparseCopySequence =>
+    [
+        Create, Create | Basic, Create | Basic | Extend,
+        Create | Basic | Extend | Overwrite, Create | Basic | Extend | Overwrite | Close,
+        Link | Close, Delete | Close
+    ];
+
+    private enum WriteKind { Original, Reopened, Copied, SparseCopy }
 
     private sealed class History(long terminal, long from = 0)
     {
         internal long Terminal = terminal;
         internal readonly long From = from;
-        internal long Unlink;
+        internal long Placed, Unlink;
         internal UInt128 Parent;
         internal int Step;
-        internal bool Reopened;
+        internal WriteKind Kind;
+        private ReadOnlySpan<uint> Pattern => Kind switch
+        {
+            WriteKind.Reopened => ReopenedSequence,
+            WriteKind.Copied => CopiedSequence,
+            WriteKind.SparseCopy => SparseCopySequence,
+            _ => Sequence
+        };
+        internal bool Complete => Step == Pattern.Length;
+        internal bool AwaitingClose => Step == Pattern.Length - 1;
 
-        internal bool Record(long usn, UInt128 parent, uint reason)
+        internal History Copy() => (History)MemberwiseClone();
+
+        internal bool Record(long usn, UInt128 parent, uint reason, FileAttributes attributes)
         {
             if (Step == 0) Parent = parent;
-            if (Step == 1) Reopened = reason == (Create | Close);
+            if (Step == 1 && reason == (Create | Close)) Kind = WriteKind.Reopened;
+            if (Step == 1 && reason == (Create | Basic)) Kind = WriteKind.SparseCopy;
+            if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Overwrite))
+                Kind = WriteKind.Copied;
             // Only the original sequence has an optional rename.
-            if (!Reopened && Step == 3 && reason == (Link | Close)) Step = 6;
-            var sequence = Reopened ? ReopenedSequence : Sequence;
-            if (Step >= sequence.Length || reason != sequence[Step])
+            if (Kind == WriteKind.Original && Step == 3 && reason == (Link | Close)) Step = 6;
+            var sequence = Pattern;
+            var expected = FileAttributes.Archive;
+            if (Kind == WriteKind.SparseCopy && Step is >= 1 and <= 3)
+                expected |= FileAttributes.SparseFile;
+            if (Step >= sequence.Length || reason != sequence[Step] || attributes != expected)
                 return false;
             if (reason == (Link | Close)) Unlink = usn;
+            else if (reason != (Delete | Close)) Placed = usn;
             return ++Step == sequence.Length
                 ? parent == 0 && usn == Terminal
                 : parent != 0 && parent == Parent && usn < Terminal;
@@ -96,8 +132,8 @@ internal sealed class DeferredDeletes
         foreach (var file in files.Values)
         {
             file.Step = 0;
-            file.Reopened = false;
-            file.Unlink = 0;
+            file.Kind = WriteKind.Original;
+            file.Placed = file.Unlink = 0;
         }
     }
 
@@ -179,7 +215,7 @@ internal sealed class DeferredDeletes
                 ReadInt64LittleEndian(buffer)))
                 return pending;
         if (first != position || !links.Replay(page, ref position, end) ||
-            !links.files.Values.All(file => file.Step == Sequence.Length - 1))
+            !links.files.Values.All(file => file.AwaitingClose))
             return pending;
         if (pending == null) return links;
         foreach (var (id, file) in links.files) pending.files.Add(id, file);
@@ -217,14 +253,11 @@ internal sealed class DeferredDeletes
         foreach (var (id, file) in files)
         {
             if (!pending.files.TryGetValue(id, out var saved) ||
-                saved.From > first || saved.Step != Sequence.Length ||
+                saved.From > first || !saved.Complete ||
                 saved.Terminal != file.Terminal)
                 return false;
-            file.Parent = saved.Parent;
-            file.Unlink = saved.Unlink;
-            file.Step = saved.Step;
-            file.Reopened = saved.Reopened;
-            parents.Add(file.Parent);
+            files[id] = saved.Copy();
+            parents.Add(saved.Parent);
         }
         return true;
     }
@@ -236,9 +269,7 @@ internal sealed class DeferredDeletes
         {
             if (closing?.files.ContainsKey(id) == true) continue;
             copy.First = Math.Min(copy.First, file.From);
-            copy.files.Add(id, new History(file.Terminal, file.From)
-                { Parent = file.Parent, Step = file.Step, Reopened = file.Reopened,
-                    Unlink = file.Unlink });
+            copy.files.Add(id, file.Copy());
             copy.parents.Add(file.Parent);
         }
         return copy.Count == 0 ? null : copy;
@@ -272,9 +303,8 @@ internal sealed class DeferredDeletes
                     MissingStart = true;
                     return false;
                 }
-                if (attrs != FileAttributes.Archive ||
-                    ReadUInt32LittleEndian(page[60..]) != 0 ||
-                    !file.Record(usn, parent, reason)) return false;
+                if (ReadUInt32LittleEndian(page[60..]) != 0 ||
+                    !file.Record(usn, parent, reason, attrs)) return false;
                 parents.Add(file.Parent);
             }
             // A directory or one of its ancestors could have moved out
@@ -295,17 +325,21 @@ internal sealed class DeferredDeletes
 
     internal bool Confirm(Func<UInt128, bool> outside) =>
         files.Count != 0 && !ParentLimitExceeded &&
-        files.Values.All(file => file.Step == Sequence.Length) && parents.All(outside);
+        files.Values.All(file => file.Complete) && parents.All(outside);
 
-    internal bool PredatesLayout(FileIdentity parent, InitialUnlinks initial,
-        JournalFence.Watermark end)
+    // An older metadata unlink and a more recent index replacement
+    // may close together. Each ID needs its own independent proof.
+    internal bool KnownMetadata(FileIdentity parent, InitialUnlinks? initial,
+        JournalFence.Watermark end, IndexUnlinks? observed = null, FileIdentity? current = null)
     {
         bool found = false;
         foreach (var (id, file) in files)
         {
             if (file.Parent != parent.Id) continue;
-            if (file.Step != Sequence.Length ||
-                !initial.Matches(parent, id, file.Unlink, file.Terminal, end))
+            if (!file.Complete) return false;
+            if (initial?.Matches(parent, id, file.Unlink, file.Terminal, end) != true &&
+                (observed?.Directory != parent || current == null ||
+                 !observed.Matches(current.Value, id, file.Placed, file.Unlink, file.Terminal, end)))
                 return false;
             found = true;
         }
@@ -332,10 +366,14 @@ internal sealed unsafe partial class JournalFence
             return true;
         }
         ReadOnlySpan<int> distances = [512 * 1024, 4 * 1024 * 1024, maxHistory];
+        long previous = -1;
         foreach (int distance in distances)
         {
-            // Never cut off an earlier conflicting event in this drain.
+            // The drain can already span several lookback windows.
+            // Only retry a missing birth if the next read reaches farther.
             long first = deletes.ReplayStart(start, end, distance);
+            if (first == previous) continue;
+            previous = first;
             deletes.Rewind();
             if (!Replay(first, end.Next))
             {
@@ -344,8 +382,7 @@ internal sealed unsafe partial class JournalFence
             }
             return Confirm(first);
         }
-        // The journal still has older records. A foreground read may
-        // reach them even if the shorter scan probe could not.
+        // The start of the unlink predates this read's history budget.
         GapDetail = "delete history window exhausted";
         return false;
 
@@ -383,12 +420,17 @@ internal sealed unsafe partial class JournalFence
         bool ConfirmParent(UInt128 id)
         {
             if (!InBudget()) return false;
+            if (indexUnlinks is { } observed && id == observed.Directory.Id &&
+                _layout != null && FileIdentity.At(_layout.GitDir) == observed.Directory &&
+                deletes.KnownMetadata(observed.Directory, initialUnlinks, end,
+                    observed, IndexUnlinks.SingleFile(_layout.IndexPath)))
+                return true;
             if (initialUnlinks is { } initial && _layout != null)
             {
-                // A direct Git directory needs a pre-layout witness for
-                // every closing file, including a sibling in this batch.
+                // The common directory of a linked worktree can only
+                // use the pre-layout proof.
                 var parent = new FileIdentity(initial.Volume, id);
-                if (deletes.PredatesLayout(parent, initial, end) &&
+                if (deletes.KnownMetadata(parent, initial, end) &&
                     (FileIdentity.At(_layout.GitDir) == parent ||
                      _layout.CommonDir != _layout.GitDir &&
                      FileIdentity.At(_layout.CommonDir) == parent))

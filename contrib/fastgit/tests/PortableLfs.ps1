@@ -9,7 +9,6 @@ $git = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
 $sandbox = New-TestSandbox
 $repo = "$sandbox/source with spaces"
 $clone = "$sandbox/fresh clone"
-$seed = "$sandbox/linked source"
 $linked = "$sandbox/linked"
 $bare = Join-Path $sandbox 'remote.git'
 $isolated = @{
@@ -31,7 +30,7 @@ function Invoke-PortableGit([string[]]$Arguments, [string]$Directory = $repo) {
 }
 
 function Assert-CloneStatus([string]$Expected) {
-	$query = @('--no-optional-locks', 'status', '--porcelain=v1', '-z')
+	$query = @('--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall')
 	$result = Invoke-Program $git $query $clone $isolated
 	$actual = [Text.Encoding]::UTF8.GetString($result.Stdout)
 	if ($actual -cne $Expected -or $result.Stderr.Length) {
@@ -58,9 +57,7 @@ function New-LfsFixture([string]$Tree, [string]$Index) {
 	}
 	$stamp = [DateTime]::UnixEpoch.AddYears(51)
 	# Make every entry non-racy before touching only the LFS mtime.
-	foreach ($path in [IO.Directory]::EnumerateFiles("$Tree/ordinary")) {
-		[IO.File]::SetLastWriteTimeUtc($path, $stamp)
-	}
+	[IO.File]::SetLastWriteTimeUtc("$Tree/ordinary/base", $stamp)
 	[IO.File]::SetLastWriteTimeUtc("$Tree/.gitattributes", $stamp)
 	[IO.File]::SetLastWriteTimeUtc($sample, $stamp)
 	$null = Invoke-Program $git @('update-index', '--refresh') $Tree $native
@@ -80,179 +77,121 @@ function New-LfsFixture([string]$Tree, [string]$Index) {
 	}
 }
 
-function Test-LfsRenewal([string]$Tree, [string]$Index, [string]$Common,
-	[string]$Main) {
-	$ntfs = $drive.DriveFormat -eq 'NTFS'
-	$refs = $drive.DriveFormat -eq 'ReFS'
-	$fixture = New-LfsFixture $Tree $Index
-	$peer = $null
-	if ($refs -and $Main) {
-		# Finish both index refreshes before watching the shared .git.
-		$null = Invoke-Program $git @('checkout-index', '--all') $Main $native
-		$peer = New-LfsFixture $Main "$Common/index"
-	}
+function Test-LfsStatus {
+	$common = "$repo/.git"
+	$tmp = "$common/lfs/tmp"
+	# Prepare both indexes before watching their shared object store.
+	$main = New-LfsFixture $repo "$common/index"
+	$other = New-LfsFixture $linked "$common/worktrees/linked/index"
 
-	function Assert-LfsRead($State, $Actual) {
-		Assert-ProgramEqual $Actual $State.Expected "LFS renewal in $($State.Tree)"
-		$Index = $State.Index
-		if ([IO.File]::GetLastWriteTimeUtc($Index) -ne $State.Mtime -or
-			(Get-FileHash -LiteralPath $Index).Hash -cne $State.Digest) {
-			throw "Read-only LFS status changed $Index"
-		}
-		if ((Get-FileHash -LiteralPath "$Common/lfs/objects/$prefix/$oid").Hash -cne $hash.Hash) {
-			throw "LFS status changed the object in $($State.Tree)"
-		}
-	}
-
-	function Read-LfsStatus($State, $Before) {
-		$Tree = $State.Tree
-		$actual = Invoke-Program $git $read $Tree $isolated
-		Assert-LfsRead $State $actual
-		$stats = Get-PortableStats $Tree
-		$scans = 1
-		if ($stats.overflows -or $stats.lastGap) {
-			# NTFS can move an unlinked file under an inaccessible parent.
-			# Only the cold read may have restarted once without USN.
-			$gap = 'USN parent open failed: 5'
-			if (!$ntfs -or $stats.overflows -ne 1 -or $stats.journal -or
-				$stats.renewalBlocker -cne 'watch-only' -or $stats.lastGap -cne $gap -or
-				$stats.lastInvalidation -cne "working tree changed during query: $gap") {
-				throw "Unexpected LFS monitoring gap. $($stats | ConvertTo-Json -Compress)"
-			}
-			$scans++
-		}
-		$baselines = $scans
-		$rescan = $refs -and !$stats.journal
-		if ($rescan -and $Before) { $scans++ }
-		if (!$stats.watching -or $stats.forwarded -or $stats.indexWrites -or
-			$stats.incrementalScans -or $stats.scannedDirectories -lt 2 -or
-			$stats.fullScans -ne $scans -or $stats.nativeScans -ne $scans -or
-			$stats.baselineStarts -ne $baselines -or $stats.misses -ne $scans -or
-			($rescan -and $stats.observedAt)) {
-			throw "Expected $scans native LFS scans. $($stats | ConvertTo-Json -Compress)"
-		}
-		if ((!$Before -and $stats.hits) -or
-			($Before -and ($stats.pid -ne $Before.pid -or
-				$stats.hits -ne $Before.hits + [int](!$rescan) -or
-				$stats.journal -ne $Before.journal -or
-				$stats.overflows -ne $Before.overflows))) {
-			throw "Unexpected LFS cache reuse. $($stats | ConvertTo-Json -Compress)"
-		}
-		$stats
-	}
-
-	$tmp = "$Common/lfs/tmp"
-	function Read-LfsSnapshot([string]$Directory, [scriptblock]$Check) {
-		$watch = [IO.FileSystemWatcher]::new($tmp)
+	function Read-LfsClean($State, $Before, [switch]$Bypass, [switch]$Changed) {
+		$tree = $State.Tree
 		$id = [guid]::NewGuid().ToString()
+		$trace = "$sandbox/status-$id.jsonl"
+		$watch = [IO.FileSystemWatcher]::new($tmp)
 		try {
 			Register-ObjectEvent $watch Created -SourceIdentifier $id
 			$watch.EnableRaisingEvents = $true
-			$result = & $Check
+			$actual = if ($Bypass) {
+				Invoke-Program $git ($disk + $read) $tree $native
+			} else {
+				Invoke-Program $git $read $tree ($isolated + @{ GIT_TRACE2_EVENT = $trace })
+			}
 			$created = Wait-Event -SourceIdentifier $id -Timeout 2
-			if (!$created) { throw "No LFS content check in $Directory" }
+			if (!$created) { throw "No LFS content check in $tree" }
 			$name = $created.SourceEventArgs.Name
 			if ($name -cnotmatch '^(0|[1-9][0-9]{0,9})$' -or
 				[long]$name -gt [uint32]::MaxValue -or [IO.File]::Exists("$tmp/$name")) {
-				throw "Expected a disposable decimal LFS file in $Directory. Got $name"
+				throw "Expected a disposable decimal LFS file in $tree. Got $name"
 			}
-			[pscustomobject]@{ Name = $name; Result = $result }
 		} finally {
 			$watch.Dispose()
 			Unregister-Event -SourceIdentifier $id
 			Remove-Event -SourceIdentifier $id -ErrorAction SilentlyContinue
 		}
-	}
-	$snapshot = Read-LfsSnapshot $Tree { Read-LfsStatus $fixture }
-	$cold = $snapshot.Result
-	$hot = Read-LfsStatus $fixture $cold
-	if ($hot.renewalBlocker -cne $cold.renewalBlocker -or
-		$hot.renewalDetail -cne $cold.renewalDetail) {
-		throw "LFS renewal eligibility changed on a cache hit in $Tree"
-	}
-	if (!$cold.journal) {
-		if ($cold.renewalBlocker -cne 'watch-only') {
-			throw 'Missing watch-only expiry'
+		Assert-ProgramEqual $actual $State.Expected "LFS status in $tree"
+		if ([IO.File]::GetLastWriteTimeUtc($State.Index) -ne $State.Mtime -or
+			(Get-FileHash -LiteralPath $State.Index).Hash -cne $State.Digest) {
+			throw "Read-only LFS status changed $($State.Index)"
 		}
-		Write-Host "LFS watch-only in $Tree. $($cold.lastGap ?? 'USN unavailable')."
-		return
-	}
-	if ($ntfs -and $cold.renewalBlocker -ceq 'lfs' -and
-		$cold.renewalDetail -cin 'temporary journal', 'temporary link',
-			'temporary notifications', 'incomplete temporary file') {
-		Write-Host "Unconfirmed LFS unlink on NTFS in $Tree. $($cold.renewalDetail)."
-		return
-	}
-	if ($null -ne $cold.renewalBlocker) {
-		throw "LFS renewal blocked in $Tree. $($cold | ConvertTo-Json -Compress)"
-	}
-	# Let both daemons see a stock clean. The linked worktree must
-	# also accept the main daemon's clean in the same batch.
-	if ($refs) {
-		if ($peer) {
-			$mainCold = (Read-LfsSnapshot $Main { Read-LfsStatus $peer }).Result
-			if ($mainCold.pid -eq $hot.pid -or !$mainCold.journal -or
-				$null -ne $mainCold.renewalBlocker) {
-				throw "Expected an independent, renewable main snapshot. $($mainCold | ConvertTo-Json -Compress)"
-			}
+		if ((Get-FileHash -LiteralPath "$common/lfs/objects/$prefix/$oid").Hash -cne $hash.Hash) {
+			throw "LFS status changed the object in $tree"
 		}
-		$plain = Read-LfsSnapshot $Tree { Invoke-Program $git ($disk + $read) $Tree $native }
-		Assert-LfsRead $fixture $plain.Result
-		# An unrelated link on the same volume cannot change the
-		# verified temporary file. Keep both names until cleanup.
-		$other = "$sandbox/$($plain.Name)-$([IO.Path]::GetFileName($Tree))"
-		[IO.File]::WriteAllText($other, 'unrelated')
-		$null = New-Item -ItemType HardLink -Path "$other-link" -Target $other
-		$hot = Read-LfsStatus $fixture $hot
-		if ($null -ne $hot.renewalBlocker) {
-			throw "External LFS clean blocked renewal in $Tree. $($hot | ConvertTo-Json -Compress)"
-		}
-		if ($peer) {
-			$mainHot = Read-LfsStatus $peer $mainCold
-			if ($null -ne $mainHot.renewalBlocker) {
-				throw "Stock LFS clean blocked renewal in $Main. $($mainHot | ConvertTo-Json -Compress)"
-			}
-			$null = Invoke-PortableGit @('fastgit', 'stop') $Main
-			Write-Host 'Shared LFS clean passed in both worktrees.'
+		if ($Bypass) { return $name }
+
+		# The touched LFS file must go through Git on every read, including
+		# a hit for the other entries. Its stat never matches the disk index.
+		$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+		$prints = @($events | Where-Object {
+			$_.event -eq 'region_enter' -and $_.category -eq 'status' -and $_.label -eq 'print'
+		})
+		$checked = [int](Get-FastGitTraceValue $trace 'tracked/checked')
+		$hits = [int](Get-FastGitTraceValue $trace 'tracked/hits')
+		$direct = 1 + [int]$Changed.IsPresent
+		if ($prints.Count -ne 1 -or $checked -lt $direct -or $checked + $hits -ne 3) {
+			throw "Unexpected LFS status in $tree. Checked $checked, reused $hits"
 		}
 
-		# Replay a real decimal name without deleting it. Leave this
-		# file until sandbox cleanup so a delayed unlink cannot enter
-		# the independent baseline for the legacy marker below.
-		$path = "$tmp/$($snapshot.Name)"
-		$stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-		try {
-			$stream.Write($bytes, 0, $bytes.Length)
-		} finally {
-			$stream.Dispose()
+		$stats = Get-PortableStats $tree
+		if (!$stats.watching -or $stats.indexEntries -ne 3 -or
+			($Before -and $Before.pid -ne $stats.pid) -or
+			$stats.baselineStarts -ne 1 + $stats.overflows -or
+			($stats.overflows -and ($drive.DriveFormat -ne 'NTFS' -or $stats.overflows -gt 2 -or
+				$stats.lastGap -cne 'USN parent open failed: 5' -or
+				$stats.lastInvalidation -cne $stats.lastGap))) {
+			throw "Unexpected LFS monitoring state. $($stats | ConvertTo-Json -Compress)"
 		}
-		$after = Read-LfsStatus $fixture $hot
-		if ($after.renewalBlocker -cne 'lfs' -or
-			$after.renewalDetail -cne 'incomplete temporary file') {
-			throw "Unexpected retained LFS file result in $Tree. $($after | ConvertTo-Json -Compress)"
+		if (!$stats.journal -and $drive.DriveFormat -eq 'ReFS') {
+			if ($hits -or $stats.cleanEntries -or $stats.directoryViews) {
+				throw 'ReFS without a journal reused worktree data'
+			}
+		} elseif ($Before -and $stats.overflows -eq $Before.overflows) {
+			# An NTFS unlink can force a fresh watch between the tracked
+			# and directory requests. The next preload must refill it.
+			$clean = 3 - $direct
+			$reuse = if ($Before.overflows -and !$Before.cleanEntries) { 0 } else { $clean }
+			if ($stats.baselineStarts -ne $Before.baselineStarts -or
+				(!$Changed -and $stats.directoryHits -le $Before.directoryHits) -or
+				($stats.journal -and ($stats.cleanEntries -ne $clean -or $hits -ne $reuse -or
+					($reuse -and $stats.trackedHits -le $Before.trackedHits)))) {
+				throw "Missing data reuse in $tree. $($stats | ConvertTo-Json -Compress)"
+			}
 		}
-		$null = Invoke-PortableGit @('fastgit', 'stop') $Tree
-		$snapshot = Read-LfsSnapshot $Tree { Read-LfsStatus $fixture }
-		$hot = Read-LfsStatus $fixture $snapshot.Result
-		if (!$hot.journal -or $null -ne $snapshot.Result.renewalBlocker -or
-			$null -ne $hot.renewalBlocker) {
-			throw "Expected a renewable snapshot in $Tree. $($hot | ConvertTo-Json -Compress)"
+		$stats
+	}
+
+	$first = Read-LfsClean $main
+	$second = Read-LfsClean $other
+	if ($first.pid -eq $second.pid) { throw 'Linked worktrees shared a daemon' }
+	$name = Read-LfsClean $main -Bypass
+	if ($drive.DriveFormat -eq 'ReFS') {
+		$unrelated = "$sandbox/$name"
+		[IO.File]::WriteAllText($unrelated, 'unrelated')
+		$null = New-Item -ItemType HardLink -Path "$unrelated-link" -Target $unrelated
+	}
+	$first = Read-LfsClean $main $first
+	$second = Read-LfsClean $other $second
+
+	# A retained decimal name or a legacy marker in the shared LFS store
+	# must neither mask a worktree edit nor leak it to the other checkout.
+	$legacy = "fastgit-$([guid]::NewGuid().ToString('N'))-$name"
+	foreach ($marker in $name, $legacy) {
+		[IO.File]::WriteAllBytes("$tmp/$marker", $bytes)
+	}
+	[IO.File]::WriteAllText("$linked/ordinary/base", 'edit')
+	[IO.File]::SetLastWriteTimeUtc("$linked/ordinary/base", [DateTime]::UnixEpoch.AddYears(52))
+	$other.Expected = Invoke-Program $git ($disk + $read) $linked $native
+	if ([Text.Encoding]::UTF8.GetString($other.Expected.Stdout) -cnotlike '1 .M * ordinary/base*') {
+		throw 'The reference did not report the linked worktree edit'
+	}
+	$null = Read-LfsClean $other $second -Changed
+	$null = Read-LfsClean $main $first
+	foreach ($marker in $name, $legacy) {
+		if ((Get-FileHash -LiteralPath "$tmp/$marker").Hash -cne $hash.Hash) {
+			throw "LFS status changed a retained file. $marker"
 		}
 	}
-	# Replay a legacy marker only on an eligible baseline. On NTFS,
-	# defer deletion so its own move cannot obscure the replay result.
-	$name = "fastgit-$([guid]::NewGuid().ToString('N'))-$($snapshot.Name)"
-	try {
-		[IO.File]::WriteAllBytes("$tmp/$name", $bytes)
-		if (!$ntfs) { [IO.File]::Delete("$tmp/$name") }
-		$after = Read-LfsStatus $fixture $hot
-	} finally {
-		if ($ntfs) { [IO.File]::Delete("$tmp/$name") }
-	}
-	if ($after.renewalBlocker -cne 'lfs' -or $after.renewalDetail -cne 'temporary name') {
-		throw "Unexpected legacy LFS marker result in $Tree. $($after | ConvertTo-Json -Compress)"
-	}
-	Write-Host "LFS renewal and name replay passed in $Tree."
+	Write-Host 'LFS content checks, cache reuse and linked worktree isolation passed.'
 }
 
 $passed = $false
@@ -356,9 +295,9 @@ try {
 		Assert-CloneStatus ''
 		$second = Get-PortableStats $clone
 		if (!$second.watching -or $second.journal -or $second.pid -ne $first.pid -or
-			$first.observedAt -or $second.observedAt -or $second.hits -ne $first.hits -or
-			$second.misses -ne $first.misses + 1 -or $second.fullScans -ne $first.fullScans + 1 -or
-			$second.forwarded -or $second.overflows) {
+			$second.cleanEntries -or $second.directoryViews -or
+			$second.trackedHits -ne $first.trackedHits -or
+			$second.directoryHits -ne $first.directoryHits -or $second.overflows) {
 			throw 'Expected a fresh clone status on ReFS without USN'
 		}
 	} else {
@@ -375,21 +314,14 @@ try {
 		throw 'Checkout did not restore the original bytes'
 	}
 
-	# Cross the native tree scan threshold with one existing LFS object.
+	# One ordinary file suffices to test reuse alongside an LFS clean.
 	$null = Invoke-PortableGit @('config', 'core.trustctime', 'false')
 	[void][IO.Directory]::CreateDirectory("$repo/ordinary")
-	for ($i = 0; $i -lt 4097; ++$i) {
-		[IO.File]::WriteAllText("$repo/ordinary/$i", 'base')
-	}
+	[IO.File]::WriteAllText("$repo/ordinary/base", 'base')
 	$null = Invoke-PortableGit @('add', '--', 'ordinary')
 	$null = Invoke-PortableGit @('commit', '-qm', 'Exercise native status')
-	# A delayed close of the first test's replayed marker must not
-	# invalidate the second test's shared Git directory.
-	[void][IO.Directory]::CreateDirectory($seed)
-	Copy-Item -LiteralPath "$repo/.git" -Destination "$seed/.git" -Recurse -Force
-	$null = Invoke-PortableGit @('worktree', 'add', '-q', '--detach', $linked) $seed
-	Test-LfsRenewal $repo "$repo/.git/index" "$repo/.git"
-	Test-LfsRenewal $linked "$seed/.git/worktrees/linked/index" "$seed/.git" $seed
+	$null = Invoke-PortableGit @('worktree', 'add', '-q', '--detach', $linked)
+	Test-LfsStatus
 	if ([IO.FileInfo]::new("$sandbox/empty.config").Length) {
 		throw 'Local LFS installation changed the global config'
 	}
@@ -397,7 +329,7 @@ try {
 } finally {
 	# Use the same isolated PATH for shutdown as for status.
 	$stopError = $null
-	foreach ($dir in $clone, $repo, $linked, $seed) {
+	foreach ($dir in $clone, $repo, $linked) {
 		if (!(Test-Path -LiteralPath "$dir/.git")) { continue }
 		try {
 			$null = Invoke-PortableGit @('fastgit', 'stop') $dir

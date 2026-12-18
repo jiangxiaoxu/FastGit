@@ -29,8 +29,8 @@ function Get-IndexState {
 	$state -join ' '
 }
 
-function Assert-Blocked([string[]]$Command) {
-	$result = Invoke-Program $client $Command -Environment $bounded `
+function Assert-Blocked([string[]]$Command, [byte[]]$Bytes = @()) {
+	$result = Invoke-Program $client $Command -Environment $bounded -StdinBytes $Bytes `
 		-ExpectedExit 75 -TimeoutMs 5000
 	if ($result.Stdout.Length -or $utf8.GetString($result.Stderr) -cnotmatch
 		'^fastgit: timed out waiting for .+index\.lock after \d+ ms\.') {
@@ -39,6 +39,12 @@ function Assert-Blocked([string[]]$Command) {
 	if ((Get-IndexState) -cne $before -or ![File]::Exists($lock)) {
 		throw "Index, lock or sparse configuration changed during $Command"
 	}
+}
+
+function New-Patch([string]$Name) {
+	$lines = "diff --git a/$Name b/$Name", 'new file mode 100644',
+		'--- /dev/null', "+++ b/$Name", '@@ -0,0 +1 @@', "+$Name", ''
+	return ,$utf8.GetBytes($lines -join [char]10)
 }
 
 function Assert-Native([string[]]$Command, [int]$Code = 0,
@@ -112,10 +118,41 @@ try {
 		Assert-Native @('checkout-index', '-u', '--stage=all', '--no-temp') 128
 		Assert-Native $command 128 $bytes -EnvVars @{ FASTGIT_LOCK_TIMEOUT_MS = '0' }
 		Assert-Native $command 128 $bytes -EnvVars @{ FASTGIT_BYPASS = '1' }
+
+		# Git decides whether to update the index after parsing the patch.
+		$patch = New-Patch 'patched'
+		$broken = $utf8.GetBytes("--- a/entry`n+++ b/entry`n@@ -1 +1 @@`n-entry`n")
+		Assert-Native @('apply', '--check', '--index', '--allow-empty')
+		Assert-Native @('apply', '--index', '--allow-empty')
+		Assert-Native @('apply', '--index') 128
+		Assert-Native @('apply', '--cached') 128 $broken
+		Assert-Native @('apply', '--check', '--index') -Bytes $patch
+		Assert-Native @('apply', '--numstat', '-') -Bytes $patch
+		Assert-Native @('apply', '--numstat', '--cached', '-') -Bytes $patch
+		Assert-Native @('-C', $sandbox, 'apply', '--index') 128 $patch -EnvVars @{
+			GIT_CEILING_DIRECTORIES = [Directory]::GetParent($sandbox).FullName
+		}
+		Assert-Native @('apply', '--index') 128 $patch -EnvVars @{ FASTGIT_BYPASS = '1' }
+		Assert-Native @('apply', '--index') 128 $patch -EnvVars @{
+			GIT_PREFIX = 'keep/'
+			FASTGIT_LOCK_TIMEOUT_MS = '100'
+		}
+		foreach ($mode in '--index', '--cached', '-3', '-N', '--intent-to-add') {
+			Assert-Blocked @('apply', $mode) $patch
+		}
+		Assert-Blocked @('apply', '--index', '--numstat', '--apply') $patch
+		if ([File]::Exists("$repo/patched")) { throw 'Blocked apply changed the worktree' }
+
 		Assert-Native @('stash', 'list')
-		# A forwarded status still participates in optional-lock waits.
-		Assert-Blocked @('status', '--verbose')
+		Assert-Native @('update-index', '--show-index-v')
+		Assert-Native @('rebase', '--show-current-patch') 128
+		Assert-Native @('-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
+			'am', '--show-current-patch=diff') 128
+		# Status only tries the optional lock. An explicit refresh must wait.
+		Assert-Native @('status', '--verbose')
+		Assert-Native @('status', '--porcelain=v2', '-z', '-uall')
 		Assert-Native @('--no-optional-locks', 'status', '--verbose')
+		Assert-Blocked @('update-index', '--refresh')
 		[File]::WriteAllText("$repo/entry", 'unstaged content')
 		# A nested command inherits Git's setup environment. Never wait
 		# for a lock that could be held by its own parent.
@@ -160,6 +197,39 @@ try {
 	Assert-ProgramEqual (Invoke-Program $client $listing) $expected 'refreshed listing'
 	if ([File]::ReadAllText("$repo/entry") -cne 'published' -or [File]::Exists($lock)) {
 		throw 'Checkout used an old index or leaked its lock'
+	}
+
+	# One lock and one hint request cover both patch inputs.
+	foreach ($mode in '--index', '--intent-to-add') {
+		$name = "patched$mode"
+		$patch = New-Patch $name
+		[File]::WriteAllBytes("$sandbox/next.patch", (New-Patch "$name-next"))
+		$apply = 'apply', $mode, '-', "$sandbox/next.patch"
+		$want = Invoke-Program $Git $apply -StdinBytes $patch -Environment $other
+		$expected = Invoke-Program $Git $listing -Environment $other
+		[File]::Delete("$repo/$name")
+		[File]::Delete("$repo/$name-next")
+		$gate = [File]::Open($lock, 'CreateNew', 'Write', 'ReadWrite, Delete')
+		try {
+			$before = Get-IndexState
+			Assert-Native $apply 128 $patch -EnvVars @{ FASTGIT_LOCK_TIMEOUT_MS = '0' }
+			$checks = (Get-Stats).writerChecks
+			$got = Invoke-Program $client $apply -StdinBytes $patch -OnStarted {
+				param($writer)
+				Wait-IndexClient $writer
+				$gate.Dispose()
+				[File]::Delete($lock)
+			}
+		} finally {
+			$gate.Dispose()
+		}
+		Assert-ProgramEqual $got $want "$apply"
+		Assert-ProgramEqual (Invoke-Program $Git $listing) $expected "$apply index"
+		if ([File]::ReadAllText("$repo/$name") -cne "$name`n" -or
+			[File]::ReadAllText("$repo/$name-next") -cne "$name-next`n" -or
+			[File]::Exists($lock) -or (Get-Stats).writerChecks -ne $checks + 1) {
+			throw "Expected one writer check and a completed $apply"
+		}
 	}
 
 	$null = Invoke-Program $Git @('sparse-checkout', 'set', '--cone', 'keep')

@@ -1,4 +1,3 @@
-using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -24,41 +23,74 @@ public sealed partial class IgnoreInputsTests
         return bytes;
     }
 
-    [Theory]
-    [InlineData(0, false)]
-    [InlineData(-1, false)]
-    [InlineData(3, false)]
-    [InlineData(4, true)]
-    [InlineData(5, false)]
-    [InlineData(IgnoreInputs.Capacity + 1, false)]
-    public void RequiresACompleteReply(int length, bool valid)
-    {
-        using var map = MemoryMappedFile.CreateNew(null, IgnoreInputs.Capacity);
-        using var view = map.CreateViewAccessor();
-        view.Write(0, length);
-        Assert.Equal(valid, new IgnoreInputs().Read(map, Path.GetTempPath()));
-    }
-
     [Fact]
     public void RetainsLongRuleNamesBeyondTheOldMapping()
     {
-        using var map = MemoryMappedFile.CreateNew(null, IgnoreInputs.Capacity);
-        using var view = map.CreateViewAccessor();
-        int offset = sizeof(int);
+        using var records = new MemoryStream();
         string component = new('文', 190);
         for (int i = 0; i < 256; i++)
-        {
-            var record = Record(First with { Id = First.Id + (uint)i },
-                $"{i}/{component}/.gitignore");
-            view.WriteArray(offset, record, 0, record.Length);
-            offset += record.Length;
-        }
-        Assert.True(offset > 128 * 1024);
-        view.Write(0, offset);
+            records.Write(Record(First with { Id = First.Id + (uint)i },
+                $"{i}/{component}/.gitignore"));
+        var bytes = records.ToArray();
+        Assert.True(bytes.Length > 128 * 1024);
         var inputs = new IgnoreInputs();
-        Assert.True(inputs.Read(map, Path.GetTempPath()));
-        view.Write(0, offset - 1);
-        Assert.False(new IgnoreInputs().Read(map, Path.GetTempPath()));
+        Assert.True(inputs.Read(bytes, Path.GetTempPath()));
+        Assert.True(inputs.Intersects([First.Id + 255]));
+        Assert.False(inputs.Intersects([Second.Id]));
+        Assert.False(new IgnoreInputs().Read(bytes.AsSpan()[..^1], Path.GetTempPath()));
+        Assert.False(new IgnoreInputs().Read(new byte[IgnoreInputs.Capacity + 1], Path.GetTempPath()));
+    }
+
+    [Fact]
+    public void AcceptsThousandsOfRulesInOneFrameAndRetiresOnlyChangedParents()
+    {
+        const int count = 8192;
+        string root = Path.GetTempPath();
+        using var records = new MemoryStream();
+        List<PathChange> changes = [];
+        for (int i = 0; i < count; i++)
+        {
+            records.Write(Record(First with { Id = First.Id + (uint)i }, $"{i}/deep/.gitignore"));
+            if ((i & 1) == 0) changes.Add(new($"{i}", ChangeKind.Removed));
+        }
+        var inputs = new IgnoreInputs();
+        Assert.True(inputs.Read(records.ToArray(), root));
+        Assert.False(inputs.Changed(root, 7, changes));
+        Assert.False(inputs.Intersects([First.Id, First.Id + 8190]));
+        Assert.True(inputs.Intersects([First.Id + 1]));
+        Assert.True(inputs.Intersects([First.Id + 8191]));
+    }
+
+    [Fact]
+    public void BoundsMergedFramesByLiveBytesAndReusesReleasedSpace()
+    {
+        string root = Path.GetTempPath();
+        string tree = string.Join("/", Enumerable.Repeat(new string('文', 200), 14));
+        IgnoreInputs Frame(int group)
+        {
+            using var stream = new MemoryStream();
+            for (int i = 0; ; i++)
+            {
+                string path = $"{group}/{tree}/{i:D4}/.gitignore";
+                var bytes = Record(First with { Id = First.Id + (uint)(group * 1024 + i) }, path);
+                if (stream.Length + bytes.Length > IgnoreInputs.Capacity) break;
+                stream.Write(bytes);
+            }
+            var frame = new IgnoreInputs();
+            Assert.True(frame.Read(stream.ToArray(), root));
+            return frame;
+        }
+
+        var inputs = new IgnoreInputs();
+        for (int group = 0; group < 4; group++)
+        {
+            var frame = Frame(group);
+            Assert.True(inputs.Merge(frame));
+            Assert.True(inputs.Merge(frame));
+        }
+        Assert.False(inputs.Changed(root, 7, [new("0", ChangeKind.Removed)]));
+        Assert.True(inputs.Merge(Frame(4)));
+        Assert.False(inputs.Merge(Frame(5)));
     }
 
     [Fact]
@@ -124,7 +156,7 @@ public sealed partial class IgnoreInputsTests
             var id = FileIdentity.VersionAt(path)!.Value.Id;
             var inputs = new IgnoreInputs();
             long remaining = IgnoreInputs.ReadLimit;
-            Assert.True(inputs.Remember(path, ref remaining));
+            Assert.True(inputs.Remember(dir.FullName, path, ref remaining));
             if (replaced)
             {
                 File.Move(path, path + ".old");
@@ -167,12 +199,78 @@ public sealed partial class IgnoreInputsTests
         Assert.False(inputs.Changed(root, 7, [new(Name, ChangeKind.Added)]));
         Assert.True(inputs.Read(Record(Second, Name), root));
         Assert.False(inputs.Changed(root, 7, []));
-        var changes = new Changes(false, false, [], null, false, false, false, default)
+        Assert.True(new Changes(false, false, true, [], null, null).Any);
+    }
+
+    [Fact]
+    public void RepeatedAtomicSavesDoNotRetainHistoricalFileIds()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        for (uint i = 0; i < 4097; i++)
         {
-            RebuildWorktree = true
-        };
-        Assert.True(changes.Any);
-        Assert.False((changes with { Refs = true }).RefsOrObjectsOnly);
+            var id = First with { Id = First.Id + i };
+            Assert.True(inputs.Read(Record(id, Name), root));
+            Assert.False(inputs.Changed(root, 7, [new(Name, ChangeKind.Added)]));
+            Assert.False(inputs.Intersects([id.Id]));
+        }
+    }
+
+    [Theory]
+    [InlineData((int)ChangeKind.Added)]
+    [InlineData((int)ChangeKind.Removed)]
+    [InlineData((int)ChangeKind.RenamedFrom)]
+    [InlineData((int)ChangeKind.RenamedTo)]
+    public void StructuralChangesCoverCaseAliasesButNotSiblingPrefixes(int action)
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        byte[] bytes = [.. Record(First, Name), .. Record(Second, "docs-old/.gitignore")];
+        Assert.True(inputs.Read(bytes, root));
+        Assert.False(inputs.Changed(root, 7, [new("DOCS", (ChangeKind)action)]));
+        Assert.False(inputs.Intersects([First.Id]));
+        Assert.True(inputs.Intersects([Second.Id]));
+        Assert.True(inputs.Read(Record(Second, Name), root));
+    }
+
+    [Fact]
+    public void DirectoryRenameRetiresBothEndpointsWithoutFileEvents()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        const string next = "books/示例/.gitignore";
+        var other = First with { Id = First.Id + 17 };
+        Assert.True(inputs.Read([.. Record(First, Name), .. Record(Second, next),
+            .. Record(other, "tools/.gitignore")], root));
+        Assert.False(inputs.Changed(root, 7, [new("docs", ChangeKind.Modified)]));
+        Assert.True(inputs.Intersects([First.Id]));
+        Assert.False(inputs.Changed(root, 7, [
+            new("docs", ChangeKind.RenamedFrom), new("books", ChangeKind.RenamedTo)]));
+        Assert.False(inputs.Intersects([First.Id, Second.Id]));
+
+        // A late fill still contributes its unaffected rules.
+        var refreshed = new IgnoreInputs();
+        Assert.True(refreshed.Read([.. Record(First, next), .. Record(Second, Name)], root));
+        Assert.True(refreshed.Merge(inputs));
+        Assert.True(refreshed.Intersects([other.Id]));
+        Assert.False(refreshed.Changed(root, 7, [new("BOOKS/示例/.GITIGNORE", ChangeKind.Modified)]));
+        Assert.False(refreshed.Intersects([First.Id]));
+        Assert.True(refreshed.Intersects([Second.Id]));
+    }
+
+    [Fact]
+    public void ALocalChangeCannotConsumeEvidenceForAnotherNameOfTheSameFile()
+    {
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        Assert.True(inputs.Read([.. Record(First, Name), .. Record(First, ".gitignore")], root));
+        inputs.Observe(First.Id);
+        Assert.True(inputs.Changed(root, 7, [new("docs", ChangeKind.Removed)]));
+        Assert.True(inputs.Intersects([First.Id]));
+        inputs.Observe(First.Id);
+        Assert.True(inputs.Changed(root, 7, []));
+        Assert.False(inputs.Changed(root, 7, [new(".gitignore", ChangeKind.Removed)]));
+        Assert.False(inputs.Intersects([First.Id]));
     }
 
     [Theory]
@@ -195,7 +293,7 @@ public sealed partial class IgnoreInputsTests
                 inputs.Matches(root.FullName, version.Id.Volume, candidate);
             Assert.False(Matches(write));
             long remaining = IgnoreInputs.ReadLimit;
-            Assert.True(inputs.Remember(path, ref remaining));
+            Assert.True(inputs.Remember(root.FullName, path, ref remaining));
             Assert.True(Matches(write));
             Assert.False(inputs.Matches(root.FullName, version.Id.Volume ^ 1, write));
             Assert.False(Matches(write with { ParentId = write.ParentId ^ 1 }));
@@ -224,7 +322,7 @@ public sealed partial class IgnoreInputsTests
             ulong? volume = otherVolume ? version.Id.Volume ^ 1 : null;
             var inputs = new IgnoreInputs();
             long remaining = IgnoreInputs.ReadLimit;
-            Assert.True(inputs.Remember(path, ref remaining));
+            Assert.True(inputs.Remember(dir.FullName, path, ref remaining));
             Assert.False(inputs.Changed(dir.FullName, volume, []));
             Assert.True(CreateHardLinkW(alias, path, 0));
             Assert.True(inputs.Changed(dir.FullName, volume, []));
@@ -255,10 +353,10 @@ public sealed partial class IgnoreInputsTests
             Assert.True(inputs.Read(Record(version.Id, path, version.ChangeTime, before), dir.FullName));
             Assert.Equal(before != after, inputs.Changed(dir.FullName, null, []));
             long remaining = Encoding.UTF8.GetByteCount(after);
-            Assert.Equal(before == after, inputs.Remember(path, ref remaining));
+            Assert.Equal(before == after, inputs.Remember(dir.FullName, path, ref remaining));
             Assert.Equal(0, remaining);
             if (after.Length != 0)
-                Assert.False(new IgnoreInputs().Remember(path, ref remaining));
+                Assert.False(new IgnoreInputs().Remember(dir.FullName, path, ref remaining));
         }
         finally { dir.Delete(recursive: true); }
     }

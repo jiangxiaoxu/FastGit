@@ -31,6 +31,9 @@ function Invoke-Program {
     $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
     $start.Environment['LC_ALL'] = 'C'
     foreach ($pair in $Environment.GetEnumerator()) { $start.Environment[$pair.Key] = $pair.Value }
+    if ($start.Environment['GIT_TRACE2_EVENT'] -and !$start.Environment['GIT_TRACE2_EVENT_NESTING']) {
+        $start.Environment['GIT_TRACE2_EVENT_NESTING'] = '16'
+    }
 
     # 同时读取两个原始字节流. PowerShell 的文本管道会改写换行和二进制输出.
     $stdout = [IO.MemoryStream]::new()
@@ -104,50 +107,58 @@ function Assert-ProgramEqual($actual, $expected, [string]$Context) {
     }
 }
 
+# Compare only the top-level process. Submodules can run their own Git.
+function Get-FastGitTraceValue([string]$Path, [string]$Key) {
+    $sid = $null
+    $value = $null
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if (!$sid) {
+            $sid = ($line | ConvertFrom-Json).sid
+        }
+        if (!$line.Contains('"fastgit"') -or !$line.Contains($Key)) { continue }
+        $event = $line | ConvertFrom-Json
+        if ($event.sid -ceq $sid -and $event.event -ceq 'data' -and
+            $event.category -ceq 'fastgit' -and $event.key -ceq $Key) {
+            $value = [long]$event.value
+        }
+    }
+    $value
+}
+
 function Test-JournalFallback($Before, $After) {
-	$After.running -and $Before.pid -eq $After.pid -and
-		$Before.journal -and !$After.journal -and $After.watching -and
-		$After.overflows -gt $Before.overflows
+    $Before.running -and $After.running -and $Before.pid -eq $After.pid -and
+        $Before.journal -and !$After.journal -and $After.watching -and
+        $After.overflows -gt $Before.overflows
 }
 
-# If a vanished parent could not be resolved, the new watch can still
-# have a journal. Never apply this exception to worktree mismatches.
+# Allow one observed, verified loss of the USN baseline. A new watch
+# can have a journal even when the previous parent could not be opened.
 function Test-ReadReset($Before, $After, [switch]$DeferredDelete) {
-	$Before.journal -and $After.running -and $After.watching -and
-		$Before.pid -eq $After.pid -and
-		$After.overflows -eq $Before.overflows + 1 -and
-		$After.lastGap -eq $After.lastInvalidation -and
-		($After.lastGap -eq 'USN parent open failed: 87' -or
-		 ($DeferredDelete -and $After.lastGap -eq 'USN missing parent' -and
-			$After.lastGapDetail -eq 'delete history mismatch' -and
-			$After.hits -eq $Before.hits -and $After.gitCalls -gt $Before.gitCalls) -or
-		 (!$After.journal -and $After.lastGap -in
-			'USN parent open failed: 5', 'USN parent limit',
-			'USN time limit'))
+    $Before.running -and $Before.journal -and $After.running -and
+        $Before.pid -eq $After.pid -and
+        $After.overflows -eq $Before.overflows + 1 -and
+        $After.lastGap -eq $After.lastInvalidation -and
+        ($After.lastGap -in 'USN parent open failed: 87', 'USN parent open failed: 5',
+            'USN parent limit', 'USN time limit' -or
+         ($DeferredDelete -and $After.lastGap -eq 'USN missing parent' -and
+            $After.lastGapDetail -eq 'delete history mismatch'))
 }
 
-# Call only after confirming the output and index invariants.
+# Call only after confirming output and index invariants. The exception
+# permits a single full retry of a read trial, never a Git writer.
 function Assert-ReadContinuity($Before, $After, [string]$Context,
-	[switch]$IndexOnly, [switch]$Others, [switch]$DeferredDelete) {
-	if (!(Test-ReadReset $Before $After -DeferredDelete:$DeferredDelete)) { return }
-	$reused = $IndexOnly -and $After.hits -eq $Before.hits + 1 -and
-		$After.misses -eq $Before.misses -and $After.cachedReplies -gt 0
-	if ($After.baselineStarts -ne $Before.baselineStarts + 1 -or
-		$After.forwarded -ne $Before.forwarded -or
-		(!$reused -and $After.misses -ne $Before.misses + 1) -or
-		(($IndexOnly -or $Others) -and ($After.observedAt -or
-		 $After.fullScans -ne $Before.fullScans -or
-		 $After.statScans -ne $Before.statScans)) -or
-		($Others -and $After.untrackedScans -ne $Before.untrackedScans + 1) -or
-		(!$IndexOnly -and !$Others -and (!$After.observedAt -or
-		 $After.fullScans -ne $Before.fullScans + 1))) {
-		throw "$Context did not rebuild safely after $($After.lastGap)"
-	}
-	$gap = [InvalidOperationException]::new(
-		"$Context reopened its watch after $($After.lastGap)")
-	$gap.Data['FastGitReadGap'] = $true
-	$gap.Data['FastGitPid'] = $After.pid
-	throw $gap
+    [switch]$IndexOnly, [switch]$Others, [switch]$DeferredDelete) {
+    if (!(Test-ReadReset $Before $After -DeferredDelete:$DeferredDelete)) { return }
+    if ($After.watching -and $After.baselineStarts -ne $Before.baselineStarts + 1 -or
+        $After.watching -and $IndexOnly -and $After.indexMisses -le $Before.indexMisses -or
+        $After.watching -and $Others -and $After.directoryMisses -le $Before.directoryMisses) {
+        throw "$Context did not establish a new baseline after $($After.lastGap)"
+    }
+    $gap = [InvalidOperationException]::new(
+        "$Context lost its watch after $($After.lastGap)")
+    $gap.Data['FastGitReadGap'] = $true
+    $gap.Data['FastGitPid'] = $After.pid
+    throw $gap
 }
 
 # Repeat the complete read sequence once, retaining the same daemon.
@@ -165,80 +176,65 @@ function Invoke-MonitoredTrial([scriptblock]$Trial) {
 	}
 }
 
-# Each sample checks the read result and returns its daemon stats.
-# Never run a writer in this block.
+# Check reuse of actual data. A status can hit the directory cache with
+# no certifiable tracked entries, or on a volume with no usable journal.
 function Get-HotReadStats([scriptblock]$Sample) {
-	$cold = & $Sample
-	if (!$cold.running -or !$cold.watching) {
-		throw "No active watch after $Sample. $($cold | ConvertTo-Json -Compress)"
-	}
-	$hot = & $Sample
-	if (Test-JournalFallback $cold $hot) {
-		# A hit can be invalidated during the final event drain.
-		Write-Host "Checking reuse after $($hot.lastGap)"
-		$cold = $hot
-		$hot = & $Sample
-	}
-	if (!$hot.running -or !$hot.watching -or $hot.pid -ne $cold.pid -or
-		$hot.hits -le $cold.hits -or $hot.misses -ne $cold.misses -or
-		$hot.forwarded -ne $cold.forwarded -or
-		$hot.overflows -ne $cold.overflows) {
-		$stats = @($cold, $hot) | ConvertTo-Json -Compress
-		throw "No cache hit for $Sample. $stats"
-	}
-	$hot
+    $cold = & $Sample
+    if (!$cold.running) { throw "No daemon after $Sample" }
+    $hot = & $Sample
+    if ((Test-ReadReset $cold $hot -DeferredDelete) -or (Test-JournalFallback $cold $hot)) {
+        Write-Host "Checking reuse after $($hot.lastGap)"
+        $cold = $hot
+        $hot = & $Sample
+    }
+    if (!$hot.running -or !$hot.watching -or $hot.pid -ne $cold.pid -or
+        $hot.hits -le $cold.hits -or $hot.overflows -ne $cold.overflows -or
+        ($hot.PSObject.Properties['directoryMisses'] -and
+            ($hot.directoryMisses -ne $cold.directoryMisses -or
+             $hot.indexMisses -ne $cold.indexMisses -or
+             $cold.cleanEntries -gt 0 -and $hot.trackedMisses -ne $cold.trackedMisses))) {
+        $stats = @($cold, $hot) | ConvertTo-Json -Compress
+        throw "No cache hit for $Sample. $stats"
+    }
+    $hot
 }
 
-# An index-only request can reopen monitoring after a journal gap or
-# expiry without running status. Require exactly one verified reset,
-# then check both a fresh status and a hit before the next writer.
 function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
-	$listed = Get-Stats
-	if (!$Prior.running -or !$Prior.observedAt -or !$listed.running -or
-		!$listed.watching -or $listed.pid -ne $Prior.pid -or
-		$listed.forwarded -ne $Prior.forwarded) {
-		throw 'Expected a monitored status and an accelerated listing'
-	}
-	if ($listed.observedAt) { return }
-	$reason = $listed.lastInvalidation
-	$expired = !$Prior.journal -and $reason -eq 'snapshot expired' -and
-		$listed.lastGap -eq $Prior.lastGap -and
-		$listed.overflows -eq $Prior.overflows
-	$gap = Test-ReadReset $Prior $listed
-	$reused = $gap -and $listed.hits -eq $Prior.hits + 1 -and
-		$listed.misses -eq $Prior.misses -and $listed.cachedReplies -gt 0
-	if ((!$expired -and !$gap) -or
-		$listed.baselineStarts -ne $Prior.baselineStarts + 1 -or
-		$listed.generation -ne $Prior.generation + 1 -or
-		$listed.indexTransitions -ne $Prior.indexTransitions -or
-		$listed.fullScans -ne $Prior.fullScans -or
-		(!$reused -and $listed.misses -ne $Prior.misses + 1) -or
-		$listed.indexWrites -ne $Prior.indexWrites) {
-		$data = @($Prior, $listed) | ConvertTo-Json -Compress
-		throw "Unexpected loss of status during ls-files. $data"
-	}
-	Write-Host "Restoring status after ls-files reported $reason"
-	$restored = Get-HotReadStats {
-		& $ReadStatus
-		Get-Stats
-	}
-	if ($restored.pid -ne $Prior.pid -or !$restored.observedAt -or
-		$restored.baselineStarts -ne $listed.baselineStarts -or
-		$restored.fullScans -ne $listed.fullScans + 1 -or
-		$restored.indexWrites -ne $listed.indexWrites -or
-		$restored.overflows -ne $listed.overflows -or
-		$restored.forwarded -ne $listed.forwarded) {
-		throw 'Failed to restore the status snapshot after ls-files'
-	}
+    $listed = Get-Stats
+    if (!$Prior.running -or !$listed.running -or !$listed.watching -or
+        $listed.pid -ne $Prior.pid) {
+        throw 'Expected the listing to use the same monitored worktree'
+    }
+    if ($listed.baselineStarts -eq $Prior.baselineStarts) { return }
+    $expired = !$Prior.journal -and $listed.lastInvalidation -eq 'snapshot expired' -and
+        $listed.overflows -eq $Prior.overflows
+    if ((!$expired -and !(Test-ReadReset $Prior $listed -DeferredDelete)) -or
+        $listed.baselineStarts -ne $Prior.baselineStarts + 1 -or
+        $listed.indexMisses -le $Prior.indexMisses) {
+        throw "Unexpected loss of worktree cache during ls-files. $($listed | ConvertTo-Json -Compress)"
+    }
+    $restored = Get-HotReadStats {
+        & $ReadStatus
+        Get-Stats
+    }
+    if ($restored.pid -ne $Prior.pid -or !$restored.observedAt -or
+        $restored.baselineStarts -ne $listed.baselineStarts -or
+        $restored.overflows -ne $listed.overflows) {
+        throw 'Failed to restore the cache after ls-files'
+    }
 }
 
 # Benchmarks can target older builds where --json already returned all counters.
 $statsQueries = @{}
 function Get-Stats([string]$Directory = $repo) {
     if (!$statsQueries.ContainsKey($Exe)) {
-        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
-        $query = 'self', 'stats'
-        if ([version]$info.FileVersion -ge [version]'0.5.8') { $query += '--full' }
+        $command = if ([IO.Path]::GetFileName($Exe) -eq 'git.exe') { 'fastgit' } else { 'self' }
+        $query = $command, 'stats'
+        # cmd/git.exe carries Git's version, e.g. 2.56.1.windows.2.
+        if ($command -eq 'fastgit' -or
+            [version][Diagnostics.FileVersionInfo]::GetVersionInfo($Exe).FileVersion -ge [version]'0.5.8') {
+            $query += '--full'
+        }
         $statsQueries[$Exe] = $query + '--json'
     }
     $result = Invoke-Program $Exe $statsQueries[$Exe] $Directory
@@ -254,7 +250,9 @@ function Remove-TestSandbox([string[]]$Directories) {
     foreach ($dir in $Directories) {
         if (Test-Path -LiteralPath "$dir/.git") {
             try {
-                if ((Get-Stats $dir).running) { $null = Invoke-Program $Exe @('self', 'stop') $dir }
+                if ((Get-Stats $dir).running) {
+                    $null = Invoke-Program $Exe @($statsQueries[$Exe][0], 'stop') $dir
+                }
             } catch { Write-Warning "Failed to stop test daemon in $dir. $_" }
         }
     }

@@ -1,399 +1,289 @@
-using System.Buffers;
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Runtime.InteropServices;
+using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
 
-// 每个用户的每个 worktree 一个顺序消费者. Git 写命令不会在传输失败后自动重放.
+// One consumer owns the snapshots and watches of each user/worktree.
+// Git never waits on a pipe while computing a cache miss.
 internal static partial class Service
 {
-    private const int RequestLimit = 256 * 1024;
     internal const int ReplyLimit = 256 * 1024 * 1024;
-    private const int DelegateToGit = -1;
-    public const int WaitForIndex = -2;
-    private const int Retire = -3;
-    private const int HealthIntervalMs = 2000;
-    private static readonly Version ImageVersion = typeof(Program).Assembly.GetName().Version!;
+    private const int Declined = -1, Retire = -3;
+    private const int HealthIntervalMs = 2000, ProbeTimeoutMs = 50;
+    private const int ExchangeTimeoutMs = 5000, StartTimeoutMs = 7000;
+    private const int RequestHeader = CacheHeader.Size + CacheHeader.BuildSize;
+    private const string PipePrefix = "fastgit-v3-";
+    private static readonly Lazy<byte[]> Build = new(BuildDigest);
 
-    // Two spellings of the same Windows path share the service. The file
-    // ID keeps distinct worktrees in case-sensitive directories isolated.
+    // A different pipe family keeps command-executing daemons isolated
+    // even while the installer is replacing the individual images.
     private static string Id(string root, FileIdentity identity) =>
-        "fastgit-v2-" + Digest(
+        PipePrefix + Convert.ToHexString(Digest(
             Environment.UserDomainName + "\\" + Environment.UserName + "\0" +
             Git.InstallRoot + "\0" +
             Path.TrimEndingDirectorySeparator(root).ToUpperInvariant() +
-            $"\0{identity.Volume:X16}{identity.Id:X32}");
+            $"\0{identity.Volume:X16}{identity.Id:X32}"));
 
-    private static string Digest(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+    private static byte[] Digest(string text) => SHA256.HashData(Encoding.UTF8.GetBytes(text));
 
-    private enum InputKind { Strict, Display, Records }
-
-    private static InputKind Inputs(Route route)
+    private static byte[] BuildDigest()
     {
-        if (route.NamesOnly ||
-            route.Diff is { Nul: true, Cached: false, Revision: not null })
-            return InputKind.Records;
-        if (route.Operation == Operation.Self &&
-            route.Args is ["verify", ..] or ["index", "verify"])
-            return InputKind.Records;
-        if (route.Status == null) return InputKind.Strict;
-        return route.Status.MachineReadable ? InputKind.Records : InputKind.Display;
-    }
-
-    private static string Context(InputKind kind = InputKind.Strict,
-        string? missingBin = null)
-    {
-        // 外部 clean filter 可以依赖任意环境变量. 只比较本地摘要, 不传递或记录环境值.
-        var environment = Git.CallerEnvironment;
-        int aliasPrefix = Git.AliasPrefix(environment, Git.InstallRoot);
-        bool useAppData = !environment.TryGetValue("XDG_CONFIG_HOME", out var xdg) ||
-            string.IsNullOrEmpty(xdg);
-        var keys = environment.Keys.Order(StringComparer.OrdinalIgnoreCase);
         var file = new FileInfo(Git.ServiceExecutable);
-        // ZIP timestamps have only two-second precision. Check packaged
-        // binary digests as well, even for same-size updates.
-        var release = Git.InstallRoot == null ? "" :
-            File.ReadAllText(Git.BuildFile);
-        // An old private daemon image may start after the installation
-        // has switched. Include the loaded image's version on both ends.
-        string build = Digest($"{ImageVersion}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
-        var git = new StringBuilder(Git.Executable);
-        var all = new StringBuilder();
-        foreach (var key in keys)
+        // ZIP timestamps have only two-second precision. Include both
+        // the installed fingerprint and this process's loaded version.
+        string release = File.ReadAllText(Git.BuildFile);
+        var version = typeof(Program).Assembly.GetName().Version;
+        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}");
+    }
+
+    private sealed record Packet(CacheHeader Header, byte[] Data, byte[] Extra)
+    {
+        internal static Packet Empty(int code) => new(new(code), [], []);
+
+        internal static Packet From(Result? result)
         {
-            // 调用者每次都可能携带新的会话标识. Git 本身的输入与外部过滤器的环境分开核对.
-            string name = key.ToUpperInvariant();
-            // The daemon drops both variables at startup. Its read
-            // commands set GIT_OPTIONAL_LOCKS=0. Other spellings can
-            // still be observed by a custom filter.
-            if (name == "GIT_OPTIONAL_LOCKS" && environment[key] == "0") continue;
-            // Keep the original inputs for external commands. The
-            // normalized digest only applies to compatible local reads.
-            all.Append('\0').Append(key).Append('=').Append(environment[key]);
-            if (name is "GIT_OPTIONAL_LOCKS" or "FASTGIT_LOCK_TIMEOUT_MS") continue;
-            if (aliasPrefix != 0 && name == "GIT_EXEC_PATH") continue;
-            if (kind != InputKind.Strict &&
-                Route.LocalReadSetting(name, environment[key]))
-                continue;
-            // Preserve the exact environment digest above for external
-            // filters. Match only known equivalents in local Git reads.
-            if (kind != InputKind.Strict &&
-                name is "GIT_ATTR_NOSYSTEM" or "GIT_CONFIG_NOSYSTEM")
-            {
-                switch (environment[key]?.ToLowerInvariant())
-                {
-                    case "": case "0": case "no": case "false": case "off":
-                        continue;
-                    case "1": case "yes": case "true": case "on":
-                        git.Append('\0').Append(name).Append("=1");
-                        continue;
-                }
-            }
-            if (kind != InputKind.Strict && name == "FASTGIT_LFS_COW" &&
-                environment[key] is "" or "1") continue;
-            // These change presentation in a terminal, not the bytes
-            // of porcelain records or index and untracked path lists.
-            if (kind == InputKind.Records &&
-                (name.StartsWith("LC_", StringComparison.Ordinal) ||
-                 name is "GIT_PAGER" or "LANG" or "LANGUAGE" or
-                     "TERM" or "NO_COLOR" or "GIT_TERMINAL_PROMPT"))
-                continue;
-            // Keep the search order through the bundled tools. A client
-            // invoking the real Git directly may put another helper
-            // first. Only the trailing editor paths are immaterial.
-            if (name == "PATH")
-            {
-                string path = (environment[key] ?? "")[aliasPrefix..];
-                if (kind != InputKind.Strict && Git.HasBundledTools)
-                {
-                    // Standalone readers always enter the cmd launcher.
-                    if (Git.InstallRoot == null) continue;
-                    if (missingBin != null) path = path[(missingBin.Length + 1)..];
-                    path = ToolSearchPath(path, Git.InstallRoot);
-                }
-                git.Append('\0').Append("PATH=").Append(path);
-                continue;
-            }
-            if (name.StartsWith("GIT_", StringComparison.Ordinal) ||
-                name.StartsWith("LC_", StringComparison.Ordinal) ||
-                kind == InputKind.Display && name == "COLUMNS" ||
-                useAppData && name == "APPDATA" ||
-                name is "FASTGIT_LFS_COW" or
-                    "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH"
-                    or "XDG_CONFIG_HOME" or "PATHEXT" or "SYSTEMROOT"
-                    or "LANG" or "LANGUAGE" or "TERM" or "NO_COLOR")
-                git.Append('\0').Append(name).Append('=')
-                    .Append(environment[key]);
+            if (result == null) return Empty(Declined);
+            if (result.Output.Length > ReplyLimit || result.Error.Length > ReplyLimit)
+                result = Result.Failure("response too large.");
+            return new(new(result.Code, result.Output.Length, result.Error.Length),
+                result.Output, result.Error);
         }
-        return build + Digest(git.ToString()) + Digest(all.ToString());
-    }
 
-    internal static string ToolSearchPath(string path, string root)
-    {
-        string bin = Path.Combine(root, "ucrt64", "bin");
-        foreach (var range in path.AsSpan().Split(Path.PathSeparator))
+        internal static Packet From(CacheRequest request, CacheReply? reply)
         {
-            string item = path[range].Trim('"').Replace('/', '\\');
-            if (Path.TrimEndingDirectorySeparator(item).Equals(
-                bin, StringComparison.OrdinalIgnoreCase))
-                return path[..range.Start] + bin;
+            if (reply == null) return Empty(Declined);
+            var header = new CacheHeader(0, reply.Data.Length, reply.Dirty.Length,
+                reply.Token, reply.Hit, reply.Refs);
+            return header.ValidReply(request) ? new(header, reply.Data, reply.Dirty) : Empty(Declined);
         }
-        return path;
     }
 
-    // setup_windows_environment() puts HOME\bin before the bundled
-    // tools on a direct launch. Ignore only this exact, absent prefix.
-    // A directory created later can start shadowing the bundled tools.
-    private static string? MissingHomeBin()
+    public static CacheReply? Begin(CacheRequest request)
     {
-        var env = Git.CallerEnvironment;
-        return Git.InstallRoot is { } root &&
-            env.TryGetValue("HOME", out string? home) &&
-            env.TryGetValue("PATH", out string? path)
-            ? MissingHomeBin(home, path?[Git.AliasPrefix(env, root)..], root) : null;
-    }
-
-    internal static string? MissingHomeBin(string? home, string? path,
-        string root)
-    {
-        if (home is not [_, ':', '\\' or '/', ..] || home.Contains(';') ||
-            path == null || !path.StartsWith(home, StringComparison.Ordinal))
+        var reply = Exchange(request.Root, ServiceCommand.Begin,
+            CacheProtocol.Encode(request), default, out _, query: request);
+        if (reply == null) return null;
+        var header = reply.Header;
+        if (reply.Extra is [.., not 0] ||
+            request.Kind == CacheKind.Lookup &&
+            ReadInt32LittleEndian(reply.Data) is not (0x81a4 or 0x81ed or 0xa000 or 0xe000))
             return null;
-        string user = home + @"\bin";
-        string prefix = user + ";" + Path.Combine(root, "ucrt64", "bin") + ";";
-        return path.StartsWith(prefix, StringComparison.Ordinal) &&
-            Missing(user) ? user : null;
+        return new(header.Token, header.Hit, header.Refs, reply.Data, reply.Extra);
     }
 
-    private static bool Missing(string path) =>
-        GetFileAttributesW(path) == uint.MaxValue &&
-        Marshal.GetLastPInvokeError() is 2 or 3;
-
-    [LibraryImport("kernel32.dll", SetLastError = true,
-        StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint GetFileAttributesW(string path);
-
-    // Private probes never start a service or execute Git.
-    private const string WriterRequest = "__writer_hints";
-    private const string LookupRequest = "__index_lookup";
-    private const int ProbeTimeoutMs = 50;
+    public static bool Publish(string root, Guid ticket, ReadOnlyMemory<byte> data,
+        ReadOnlyMemory<byte> extra) =>
+        Exchange(root, ServiceCommand.Publish, data, extra, out _, ticket) != null;
 
     public static string? WriterHints(string root, Span<byte> output)
     {
-        // A cold, idle or unavailable service has no worktree baseline.
-        // Only a complete reply can narrow Git's FSMonitor recheck.
-        output.Clear();
+        // Only a complete response may narrow the FSMonitor recheck.
+        if (output.Length < 2) return null;
         output[0] = (byte)'/';
-        var paths = Probe(root, WriterRequest, output.Length, out var name);
-        if (paths == null) return null;
-        if (paths.Length == 0) output[0] = 0;
-        else
-        {
-            if (paths[^1] != 0) return null;
-            paths.CopyTo(output);
-        }
+        output[1] = 0;
+        var reply = Exchange(root, ServiceCommand.Writer, default, default, out string name,
+            hintLimit: output.Length);
+        if (reply == null || reply.Data is [.., not 0]) return null;
+        reply.Data.CopyTo(output);
+        // C reserves a final zero byte even for a full reply. A shorter
+        // recheck must not expose bytes from a previous longer list.
+        if (reply.Data.Length < output.Length) output[reply.Data.Length] = 0;
         return name + ".published";
     }
 
-    public static int LookupIndex(string root, string file, string path,
-        int stage, Span<byte> oid)
+    public static int? Call(Route route)
     {
-        string query = $"{LookupRequest}\0{file}\0{oid.Length}\0{stage}\0{path}";
-        int length = sizeof(int) + oid.Length;
-        byte[]? reply = Probe(root, query, length, out _);
-        if (reply?.Length != length) return 0;
-        int mode = BinaryPrimitives.ReadInt32LittleEndian(reply);
-        if (mode is not (0x81a4 or 0x81ed or 0xa000 or 0xe000)) return 0;
-        reply.AsSpan(sizeof(int)).CopyTo(oid);
-        return mode;
-    }
-
-    private static byte[]? Probe(string root, string command, int limit,
-        out string name)
-    {
-        name = "";
-        if (FileIdentity.At(root) is not { } identity) return null;
-        name = Id(root, identity);
-        // On Windows even Connect(0) can wait on a busy pipe. Never
-        // send a new private request to an older service that might
-        // retire itself on the build mismatch.
-        if (command == WriterRequest)
+        var command = route.Args switch
         {
-            if (!Mutex.TryOpenExisting(name, out var running)) return null;
-            running.Dispose();
-        }
-        else
+            ["start"] => ServiceCommand.Start,
+            ["stop"] => ServiceCommand.Stop,
+            ["stats" or "status", ..] => ServiceCommand.Stats,
+            ["doctor"] => ServiceCommand.Doctor,
+            ["doctor", "--json"] => ServiceCommand.DoctorJson,
+            ["cache", "invalidate"] => ServiceCommand.Invalidate,
+            _ => (ServiceCommand)0
+        };
+        if (command == 0) return null;
+        Packet? reply;
+        try
         {
-            if (!EventWaitHandle.TryOpenExisting(name + ".lookup1", out var marker))
-                return null;
-            marker.Dispose();
+            reply = Exchange(route.Root, command, default, default, out _, args: route.Args);
         }
-        using var client = new NamedPipeClientStream(".", name,
-            PipeDirection.InOut,
-            PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
-        byte[] body = Encoding.UTF8.GetBytes(
-            string.Join('\0', Context(), "0", "0", command));
-        if (body.Length > RequestLimit) return null;
-        byte[] request = new byte[body.Length + 4];
-        BinaryPrimitives.WriteInt32LittleEndian(request, body.Length);
-        body.CopyTo(request, 4);
-        // Connect once, sharing the same deadline with the exchange.
-        using var deadline = new CancellationTokenSource(ProbeTimeoutMs);
-        try { client.Connect(ProbeTimeoutMs); }
-        catch (TimeoutException) { return null; }
-        var token = deadline.Token;
-        client.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
-        byte[] header = new byte[12];
-        client.ReadExactlyAsync(header, token).AsTask()
-            .GetAwaiter().GetResult();
-        int length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
-        int code = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (code != 0 || (uint)length > limit ||
-            BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(8)) != 0)
-            return null;
-        if (length == 0) return [];
-        byte[] data = new byte[length];
-        client.ReadExactlyAsync(data, token).AsTask().GetAwaiter().GetResult();
-        return data;
-    }
-
-    public static int? Call(Route route, bool replaced = false)
-    {
-        bool stats = route.Operation == Operation.Self &&
-            route.Args is ["stats" or "status", ..];
-        int Stopped() => Program.Print(stats
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException("service did not respond.");
+        }
+        if (reply != null)
+            return Program.Print(new Result(reply.Header.Code, reply.Data, reply.Extra));
+        if (!route.Passive) return null;
+        return Program.Print(command == ServiceCommand.Stats
             ? StatsDisplay.Stopped(route.Args.Contains("--json"))
             : Result.Text("FastGit is stopped."));
-
-        if (FileIdentity.At(route.Root) is not { } rootId)
-            return route.Passive ? Stopped() : null;
-        var name = Id(route.Root, rootId);
-        bool self = route.Operation == Operation.Self;
-        var kind = Inputs(route);
-        var display = kind == InputKind.Display
-            ? StatusDisplay.Capture(Git.CallerEnvironment) : null;
-        byte[] Request(StatusDisplay? settings)
-        {
-            var input = settings != null ? InputKind.Records : kind;
-            string context = Context(input, input == InputKind.Strict ?
-                null : MissingHomeBin());
-            string output = (route.Terminal ? "1" : "0") + settings?.Key;
-            string locks = route.FromSubdirectory ? "p" : route.OptionalLocks ? "1" : "0";
-            // Keep the wire request readable by pre-update daemons. The
-            // requesting client owns the choice of summary or full output.
-            string[] args = stats ? [route.Args[0], "--json"] : route.Args;
-            return Encoding.UTF8.GetBytes(string.Join('\0',
-                [context, output, locks,
-                 .. route.GlobalOptions, route.Command, .. args]));
-        }
-        byte[] request = Request(display);
-        if (request.Length > RequestLimit) return null;
-
-        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.CurrentUserOnly);
-        try
-        {
-            try { client.Connect(0); }
-            catch (TimeoutException)
-            {
-                bool running = Mutex.TryOpenExisting(name, out var presence);
-                presence?.Dispose();
-                if (!running)
-                {
-                    if (route.Passive) return Stopped();
-                    string marker = Path.Combine(route.Root, ".git");
-                    if (FileIdentity.At(marker) == null || !Start(route.Root))
-                        return null;
-                }
-                client.Connect(running ? 60000 : 7000);
-            }
-        }
-        catch (Exception e) when (!self && e is IOException or UnauthorizedAccessException or
-            System.ComponentModel.Win32Exception or TimeoutException)
-        {
-            // 尚未提交请求, 后台服务不可用时可以安全地直接执行 Git.
-            return null;
-        }
-
-        // An older service decodes the presentation key before checking
-        // the build. Give it a request it can decline before execution.
-        if (display?.RequiresExtendedTable == true)
-        {
-            if (!EventWaitHandle.TryOpenExisting(name + ".display2",
-                out var marker))
-                request = Request(null);
-            marker?.Dispose();
-        }
-        using var server = stats || self && route.Args is ["stop"] ? ServerProcess(client) : null;
-        Span<byte> header = stackalloc byte[12];
-        BinaryPrimitives.WriteInt32LittleEndian(header, request.Length);
-        client.Write(header[..4]);
-        client.Write(request);
-        client.ReadExactly(header);
-        int code = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (code == DelegateToGit) return null;
-        if (code == Retire)
-        {
-            // The build or directory changed. The server declined the
-            // request before executing it. Wait for the old pipe to close.
-            if (replaced) return null;
-            using var retiring = ServerProcess(client);
-            if (retiring != null && !retiring.WaitForExit(5000)) return null;
-            return Call(route, true);
-        }
-        if (code == WaitForIndex && Environment.GetEnvironmentVariable("FASTGIT_LOCK_TIMEOUT_MS") == "0")
-            return null;
-        int stdout = BinaryPrimitives.ReadInt32LittleEndian(header[4..]);
-        int stderr = BinaryPrimitives.ReadInt32LittleEndian(header[8..]);
-        if ((uint)stdout > ReplyLimit || (uint)stderr > ReplyLimit)
-            throw new InvalidDataException("invalid response length.");
-        if (stats && code == 0 && stderr == 0)
-        {
-            byte[] data = new byte[stdout];
-            client.ReadExactly(data);
-            return Program.Print(StatsDisplay.Format(route.Args, data, server));
-        }
-        if (stdout > 0) Transfer(client, Console.OpenStandardOutput(), stdout);
-        if (stderr > 0) Transfer(client, Console.OpenStandardError(), stderr);
-        if (!stats && server != null && !server.WaitForExit(5000))
-            throw new TimeoutException("service has not stopped yet.");
-        return code;
     }
 
-    private static void Transfer(Stream source, Stream destination, int length)
+    private static bool Running(string name)
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Min(length, 128 * 1024));
-        try
+        if (!Mutex.TryOpenExisting(name, out var running)) return false;
+        running.Dispose();
+        return true;
+    }
+
+    private static Packet? Exchange(string root, ServiceCommand command, ReadOnlyMemory<byte> data,
+        ReadOnlyMemory<byte> extra, out string name, Guid ticket = default, CacheRequest? query = null,
+        int hintLimit = 0, string[]? args = null)
+    {
+        name = "";
+        var header = new CacheHeader((int)command, data.Length, extra.Length, ticket);
+        if (Git.InstallRoot == null || !header.ValidRequest() ||
+            FileIdentity.At(root) is not { } rootId) return null;
+        name = Id(root, rootId);
+        if (command == ServiceCommand.Stop) StopPreviousService(name, wait: true);
+        bool probe = command == ServiceCommand.Writer || query?.Kind == CacheKind.Lookup;
+        bool canStart = !probe && command is not
+            (ServiceCommand.Publish or ServiceCommand.Stop or ServiceCommand.Stats);
+        if (!canStart && !Running(name)) return null;
+        // One small write on the hot path. Publish sends the supplied
+        // buffers directly, without concatenating the large binary fields.
+        bool begin = command == ServiceCommand.Begin;
+        byte[] request = new byte[RequestHeader + (begin ? data.Length : 0)];
+        header.Write(request);
+        Build.Value.CopyTo(request, CacheHeader.Size);
+        if (begin) data.CopyTo(request.AsMemory(RequestHeader));
+
+        for (int attempt = 0; ; attempt++)
         {
-            while (length != 0)
+            using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
+                PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            int timeout = probe ? ProbeTimeoutMs : ExchangeTimeoutMs;
+            using var deadline = new CancellationTokenSource(timeout);
+            try { pipe.Connect(canStart ? 0 : timeout); }
+            catch (TimeoutException) when (canStart)
             {
-                int n = source.Read(buffer, 0, Math.Min(length, buffer.Length));
-                if (n == 0) throw new EndOfStreamException();
-                destination.Write(buffer, 0, n);
-                length -= n;
+                bool running = Running(name);
+                if (!running)
+                {
+                    if (FileIdentity.At(Path.Combine(root, ".git")) == null || !Start(root))
+                        return null;
+                    deadline.CancelAfter(StartTimeoutMs);
+                }
+                pipe.Connect(running ? timeout : StartTimeoutMs);
             }
+
+            // Stop and Retire close the server end before another Start
+            // can run. Capture the PID now, opening a process handle only
+            // for management requests or a confirmed retirement.
+            int serverPid = canStart || command is ServiceCommand.Stats or ServiceCommand.Stop
+                ? ServerPid(pipe) : 0;
+            using var server = command is ServiceCommand.Stats or ServiceCommand.Stop
+                ? ServerProcess(serverPid) : null;
+            var token = deadline.Token;
+            pipe.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
+            if (!begin && data.Length != 0)
+                pipe.WriteAsync(data, token).AsTask().GetAwaiter().GetResult();
+            if (extra.Length != 0)
+                pipe.WriteAsync(extra, token).AsTask().GetAwaiter().GetResult();
+
+            var response = CacheHeader.Read(Read(pipe, CacheHeader.Size, token));
+            if (response == new CacheHeader(Declined)) return null;
+            if (response == new CacheHeader(Retire))
+            {
+                // The old instance declined before executing anything.
+                // Never retry a probe or a publication.
+                if (!canStart || attempt != 0) return null;
+                using var retiring = ServerProcess(serverPid);
+                if (retiring != null && !retiring.WaitForExit(ExchangeTimeoutMs)) return null;
+                continue;
+            }
+
+            if (query != null)
+            {
+                if (!response.ValidReply(query)) return null;
+            }
+            else if (response.Token != default || response.Hit || response.Refs ||
+                response.Code is < 0 or > 255 ||
+                (uint)response.Length > ReplyLimit || (uint)response.Extra > ReplyLimit ||
+                command == ServiceCommand.Publish && response != default ||
+                command == ServiceCommand.Writer &&
+                (response.Code != 0 || response.Length > hintLimit || response.Extra != 0))
+                throw new InvalidDataException("invalid service response.");
+
+            var primary = Read(pipe, response.Length, token);
+            var secondary = Read(pipe, response.Extra, token);
+            if (command == ServiceCommand.Stats && response.Code == 0 && response.Extra == 0)
+                return Packet.From(StatsDisplay.Format(args!, primary, server));
+            if (command == ServiceCommand.Stop && server != null &&
+                !server.WaitForExit(ExchangeTimeoutMs))
+                throw new TimeoutException("service has not stopped yet.");
+            return new(response, primary, secondary);
         }
-        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    private static byte[] Read(Stream pipe, int length, CancellationToken token)
+    {
+        if (length == 0) return [];
+        byte[] bytes = GC.AllocateUninitializedArray<byte>(length);
+        pipe.ReadExactlyAsync(bytes, token).AsTask().GetAwaiter().GetResult();
+        return bytes;
     }
 
     [LibraryImport("kernel32.dll")]
-    private static partial int GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle handle, out int pid);
+    private static partial int GetNamedPipeClientProcessId(
+        Microsoft.Win32.SafeHandles.SafePipeHandle handle, out int pid);
 
-    private static Process? ServerProcess(NamedPipeClientStream pipe)
+    [LibraryImport("kernel32.dll")]
+    private static partial int GetNamedPipeServerProcessId(
+        Microsoft.Win32.SafeHandles.SafePipeHandle handle, out int pid);
+
+    private static int ServerPid(NamedPipeClientStream pipe) =>
+        GetNamedPipeServerProcessId(pipe.SafePipeHandle, out int pid) != 0 ? pid : 0;
+
+    private static Process? ServerProcess(int pid)
     {
-        if (GetNamedPipeServerProcessId(pipe.SafePipeHandle, out int pid) == 0) return null;
+        if (pid <= 0) return null;
         try { return Process.GetProcessById(pid); }
         catch (ArgumentException) { return null; } // The server already exited.
+    }
+
+    // A v2 daemon can outlive an in-place update. Connect only to obtain
+    // the PID of this user's old worktree service. Do not send a command
+    // on that pipe. Use the installer's per-installation stop event.
+    private static void StopPreviousService(string name, bool wait)
+    {
+        if (Git.InstallRoot is not { } root) return;
+        string previous = "fastgit-v2-" + name[PipePrefix.Length..];
+        try
+        {
+            // An in-place rollback can leave this v3 process alive while
+            // the restored installation is legitimately using v2 again.
+            if (!Running(previous) ||
+                File.Exists(Path.Combine(root, ".fastgit-update", "pending")) ||
+                !Build.Value.AsSpan().SequenceEqual(BuildDigest())) return;
+            using var pipe = new NamedPipeClientStream(".", previous, PipeDirection.InOut,
+                PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            pipe.Connect(wait ? ExchangeTimeoutMs : ProbeTimeoutMs);
+            using var server = ServerProcess(ServerPid(pipe));
+            if (server == null || !EventWaitHandle.TryOpenExisting(
+                StopEventName(root, server.Id), out var signal)) return;
+            using (signal) signal.Set();
+            pipe.Dispose(); // Wake any pending header read in the old service.
+            if (wait && !server.WaitForExit(ExchangeTimeoutMs))
+                throw new TimeoutException("previous service has not stopped yet.");
+        }
+        catch (Exception e) when (!wait && e is IOException or UnauthorizedAccessException or
+            TimeoutException or System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            // A busy old service must not block Git. Retry at a health check.
+        }
     }
 
     // A live Windows image cannot be overwritten. Start a content-addressed
     // private copy so unzipping an update never needs to stop idle sessions.
     private static string ServiceImage()
     {
-        if (Git.InstallRoot == null) return Git.ServiceExecutable;
         byte[] bytes = File.ReadAllBytes(Git.ServiceExecutable);
         byte[] hash = SHA256.HashData(bytes);
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -421,16 +311,15 @@ internal static partial class Service
 
     private static bool Start(string root)
     {
+        if (Git.InstallRoot is not { } install) return false;
         var start = new ProcessStartInfo(ServiceImage())
         {
             WorkingDirectory = Environment.SystemDirectory
         };
-        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(Environment.GetCommandLineArgs()[0]);
         start.ArgumentList.Add("self");
         start.ArgumentList.Add("__serve");
         start.ArgumentList.Add(root);
-        if (Git.InstallRoot != null) start.ArgumentList.Add(Git.InstallRoot);
+        start.ArgumentList.Add(install);
         Git.ApplyEnvironment(start);
         start.Environment.Remove("GIT_OPTIONAL_LOCKS");
         start.Environment.Remove("FASTGIT_LOCK_TIMEOUT_MS");
@@ -440,7 +329,7 @@ internal static partial class Service
     public static int Run(string root)
     {
         string marker = Path.Combine(root, ".git");
-        if (Route.ContextBlocker() != null ||
+        if (Git.InstallRoot is not { } install ||
             FileIdentity.At(root) is not { } rootId ||
             FileIdentity.At(marker) is not { } gitId) return 1;
         string name = Id(root, rootId);
@@ -449,25 +338,25 @@ internal static partial class Service
 
         using var repository = new Repository(root);
         using var stop = new EventWaitHandle(false,
-            EventResetMode.ManualReset, StopEventName());
+            EventResetMode.ManualReset, StopEventName(install, Environment.ProcessId));
         using var published = new EventWaitHandle(false,
             EventResetMode.AutoReset, name + ".published");
-        using var displayTable = new EventWaitHandle(true,
-            EventResetMode.ManualReset, name + ".display2");
-        using var lookup = new EventWaitHandle(true,
-            EventResetMode.ManualReset, name + ".lookup1");
-        string context = Context();
-        string? missingBin = MissingHomeBin();
-        string statusContext = Context(InputKind.Display, missingBin);
-        string recordContext = Context(InputKind.Records, missingBin);
+        byte[] build = Build.Value;
 
         // Directory notifications cover children, not a move of the root.
         // Check identity without scanning the tree or keeping files open.
         bool Attached() => FileIdentity.At(marker) == gitId &&
-            repository.IsAttached(rootId) &&
-            (missingBin == null || Missing(missingBin));
+            repository.IsAttached(rootId);
 
-        // 快照发布后不再改变返回的字节数组. 大型 ls-files 的慢读方不阻塞后续状态查询.
+        long checkPreviousAt = long.MaxValue;
+        void CheckPreviousService()
+        {
+            if (Environment.TickCount64 < checkPreviousAt) return;
+            checkPreviousAt = Environment.TickCount64 + HealthIntervalMs;
+            StopPreviousService(name, wait: false);
+        }
+
+        // A slow reader retains only immutable bytes, never the repository.
         List<Task> transfers = [];
         long idleAt = long.MaxValue;
         while (true)
@@ -529,109 +418,87 @@ internal static partial class Service
                         if (Environment.TickCount64 < checkAt) continue;
                     }
                     if (!Attached()) break;
+                    CheckPreviousService();
                     checkAt = Environment.TickCount64 + HealthIntervalMs;
                     if (ready == 2) repository.Prefetch();
                 }
-                if (!connected.IsCompleted) break;
+                if (!connected.IsCompleted || stop.WaitOne(0)) break;
                 connected.GetAwaiter().GetResult();
                 connected.Dispose();
-                using var readTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var head = new byte[4];
-                pipe.ReadExactlyAsync(head, readTimeout.Token).AsTask().GetAwaiter().GetResult();
-                int length = BinaryPrimitives.ReadInt32LittleEndian(head);
-                if (length is < 1 or > RequestLimit) continue;
-                byte[] request = new byte[length];
-                pipe.ReadExactlyAsync(request, readTimeout.Token).AsTask().GetAwaiter().GetResult();
-                string[] fields = Encoding.UTF8.GetString(request).Split('\0');
-                if (fields.Length < 4) continue;
-                string[] prefix = fields[2] == "1" ? ["-C", root] : ["--no-optional-locks", "-C", root];
-                if (fields[1] is not ['0' or '1', ..]) continue;
-                var route = Route.Parse([.. prefix, .. fields[3..]],
-                    fields[1][0] == '1');
-                bool self = route.Operation == Operation.Self;
-                if (self && route.Args is ["stop"])
+                using var deadline = new CancellationTokenSource(ExchangeTimeoutMs);
+                byte[] request = Read(pipe, RequestHeader, deadline.Token);
+                var header = CacheHeader.Read(request);
+                if (!header.ValidRequest()) continue;
+                var command = (ServiceCommand)header.Code;
+                bool sameBuild = request.AsSpan(CacheHeader.Size).SequenceEqual(build);
+                var query = command == ServiceCommand.Begin
+                    ? CacheProtocol.Decode(Read(pipe, header.Length, deadline.Token)) : null;
+                bool probe = command is ServiceCommand.Writer or ServiceCommand.Publish ||
+                    query?.Kind == CacheKind.Lookup;
+                if (command == ServiceCommand.Stop || !Attached() ||
+                    !sameBuild && !probe && command != ServiceCommand.Stats)
                 {
                     repository.Dispose();
                     Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
-                    Respond(pipe, Result.Text("FastGit stopped."));
+                    var farewell = command == ServiceCommand.Stop
+                        ? Packet.From(Result.Text("FastGit stopped.")) : Packet.Empty(Retire);
+                    Send(pipe, farewell).GetAwaiter().GetResult();
                     return 0;
                 }
 
-                Result? reply = null;
-                if (fields[0].Length != context.Length) continue;
-                bool sameBuild = fields[0].AsSpan(0, 64)
-                    .SequenceEqual(context.AsSpan(0, 64));
-                if (fields is [_, "0", "0", WriterRequest])
+                Packet reply;
+                active = sameBuild && command != ServiceCommand.Stats;
+                if (active && !probe)
                 {
-                    // Writer probes never reuse a read result or run
-                    // Git. The same build, root and index suffice even
-                    // with a command-specific identity or editor.
-                    active = sameBuild && Attached();
-                    Respond(pipe, active ? repository.WriterHints() : null);
-                    continue;
+                    if (checkPreviousAt == long.MaxValue) checkPreviousAt = 0;
+                    CheckPreviousService();
                 }
-                if (fields is [_, "0", "0", LookupRequest, var file,
-                    "20" or "32", [>= '0' and <= '3'], var path])
+                if (probe && !sameBuild)
+                    reply = Packet.Empty(Declined);
+                else if (query != null || command == ServiceCommand.Publish)
                 {
-                    active = fields[0] == context && Attached();
-                    Respond(pipe, active ? repository.LookupIndex(file,
-                        fields[5] == "20" ? 20 : 32, fields[6][0] - '0', path) : null);
-                    continue;
-                }
-                if (!Attached() || (!route.Passive && !sameBuild))
-                {
-                    repository.Dispose();
-                    Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
-                    Respond(pipe, new Result(Retire, [], []));
-                    return 0;
-                }
-                if (fields[1].Length != 1)
-                {
-                    if (Inputs(route) != InputKind.Display ||
-                        StatusDisplay.Decode(fields[1][1..]) is not { } style)
-                        continue;
-                    route = route with { Display = style };
-                }
-                string expected = route.Display != null
-                    ? recordContext : Inputs(route) switch
-                {
-                    InputKind.Display => statusContext,
-                    InputKind.Records => recordContext,
-                    _ => context
-                };
-                bool sameGit = fields[0].AsSpan(64, 64)
-                    .SequenceEqual(expected.AsSpan(64, 64));
-                active = !route.Passive;
-                if (!self)
-                    // A clean filter or submodule can inspect GIT_PREFIX.
-                    // Apply the existing cross-environment restrictions.
-                    reply = repository.QueryWithActivity(route,
-                        sameGit && route.Root == root,
-                        fields[2] != "p" && fields[0] == expected, pipe);
-                else if ((sameGit || route.Args is ["stats" or "status", ..]) &&
-                    route.Root == root)
-                    reply = repository.Execute(route, fields[0] == expected);
-                else
-                    reply = Result.Failure("daemon environment changed. " +
-                        $"Run '{Help.Command} restart'.");
-                if (reply is { Output.Length: > 128 * 1024 })
-                {
-                    var stream = pipe;
-                    transfers.Add(Task.Run(() =>
+                    // A client cannot claim another process's outstanding
+                    // token. Both connections obtain their PID from Windows.
+                    if (GetNamedPipeClientProcessId(pipe.SafePipeHandle, out int pid) == 0 ||
+                        pid <= 0) continue;
+                    if (query != null)
+                        reply = Packet.From(query, query.Root == root
+                            ? repository.Begin(pid, query) : null);
+                    else
                     {
-                        using (stream)
-                        {
-                            try { Respond(stream, reply); }
-                            catch (IOException) { } // 调用方中止读取.
-                        }
-                    }));
-                    pipe = null;
+                        byte[] data = Read(pipe, header.Length, deadline.Token);
+                        byte[] extra = Read(pipe, header.Extra, deadline.Token);
+                        reply = Packet.Empty(repository.Publish(pid, header.Token, data, extra)
+                            ? 0 : Declined);
+                    }
                 }
-                else Respond(pipe, reply);
+                else if (command == ServiceCommand.Writer)
+                    reply = Packet.From(repository.WriterHints());
+                else
+                {
+                    string[] args = command switch
+                    {
+                        ServiceCommand.Start => ["start"],
+                        ServiceCommand.Stats => ["stats", "--json"],
+                        ServiceCommand.Doctor => ["doctor"],
+                        ServiceCommand.DoctorJson => ["doctor", "--json"],
+                        ServiceCommand.Invalidate => ["cache", "invalidate"],
+                        _ => throw new InvalidDataException("unknown service request.")
+                    };
+                    reply = Packet.From(repository.Execute(new Route(root, args)));
+                }
+
+                Task send = Send(pipe, reply);
+                pipe = null;
+                if (reply.Data.Length + reply.Extra.Length > 128 * 1024)
+                    transfers.Add(send);
+                else
+                    send.GetAwaiter().GetResult();
             }
-            catch (Exception e) when (e is IOException or OperationCanceledException)
+            catch (Exception e) when (e is IOException or OperationCanceledException or
+                InvalidDataException or ArgumentException or NotSupportedException)
             {
-                // 调用方取消或提前关闭管道. 已经执行的请求不能重试.
+                // An invalid or incomplete frame is never retried.
             }
             finally
             {
@@ -648,27 +515,33 @@ internal static partial class Service
 
     // Setup can request a graceful stop without opening a repository or
     // executing files from a previous installation. Match setup/Processes.iss.
-    private static string? StopEventName()
+    private static string StopEventName(string install, int pid)
     {
-        if (Git.InstallRoot == null) return null;
-        string path = Path.TrimEndingDirectorySeparator(Git.InstallRoot);
+        string path = Path.TrimEndingDirectorySeparator(install);
         byte[] bytes = Encoding.Unicode.GetBytes(path.ToUpperInvariant());
         string id = Convert.ToHexString(SHA256.HashData(bytes));
-        return $@"Global\FastGit.stop.{id}.{Environment.ProcessId}";
+        return $@"Global\FastGit.stop.{id}.{pid}";
     }
 
-    private static void Respond(Stream pipe, Result? result)
+    private static async Task Send(NamedPipeServerStream pipe, Packet reply)
     {
-        Span<byte> header = stackalloc byte[12];
-        if (result is { Output.Length: > ReplyLimit } or { Error.Length: > ReplyLimit })
-            result = Result.Failure("response too large. Use a narrower query.");
-        BinaryPrimitives.WriteInt32LittleEndian(header, result?.Code ?? DelegateToGit);
-        BinaryPrimitives.WriteInt32LittleEndian(header[4..], result?.Output.Length ?? 0);
-        BinaryPrimitives.WriteInt32LittleEndian(header[8..], result?.Error.Length ?? 0);
-        pipe.Write(header);
-        if (result is null) return;
-        // 数组重载直接传递已有缓冲区. Span 重载在异步管道上可能租借整份大型清单的副本.
-        if (result.Output.Length != 0) pipe.Write(result.Output, 0, result.Output.Length);
-        if (result.Error.Length != 0) pipe.Write(result.Error, 0, result.Error.Length);
+        using (pipe)
+        using (var deadline = new CancellationTokenSource(ExchangeTimeoutMs))
+        {
+            byte[] header = new byte[CacheHeader.Size];
+            reply.Header.Write(header);
+            try
+            {
+                await pipe.WriteAsync(header, deadline.Token);
+                if (reply.Data.Length != 0)
+                    await pipe.WriteAsync(reply.Data, deadline.Token);
+                if (reply.Extra.Length != 0)
+                    await pipe.WriteAsync(reply.Extra, deadline.Token);
+            }
+            catch (Exception e) when (e is IOException or OperationCanceledException)
+            {
+                // Git may have stopped waiting. Only discard this transfer.
+            }
+        }
     }
 }

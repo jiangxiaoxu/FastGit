@@ -133,7 +133,12 @@ public sealed class NtfsDeletesTests
     {
         if (!OperatingSystem.IsWindows()) return;
         using var lfs = new LfsHistory();
-        lfs.Snapshots.BeginCheck();
+        // The startup replay must not consume or replace an in-progress
+        // journal sequence from the current watch.
+        var live = lfs.Unlink(C);
+        void Observe(Entry entry) => lfs.Snapshots.Observe(entry.Parent, entry.Child,
+            entry.Reason, (FileAttributes)entry.Attributes, entry.Source);
+        foreach (var entry in live[..2]) Observe(entry);
         Entry[] history = [.. lfs.Unlink(A), Close(A), .. lfs.Unlink(B)];
         int checks = 0;
         // Split the second OLD/NEW pair across two reads of the same buffer.
@@ -146,10 +151,10 @@ public sealed class NtfsDeletesTests
         Assert.NotNull(prior);
         Assert.Equal(Usn(10), prior.First);
         Assert.Equal(1, checks);
-        Assert.Equal("unfinished check", lfs.Snapshots.Check());
-        lfs.Snapshots.EndCheck();
-        Assert.False(lfs.Snapshots.Active);
-        Assert.Null(lfs.Snapshots.Check());
+        Assert.Equal(0, lfs.Snapshots.PendingUnlinks);
+        foreach (var entry in live[2..]) Observe(entry);
+        Assert.Equal(1, lfs.Snapshots.PendingUnlinks);
+        Assert.True(lfs.Snapshots.IsUnlinkSource(live[0].Parent, Deleted));
 
         Recovery? Drain(Entry close, UInt128? target = null) =>
             Replay([.. history, close], null, start: history.Length, prior: prior, target: target);

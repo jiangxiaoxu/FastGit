@@ -126,7 +126,7 @@ struct wt_status {
 	int show_branch;
 	int show_stash;
 #ifdef WITH_FASTGIT
-	int worktree_only;
+	struct lock_file *fastgit_index_lock;
 #endif
 	int hints;
 	enum ahead_behind_flags ahead_behind_flags;

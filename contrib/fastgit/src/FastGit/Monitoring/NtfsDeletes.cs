@@ -142,8 +142,8 @@ internal sealed class NtfsDeletes(UInt128 parentId)
             prior != null && prior.parent != target) return false;
         var result = new NtfsDeletes(target);
         if (prior?.First < end.First) prior = null;
-        // Moves seen only by a scan preview must still occur at
-        // the same USN in the original, unconsumed range.
+        // A move captured at startup may still be in the unconsumed
+        // range. Require it to occur at the same USN.
         if (prior != null)
             foreach (var (id, stamp) in prior.files)
                 if (stamp < start.Next) result.files.Add(id, stamp);
@@ -314,7 +314,7 @@ internal sealed unsafe partial class JournalFence
             var volume = FileIdentity.Read(_volume).Volume;
             bool unavailable = false;
             bool success = NtfsDeletes.Verify(parent, volume, start, end, budget,
-                pendingNtfs, ntfsDestination, scanProbe, closedBeforeWatch: null,
+                pendingNtfs, ntfsDestination, probe: false, closedBeforeWatch: null,
                 position => ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)
                     ? buffer.AsMemory(0, size) : default,

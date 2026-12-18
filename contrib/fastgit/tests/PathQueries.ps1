@@ -9,7 +9,8 @@ if (!$Exe) {
 	$Exe = "$PSScriptRoot/../src/FastGit/bin/Release/net10.0/fastgit.exe"
 }
 $client = $Exe = (Get-Item -LiteralPath $Exe).FullName
-if ([Path]::GetFileName($client) -eq 'git.exe') {
+$bundled = [Path]::GetFileName($client) -eq 'git.exe'
+if ($bundled) {
 	$root = Split-Path (Split-Path $client)
 	$Exe = "$root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 	if (!$Git) { $Git = $client }
@@ -18,49 +19,44 @@ if (!$Git) { $Git = (Get-Command git.exe -CommandType Application | Select-Objec
 $Git = (Get-Item -LiteralPath $Git).FullName
 $utf8 = [Text.Encoding]::UTF8
 
-function Invoke-Native([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinBytes = @()) {
-	Invoke-Program $Git $Command -Environment @{ FASTGIT_BYPASS = '1' } `
+function Invoke-Native([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinBytes = @(),
+	[hashtable]$Environment = @{}) {
+	Invoke-Program $Git $Command -Environment ($Environment + @{ FASTGIT_BYPASS = '1' }) `
 		-ExpectedExit $Exit -StdinBytes $StdinBytes
 }
 
-function Read-PathQuery([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinBytes = @()) {
+function Assert-PathQuery([string[]]$Command, [int]$Exit = 0, [byte[]]$StdinBytes = @(),
+	[hashtable]$Environment = @{}) {
 	$bytes = [File]::ReadAllBytes($index)
 	$time = [File]::GetLastWriteTimeUtc($index)
-	$actual = Invoke-Program $client $Command -ExpectedExit -1 -StdinBytes $StdinBytes
-	$expected = Invoke-Native $Command $Exit $StdinBytes
-	Assert-ProgramEqual $actual $expected "$Command"
-	if ([File]::Exists("$index.lock") -or $time -ne [File]::GetLastWriteTimeUtc($index) -or
-		![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
-		throw "Read changed the index for $Command"
+	$expected = Invoke-Native $Command $Exit $StdinBytes $Environment
+	# Exercise the ordinary environment first. A second invocation must
+	# still reach the Git builtin with its original arguments.
+	[File]::WriteAllText($trace, '')
+	$tracing = @{ GIT_TRACE2_EVENT = $trace; GIT_TRACE2_EVENT_NESTING = '8' }
+	foreach ($variables in $Environment, ($Environment + $tracing)) {
+		$actual = Invoke-Program $client $Command -ExpectedExit -1 -StdinBytes $StdinBytes `
+			-Environment $variables
+		Assert-ProgramEqual $actual $expected "$Command"
+		if ([File]::Exists("$index.lock") -or $time -ne [File]::GetLastWriteTimeUtc($index) -or
+			![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes($index))) {
+			throw "Read changed the index for $Command"
+		}
 	}
-	Get-Stats
-}
-
-function Assert-Warm([string[]]$Command, [int]$Exit = 0) {
-	$before = Read-PathQuery $Command $Exit
-	if (!$before.running -or !$before.watching) { throw "No watch for $Command" }
-	$after = Read-PathQuery $Command $Exit
-	if (Test-ReadReset $before $after -DeferredDelete) {
-		$before = $after
-		$after = Read-PathQuery $Command $Exit
+	$events = Get-Content -LiteralPath $trace | ConvertFrom-Json
+	$names = @($events | Where-Object event -eq cmd_name)
+	$starts = @($events | Where-Object event -eq start)
+	$name = if ($Command[0] -eq '--no-optional-locks') { $Command[1] } else { $Command[0] }
+	if ($names.Count -ne 1 -or $names[0].name -cne $name -or $starts.Count -ne 1 -or
+		$starts[0].argv.Count -ne $Command.Count + 1 -or
+		![Linq.Enumerable]::SequenceEqual([string[]]$starts[0].argv[1..$Command.Count], $Command)) {
+		throw "Expected one native Git invocation for $Command"
 	}
-	if (!$after.running -or !$after.watching -or $before.pid -ne $after.pid -or
-		$after.hits -ne $before.hits + 1 -or $after.misses -ne $before.misses -or
-		$after.gitCalls -ne $before.gitCalls -or $after.forwarded -ne $before.forwarded -or
-		$after.fullScans -or $after.untrackedScans -or $after.statScans -or
-		$after.indexWrites -or $after.observedAt) {
-		$data = @($before, $after) | ConvertTo-Json -Compress
-		throw "Expected a cached path query without a status or listing for $Command. $data"
+	if ($Exit -le 1 -and $Command -notcontains '--no-index' -and
+		!($events | Where-Object { $_.event -eq 'data' -and $_.key -eq 'read/cache_nr' })) {
+		throw "Git skipped reading the index for $Command"
 	}
-}
-
-function Assert-Uncached([string[]]$Command, [int]$Exit = 0) {
-	$before = Get-Stats
-	$null = Read-PathQuery $Command $Exit
-	$after = Read-PathQuery $Command $Exit
-	if (!$after.running -or $after.pid -ne $before.pid -or $after.hits -ne $before.hits) {
-		throw "Unexpected cached reply for $Command"
-	}
+	if ((Get-Stats).running) { throw "Path query started a daemon for $Command" }
 }
 
 # Require a reply to each line before closing stdin. A bulk reader would
@@ -105,7 +101,10 @@ function Test-Interactive([string[]]$Command) {
 $sandbox = New-TestSandbox
 $repo = "$sandbox/query repo"
 $index = "$repo/.git/index"
+$trace = "$sandbox/path-query.jsonl".Replace('\', '/')
+$savedPath = $env:PATH
 try {
+	if (!$bundled) { $env:PATH = "$(Split-Path $Git);$savedPath" }
 	[void][Directory]::CreateDirectory("$repo/src")
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
 	$null = Invoke-Native @('config', 'core.attributesFile', "$sandbox/global.attrs")
@@ -117,95 +116,113 @@ try {
 	$null = Invoke-Native @('add', '-f', '--', '.gitattributes', '.gitignore', 'src/一 file.txt', 'tracked.tmp')
 	$null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
 
-	# No daemon should start for interactive, malformed or unsupported calls.
+	# Interactive reads must finish each line without starting a service.
 	Test-Interactive @('check-ignore', '--stdin')
 	Test-Interactive @('check-attr', '--cached', '--stdin', 'tag')
+	if ((Get-Stats).running) { throw 'Interactive reads started a daemon' }
 	$stdin = $utf8.GetBytes("src/一 file.txt`0ignored.tmp`0")
-	$null = Read-PathQuery @('check-ignore', '--stdin', '-z', '-vn') 0 $stdin
-	$null = Read-PathQuery @('check-attr', '--cached', '--stdin', '-z', 'tag') 0 $stdin
-	$null = Read-PathQuery @('check-ignore', '--no-index', 'tracked.tmp')
-	$null = Read-PathQuery @('check-ignore', '-z', 'ignored.tmp') 128
-	$null = Read-PathQuery @('check-ignore', '-q', 'a', 'b') 128
-	$null = Read-PathQuery @('check-attr', '--cached', '--') 129
-	$null = Read-PathQuery @('check-attr', 'tag', '--', 'file.txt')
-	$null = Read-PathQuery @('check-attr', '--cached', '--source=HEAD', 'tag', '--', 'file.txt')
-	if ((Get-Stats).running) { throw 'Passthrough started a daemon' }
+	Assert-PathQuery @('check-ignore', '--stdin', '-z', '-vn') 0 $stdin
+	Assert-PathQuery @('check-attr', '--cached', '--stdin', '-z', 'tag') 0 $stdin
+	Assert-PathQuery @('check-ignore', '--no-index', 'tracked.tmp')
+	Assert-PathQuery @('check-ignore', '-z', 'ignored.tmp') 128
+	Assert-PathQuery @('check-ignore', '-q', 'a', 'b') 128
+	Assert-PathQuery @('check-attr', '--cached', '--') 129
+	Assert-PathQuery @('check-attr', 'tag', '--', 'file.txt')
+	Assert-PathQuery @('check-attr', '--cached', '--source=HEAD', 'tag', '--', 'file.txt')
 
 	$ignore = 'check-ignore', '--verbose', '--non-matching', '--', 'src/一 file.tmp', 'tracked.tmp', '--stdin'
 	$attr = 'check-attr', '--cached', '-z', 'tag', 'external', 'builtin_objectmode', '--', 'src/一 file.txt', '--stdin'
-	Assert-Warm $ignore
-	Assert-Warm @('check-ignore', '-q', 'ignored.tmp')
-	Assert-Warm @('check-ignore', '--quiet', 'tracked.tmp') 1
-	Assert-Warm @('check-ignore', '-vn', '--', 'tracked.tmp') 1
-	Assert-Warm @('check-ignore', '--', '--stdin') 1
-	Assert-Warm $attr
-	Assert-Warm @('check-attr', '--cached', '-az', '--', 'src/一 file.txt')
-	Assert-Warm @('--no-optional-locks', 'check-attr', '--cached', 'tag', 'file.txt')
+	Assert-PathQuery $ignore
+	Assert-PathQuery @('check-ignore', '-q', 'ignored.tmp')
+	Assert-PathQuery @('check-ignore', '--quiet', 'tracked.tmp') 1
+	Assert-PathQuery @('check-ignore', '-vn', '--', 'tracked.tmp') 1
+	Assert-PathQuery @('check-ignore', '--', '--stdin') 1
+	Assert-PathQuery $attr
+	Assert-PathQuery @('check-attr', '--cached', '-az', '--', 'src/一 file.txt')
+	Assert-PathQuery @('--no-optional-locks', 'check-attr', '--cached', 'tag', 'file.txt')
 
 	# Same argv, new rule file or changed index. A worktree-only edit of
 	# .gitattributes must not replace the staged attributes.
 	[File]::WriteAllText("$repo/src/.gitignore", "!*.tmp`n")
-	Assert-Warm $ignore
+	Assert-PathQuery $ignore
 	$null = Invoke-Native @('rm', '-q', '--cached', '--', 'tracked.tmp')
-	Assert-Warm @('check-ignore', '--quiet', 'tracked.tmp')
+	Assert-PathQuery @('check-ignore', '--quiet', 'tracked.tmp')
 	[File]::WriteAllText("$repo/.gitattributes", "*.txt tag=new -text`n")
-	Assert-Warm $attr
+	Assert-PathQuery $attr
+	$worktree = 'check-attr', 'tag', '--', 'file.txt'
+	Assert-PathQuery $worktree
+	Assert-PathQuery $worktree -Environment @{ GIT_ATTR_SOURCE = 'HEAD' }
+	Assert-PathQuery $worktree
 	$null = Invoke-Native @('add', '--', '.gitattributes')
-	Assert-Warm $attr
+	Assert-PathQuery $attr
 	# A missing attribute blob silently changes the result to unspecified.
 	# The index itself is identical across both object store transitions.
 	$oid = $utf8.GetString((Invoke-Native @('rev-parse', ':.gitattributes')).Stdout).Trim()
 	$object = "$repo/.git/objects/$($oid.Substring(0, 2))/$($oid.Substring(2))"
 	[File]::Move($object, "$sandbox/object")
-	try { Assert-Warm $attr }
+	try { Assert-PathQuery $attr }
 	finally { [File]::Move("$sandbox/object", $object) }
-	Assert-Warm $attr
+	Assert-PathQuery $attr
 
 	# Newly created external rules and same-size edits with restored mtimes.
-	Assert-Warm @('check-ignore', '-v', 'a.x01') 1
+	Assert-PathQuery @('check-ignore', '-v', 'a.x01') 1
 	[File]::WriteAllText("$sandbox/global.ignore", "*.x01`n")
 	[File]::WriteAllText("$sandbox/global.attrs", "*.txt external=one`n")
-	Assert-Warm @('check-ignore', '-v', 'a.x01')
-	Assert-Warm $attr
+	Assert-PathQuery @('check-ignore', '-v', 'a.x01')
+	Assert-PathQuery $attr
 	$stamp = [File]::GetLastWriteTimeUtc("$sandbox/global.ignore")
 	[File]::WriteAllText("$sandbox/global.ignore", "*.x02`n")
 	[File]::SetLastWriteTimeUtc("$sandbox/global.ignore", $stamp)
 	$stamp = [File]::GetLastWriteTimeUtc("$sandbox/global.attrs")
 	[File]::WriteAllText("$sandbox/global.attrs", "*.txt external=two`n")
 	[File]::SetLastWriteTimeUtc("$sandbox/global.attrs", $stamp)
-	Assert-Warm @('check-ignore', '-v', 'a.x01') 1
-	Assert-Warm $attr
+	$external = 'check-ignore', '-v', 'a.x01'
+	Assert-PathQuery $external 1
+	[File]::WriteAllText("$sandbox/override", "*.x01`n")
+	Assert-PathQuery $external -Environment @{
+		GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'core.excludesFile'
+		GIT_CONFIG_VALUE_0 = "$sandbox/override"
+	}
+	Assert-PathQuery $external 1
+	Assert-PathQuery $attr
 	[File]::WriteAllText("$repo/.git/info/attributes", "*.txt tag=local`n")
-	Assert-Warm $attr
+	Assert-PathQuery $attr
 	[File]::WriteAllText("$repo/.git/info/attributes", "*.txt bad+name`n")
-	Assert-Uncached $attr
+	Assert-PathQuery $attr
 	[File]::Delete("$repo/.git/info/attributes")
-	Assert-Warm $attr
+	Assert-PathQuery $attr
 
 	if ([DriveInfo]::new($repo).DriveFormat -in 'NTFS', 'ReFS') {
 		$null = New-Item -ItemType HardLink -Path "$sandbox/alias" -Target "$sandbox/global.attrs"
-		Assert-Uncached $attr
+		Assert-PathQuery $attr
+		[File]::WriteAllText("$sandbox/alias", "*.txt external=via-link`n")
+		Assert-PathQuery $attr
 		[File]::Delete("$sandbox/alias")
 		$null = New-Item -ItemType HardLink -Path "$sandbox/alias" -Target "$repo/.gitignore"
-		Assert-Uncached $ignore
+		Assert-PathQuery $ignore
+		[File]::WriteAllText("$sandbox/alias", "*.log`n")
+		Assert-PathQuery @('check-ignore', '-q', 'ignored.tmp') 1
+		[File]::WriteAllText("$sandbox/alias", "*.tmp`n")
+		Assert-PathQuery @('check-ignore', '-q', 'ignored.tmp')
 		[File]::Delete("$sandbox/alias")
 	}
 	[File]::WriteAllText("$repo/.git/objects/info/alternates", '')
-	Assert-Uncached $attr
-	Assert-Uncached $ignore
+	Assert-PathQuery $attr
+	Assert-PathQuery $ignore
 	[File]::Delete("$repo/.git/objects/info/alternates")
 	foreach ($setting in @(@('attr.tree', 'HEAD'), @('remote.test.promisor', 'true'), @('filter.test.clean', 'cat'))) {
 		$null = Invoke-Native (@('config') + $setting)
-		Assert-Uncached $attr
-		Assert-Uncached $ignore
+		Assert-PathQuery $attr
+		Assert-PathQuery $ignore
 		$null = Invoke-Native @('config', '--unset', $setting[0])
 	}
-	Assert-Warm $ignore
+	Assert-PathQuery $ignore
 	$head = $utf8.GetString((Invoke-Native @('rev-parse', 'HEAD')).Stdout).Trim()
 	$null = Invoke-Native @('update-index', '--add', '--cacheinfo', "160000,$head,sub")
-	Assert-Uncached $ignore
-	Assert-Uncached @('check-ignore', 'sub/file') 128
-	Write-Host 'Path query stdin, exact replies, invalidation and passthrough passed.'
+	Assert-PathQuery $ignore
+	Assert-PathQuery @('check-ignore', 'sub/file') 128
+	Write-Host 'Native path queries, streaming stdin, rule changes and index safety passed.'
 } finally {
-	Remove-TestSandbox @($repo)
+	try { Remove-TestSandbox @($repo) }
+	finally { $env:PATH = $savedPath }
 }
