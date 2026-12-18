@@ -434,17 +434,6 @@ For FastGit commits, keep Git's author and committer metadata. Do not
 append sign-off, co-author or AI attribution trailers. Follow upstream
 submission rules separately when preparing patches for upstream.
 
-### Pushing Changes
-
-Never push without explicit user permission. The user controls when and
-where changes are pushed. This is especially critical because:
-
-- The repository has multiple remotes with different purposes
-- Force-pushing to the wrong remote can cause significant damage
-- Tags require special handling (`git push --tags` or explicit tag pushes)
-
-Wait for the user to push, or ask explicitly before pushing.
-
 ### Making Code Changes
 
 **Minimal, surgical changes.** Make the smallest possible change to achieve
