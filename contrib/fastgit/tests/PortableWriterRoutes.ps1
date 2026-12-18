@@ -315,7 +315,10 @@ try {
 	[void][Directory]::CreateDirectory($empty)
 
 	Assert-HotView
-	Invoke-Writer @('add', '--', 'entry') "$repo/sub"
+	# SourceGit adds these global options even to local operations.
+	Invoke-Writer @('--no-pager', '-c', 'core.quotepath=off',
+		'-c', 'credential.helper=manager', '-c', 'core.editor="SourceGit.exe" --core-editor',
+		'add', '--', 'entry') "$repo/sub"
 	Invoke-Writer @('-C', 'sub', '-c', 'user.name=One Shot',
 		'-c', 'user.email=b@test.invalid', 'commit', '-qm', 'relative')
 	$one = 'One Shot <b@test.invalid>'

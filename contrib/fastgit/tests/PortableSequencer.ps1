@@ -197,7 +197,10 @@ try {
 	$edit = 'printf x >>.git/todo-editor'
 	[File]::WriteAllText("$repo/.git/edit-todo", $edit + "`n")
 	$todo = @{ GIT_EDITOR = ':'; GIT_SEQUENCE_EDITOR = 'sh .git/edit-todo' }
-	Invoke-Writer @('rebase', '-i', 'main') -Environment $todo -Checks 2
+	# SourceGit configures todo abbreviations and comment markers per invocation.
+	Invoke-Writer @('-c', 'credential.helper=manager', '-c', 'rebase.abbreviateCommands=true',
+		'-c', 'core.commentChar=^', '-c', 'core.commentString=±',
+		'rebase', '-i', '--autosquash', 'main') -Environment $todo -Checks 2
 	Assert-Replay 'interactive' @('one', 'two') 'upstream'
 	if ([File]::ReadAllText("$repo/.git/todo-editor") -cne 'x') {
 		throw 'Expected one invocation of the todo editor'

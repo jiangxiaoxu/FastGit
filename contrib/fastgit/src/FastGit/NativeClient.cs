@@ -20,7 +20,9 @@ internal static unsafe partial class NativeClient
     private static bool WriterConfig(string option) =>
         option.Split('=', 2)[0].ToLowerInvariant() is
             "user.name" or "user.email" or "user.useconfigonly" or
-            "core.editor" or "sequence.editor" or "commit.gpgsign" or
+            "credential.helper" or "core.editor" or "sequence.editor" or
+            "core.commentchar" or "core.commentstring" or
+            "rebase.abbreviatecommands" or "commit.gpgsign" or
             "core.hookspath" or "core.fsmonitor" or "core.fscache" or
             "core.untrackedcache" or "core.quotepath" or
             "safe.directory" or "safe.barerepository";
