@@ -350,6 +350,34 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
+    public void ALinkChangeRevokesTheActualIdAndTheNotifiedTreeEvenForLateFills()
+    {
+        // The removed name may describe a different tree. The ID can
+        // still name a live file and must not be trusted in either fill.
+        UInt128 file = ((UInt128)1 << 96) + 2;
+        var cache = new TrackedCache(Index("Actual/leaf", "Code/keep", "Code/marker",
+            "Probe/other", "probe/alias"));
+        var old = Records((0, file), (1, 2u), (2, 3u), (3, 4u), (4, 5u));
+        Assert.True(cache.Apply(old, []));
+        var fills = new CacheFills();
+        var token = fills.Begin(123, CacheKind.Tracked, "stat", false);
+        cache.Invalidate(file);
+        fills.Observe(file);
+        List<PathChange> changes = [new("Probe/leaf", ChangeKind.Modified),
+            new("Probe", ChangeKind.Removed), new("Code/marker", ChangeKind.Modified)];
+        bool rules = false;
+        Assert.True(Observation.ScopeDeletions(
+            [new("", 1) { LeafLinkChanged = true }], changes, ref rules));
+        Assert.True(rules);
+        cache.Invalidate(changes);
+        fills.Observe(changes);
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        Assert.NotNull(fills.Take(123, token, out var ids, out var delta));
+        Assert.True(cache.Apply(old, ids, delta));
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+    }
+
+    [Fact]
     public void ANewSiblingInvalidatesItsWholeIndexRangeAndPendingChecks()
     {
         var cache = Verified(Index("Assets/Keep/file", "Assets/New/other",

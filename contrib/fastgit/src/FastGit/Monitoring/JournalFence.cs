@@ -55,6 +55,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         int Roots = 1, int Created = 0, int DirectCreated = 0)
     {
         public bool Rewritten { get; init; }
+        public bool LeafLinkChanged { get; init; }
         public string? KnownPath { get; init; }
     }
     internal readonly record struct FileWrite(string Parent, UInt128 Child,
@@ -449,6 +450,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal bool Watches(string root) =>
         FileIdentity.At(_root) is { } id && FileIdentity.At(root) == id;
 
+    internal bool CanCheckImport(ImportedDirectories imports) =>
+        !LinksChanged || VolumeFormat == "ReFS" && imports.OnlyExternalLinks();
+
     // Report possible file writes before dropping parents outside the root:
     // a hard link can name the same tracked file from another directory.
     public string? Drain(HashSet<string> directories, out bool ambiguous,
@@ -605,8 +609,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     }
                     // Leave a costly import for a foreground reader before
                     // either the journal cursor or the watch is consumed.
-                    else if (!largeRead && files.UnsafeDirectory && !LinksChanged &&
-                        capture?.NeedsFullRead(budget) == true)
+                    else if (!largeRead && files.UnsafeDirectory && capture != null &&
+                        CanCheckImport(capture) && capture.NeedsFullRead(budget))
                     {
                         Deferred = true;
                         return null;
@@ -752,7 +756,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 if (!path[..length].StartsWith(_root, StringComparison.Ordinal))
                     GapDetail = "directory casing";
                 else if (path[..length].TrimEnd('\\').Length == _root.Length)
-                    GapDetail = "root deletion";
+                {
+                    if (VolumeFormat != "ReFS" || !LinksChanged || deferred != null ||
+                        candidate != null || capture?.IsRootLinkChange(id, budget) != true)
+                        GapDetail = "root deletion";
+                    else
+                    {
+                        // Only the directory has a confirmed final delete.
+                        candidate = [new("", 1)
+                        {
+                            LeafLinkChanged = true, KnownPath = locations.RemovedName(id)
+                        }];
+                        changed.Add("");
+                    }
+                }
                 else if (!id.Edits.Unsafe) GapDetail = "incomplete deletion";
                 else if (mixed != null || !id.Extended || capture == null ||
                     !id.DeletedSubtree || VolumeFormat != "ReFS")
@@ -963,7 +980,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (size == 0) return false;
             if (usn == previous && data.Length != firstLength ||
                 ReadUInt16LittleEndian(data[6..]) != 0)
-                source?.capture?.RejectRotation();
+                source?.capture?.RejectIncompleteJournal();
             previous = usn;
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
             var child = ReadId(data[8..], extended);
@@ -998,7 +1015,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 observeFile?.Invoke(child.Value);
             if (id.Value == 0)
             {
-                source?.capture?.RejectRotation();
+                source?.capture?.RejectIncompleteJournal();
                 // Keep all earlier writes and link changes. Only the
                 // final close can be explained by a separate history read.
                 if (source == null || !extended || reason != 0x80000200 ||
@@ -1234,8 +1251,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
             var edits = id.Edits;
             if (id.Rewrite == RewriteStage.TreeRemoved)
             {
-                if (parent.Length == 0) return false;
-                (candidate ??= []).Add(new(parent, 2) { Rewritten = true });
+                (candidate ??= []).Add(new(parent, 2)
+                {
+                    Rewritten = true,
+                    KnownPath = parent.Length == 0 ? locations?.RemovedName(id) : null
+                });
             }
             else
             {

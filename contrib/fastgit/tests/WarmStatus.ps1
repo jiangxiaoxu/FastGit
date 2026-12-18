@@ -188,7 +188,7 @@ function Test-StableLinks {
 function Test-DirectoryRemoval([string]$Scenario) {
 	$readOnly = $true
 	$initialIndex = Get-IndexState
-	$directory = if ($scenario -eq 'root') {
+	$directory = if ($scenario -in 'root', 'root-rewrite') {
 		"$repo/ScratchTop"
 	} elseif ($scenario -eq 'siblings') {
 		"$generated/Old"
@@ -232,9 +232,14 @@ function Test-DirectoryRemoval([string]$Scenario) {
 			(Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
 			throw "$scenario did not start with a verified directory view"
 		}
+		if ($scenario -eq 'root-rewrite') {
+			# Resolve the directory ID in a separate batch while it still exists.
+			[File]::WriteAllText($file, 'observed')
+			$before = Compare-Status $all $before -Checks 0 -ExpectedRows $initialRows
+		}
 		$expected = @('base/4.txt')
 		[File]::WriteAllText($tracked, 'tracked edit')
-		if ($scenario -in 'rewrite', 'link') {
+		if ($scenario -in 'rewrite', 'root-rewrite', 'link') {
 			# Close the write before unlinking the same name.
 			[File]::WriteAllText($file, 'rewritten')
 			if ($scenario -eq 'link') { $expected += 'base/5.txt' }
@@ -266,7 +271,7 @@ function Test-DirectoryRemoval([string]$Scenario) {
 			}
 			# A vanished top-level parent may invalidate all directory
 			# entries. Its removal does not dirty unrelated tracked files.
-			if ($scenario -in 'delete', 'rewrite', 'root', 'siblings') {
+			if ($scenario -in 'delete', 'rewrite', 'root', 'root-rewrite', 'siblings') {
 				$after = Compare-Status $all $before -Checks 1 -ExpectedRows $expected `
 					-Refresh:($scenario -ne 'root')
 			} else {
@@ -620,7 +625,7 @@ try {
 		'commit', '-qm', 'base')
 	Test-WarmStatus 'modes'
 
-	foreach ($case in 'delete', 'rewrite', 'root', 'move', 'rules', 'siblings') {
+	foreach ($case in 'delete', 'rewrite', 'root', 'root-rewrite', 'move', 'rules', 'siblings') {
 		Test-DirectoryRemoval $case
 	}
 	$format = [DriveInfo]::new([Path]::GetPathRoot($repo)).DriveFormat

@@ -17,13 +17,14 @@ internal sealed class DeferredDeletes
         "delete file limit" or "delete parent limit" or
         "delete history time limit" or "delete history span limit" or
         "delete history incomplete" or "delete history window exhausted" or
-        "delete history mismatch" or
+        "delete history mismatch" or "delete history empty unlink" or
+        "delete history parent changed" or "delete history directory rename" or
         "delete history changed" or "delete parent in scope" or
         "delete parent unavailable";
 
     private const uint Overwrite = 1, Extend = 2, Truncate = 4, Basic = 0x8000;
     private const uint Create = 0x100, Delete = 0x200;
-    private const uint OldName = 0x1000, NewName = 0x2000;
+    private const uint OldName = 0x1000, NewName = 0x2000, Reparse = 0x100000;
     private const uint Link = 0x10000, Close = 0x80000000;
     private static ReadOnlySpan<uint> Sequence =>
     [
@@ -107,6 +108,7 @@ internal sealed class DeferredDeletes
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
+    internal string? RejectDetail { get; private set; }
 
     internal bool Add(UInt128 child, long usn)
     {
@@ -120,6 +122,7 @@ internal sealed class DeferredDeletes
     {
         parents.Clear();
         MissingStart = false;
+        RejectDetail = null;
         foreach (var file in files.Values)
         {
             file.Step = 0;
@@ -300,8 +303,16 @@ internal sealed class DeferredDeletes
                     MissingStart = true;
                     return false;
                 }
-                if (ReadUInt32LittleEndian(page[60..]) != 0 ||
-                    !file.Record(usn, parent, reason, attrs)) return false;
+                if (ReadUInt32LittleEndian(page[60..]) != 0) return false;
+                if (!file.Record(usn, parent, reason, attrs))
+                {
+                    // A link change on the empty file can precede any rewrite.
+                    if (file.Kind == WriteKind.Reopened && file.Step == 2 &&
+                        reason == (Link | Close) && attrs == FileAttributes.Archive &&
+                        parent == file.Parent && usn < file.Terminal)
+                        RejectDetail = "delete history empty unlink";
+                    return false;
+                }
                 if (file.Terminal == long.MaxValue)
                 {
                     file.PrefixBytes += size;
@@ -314,10 +325,14 @@ internal sealed class DeferredDeletes
             if (parents.Count != 0)
             {
                 bool directory = (attrs & FileAttributes.Directory) != 0;
-                if (directory && (reason & (OldName | NewName | 0x100000)) != 0 ||
-                    parents.Contains(child) &&
-                    (!directory || (reason & (Create | Delete | Link)) != 0))
+                bool knownParent = parents.Contains(child);
+                if (directory && (reason & (OldName | NewName | Reparse)) != 0 ||
+                    knownParent && (!directory || (reason & (Create | Delete | Link)) != 0))
+                {
+                    if (knownParent) RejectDetail = "delete history parent changed";
+                    else if ((reason & Reparse) == 0) RejectDetail = "delete history directory rename";
                     return false;
+                }
             }
             page = page[size..];
         }
@@ -458,7 +473,8 @@ internal sealed unsafe partial class JournalFence
                     buffer.AsSpan(0, PageSize), out int size)) return false;
                 if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through))
                 {
-                    if (!deletes.MissingStart) GapDetail = "delete history mismatch";
+                    if (!deletes.MissingStart)
+                        GapDetail = deletes.RejectDetail ?? "delete history mismatch";
                     return false;
                 }
             }

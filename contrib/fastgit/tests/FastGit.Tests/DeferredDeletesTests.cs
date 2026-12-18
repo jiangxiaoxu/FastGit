@@ -1007,6 +1007,7 @@ public sealed class DeferredDeletesTests
         long position = Usn(5);
         Assert.False(deletes.Replay(Page(5, History[5..]), ref position, Usn(8)));
         Assert.True(deletes.MissingStart);
+        Assert.Null(deletes.RejectDetail);
 
         deletes.Rewind();
         Assert.False(deletes.MissingStart);
@@ -1015,6 +1016,39 @@ public sealed class DeferredDeletesTests
         Assert.True(deletes.Confirm(id => id == Parent));
         Assert.False(deletes.Replay(Page(8, new Entry(Child, Parent, 1)),
             ref position, Usn(9)));
+    }
+
+    [Fact]
+    public void RejectedHistoriesReportOnlyTheObservedConflict()
+    {
+        var deletes = new DeferredDeletes();
+        Assert.True(deletes.Add(Child, Usn(7)));
+        var link = History[^2];
+        Check("delete history empty unlink", link);
+        Check(null, link with { Parent = 8 });
+        Check(null, link with { Attributes = 0x220 });
+        Check(null, link with { Source = 1 });
+        Check(null, link, start: 5); // The unlink cannot be the registered close.
+        Check(null, History[1]);
+
+        var move = new Entry(5, 6, 0x1000, Attributes: (uint)FileAttributes.Directory);
+        Check("delete history directory rename", move);
+        Check("delete history directory rename", move with { Reason = 0x2000 });
+        Check("delete history parent changed", move with { Child = Parent });
+        Check("delete history parent changed", move with { Child = Parent, Reason = 0x80000200 });
+        Check(null, move with { Reason = 0x100000 });
+        Check(null, move with { Reason = 0x101000 });
+
+        void Check(string? detail, Entry entry, int start = 0)
+        {
+            long position = Usn(start);
+            Assert.False(deletes.Replay(Page(start, Reopened[0], Reopened[1], entry),
+                ref position, Usn(8)));
+            Assert.False(deletes.MissingStart);
+            Assert.Equal(detail, deletes.RejectDetail);
+            deletes.Rewind();
+            Assert.Null(deletes.RejectDetail);
+        }
     }
 
     [Fact]

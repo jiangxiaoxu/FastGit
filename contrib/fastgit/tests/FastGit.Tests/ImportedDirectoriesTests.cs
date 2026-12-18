@@ -6,6 +6,7 @@ namespace FastGit;
 public sealed class ImportedDirectoriesTests
 {
     private const FileAttributes Dir = FileAttributes.Directory;
+    private const uint ClosedLink = 0x80010000;
     private const string Parent = "Cache/Incoming";
     private const string Moved = Parent + "/moved";
     private const string Nested = Moved + "/child";
@@ -86,6 +87,165 @@ public sealed class ImportedDirectoriesTests
         Assert.True(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
         batch.Record(Outside, Folder.Value, 0x800, Dir);
         batch.Record(Outside, Folder.Value, 0x1000, Dir);
+        Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
+    }
+
+    private readonly record struct RootEvent(ParentId Parent, UInt128 Child, uint Reason,
+        FileAttributes Attributes = FileAttributes.Archive, uint Source = 0);
+
+    private static readonly ParentId DeletedRoot = Target with
+        { DeletedSubtree = true, FirstChild = Folder.Value };
+
+    // ReFS reported only a link change for the appended file. The final
+    // delete belongs to its directory, followed by root and sibling edits.
+    private static RootEvent[] RootEvents =>
+    [
+        new(Folder, Leaf.Value, 2), new(Folder, Leaf.Value, 0x80000002),
+        new(Folder, Leaf.Value, ClosedLink), new(Target, Folder.Value, 0x80000200, Dir),
+        new(Outside, Target.Value, 0x8000, Dir),
+        new(new(5, true), 6, 4), new(new(5, true), 6, 6), new(new(5, true), 6, 0x80000006)
+    ];
+
+    private static ImportedDirectories RootBatch(RootEvent[] events)
+    {
+        var batch = new ImportedDirectories();
+        foreach (var e in events)
+            batch.Record(e.Parent, e.Child, e.Reason, e.Attributes, e.Source);
+        return batch;
+    }
+
+    [Fact]
+    public void RootLinkChangeNeedsTheDeletedChildAndCompleteJournal()
+    {
+        var batch = RootBatch(RootEvents);
+        Assert.True(batch.IsRootLinkChange(DeletedRoot));
+        Assert.False(batch.IsRootLinkChange(DeletedRoot with { Extended = false }));
+        Assert.False(batch.IsRootLinkChange(DeletedRoot with { DeletedSubtree = false }));
+        Assert.False(batch.IsRootLinkChange(DeletedRoot with { FirstChild = Leaf.Value }));
+        var clock = new Clock();
+        var budget = Budget(clock);
+        clock.Now = 100;
+        Assert.False(batch.IsRootLinkChange(DeletedRoot, budget));
+        batch.RejectIncompleteJournal();
+        Assert.False(batch.IsRootLinkChange(DeletedRoot));
+    }
+
+    [Fact]
+    public void RootLinkChangeNeedsEveryStepInOrderWithBothFullIds()
+    {
+        var events = RootEvents;
+        UInt128 high = (UInt128)1 << 96;
+        for (int i = 0; i < 4; i++)
+        {
+            var e = events[i];
+            bool Accepts(params RootEvent[] replacement) =>
+                RootBatch([.. events[..i], .. replacement, .. events[(i + 1)..]])
+                    .IsRootLinkChange(DeletedRoot);
+
+            Assert.False(Accepts());
+            Assert.False(Accepts(e with { Child = e.Child + high }));
+            Assert.False(Accepts(e with { Parent = e.Parent with { Value = e.Parent.Value + high } }));
+            Assert.False(Accepts(e with { Parent = e.Parent with { Extended = false } }));
+            Assert.False(Accepts(e with { Attributes = e.Attributes | FileAttributes.ReparsePoint }));
+            Assert.False(Accepts(e with { Source = 1 }));
+            if (i == 2)
+                Assert.False(Accepts(e with { Reason = 0x1000 }, e with { Reason = 0x2000 },
+                    e with { Reason = 0x80002000 }, e with { Reason = 0x80000200 }));
+            if (i < 3)
+                Assert.False(RootBatch([.. events[..i], events[i + 1], e, .. events[(i + 2)..]])
+                    .IsRootLinkChange(DeletedRoot));
+        }
+    }
+
+    [Fact]
+    public void RootLinkChangeCannotHideAliasesRenamesOrReusedIds()
+    {
+        RootEvent[] conflicts =
+        [
+            new(Outside, Leaf.Value, 2), new(Outside, Folder.Value, 0x8000, Dir),
+            new(Leaf, 7, 2), new(Folder, 7, 2), new(Outside, 7, ClosedLink),
+            new(Folder, Leaf.Value, ClosedLink), new(Folder, Leaf.Value, 0x1000)
+        ];
+        foreach (var other in conflicts)
+        {
+            Assert.False(RootBatch([other, .. RootEvents]).IsRootLinkChange(DeletedRoot));
+            Assert.False(RootBatch([.. RootEvents, other]).IsRootLinkChange(DeletedRoot));
+        }
+    }
+
+    [Fact]
+    public void AnExternalLinkStillRequiresEveryImportedIdentity()
+    {
+        var batch = Import();
+        Assert.False(batch.OnlyExternalLinks());
+        // Both low halves collide with existing IDs.
+        UInt128 high = (UInt128)1 << 96;
+        var parent = new ParentId(high + Outside.Value, true);
+        batch.Record(parent, high + 5, ClosedLink, FileAttributes.Archive);
+        Assert.False(batch.OnlyExternalLinks());
+        batch.Locate(parent, null);
+        Assert.True(batch.OnlyExternalLinks());
+
+        var clock = new Clock();
+        var budget = Budget(clock);
+        clock.Now = 7;
+        Assert.False(batch.NeedsFullRead(budget));
+        clock.Now = 8;
+        Assert.True(batch.NeedsFullRead(budget));
+        Assert.True(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
+        // A pre-existing alias can fail the single-link check without a local LINK event.
+        Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory,
+            (child, dir) => child.Child == 5 ? null : Resolve(child, dir)));
+        batch.RejectIncompleteJournal();
+        Assert.False(batch.OnlyExternalLinks());
+    }
+
+    [Theory]
+    [InlineData(0x10000u)]
+    [InlineData(ClosedLink | 1u)]
+    [InlineData(ClosedLink, Dir)]
+    [InlineData(ClosedLink, FileAttributes.Archive | FileAttributes.ReparsePoint)]
+    [InlineData(ClosedLink, FileAttributes.Archive | FileAttributes.Device)]
+    [InlineData(ClosedLink, FileAttributes.Archive, 1u)]
+    public void EveryExternalLinkMustBeAnOrdinaryClosedFile(
+        uint reason, FileAttributes attributes = FileAttributes.Archive, uint source = 0)
+    {
+        var batch = Import();
+        batch.Record(Outside, 7, ClosedLink, FileAttributes.Archive);
+        batch.Record(Outside, 8, reason, attributes, source);
+        Assert.False(batch.OnlyExternalLinks());
+    }
+
+    [Fact]
+    public void NeitherLocalParentsNorMixedRecordVersionsCanProveExternalLinks()
+    {
+        var local = Import();
+        local.Record(Target, 7, ClosedLink, FileAttributes.Archive);
+        Assert.False(local.OnlyExternalLinks());
+        var reused = Import();
+        reused.Record(Outside, Target.Value, ClosedLink, FileAttributes.Archive);
+        Assert.False(reused.OnlyExternalLinks());
+        var mixed = Import();
+        mixed.Record(Outside, 7, ClosedLink, FileAttributes.Archive);
+        var legacy = Outside with { Extended = false };
+        mixed.Locate(legacy, null);
+        mixed.Record(legacy, 8, 1, FileAttributes.Archive);
+        Assert.False(mixed.OnlyExternalLinks());
+    }
+
+    [Theory]
+    [InlineData(3u)] // The moved directory
+    [InlineData(5u)] // An imported child
+    [InlineData(8u)] // A write under a parent already covered by the watch
+    public void AnExternalAliasOfALocalChildVetoesBothProbeAndImport(uint linked)
+    {
+        var batch = Import();
+        batch.Record(Outside, linked, ClosedLink, FileAttributes.Archive);
+        batch.Record(Target, 8, 1, FileAttributes.Archive);
+        var clock = new Clock();
+        var budget = Budget(clock);
+        clock.Now = 11;
+        Assert.False(batch.NeedsFullRead(budget));
         Assert.False(batch.Matches(Events, [Moved, Nested], SameDirectory, Resolve));
     }
 

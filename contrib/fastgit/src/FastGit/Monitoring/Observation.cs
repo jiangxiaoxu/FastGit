@@ -229,9 +229,15 @@ internal sealed class Observation : IDisposable
             paths.Clear();
             foreach (string name in aliases) paths.Add(new(name, ChangeKind.Modified));
         }
-        if (gap == null && parents.Count != 0 &&
-            imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
-            gap = "USN directory without matching notifications";
+        if (gap == null && parents.Count != 0)
+        {
+            if (imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
+                gap = "USN directory without matching notifications";
+            // An exterior link change can hide a former local name.
+            // Its ID was withdrawn before filtering parents. Keep the
+            // other tracked entries, but retire all walks and rules.
+            else if (journal!.LinksChanged) rules = true;
+        }
 
         if (gap == null && deleted != null && !ScopeDeletions(deleted, paths, ref rules, edits))
         {
@@ -298,12 +304,23 @@ internal sealed class Observation : IDisposable
         for (int i = 0; i < trees.Count; i++)
         {
             var tree = trees[i];
+            if (tree.LeafLinkChanged)
+            {
+                if (trees.Count != 1 || tree.Parent.Length != 0 || tree.Roots != 1 ||
+                    tree.Count != 1 || tree.Created != 0 || tree.DirectCreated != 0 ||
+                    tree.Rewritten || edits.StructuralParents != null || edits.LinkParents != null ||
+                    !MatchesRootLinkChange(tree.KnownPath, paths)) return false;
+                // The name may have an alias elsewhere. USN revoked the
+                // file ID even if the watch describes a different tree.
+                // Keep all paths and discard all directory views and fills.
+                rules = true;
+                return true;
+            }
             if (tree.Roots < 1 || tree.Count <= tree.Roots ||
                 tree.Parent.Length != 0 && !RepositoryLayout.OrdinaryPath(tree.Parent) ||
                 !surviving.TryAdd(tree.Parent, i)) return false;
             if (tree.Rewritten && (trees.Count != 1 || tree.Count != 2 ||
-                tree.Created != 0 || tree.Parent.Length == 0 ||
-                !MatchesRewrite(tree.Parent, paths))) return false;
+                tree.Created != 0 || !MatchesRewrite(tree.Parent, paths))) return false;
         }
 
         // ReFS can report Modified for an existing sibling directory
@@ -399,8 +416,8 @@ internal sealed class Observation : IDisposable
         for (int i = 0; i < trees.Count; i++)
         {
             var tree = trees[i];
-            if (seen[i] != (tree.Count, tree.Roots, tree.Created, tree.DirectCreated))
-                return false;
+            if (seen[i] != (tree.Count, tree.Roots, tree.Created, tree.DirectCreated) ||
+                tree.Rewritten && tree.KnownPath != null && !identified[i]) return false;
         }
 
         // Each deleted regular file has already invalidated its ID and
@@ -422,7 +439,10 @@ internal sealed class Observation : IDisposable
         for (int i = 0; i < trees.Count; i++)
         {
             var tree = trees[i];
-            if (!rules && identified[i] && tree.Roots == 1 && tree.Created == 0 && !tree.Rewritten)
+            // At the root the watch still revokes the removed directory.
+            // Without an exact earlier ID-to-name match, retire all walks.
+            if (!rules && identified[i] && tree.Roots == 1 && tree.Created == 0 &&
+                (!tree.Rewritten || tree.Parent.Length == 0))
             {
                 if (tree.Parent.Length != 0)
                     paths.Add(new(tree.KnownPath!, ChangeKind.Removed));
@@ -442,6 +462,23 @@ internal sealed class Observation : IDisposable
         return true;
     }
 
+    private static bool MatchesRootLinkChange(string? known, List<PathChange> paths)
+    {
+        if (paths is not [{ Kind: ChangeKind.Modified } leaf,
+            { Kind: ChangeKind.Removed } parent, ..] || parent.Path.Contains('/') ||
+            known != null && parent.Path != known ||
+            !DirectoryRotation.Direct(parent.Path, leaf.Path)) return false;
+        for (int i = 2; i < paths.Count; i++)
+        {
+            var (path, kind) = paths[i];
+            int slash = path.IndexOf('/');
+            if (kind != ChangeKind.Modified || slash <= 0 ||
+                path.AsSpan(0, slash).Equals(parent.Path, StringComparison.OrdinalIgnoreCase) ||
+                !RepositoryLayout.OrdinaryPath(path)) return false;
+        }
+        return true;
+    }
+
     // A closed data write followed by two final deletes must match one
     // file and its immediate directory, in order. Keep unrelated tracked
     // edits for the normal stat and content checks.
@@ -452,7 +489,7 @@ internal sealed class Observation : IDisposable
         int second = paths.FindIndex(first + 1, p => p.Kind == ChangeKind.Removed);
         if (second < 0) return false;
         string file = paths[first].Path, folder = paths[second].Path;
-        if (folder.LastIndexOf('/') != parent.Length ||
+        if (folder.LastIndexOf('/') != (parent.Length == 0 ? -1 : parent.Length) ||
             !folder.StartsWith(parent, StringComparison.Ordinal) ||
             file.LastIndexOf('/') != folder.Length ||
             !file.StartsWith(folder, StringComparison.Ordinal) ||

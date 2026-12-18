@@ -8,6 +8,9 @@ public sealed class DeletedTreeTests
     private const string FileName = Folder + "/cache";
     private static readonly DeletedTree Rewrite =
         new("Scratch", 2) { Rewritten = true };
+    private static readonly DeletedTree LinkChange = new("", 1) { LeafLinkChanged = true };
+    private static readonly PathChange LeafWrite = new("Probe/leaf", ChangeKind.Modified);
+    private static readonly PathChange RemovedParent = new("Probe", ChangeKind.Removed);
 
     private static List<PathChange> RewriteEvents() =>
         [new("Code/file", ChangeKind.Modified),
@@ -57,6 +60,106 @@ public sealed class DeletedTreeTests
         var paths = RewriteEvents();
         paths[1] = new(path, ChangeKind.Modified);
         Assert.False(Matches(paths));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("Scratch", true)]
+    [InlineData("scratch", false)]
+    [InlineData("Other", false)]
+    public void TopLevelRewriteRequiresAnExactMatchForAKnownDirectory(string? known, bool accepted)
+    {
+        const string root = @"\\?\D:\Repo";
+        var child = new ParentId(((UInt128)1 << 80) + 42, true);
+        var parent = new ParentId(7, true)
+        {
+            FirstChild = child.Value,
+            DeletedSubtree = true,
+            Rewrite = RewriteStage.TreeRemoved,
+            Edits = new() { Direct = 1, Removed = 1, Unsafe = true }
+        };
+        var locations = new DirectoryLocations();
+        if (known != null) locations.RememberLocal(child, known);
+        locations.Observe(child, 0x80000200);
+        List<DeletedTree>? trees = null;
+        Assert.True(CollectDirectory(root, root, [], parent, ref trees, locations));
+        var tree = Assert.Single(trees!);
+        Assert.Equal(new DeletedTree("", 2) { Rewritten = true, KnownPath = known }, tree);
+
+        List<PathChange> paths =
+            [new("Code/file", ChangeKind.Modified),
+             new("Scratch/cache", ChangeKind.Modified), new("Scratch/cache", ChangeKind.Removed),
+             new("Scratch", ChangeKind.Modified), new("Scratch", ChangeKind.Removed)];
+        bool rules = false;
+        bool MatchesTree(List<PathChange> batch) => Observation.ScopeDeletions([tree], batch, ref rules);
+        Assert.False(MatchesTree(RewriteEvents())); // The removed folder must be top-level.
+        Assert.False(MatchesTree([paths[0], .. paths.Skip(2)]));
+        Assert.False(MatchesTree([paths[0], paths[2], paths[1], .. paths.Skip(3)]));
+        Assert.False(MatchesTree([.. paths, new("Other", ChangeKind.Added)]));
+        Assert.False(rules);
+        Assert.Equal(accepted, MatchesTree(paths));
+        if (!accepted) return;
+        Assert.Equal(known == null, rules);
+        Assert.Equal([new("Code/file", ChangeKind.Modified),
+            new("Scratch", ChangeKind.Removed)], paths);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("Probe", true)]
+    [InlineData("probe", false)]
+    [InlineData("Other", false)]
+    public void ALeafLinkChangeKeepsTheParentRemovalAndRetiresAllViews(string? known, bool accepted)
+    {
+        // ReFS reports the directory removal without a removal of the leaf.
+        var marker = new PathChange("Code/branch/marker", ChangeKind.Modified);
+        List<PathChange> paths = [LeafWrite, RemovedParent, marker, marker];
+        var original = paths.ToArray();
+        bool rules = false;
+        Assert.Equal(accepted, Observation.ScopeDeletions(
+            [LinkChange with { KnownPath = known }], paths, ref rules));
+        Assert.Equal(original, paths);
+        if (accepted) Assert.True(rules);
+    }
+
+    [Fact]
+    public void ALeafLinkChangeRequiresAnOrderedPairAndOnlyIndependentWrites()
+    {
+        bool rules = false;
+        bool Accepts(List<PathChange> paths) => Observation.ScopeDeletions([LinkChange], paths, ref rules);
+        var other = new PathChange("Code/file", ChangeKind.Modified);
+        Assert.False(Accepts([LeafWrite]));
+        Assert.False(Accepts([RemovedParent]));
+        Assert.False(Accepts([RemovedParent, LeafWrite]));
+        Assert.False(Accepts([other, LeafWrite, RemovedParent]));
+        Assert.False(Accepts([LeafWrite, other, RemovedParent]));
+        Assert.False(Accepts([LeafWrite with { Kind = ChangeKind.Removed }, RemovedParent]));
+        Assert.False(Accepts([LeafWrite, RemovedParent with { Kind = ChangeKind.Modified }]));
+        foreach (string path in new[] { "probe/leaf", "Probe2/leaf", "Probe/sub/leaf",
+            "Probe/.gitignore", "Probe/../leaf" })
+            Assert.False(Accepts([new(path, ChangeKind.Modified), RemovedParent]), path);
+        foreach (string path in new[] { "Probe/leaf", "PROBE/sub/file", "Other",
+            "Code/.gitignore", "Code/.git/config" })
+            Assert.False(Accepts([LeafWrite, RemovedParent, new(path, ChangeKind.Modified)]), path);
+        foreach (var kind in new[] { ChangeKind.Added, ChangeKind.Removed,
+            ChangeKind.RenamedFrom, ChangeKind.RenamedTo })
+            Assert.False(Accepts([LeafWrite, RemovedParent, other with { Kind = kind }]), kind.ToString());
+        Assert.True(Accepts([LeafWrite, RemovedParent, new("Probe2/leaf", ChangeKind.Modified)]));
+    }
+
+    [Fact]
+    public void ALeafLinkChangeCannotBorrowAnotherDeletion()
+    {
+        bool rules = false;
+        List<PathChange> paths = [LeafWrite, RemovedParent];
+        foreach (var tree in new[] { new DeletedTree("", 1), LinkChange with { Parent = "Code" },
+            LinkChange with { Count = 2 }, LinkChange with { Created = 1 },
+            LinkChange with { Rewritten = true } })
+            Assert.False(Observation.ScopeDeletions([tree], paths, ref rules), tree.ToString());
+        Assert.False(Observation.ScopeDeletions([LinkChange, new("Code", 2)], paths, ref rules));
+        foreach (var edits in new FileEdits[] { new() { UnsafeDirectory = true },
+            new() { StructuralParents = ["Code"] }, new() { LinkParents = ["Code"] } })
+            Assert.False(Observation.ScopeDeletions([LinkChange], paths, ref rules, edits));
     }
 
     [Theory]

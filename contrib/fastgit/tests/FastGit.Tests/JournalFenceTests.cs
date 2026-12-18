@@ -1097,6 +1097,9 @@ public sealed partial class JournalFenceTests
             Assert.Equal(candidate, CollectDirectory(@"\\?\D:\repo", @"\\?\D:\repo\Scratch",
                 [], ids[0], ref trees));
             if (candidate) Assert.True(Assert.Single(trees!).Rewritten);
+            trees = null;
+            Assert.Equal(candidate, CollectDirectory(@"\\?\D:\repo", @"\\?\D:\repo",
+                [], ids[0], ref trees));
             return candidate;
         }
 
@@ -1106,6 +1109,8 @@ public sealed partial class JournalFenceTests
         var folder = ((UInt128)4, (UInt128)5, deleted, true);
         Assert.True(Candidate(write, close, remove, folder));
         Assert.False(Candidate(write, remove, folder));
+        Assert.False(Candidate(write, close, (file, 4, 0x1000, false),
+            (file, 4, 0x2000, false), (file, 4, 0x80002000, false), remove, folder));
         Assert.False(Candidate(write, close, (other, 4, deleted, false), folder));
         Assert.False(Candidate(write, (other, 4, 1, false), close, remove, folder));
         Assert.False(Candidate(write, close, (file, 4, deleted | 1, false), folder));

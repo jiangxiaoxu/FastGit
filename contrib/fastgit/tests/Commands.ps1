@@ -141,7 +141,9 @@ function Test-ReadReset($Before, $After, [switch]$DeferredDelete) {
         ($After.lastGap -in 'USN parent open failed: 87', 'USN parent open failed: 5',
             'USN parent limit', 'USN time limit' -or
          ($DeferredDelete -and $After.lastGap -eq 'USN missing parent' -and
-            $After.lastGapDetail -eq 'delete history mismatch'))
+            $After.lastGapDetail -in 'delete history mismatch',
+                'delete history directory rename', 'delete history parent changed',
+                'delete history empty unlink'))
 }
 
 # Call only after confirming output and index invariants. The exception

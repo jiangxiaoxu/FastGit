@@ -9,7 +9,7 @@ internal sealed record DirectoryRotation(string Root, string Staging,
 {
     internal enum Step : byte
     {
-        Begin, Add, Remove, From, To, TakeOld, PutOld, TakeNew, PutNew, End
+        Begin, Add, Remove, RetireFile, From, To, TakeOld, PutOld, TakeNew, PutNew, End
     }
     internal required IReadOnlyList<Step> Steps { get; init; }
     internal required ReadBudget Budget { get; init; }
@@ -45,8 +45,20 @@ internal sealed record DirectoryRotation(string Root, string Staging,
             }
             if (path.Length <= Root.Length || path[Root.Length] != '/' ||
                 !path.StartsWith(Root, fold)) continue;
-            if (!path.StartsWith(Root, StringComparison.Ordinal) ||
-                !RepositoryLayout.OrdinaryPath(path)) return false;
+            if (!path.StartsWith(Root, StringComparison.Ordinal)) return false;
+
+            // Only the original tree can lose an existing ignore rule.
+            // A deletion elsewhere in staging cannot stand in for it.
+            if (kind == ChangeKind.Removed && position < Steps.Count &&
+                Steps[position] == Step.RetireFile)
+            {
+                if (previous != null || old == null || !children.Contains(old) ||
+                    (!Direct(old, path) && (next == null || path != old + "/.gitignore")) ||
+                    !removed.Add(path)) return false;
+                position++;
+                continue;
+            }
+            if (!RepositoryLayout.OrdinaryPath(path)) return false;
             if (kind == ChangeKind.Modified)
             {
                 if (path.Equals(Staging, fold) && path != Staging ||
@@ -106,7 +118,7 @@ internal sealed record DirectoryRotation(string Root, string Staging,
                     case (Step.Remove, ChangeKind.Removed):
                         if (!removed.Add(path)) return false;
                         if (!children.Remove(path) && (old == null || !Direct(old, path) ||
-                            previous?.Remove(Current + path[old.Length..]) == false))
+                            previous?.Remove(Current + path[old.Length..]) != true))
                             return false;
                         break;
                     case (Step.From, ChangeKind.RenamedFrom):
@@ -155,7 +167,7 @@ internal sealed partial class ImportedDirectories
     {
         const uint removed = 0x80000200;
         UInt128 root = staging.ParentId, area = staging.Child;
-        if (rotationUnavailable || !staging.Extended || root == 0 ||
+        if (incompleteJournal || !staging.Extended || root == 0 ||
             area == 0 || area == root || budget.Expired ||
             !RepositoryLayout.OrdinaryPath(staging.Parent) ||
             resolveChild(staging, true) is not { } name ||
@@ -216,7 +228,12 @@ internal sealed partial class ImportedDirectories
                     node = new(parent, true, Phase.Live);
                 }
                 else if (!directory && reason == removed && parent == initial &&
-                    previous == initial) node = new(parent, false, Phase.Live);
+                    previous == initial)
+                {
+                    known.Add(child, new(parent, false, Phase.Deleted));
+                    steps.Add(DirectoryRotation.Step.RetireFile);
+                    continue;
+                }
                 else return null;
                 known.Add(child, node);
             }

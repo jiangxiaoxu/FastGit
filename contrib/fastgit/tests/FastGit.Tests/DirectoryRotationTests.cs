@@ -7,6 +7,7 @@ namespace FastGit;
 public sealed partial class JournalFenceTests
 {
     private const string Root = "Assets/Cache", Staging = Root + "/build", Current = Root + "/current";
+    private const string Original = Staging + "/run1/old";
     private const FileAttributes Dir = FileAttributes.Directory, Archive = FileAttributes.Archive;
     private const FileAttributes Copying = Archive | FileAttributes.SparseFile;
     private const uint Deleted = 0x80000200;
@@ -193,7 +194,7 @@ public sealed partial class JournalFenceTests
         var budget = new ReadBudget(clock, largeRead: true);
         Assert.Null(batch.TryRotation(Stage with { Parent = "" }, budget,
             (_, _) => throw new InvalidOperationException(), _ => true));
-        batch.RejectRotation();
+        batch.RejectIncompleteJournal();
         Assert.Null(batch.TryRotation(Stage, budget, ResolveRotation, _ => true));
         Assert.Null(Rotate(rows, (file, dir) =>
         {
@@ -309,9 +310,68 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
-    public void DirectoryRotationRevokesCaseAliasesAndLateFillsButSparesPrefixNeighbors()
+    public void DirectoryRotationOnlyAcceptsFinalRemovalOfTheOriginalRule()
     {
-        string[] names = [Root + "/stale", Root + "2/keep", "Assets/cache/alias", "Code/edited"];
+        var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords(2)));
+        bool rules = false;
+        bool Matches(List<PathChange> changes) => rotation.Match(changes, [Current], ref rules, default);
+        var paths = RotationPaths(2);
+        int slot = paths.IndexOf(new(Original + "/app", Removed));
+        var rule = new PathChange(Original + "/.gitignore", Removed);
+        paths[slot] = rule;
+        Assert.True(Matches([.. paths]));
+        Assert.False(rules);
+        Assert.False(Matches([.. paths, new(rule.Path, Modified)]));
+        Assert.False(Matches(paths.ConvertAll(item => item.Path == Staging + "/run1/obj/tmp"
+            ? item with { Path = Staging + "/run1/obj/.gitignore" } : item)));
+        foreach (string name in new[] { Original + "/.GITIGNORE", Original + "/.gitattributes",
+            Original + "/sub/.gitignore", Staging + "/run1/Old/.gitignore",
+            Staging + "/run1/new/.gitignore", Current + "/.gitignore" })
+        {
+            var other = paths.ToList();
+            other[slot] = new(name, Removed);
+            Assert.False(Matches(other), name);
+        }
+
+        // Keep the same number of removals, but claim the rule twice,
+        // borrow a staging deletion or retire it in the second round.
+        var duplicate = paths.ToList();
+        duplicate[slot + 1] = rule;
+        Assert.False(Matches(duplicate));
+        var swapped = paths.ToList();
+        int temp = paths.IndexOf(new(Staging + "/run1/obj/out", Removed));
+        (swapped[slot], swapped[temp]) = (swapped[temp], swapped[slot]);
+        Assert.False(Matches(swapped));
+        paths[paths.IndexOf(new(Staging + "/run2/old/app", Removed))] =
+            new(Staging + "/run2/old/.gitignore", Removed);
+        Assert.False(Matches(paths));
+    }
+
+    [Fact]
+    public void DirectoryRotationRequiresInstallationBeforeRetiringAnIgnoreRule()
+    {
+        var rows = RotationRecords();
+        var leaf = new Row(3, 4, Deleted);
+        rows.Remove(leaf);
+        rows.Insert(rows.IndexOf(new(10, 13, 0x1000, Dir)), leaf);
+        var rotation = Assert.IsType<DirectoryRotation>(Rotate(rows));
+        var paths = RotationPaths();
+        paths.Remove(new(Original + "/app", Removed));
+        int install = paths.IndexOf(new(Staging + "/run1/new", Removed));
+        paths.Insert(install, new(Original + "/.gitignore", Removed));
+        bool rules = false;
+        Assert.False(rotation.Match(paths, [Current], ref rules, default));
+        paths[install] = new(Original + "/app", Removed);
+        Assert.True(rotation.Match(paths, [Current], ref rules, default));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DirectoryRotationRevokesCaseAliasesAndLateFillsButSparesPrefixNeighbors(bool rule)
+    {
+        string[] names = [rule ? Current + "/.gitignore" : Root + "/stale",
+            Root + "2/keep", "Assets/cache/alias", "Code/edited"];
         var index = GitIndex.Parse(IndexFixture.Create(2,
             names.Select(name => IndexFixture.Entry(name)).ToArray()));
         var cache = new TrackedCache(index);
@@ -327,6 +387,8 @@ public sealed partial class JournalFenceTests
         var stat = fills.Begin(1, CacheKind.Tracked, "stat", false);
         var walk = fills.Begin(1, CacheKind.Directory, "all", false);
         var paths = RotationPaths();
+        if (rule)
+            paths[paths.IndexOf(new(Original + "/app", Removed))] = new(Original + "/.gitignore", Removed);
         bool rules = false;
         var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords()));
         Assert.True(rotation.Match(paths, [Current], ref rules, default));

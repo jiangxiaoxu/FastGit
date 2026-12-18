@@ -22,22 +22,22 @@ internal sealed partial class ImportedDirectories
     private JournalFence? source;
     private ReadBudget readBudget;
     private long batch;
-    private bool rejected, rotationUnavailable;
+    private bool rejected, incompleteJournal;
 
     internal void Begin()
     {
         source = null;
-        rejected = rotationUnavailable = false;
+        rejected = incompleteJournal = false;
         records.Clear();
         locations.Clear();
     }
 
-    internal void RejectRotation() => rotationUnavailable = true;
+    internal void RejectIncompleteJournal() => incompleteJournal = true;
 
     internal void Record(ParentId parent, UInt128 child, uint reason,
         FileAttributes attributes, uint source = 0)
     {
-        if (rejected || source != 0 || !parent.Extended) rotationUnavailable = true;
+        if (rejected || source != 0 || !parent.Extended) incompleteJournal = true;
         if (rejected) return;
         // Keep the complete evidence or reject it. Check memory only when
         // the backing array needs to grow.
@@ -46,7 +46,7 @@ internal sealed partial class ImportedDirectories
             !ReadBudget.CanGrow(
                 (long)records.Count * 2 * Unsafe.SizeOf<Entry>()))
         {
-            rejected = rotationUnavailable = true;
+            rejected = incompleteJournal = true;
             return;
         }
         records.Add(new(parent.Value, child, parent.Extended,
@@ -70,6 +70,71 @@ internal sealed partial class ImportedDirectories
         readBudget = budget;
     }
 
+    // Only a regular file with a resolved exterior parent can be
+    // independent of the import. TryCollect still vetoes that same ID
+    // anywhere in the local evidence, even before the link change.
+    internal bool OnlyExternalLinks()
+    {
+        const uint link = 0x10000;
+        if (rejected || incompleteJournal) return false;
+        bool found = false;
+        foreach (var entry in records)
+        {
+            if ((entry.Reason & link) == 0) continue;
+            if (entry.Reason != (link | Close) ||
+                entry.Attributes != FileAttributes.Archive ||
+                !locations.TryGetValue((entry.Parent, true), out var parent) ||
+                parent != null || locations.ContainsKey((entry.Child, true))) return false;
+            found = true;
+        }
+        return found;
+    }
+
+    // ReFS can report a link change after a closed append, then delete
+    // the containing directory without reporting a final file deletion.
+    // Find the file first so an earlier use of either ID is also a veto.
+    internal bool IsRootLinkChange(ParentId root, ReadBudget budget = default)
+    {
+        const uint link = 0x10000;
+        UInt128 directory = root.FirstChild, file = 0;
+        if (rejected || incompleteJournal || !root.Extended || !root.DeletedSubtree ||
+            root.Value == 0 || directory == 0 || root.Value == directory) return false;
+        foreach (var entry in records)
+        {
+            if (budget.Expired) return false;
+            if ((entry.Reason & link) == 0) continue;
+            if (file != 0 || entry.Parent != directory || entry.Child == root.Value)
+                return false;
+            file = entry.Child;
+        }
+        if (file == 0) return false;
+
+        ReadOnlySpan<uint> append = [2, 2 | Close, link | Close];
+        int step = 0;
+        foreach (var entry in records)
+        {
+            if (budget.Expired || entry.Parent == file) return false;
+            if (entry.Parent == directory || entry.Child == file)
+            {
+                if (entry.Parent != directory || entry.Child != file ||
+                    entry.Attributes != FileAttributes.Archive ||
+                    step >= append.Length || entry.Reason != append[step]) return false;
+                step++;
+            }
+            else if (entry.Parent == root.Value || entry.Child == directory)
+            {
+                if (entry.Parent != root.Value || entry.Child != directory ||
+                    entry.Attributes != FileAttributes.Directory ||
+                    step != append.Length || entry.Reason != 0x80000200) return false;
+                step++;
+            }
+            else if (entry.Child == root.Value &&
+                (entry.Attributes != FileAttributes.Directory ||
+                 (entry.Reason & ~Close) != Basic)) return false;
+        }
+        return step == append.Length + 1;
+    }
+
     public bool CanRelist(JournalFence journal, string root,
         List<PathChange> paths, HashSet<string> unmatched)
     {
@@ -83,7 +148,7 @@ internal sealed partial class ImportedDirectories
         }
 
         if (source != journal || batch != journal.Batch ||
-            journal.LinksChanged || !journal.Watches(root)) return false;
+            !journal.CanCheckImport(this) || !journal.Watches(root)) return false;
         readBudget.Extend(busy: true);
         return Matches(paths, unmatched, SameDirectory, journal.ResolveChild,
             readBudget);
