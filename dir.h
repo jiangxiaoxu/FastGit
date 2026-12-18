@@ -194,6 +194,8 @@ struct untracked_cache_dir {
 #ifdef WITH_FASTGIT
 	/* The persisted UNTR subtree matches the last writable walk. */
 	unsigned int fastgit_verified : 1;
+	/* This walk found or reused the child. */
+	unsigned int fastgit_seen : 1;
 #endif
 	/* null object ID means this directory does not have .gitignore */
 	struct object_id exclude_oid;
@@ -369,6 +371,7 @@ struct dir_struct {
 #ifdef WITH_FASTGIT
 		struct fastgit_directory *fastgit;
 		int fastgit_reopened;
+		int fastgit_read_error;
 #endif
 	} internal;
 };

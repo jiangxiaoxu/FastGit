@@ -268,9 +268,11 @@ function Test-UntrackedTransitions {
     Assert-UntrackedStatus 'Warm ignored tree after removal' -Hot
 
     if (!$bundled) { return }
-    [void][IO.Directory]::CreateDirectory("$repo/loose/child")
+    foreach ($dir in 'loose/child', 'Build/a', 'Build/z') {
+        [void][IO.Directory]::CreateDirectory("$repo/$dir")
+    }
     Write-FixtureFile loose/child/visible visible
-    foreach ($dir in 'loose/child', 'loose', '.') {
+    foreach ($dir in 'loose/child', 'loose', 'Build/a', 'Build/z', 'Build', '.') {
         [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime.AddMinutes(16))
     }
     Assert-UntrackedStatus 'Folded directory'
@@ -278,11 +280,60 @@ function Test-UntrackedTransitions {
     Assert-UntrackedStatus 'Warm folded directory' -Hot
     [IO.File]::Delete("$repo/loose/child/visible")
     [IO.Directory]::SetLastWriteTimeUtc("$repo/loose/child", $baseTime.AddMinutes(17))
-    # Stock Git can still list loose/ from the parent cache. Use the disk as oracle.
-    $expected = Invoke-Program $git ($uncached + $command)
-    Assert-ProgramEqual (Invoke-RefreshGit $command 0 1) $expected 'Removed last visible child'
-    $reread = Invoke-Program $git @('--no-optional-locks', 'status', '-sb')
-    Assert-ProgramEqual $reread $expected 'Stock Git after folded directory refresh'
+    # Stock Git can trust a stale UNTR node. Compare both readers with the disk.
+    function Assert-ReopenedStatus([string]$Context) {
+        $expected = Invoke-Program $git ($uncached + $command)
+        Assert-ProgramEqual (Invoke-RefreshGit $command 0 1) $expected $Context
+        $reread = Invoke-Program $git (@('--no-optional-locks') + $command)
+        Assert-ProgramEqual $reread $expected "Stock Git after $Context"
+        if (!(Get-UntrackedCache).Contains("cached.txt`0")) { throw "Lost sub/ in UNTR after $Context" }
+    }
+    Assert-ReopenedStatus 'Removed last visible child'
+
+    [IO.Directory]::Delete("$repo/loose/child")
+    $stamp = [IO.Directory]::GetLastWriteTimeUtc("$repo/other/deep")
+    foreach ($mode in 'normal', 'all') {
+        $command = '-c', 'core.checkStat=minimal', '-c', "status.showUntrackedFiles=$mode",
+            'status', '--porcelain=v1', '-z'
+        # An empty directory disappears in normal mode. In all mode its
+        # visible child must give way to the nested repository and back.
+        if ($mode -eq 'all') { Write-FixtureFile loose/visible visible }
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/loose", $baseTime.AddMinutes(18))
+        Assert-ReopenedStatus "Prepare $mode"
+        $null = Invoke-Program $client $command
+        $store = "$sandbox/nested-$mode"
+        $null = Invoke-Program $git @('init', '-q', '--template=', '--separate-git-dir', $store, 'loose')
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/loose", $baseTime.AddMinutes(19))
+        Assert-ReopenedStatus "$mode nested repository"
+
+        # Only the external HEAD changes. The worktree watch sees no edit.
+        $head = [IO.File]::ReadAllText("$store/HEAD")
+        [IO.File]::WriteAllText("$store/HEAD", "invalid`n")
+        Assert-ReopenedStatus "$mode invalid external HEAD"
+        [IO.File]::WriteAllText("$store/HEAD", $head)
+        Assert-ReopenedStatus "$mode restored external HEAD"
+        [IO.File]::Delete("$repo/loose/.git")
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/loose", $baseTime.AddMinutes(20))
+        Assert-ReopenedStatus "$mode ordinary directory"
+
+        # Keep the cached stat of a directory containing a tracked anchor.
+        Write-FixtureFile other/deep/visible visible
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/other/deep", $stamp)
+        Assert-ReopenedStatus "$mode add with restored mtime"
+        [IO.File]::Delete("$repo/other/deep/visible")
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/other/deep", $stamp)
+        Assert-ReopenedStatus "$mode remove with restored mtime"
+
+        if ($mode -eq 'normal') {
+            # Both Git and NTFS order a before z. A stale entry for a
+            # makes stock Git warn even though it still reports Build/.
+            [IO.Directory]::Delete("$repo/Build/a")
+            Write-FixtureFile Build/z/visible visible
+            [IO.Directory]::SetLastWriteTimeUtc("$repo/Build/z", $baseTime.AddMinutes(21))
+            [IO.Directory]::SetLastWriteTimeUtc("$repo/Build", $baseTime.AddMinutes(16))
+            Assert-ReopenedStatus 'Deleted sibling before early stop'
+        }
+    }
 }
 
 function Test-UntrackedWrite {

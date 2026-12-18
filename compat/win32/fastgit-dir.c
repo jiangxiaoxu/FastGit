@@ -477,8 +477,10 @@ int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 		const char *name = cache->old_checks[first++];
 		record_walk(cache, name, decision(name));
 	}
-	if (untracked)
+	if (untracked) {
 		untracked->recurse = 1;
+		untracked->fastgit_seen = 1;
+	}
 	cache->reused++;
 	return 1;
 }
@@ -492,7 +494,6 @@ int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 struct untracked_records {
 	struct strbuf path;
 	struct strbuf *out;
-	struct dir_struct *dir;
 	const unsigned char *saved;
 	const struct index_state *check_racy;
 	size_t nr, rawsz;
@@ -506,45 +507,6 @@ static int compare_record(const void *a, const void *b)
 static int negative_check(int state)
 {
 	return state == path_none || state == path_excluded;
-}
-
-static int checked_empty(struct untracked_records *records)
-{
-	struct fastgit_directory *cache = records->dir->internal.fastgit;
-	struct string_list_item *item = string_list_lookup(&cache->checked, records->path.buf);
-
-	return item && negative_check((intptr_t)item->util);
-}
-
-/* Git can retain "dir/" in a valid parent's file list after the last
- * visible file below it disappears. A later native reader would emit that
- * name even after checking the now empty child. Remove only names disproved
- * by this walk, leaving unvisited siblings alone. */
-static void prune_empty_names(struct untracked_records *records,
-			      struct untracked_cache_dir *node)
-{
-	size_t len = records->path.len;
-	int empty = node->check_only && checked_empty(records);
-	unsigned int nr = 0;
-
-	for (unsigned int i = 0; i < node->untracked_nr; i++) {
-		char *name = node->untracked[i];
-		int drop = empty;
-
-		if (!drop && ends_with(name, "/")) {
-			strbuf_addstr(&records->path, name);
-			drop = checked_empty(records);
-			strbuf_setlen(&records->path, len);
-		}
-		if (drop)
-			free(name);
-		else
-			node->untracked[nr++] = name;
-	}
-	if (nr != node->untracked_nr) {
-		node->untracked_nr = nr;
-		records->dir->untracked->dir_invalidated++;
-	}
 }
 
 static void hash_untracked_node(const struct untracked_records *records,
@@ -583,9 +545,6 @@ static int visit_untracked(struct untracked_records *records,
 		strbuf_addstr(&records->path, node->name);
 		strbuf_addch(&records->path, '/');
 	}
-	if (records->out && node->valid && node->untracked_nr &&
-	    records->dir->internal.fastgit->checked.nr)
-		prune_empty_names(records, node);
 	hash_untracked_node(records, node, digest);
 	if (records->out) {
 		if (sizeof(digest) > DIRECTORY_LIMIT - records->out->len)
@@ -902,7 +861,7 @@ void fastgit_store_directory(struct dir_struct *dir)
 	string_list_sort(&cache->checked);
 	if (cache->writable && dir->untracked) {
 		struct untracked_records records = {
-			.path = STRBUF_INIT, .out = &data, .dir = dir,
+			.path = STRBUF_INIT, .out = &data,
 			.rawsz = cache->index->repo->hash_algo->rawsz
 		};
 		int ok = visit_untracked(&records, dir->untracked->root);

@@ -57,7 +57,8 @@ struct cached_dir {
 	const char *file;
 	struct untracked_cache_dir *ucd;
 #ifdef WITH_FASTGIT
-	struct string_list ordered;
+	struct untracked_cache_dir *reopened;
+	struct string_list ordered, reported;
 #endif
 };
 
@@ -2609,6 +2610,19 @@ static void add_untracked(struct untracked_cache_dir *dir, const char *name)
 	dir->untracked[dir->untracked_nr++] = xstrdup(name);
 }
 
+static void record_untracked(struct cached_dir *cdir, const char *name)
+{
+	if (!cdir->fdir)
+		return;
+#ifdef WITH_FASTGIT
+	if (cdir->reopened) {
+		string_list_append(&cdir->reported, name);
+		return;
+	}
+#endif
+	add_untracked(cdir->untracked, name);
+}
+
 static int valid_cached_dir(struct dir_struct *dir,
 			    struct untracked_cache_dir *untracked,
 			    struct index_state *istate,
@@ -2658,6 +2672,23 @@ static int valid_cached_dir(struct dir_struct *dir,
 }
 
 #ifdef WITH_FASTGIT
+/* A malformed gitfile or an uncacheable ignore file blocks publication
+ * to the daemon. Git can still maintain UNTR after a successful walk. */
+static struct dirent *read_disk_entry(struct dir_struct *dir, DIR *fdir)
+{
+	struct dirent *de;
+
+	if (!dir->internal.fastgit)
+		return readdir_skip_dot_and_dotdot(fdir);
+	errno = 0;
+	de = readdir_skip_dot_and_dotdot(fdir);
+	if (!de && errno) {
+		fastgit_check_others = 0;
+		dir->internal.fastgit_read_error = 1;
+	}
+	return de;
+}
+
 /* A valid check_only node visits its cached children in byte order
  * before other names. Preserve that order even when enumerating the
  * directory for evidence: the first visible child ends the walk. */
@@ -2670,7 +2701,8 @@ static int compare_reopened_entries(const void *a, const void *b)
 	return strcmp(left->string, right->string);
 }
 
-static void order_reopened_directory(struct cached_dir *cdir,
+static void order_reopened_directory(struct dir_struct *dir,
+				     struct cached_dir *cdir,
 				     struct untracked_cache_dir *node)
 {
 	struct string_list *list = &cdir->ordered;
@@ -2686,13 +2718,9 @@ static void order_reopened_directory(struct cached_dir *cdir,
 		struct string_list_item *item;
 		struct untracked_cache_dir *child = NULL;
 
-		errno = 0;
-		de = readdir_skip_dot_and_dotdot(cdir->fdir);
-		if (!de) {
-			if (errno)
-				fastgit_check_others = 0;
+		de = read_disk_entry(dir, cdir->fdir);
+		if (!de)
 			break;
-		}
 		if (DTYPE(de) == DT_DIR)
 			child = lookup_untracked(NULL, node, de->d_name, strlen(de->d_name));
 		item = string_list_append(list, de->d_name);
@@ -2702,6 +2730,72 @@ static void order_reopened_directory(struct cached_dir *cdir,
 			item->util = (void *)(intptr_t)(DTYPE(de) + 1);
 	}
 	STABLE_QSORT(list->items, list->nr, compare_reopened_entries);
+}
+
+/* A directory can retain its timestamp across a rename, or a child can
+ * become a nested repository without changing its parent. Reconcile what
+ * Git actually found with the valid UNTR node. Do not remove unvisited
+ * siblings after an early stop, or duplicate a child as a folded name. */
+static void refresh_reopened_directory(struct cached_dir *cdir,
+				       struct untracked_cache *uc, int complete)
+{
+	struct untracked_cache_dir *node = cdir->reopened;
+	struct string_list *names = &cdir->reported;
+	struct string_list *ordered = &cdir->ordered;
+	size_t pending = cdir->nr_files;
+	unsigned int kept = 0;
+	int changed = 0;
+
+	/* Even on an early stop, order_reopened_directory() located every
+	 * old recursive child or reached EOF. Its pending recursive entries
+	 * are in the same order as node->dirs. Keep just those siblings. */
+	for (unsigned int i = 0; i < node->dirs_nr; i++) {
+		struct untracked_cache_dir *child = node->dirs[i];
+
+		if (!child->recurse || child->fastgit_seen)
+			continue;
+		if (pending < ordered->nr && !ordered->items[pending].util &&
+		    !strcmp(child->name, ordered->items[pending].string)) {
+			pending++;
+			continue;
+		}
+		child->recurse = 0;
+		changed = 1;
+	}
+	string_list_sort(names);
+	for (unsigned int i = 0; i < node->untracked_nr; i++) {
+		char *name = node->untracked[i];
+		struct string_list_item *item = string_list_lookup(names, name);
+
+		if (item)
+			item->util = item;
+		if (item || !complete)
+			node->untracked[kept++] = name;
+		else
+			free(name);
+	}
+	if (kept != node->untracked_nr) {
+		node->untracked_nr = kept;
+		changed = 1;
+	}
+	for (size_t i = 0; i < names->nr; i++) {
+		struct string_list_item *item = &names->items[i];
+		const char *name = item->string;
+
+		if (ends_with(name, "/")) {
+			struct untracked_cache_dir *child =
+				lookup_untracked(NULL, node, name, strlen(name));
+
+			if (child && child->recurse)
+				continue;
+		}
+		if (!item->util && (complete || !node->untracked_nr)) {
+			add_untracked(node, name);
+			changed = 1;
+		}
+	}
+	if (changed)
+		uc->dir_invalidated++;
 }
 #endif
 
@@ -2719,12 +2813,11 @@ static int open_cached_dir(struct cached_dir *cdir,
 	if (valid_cached_dir(dir, untracked, istate, path, check_only)) {
 #ifdef WITH_FASTGIT
 		if (fastgit_directory_refreshing(dir)) {
-			/* Reopen for evidence, but leave this valid UNTR node as
-			 * Git would when iterating its cached children. A child
-			 * can stop the walk early without dropping later siblings
-			 * or adding its folded name to the parent's file list. */
+			/* Reopening for evidence alone does not justify a write. */
 			dir->internal.fastgit_reopened++;
 			untracked->recurse = 1;
+			cdir->reopened = untracked;
+			string_list_init_dup(&cdir->reported);
 			cdir->untracked = NULL;
 		} else
 #endif
@@ -2735,6 +2828,7 @@ static int open_cached_dir(struct cached_dir *cdir,
 	if (!cdir->fdir) {
 #ifdef WITH_FASTGIT
 		fastgit_check_others = 0;
+		dir->internal.fastgit_read_error = 1;
 #endif
 		warning_errno(_("could not open directory '%s'"), c_path);
 	}
@@ -2746,13 +2840,16 @@ static int open_cached_dir(struct cached_dir *cdir,
 	if (!cdir->fdir)
 		return -1;
 #ifdef WITH_FASTGIT
-	if (check_only && untracked && !cdir->untracked && untracked->dirs_nr)
-		order_reopened_directory(cdir, untracked);
+	if (untracked && dir->internal.fastgit)
+		untracked->fastgit_seen = 1;
+	if (check_only && cdir->reopened && untracked->dirs_nr)
+		order_reopened_directory(dir, cdir, untracked);
 #endif
 	return 0;
 }
 
-static int read_cached_dir(struct cached_dir *cdir)
+static int read_cached_dir(struct cached_dir *cdir,
+			   struct dir_struct *dir MAYBE_UNUSED)
 {
 	struct dirent *de;
 
@@ -2765,15 +2862,11 @@ static int read_cached_dir(struct cached_dir *cdir)
 			cdir->d_type = item->util ? (int)(intptr_t)item->util - 1 : DT_DIR;
 			return 0;
 		}
-		if (fastgit_check_others)
-			errno = 0;
-#endif
+		de = read_disk_entry(dir, cdir->fdir);
+#else
 		de = readdir_skip_dot_and_dotdot(cdir->fdir);
-		if (!de) {
-#ifdef WITH_FASTGIT
-			if (errno)
-				fastgit_check_others = 0;
 #endif
+		if (!de) {
 			cdir->d_name = NULL;
 			cdir->d_type = DT_UNKNOWN;
 			return -1;
@@ -2805,6 +2898,7 @@ static void close_cached_dir(struct cached_dir *cdir)
 {
 #ifdef WITH_FASTGIT
 	string_list_clear(&cdir->ordered, 0);
+	string_list_clear(&cdir->reported, 0);
 #endif
 	if (cdir->fdir)
 		closedir(cdir->fdir);
@@ -2842,8 +2936,7 @@ static void add_path_to_appropriate_result_list(struct dir_struct *dir,
 		if (dir->flags & DIR_SHOW_IGNORED)
 			break;
 		dir_add_name(dir, istate, path->buf, path->len);
-		if (cdir->fdir)
-			add_untracked(cdir->untracked, path->buf + baselen);
+		record_untracked(cdir, path->buf + baselen);
 		break;
 
 	default:
@@ -2904,7 +2997,7 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 	if (untracked)
 		untracked->check_only = !!check_only;
 
-	while (!read_cached_dir(&cdir)) {
+	while (!read_cached_dir(&cdir, dir)) {
 		/* check how the file or directory should be treated */
 		state = treat_path(dir, untracked, &cdir, istate, &path,
 				   baselen, pathspec);
@@ -2966,8 +3059,7 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 
 			/* abort early if maximum state has been reached */
 			if (dir_state == path_untracked) {
-				if (cdir.fdir)
-					add_untracked(cdir.untracked, path.buf + baselen);
+				record_untracked(&cdir, path.buf + baselen);
 				break;
 			}
 			/* skip the add_path_to_appropriate_result_list() */
@@ -2978,6 +3070,11 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 						    istate, &path, baselen,
 						    pathspec, state);
 	}
+#ifdef WITH_FASTGIT
+	/* Only exhaustion of the disk stream clears d_name. */
+	if (cdir.reopened && !dir->internal.fastgit_read_error)
+		refresh_reopened_directory(&cdir, dir->untracked, !cdir.d_name);
+#endif
 	close_cached_dir(&cdir);
 #ifdef WITH_FASTGIT
 	if (record_check || (!check_only && baselen && pathspec && pathspec->nr &&
