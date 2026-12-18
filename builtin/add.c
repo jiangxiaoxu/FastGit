@@ -461,22 +461,39 @@ static int add_resolved_files(struct repository *repo,
 	return exit_status;
 }
 
+#ifdef WITH_FASTGIT
+static int has_directory_hint(void)
+{
+	const char *name = fastgit_dirty_paths;
+
+	while (*name) {
+		size_t len = strlen(name);
+
+		if (name[len - 1] == '/')
+			return 1;
+		name += len + 1;
+	}
+	return 0;
+}
+#endif
+
 static int read_index_for_add(struct repository *repo,
 			      const struct pathspec *pathspec)
 {
 #ifdef WITH_FASTGIT
-	if (pathspec->nr && !strcmp(fastgit_dirty_paths, "/")) {
+	if (pathspec->nr && has_directory_hint()) {
 		struct index_state *istate;
+		char first = fastgit_dirty_paths[0];
 		int ret;
 
 		/*
 		 * Let Git process the monitor's own response for all paths.
-		 * A missing FastGit baseline only requires extra checks for
-		 * this add. Preserve valid bits outside the parsed pathspec.
+		 * Both "/" and a coalesced subtree can include unrelated
+		 * files. Preserve valid bits outside the parsed pathspec.
 		 */
 		fastgit_dirty_paths[0] = '\0';
 		ret = repo_read_index(repo);
-		fastgit_dirty_paths[0] = '/';
+		fastgit_dirty_paths[0] = first;
 		if (ret < 0)
 			return ret;
 		istate = repo->index;

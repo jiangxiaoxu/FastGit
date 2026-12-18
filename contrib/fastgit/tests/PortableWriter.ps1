@@ -120,6 +120,81 @@ function Assert-IdleService([string]$Action) {
 	}
 }
 
+function Get-WriterAnchor {
+	$read = Invoke-Program $git @('ls-files', '-mz', '--', 'anchor')
+	$before = Get-Stats
+	if ($read.Stdout.Length -or $read.Stderr.Length -or !$before.watching -or
+		$before.indexEntries -ne 8195 -or
+		($before.journal -and $before.cleanEntries -ne 1)) {
+		throw "Expected only anchor to be verified. $before"
+	}
+	$before
+}
+
+function Test-CoalescedHints {
+	# Reuse the frozen hook with only anchor and d/ in the new index.
+	$null = Get-NativeText ($scan + @('checkout', '-qf', 'main'))
+	$null = Get-NativeText ($scan + @('switch', '--orphan', 'wide'))
+	$null = Get-NativeText @('config', 'core.longpaths', 'true')
+	[void][Directory]::CreateDirectory("$repo/d")
+	foreach ($name in 'anchor', 'd/f', 'd/g') {
+		[File]::WriteAllText("$repo/$name", 'base')
+		[File]::SetLastWriteTimeUtc("$repo/$name", $old)
+	}
+	$null = Get-NativeText ($scan + @('add', '--', 'anchor', 'd'))
+
+	# 8191 * 512 + 505 bytes, plus d/f and d/g including NULs, force
+	# the 4 MiB + 1 writer payload to collapse to d/. Keep it index-only.
+	$oid = (Get-NativeText @('rev-parse', ':d/f')).Trim()
+	$entries = [Text.StringBuilder]::new()
+	$pad = '文' * 168
+	for ($i = 0; $i -lt 8191; $i++) {
+		[void]$entries.Append("100644 $oid`td/$($i.ToString('D5'))$pad`0")
+	}
+	[void]$entries.Append("100644 $oid`td/0$('文' * 167)`0")
+	$null = Invoke-Program $git @('update-index', '--add', '-z', '--index-info') `
+		-Environment $bypass -StdinBytes ($utf8.GetBytes($entries.ToString()))
+	$names = Invoke-Program $git @('ls-files', '-z', '--', 'd/0*') -Environment $bypass
+	if ($names.Stdout.Length + 8 -ne 4MB + 1) { throw 'Wrong writer hint size' }
+	$null = Invoke-Program $git @('update-index', '--skip-worktree', '-z', '--stdin') `
+		-Environment $bypass -StdinBytes $names.Stdout
+	$null = Get-NativeText ($scan + @('commit', '-qm', 'wide'))
+
+	$null = Get-NativeText @('config', 'core.untrackedCache', 'true')
+	[File]::WriteAllText("$repo/d/old", 'old')
+	[Directory]::SetLastWriteTimeUtc("$repo/d", $old)
+	foreach ($pass in 1, 2) {
+		if ((Get-NativeText @('status', '--porcelain')) -cne "?? d/old`n") {
+			throw 'Expected only d/old while priming the untracked cache'
+		}
+	}
+	[File]::WriteAllText("$repo/d/new", 'new')
+	$status = '--no-optional-locks', 'status', '--porcelain'
+	if ((Get-NativeText $status) -cne "?? d/old`n") {
+		throw 'Frozen FSMonitor did not hide d/new'
+	}
+	$before = Get-WriterAnchor
+	$got = Invoke-Program $git @('commit', '--porcelain') -ExpectedExit 1
+	Assert-Writer $before 'commit --porcelain with directory hints'
+	if ($got.Stderr.Length -or $utf8.GetString($got.Stdout) -cne
+		"?? d/new`n?? d/old`n") {
+		throw 'Directory hints hid d/new from commit --porcelain'
+	}
+
+	[File]::WriteAllText("$repo/d/f", 'hidden edit')
+	if ((Get-NativeText @('ls-files', '-f', '--', 'd/f', 'd/g')) -cne
+		"h d/f`nh d/g`n" -or (Get-NativeText @('diff-files', '--', 'd/f'))) {
+		throw 'Expected clean FSMN bits to hide d/f before scoped add'
+	}
+	$before = Get-WriterAnchor
+	$null = Invoke-Program $git @('add', '--', 'd/f')
+	Assert-Writer $before 'scoped add with directory hints'
+	if ((Get-NativeText @('cat-file', 'blob', ':d/f')) -cne 'hidden edit' -or
+		(Get-NativeText @('ls-files', '-f', '--', 'd/g')) -cne "h d/g`n") {
+		throw 'Directory hints lost the edit to d/f or cleared d/g'
+	}
+}
+
 function Get-StashWriterStats($Reference, [bool]$Cold) {
 	if ($Cold) {
 		$null = Invoke-Program $git @('fastgit', 'stop')
@@ -594,6 +669,7 @@ try {
 		}
 	}
 
+	Test-CoalescedHints
 	Write-Host 'Portable writer checks passed with frozen FSMonitor.'
 } finally {
 	Remove-TestSandbox @($repo)

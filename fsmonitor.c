@@ -14,8 +14,10 @@
 #include "strbuf.h"
 #include "trace2.h"
 #ifdef WITH_FASTGIT
+#include "thread-utils.h"
 #include "compat/win32/fastgit.h"
 #include "compat/win32/fastgit-preload.h"
+#include "compat/win32/wsl.h"
 #endif
 
 #define INDEX_EXTENSION_VERSION1	(1)
@@ -517,6 +519,83 @@ static void fsmonitor_refresh_callback(struct index_state *istate, char *name)
 static int fsmonitor_force_update_threshold = 100;
 
 #ifdef WITH_FASTGIT
+struct writer_stat {
+	struct cache_entry *ce;
+	struct stat st;
+	int failed;
+};
+
+struct writer_slice {
+	pthread_t thread;
+	struct writer_stat *items;
+	int nr;
+};
+
+static void *stat_writer_slice(void *data)
+{
+	struct writer_slice *slice = data;
+
+	for (int i = 0; i < slice->nr; i++) {
+		struct writer_stat *item = &slice->items[i];
+
+		item->failed = mingw_lstat(item->ce->name, &item->st);
+	}
+	return NULL;
+}
+
+/* Only the direct disk reads can run in parallel. Keep index comparisons
+ * and changes to the shared untracked cache on the calling thread. */
+static void check_writer_stats(struct index_state *istate,
+			       struct writer_stat *items, int nr)
+{
+	struct writer_slice slices[4];
+	int jobs = 1, offset = 0, started = 0;
+
+	if (!nr)
+		return;
+	/* Use the same minimum work per thread as preload_index(). */
+	if (HAVE_THREADS && nr >= 1000) {
+		int preload = 1;
+
+		/* Leave invalid values to commands that normally read this option. */
+		if (repo_config_get_maybe_bool(istate->repo, "core.preloadindex",
+					       &preload) >= 0 && preload) {
+			/* Initialize mingw_lstat's lazy settings before starting workers. */
+			are_long_paths_enabled();
+			are_wsl_compatible_mode_bits_enabled();
+			is_inside_windows_container();
+			jobs = nr / 500;
+			if (jobs > ARRAY_SIZE(slices))
+				jobs = ARRAY_SIZE(slices);
+		}
+	}
+	for (; started < jobs; started++) {
+		struct writer_slice *s = &slices[started];
+
+		s->items = items + offset;
+		s->nr = (nr - offset) / (jobs - started);
+		/* Always take the last slice and any unstarted work ourselves. */
+		if (started + 1 == jobs ||
+		    pthread_create(&s->thread, NULL, stat_writer_slice, s)) {
+			s->nr = nr - offset;
+			stat_writer_slice(s);
+			break;
+		}
+		offset += s->nr;
+	}
+	for (int i = 0; i < started; i++)
+		if (pthread_join(slices[i].thread, NULL))
+			die("unable to join FastGit lstat worker");
+	for (int i = 0; i < nr; i++) {
+		struct writer_stat *item = &items[i];
+
+		if (item->failed ||
+		    ie_match_stat(istate, item->ce, &item->st,
+				  CE_MATCH_RACY_IS_DIRTY | CE_MATCH_IGNORE_FSMONITOR))
+			mark_fsmonitor_invalid(istate, item->ce);
+	}
+}
+
 /*
  * A second observer can find edits hidden by a stale FSMonitor token.
  * A hint can only invalidate a cache entry, never certify a clean file.
@@ -524,15 +603,18 @@ static int fsmonitor_force_update_threshold = 100;
  */
 static void apply_fastgit_hints(struct index_state *istate)
 {
+	struct writer_stat *items = NULL;
+	int nr = 0, alloc = 0;
 	char *name;
 
 	for (name = fastgit_dirty_paths; *name; name += strlen(name) + 1) {
 		int pos = index_name_pos(istate, name, strlen(name));
 		struct cache_entry *ce;
-		struct stat st;
 
 		if (pos < 0) {
 			/* A directory move can invalidate a whole subtree. */
+			check_writer_stats(istate, items, nr);
+			nr = 0;
 			fsmonitor_refresh_callback(istate, name);
 			continue;
 		}
@@ -541,11 +623,26 @@ static void apply_fastgit_hints(struct index_state *istate)
 		    ce_skip_worktree(ce) || (ce->ce_flags & CE_VALID) ||
 		    ce_stage(ce) || ce_intent_to_add(ce))
 			continue;
-		if (mingw_lstat(ce->name, &st) ||
-		    ie_match_stat(istate, ce, &st, CE_MATCH_RACY_IS_DIRTY |
-				  CE_MATCH_IGNORE_FSMONITOR))
-			mark_fsmonitor_invalid(istate, ce);
+		/* A subsequent lookup can expand a sparse index. A gitlink
+		 * comparison may itself read another repository. */
+		if (istate->sparse_index || !S_ISREG(ce->ce_mode)) {
+			struct writer_stat one = { .ce = ce };
+
+			check_writer_stats(istate, items, nr);
+			nr = 0;
+			check_writer_stats(istate, &one, 1);
+			continue;
+		}
+		ALLOC_GROW(items, nr + 1, alloc);
+		items[nr++].ce = ce;
+		/* Bound temporary stat storage even for very short names. */
+		if (nr == 8192) {
+			check_writer_stats(istate, items, nr);
+			nr = 0;
+		}
 	}
+	check_writer_stats(istate, items, nr);
+	free(items);
 }
 #endif
 
@@ -730,14 +827,19 @@ apply_results:
 			count++;
 		}
 
-#ifdef WITH_FASTGIT
-		if (istate == the_repository->index)
-			apply_fastgit_hints(istate);
-#endif
-
 		/* Now mark the untracked cache for fsmonitor usage */
 		if (istate->untracked)
 			istate->untracked->use_fsmonitor = 1;
+
+#ifdef WITH_FASTGIT
+		if (istate == the_repository->index && *fastgit_dirty_paths) {
+			apply_fastgit_hints(istate);
+			/* Tracked hints cannot verify a cached directory listing.
+			 * Let Git check directory timestamps before reusing UNTR. */
+			if (istate->untracked)
+				istate->untracked->use_fsmonitor = 0;
+		}
+#endif
 
 		if (count > fsmonitor_force_update_threshold)
 			istate->cache_changed |= FSMONITOR_CHANGED;

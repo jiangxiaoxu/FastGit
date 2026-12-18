@@ -4,21 +4,29 @@ namespace FastGit;
 
 internal sealed partial class Repository
 {
-    // Matching WRITER_HINT_BYTES in the native writer. A large index
-    // can have thousands of entries that always require Git's attention.
+    // Matches WRITER_HINT_BYTES in the native writer.
     private const int WriterHintBytes = 4 * 1024 * 1024;
-    private static int WriterHintLimit(int entries) =>
-        Math.Max(4096, (int)((entries + 99L) / 100));
+    private enum HintScope { File, Parent, TopLevel }
 
-    internal static byte[] EncodeWriterHints(int entries, IEnumerable<string> paths)
+    internal static byte[] EncodeWriterHints(IEnumerable<string> paths)
     {
-        int bytes = 0, limit = WriterHintLimit(entries);
+        int bytes = 0;
+        var scope = HintScope.File;
         List<string> names = [];
         foreach (string path in paths)
         {
-            bytes += Encoding.UTF8.GetByteCount(path) + 1;
-            if (names.Count == limit || bytes > WriterHintBytes) return "/\0"u8.ToArray();
-            names.Add(path);
+            Add(path);
+            while (bytes > WriterHintBytes)
+            {
+                // Git invalidates the entire subtree for a trailing slash.
+                // Widen only when the complete list no longer fits.
+                if (scope == HintScope.TopLevel) return "/\0"u8.ToArray();
+                scope++;
+                var previous = names;
+                names = [];
+                bytes = 0;
+                foreach (string name in previous) Add(name);
+            }
         }
         if (bytes == 0) return [];
         byte[] data = new byte[bytes];
@@ -26,6 +34,29 @@ internal sealed partial class Repository
         foreach (string name in names)
             offset += Encoding.UTF8.GetBytes(name, data.AsSpan(offset)) + 1;
         return data;
+
+        void Add(string name)
+        {
+            if (scope != HintScope.File)
+            {
+                // In Git order, each exact directory spelling occupies a
+                // contiguous range. Keep root files and case aliases separate.
+                if (names.Count > 0 && names[^1].EndsWith('/') &&
+                    name.StartsWith(names[^1], StringComparison.Ordinal)) return;
+                int slash = scope == HintScope.Parent ? name.LastIndexOf('/') : name.IndexOf('/');
+                if (slash >= 0)
+                {
+                    name = name[..(slash + 1)];
+                    while (names.Count > 0 && names[^1].StartsWith(name, StringComparison.Ordinal))
+                    {
+                        bytes -= Encoding.UTF8.GetByteCount(names[^1]) + 1;
+                        names.RemoveAt(names.Count - 1);
+                    }
+                }
+            }
+            names.Add(name);
+            bytes += Encoding.UTF8.GetByteCount(name) + 1;
+        }
     }
 
     // Hints only add checks to the writer's native FSMonitor result. Any
@@ -36,13 +67,9 @@ internal sealed partial class Repository
         writerChecks++;
         try
         {
-            // Leave a burst that is too large for this short probe to
-            // the background prefetch or the next foreground reader.
-            int entries = index.Entries.Length;
             if (checkIndex || tracked is not { Count: > 0 } ||
-                watch.QueuedPaths > WriterHintLimit(entries) * 2 ||
                 !Drain(WatchRead.Writer) || !CurrentIndex(layout!)) return All();
-            return Result.Ok(EncodeWriterHints(entries, tracked.UnverifiedPaths()));
+            return Result.Ok(EncodeWriterHints(tracked.UnverifiedPaths()));
         }
         catch (Exception e) when (Unavailable(e))
         {

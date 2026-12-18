@@ -87,21 +87,34 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
-    public void WriterHintsUseTheActualUtf8LengthAndScaleWithIndexSize()
+    public void WriterHintsKeepExactPathsThroughTheUtf8ByteLimit()
     {
-        Assert.Empty(Repository.EncodeWriterHints(3, []));
-        Assert.Equal("a\0目录/文件\0"u8.ToArray(), Repository.EncodeWriterHints(3, ["a", "目录/文件"]));
-        var paths = Enumerable.Range(0, 5161).Select(i => $"Assets/{i:D4}").ToArray();
-        Assert.Equal(4096 * 12, Repository.EncodeWriterHints(65536, paths[..4096]).Length);
-        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(65536, paths[..4097]));
-        Assert.Equal(5160 * 12, Repository.EncodeWriterHints(515915, paths[..5160]).Length);
-        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(515915, paths));
-        // 341 code points of three UTF-8 bytes and a NUL per path.
-        string name = new('文', 341);
-        string[] large = Enumerable.Repeat(name, 4096).ToArray();
-        Assert.Equal(4 * 1024 * 1024, Repository.EncodeWriterHints(65536, large).Length);
-        large[^1] += "x";
-        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(65536, large));
+        Assert.Empty(Repository.EncodeWriterHints([]));
+        Assert.Equal("a\0目录/文件\0"u8.ToArray(), Repository.EncodeWriterHints(["a", "目录/文件"]));
+        // Four digits, 169 three-byte code points and a NUL per root file.
+        string suffix = new('文', 169);
+        var paths = Enumerable.Range(0, 8192).Select(i => $"{i:D4}{suffix}").ToArray();
+        var data = Repository.EncodeWriterHints(paths);
+        Assert.Equal(4 * 1024 * 1024, data.Length);
+        Assert.Equal(paths[^1] + "\0", System.Text.Encoding.UTF8.GetString(data.AsSpan(^512)));
+        paths[^1] += "x";
+        Assert.Equal("/\0"u8.ToArray(), Repository.EncodeWriterHints(paths));
+    }
+
+    [Fact]
+    public void OversizedWriterHintsPreserveDirectoryBoundariesAndCase()
+    {
+        string suffix = new('文', 169);
+        var names = Enumerable.Range(0, 8192).Select(i => $"A/b/{i:D4}{suffix}");
+        // A later parent can subsume an earlier child. A root file with
+        // the same name and an independent case alias still need checks.
+        Assert.Equal("A\0A/b/\0A/b2/\0B/\0a/b/\0z\0"u8.ToArray(),
+            Repository.EncodeWriterHints(["A", .. names, "A/b2/file",
+                "B/nested/file", "B/other", "a/b/file", "z"]));
+
+        var deep = Enumerable.Range(0, 8192).Select(i => $"A/{i:D4}{suffix}/file");
+        Assert.Equal("A/\0B/\0z\0"u8.ToArray(),
+            Repository.EncodeWriterHints([.. deep, "B/other/file", "z"]));
     }
 
     [Fact]
