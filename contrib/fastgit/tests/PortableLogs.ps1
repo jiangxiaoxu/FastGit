@@ -145,15 +145,22 @@ function Assert-Differences {
 	if ([Convert]::ToBase64String($initial.Stdout) -ceq [Convert]::ToBase64String($expected.Stdout)) {
 		throw 'The reference refresh must update the clean stat'
 	}
+	[File]::WriteAllText($trace, '')
 	$before = Read-Service
-	$got = Invoke-Program $client $cmd $repo $common -ExpectedExit 1
+	$got = Invoke-Program $client $cmd $repo ($common + @{ GIT_TRACE2_EVENT = $trace }) -ExpectedExit 1
 	$after = Read-Service
 	Assert-ProgramEqual $got $want 'update-index --refresh'
 	Assert-ProgramEqual (Invoke-Program $Git $debug $repo $common) $expected 'refreshed index'
-	if ($before.pid -ne $after.pid -or
-		$after.trackedHits -ne $before.trackedHits -or
-		$after.trackedMisses -ne $before.trackedMisses) {
-		throw 'Explicit refresh must use native Git stat checks'
+	# Git can reuse anchor. It must recheck both the touched base and
+	# the dirty file before writing the refreshed index.
+	$hits = Get-FastGitTraceValue $trace 'tracked/hits'
+	$checked = Get-FastGitTraceValue $trace 'tracked/checked'
+	if ($before.pid -ne $after.pid -or $after.writerChecks -ne $before.writerChecks + 1 -or
+		$checked -lt 2 -or $hits + $checked -ne 3 -or
+		($before.journal -and $after.journal -and $before.overflows -eq $after.overflows -and
+			($hits -ne 1 -or $after.trackedHits -ne $before.trackedHits + 1 -or
+				$after.trackedMisses -ne $before.trackedMisses))) {
+		throw "Unexpected native refresh: $hits reused, $checked checked"
 	}
 }
 
