@@ -23,6 +23,9 @@ function Replace-Block([string] $Begin, [string] $End,
 		Insert($first, $With)
 }
 
+$iss = $iss.Replace('Compression=lzma2/ultra64',
+	"Compression=lzma2/fast`nLZMANumBlockThreads=8")
+
 # Keep APP_NAME for Git's install paths, output filename and upgrade ID.
 # APP_VERSION still drives GitForWindows registry and downgrade checks.
 Replace-Block 'AppName={#APP_NAME}' 'ChangesAssociations=yes'
