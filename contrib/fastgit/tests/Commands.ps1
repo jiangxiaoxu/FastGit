@@ -226,6 +226,17 @@ function Assert-StatusAfterListing($Prior, [scriptblock]$ReadStatus) {
     }
 }
 
+# Validate the snapshot we already have, without issuing another request.
+function Assert-CacheCounters($Stats) {
+    if ($Stats.hits -ne $Stats.trackedHits + $Stats.directoryHits + $Stats.indexHits -or
+        $Stats.misses -ne $Stats.trackedMisses + $Stats.directoryMisses + $Stats.indexMisses -or
+        $Stats.directoryRefreshes -gt $Stats.directoryHits -or
+        $Stats.cleanEntries -gt $Stats.indexEntries -or
+        $Stats.generation -ne $Stats.baselineStarts + $Stats.indexTransitions) {
+        throw "Inconsistent cache counters for daemon $($Stats.pid)"
+    }
+}
+
 # Benchmarks can target older builds where --json already returned all counters.
 $statsQueries = @{}
 function Get-Stats([string]$Directory = $repo, [string]$Program = $Exe) {
@@ -240,7 +251,12 @@ function Get-Stats([string]$Directory = $repo, [string]$Program = $Exe) {
         $statsQueries[$Program] = $query + '--json'
     }
     $result = Invoke-Program $Program $statsQueries[$Program] $Directory
-    [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+    $stats = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+    if ($stats.running -and $stats.PSObject.Properties['directoryRefreshes'] -and
+        $stats.PSObject.Properties['indexTransitions']) {
+        Assert-CacheCounters $stats
+    }
+    $stats
 }
 
 function Remove-TestSandbox([string[]]$Directories) {

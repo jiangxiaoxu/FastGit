@@ -18,8 +18,6 @@ git --version
 git fastgit version
 git --no-optional-locks status -sb
 git fastgit stats --full --json
-git --no-optional-locks status -sb
-git fastgit stats --full --json
 ```
 
 首次可缓存的查询会按需启动服务并填充数据. 再次查询时, Git 复用仍然有效的记录. 无需执行 `start` 或预先生成快照. `git status` 显示工作树变化, `git fastgit status` 是 `git fastgit stats` 的别名.
@@ -42,28 +40,36 @@ git fastgit stats --full --json
 
 ## 怎样确认缓存命中
 
-`git fastgit stats --full --json` 显示当前服务的累计计数. 在同一工作树查询前后各看一次, 先确认 `pid` 未变. `clientVersion` 和 `daemonVersion` 分别是客户端和服务版本. 服务未运行时 `running` 为 `false`, `daemonVersion` 为 `null`. 查看统计不会启动或重启服务, 也不会延长缓存驻留时间.
+优先复用同一构建已有的 Trace2 EVENT 日志. 在 FastGit 源码根目录运行 `just audit-trace <文件路径>` 可离线审计一个 JSONL 文件, 无需构建或再次运行 Git. [活动日志](PORTABLE.md#activity-logs)会省略普通的快速命中, 不能据此判断未命中.
+
+没有现成记录时, 只跟踪原本要做的操作. 下面以集成版 Git 查询目标工作树为例. 确保临时目录在工作树外, 每次用新文件. 不要全局开启跟踪, 也不要重放写操作. 原始日志可能含路径和命令参数, 请勿公开.
+
+```powershell
+$repo = 'D:\Repos\Example'
+$trace = Join-Path $env:TEMP "fastgit-$([guid]::NewGuid()).jsonl"
+$eventPath = $env:GIT_TRACE2_EVENT
+$nesting = $env:GIT_TRACE2_EVENT_NESTING
+try {
+    $env:GIT_TRACE2_EVENT = $trace
+    $env:GIT_TRACE2_EVENT_NESTING = '8'
+    git -C $repo --no-optional-locks status -sb
+} finally {
+    $env:GIT_TRACE2_EVENT = $eventPath
+    $env:GIT_TRACE2_EVENT_NESTING = $nesting
+}
+just audit-trace $trace
+```
+
+审计退出码 `0` 表示完整记录中未发现违反[审计规则](BUILD.md#inspecting-cache-reuse)的情况, `1` 表示发现明确矛盾, `2` 表示证据不足或日志格式有误. Git 命令自身的非零退出码单独统计. 判断复用情况要看 `TrackedHits`, `DirectoryHits` 和 `DirectoryReused`. 审计通过不能证明输出正确.
+
+`git fastgit stats --full --json` 显示当前服务的累计计数. 比较同一工作树的计数时先确认 `pid` 未变. `clientVersion` 和 `daemonVersion` 分别是客户端和服务版本. 服务未运行时 `running` 为 `false`, `daemonVersion` 为 `null`. 查看统计不会启动或重启服务, 也不会延长缓存驻留时间.
 
 - `trackedHits`, `directoryHits`, `indexHits` 分别统计三类数据的命中请求. 一次命令可能请求多类数据. `directoryRefreshes` 统计命中目录记录时仍有路径待复查的次数.
 - `cleanEntries` 和 `directoryViews` 表示当前保留的已核实条目数和目录视图数. `trackedPublishes` 和 `directoryPublishes` 统计服务接受的更新次数, `rejectedPublishes` 统计拒绝次数.
 - `watching` 和 `journal` 显示目录监控和 USN 是否生效. `matchedWriteParents` 统计批量修改时通过通知和文件 ID 核对而省去的父目录查询. 命中减少时可检查 `overflows`, `lastGap`, `lastGapPhase` 和 `lastInvalidation`.
 - `deferredProbes` 统计因短时 USN 检查超时而暂缓的单对象查询或写入提示请求. Git 立即自行核对, 服务保留原游标, 等下次完整读取时核验全部变化. 监控确实中断时仍会丢弃缓存.
 
-要看这一次 Git 实际用了多少记录, 可在上面的两次查询后再用 Trace2 记录一次相同命令. 把日志写在工作树外, 避免影响目录遍历. 最后一行需要 `jq`.
-
-```powershell
-$trace = Join-Path $env:TEMP "fastgit-$([guid]::NewGuid()).jsonl"
-$previous = $env:GIT_TRACE2_EVENT
-try {
-    $env:GIT_TRACE2_EVENT = $trace
-    git --no-optional-locks status -sb
-} finally {
-    $env:GIT_TRACE2_EVENT = $previous
-}
-jq -r --arg category fastgit 'select(.category == $category) | [.sid, .key, .value] | @tsv' $trace
-```
-
-同一 `sid` 下, `tracked/hits` 和 `tracked/checked` 分别统计直接复用和需检查的已跟踪条目. `tracked/workers` 表示预加载线程数, 上限为物理核心数. `tracked/fscache` 统计 Git 原生预加载的 `lstat` 次数. `directory/preload_fscache=1` 表示目录查询获准沿用预加载结果, `directory/preload_local=1` 表示仅供本次 Git 使用. `directory/untracked_nodes` 统计直接复用的 UNTR 节点. 其他字段见 [Trace2 说明](PORTABLE.md#trace-a-git-command).
+在 Trace2 的同一 `sid` 下, `tracked/hits` 和 `tracked/checked` 分别统计直接复用和需检查的已跟踪条目. `tracked/workers` 表示预加载线程数, 上限为物理核心数. `tracked/fscache` 统计 Git 原生预加载的 `lstat` 次数. `directory/preload_fscache=1` 表示目录查询获准沿用预加载结果, `directory/preload_local=1` 表示仅供本次 Git 使用. `directory/untracked_nodes` 统计直接复用的 UNTR 节点. 其他字段见 [Trace2 说明](PORTABLE.md#trace-a-git-command).
 
 ## 写入与锁
 
@@ -120,11 +126,12 @@ just install
 
 在 Git 源码根目录按改动范围选用[验收命令](BUILD.md#validation). 同一构建已通过的项目无需重复. 只改文档或版本号时跳过测试和升级矩阵. 重新打包后核对来源提交, 版本和 SHA-256. 实际升级后用安装目录的 `cmd\git.exe --version` 核对版本.
 
-- `just test` 只跑开发版单元测试. 可传 .NET 筛选条件, 如 `just test 'FullyQualifiedName~IndexQueueTests'`.
-- `just test-cli` 和 `just test-publish` 分别检查开发版和 NativeAOT 独立版, 默认只跑 `Integration`. 可指定脚本名, 如 `just test-cli Formats,Listings`.
+- 缓存改动先[审计已有日志](#怎样确认缓存命中), 按数据类型核对复用, 失效和发布. 行为边界用小型临时仓与同版本官方 Git 做差分.
+- `just test` 运行托管单测, 默认仅排除 `Category=Slow`. 指定 .NET 筛选条件会替换默认条件. `just test 'Category=Slow'` 单独检查批量重命名引发的监控溢出和更新时删除被拒后的重试. `just test unit` 运行全部托管单测.
+- 日常用 `just test-cli` 检查独立版. `just test-publish` 还需发布 NativeAOT 可执行文件. 两者默认跑 `smoke`, 抽查命令转发和 `self` 管理命令. 需要更广的对照时指定 `Integration`. 一次选多组只构建一次, 最多用两个独立的 `pwsh` 进程并行执行, 如 `just test-cli Formats,Listings`.
 - `just portable` 构建集成版. 对已有构建, `just test-portable` 只跑冒烟测试. 用 `just test-portable list` 查看分组和脚本, 按需选用, 如 `just test-portable status,watch` 或 `just test-portable WarmStatus`.
 
-需要完整回归时显式传 `all`. `just test all` 包括单元测试和开发版 CLI 全套对照. 手动触发的 CI 保留完整覆盖.
+需要完整回归时显式传 `all`. `just test all` 包括全部托管单测和开发版 CLI 全套对照. 手动触发的 CI 保留完整覆盖.
 
 性能测试也从根目录按需执行.
 

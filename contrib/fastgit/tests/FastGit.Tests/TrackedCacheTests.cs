@@ -438,6 +438,91 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
+    public void TwoReadersCannotRestoreStaleEntriesAcrossWritesReplacementsAndGaps()
+    {
+        var index = Index("a", "b", "stable");
+        List<PathChange> replacement = [new("b", ChangeKind.RenamedTo)];
+        int schedules = 0;
+        Explore("");
+        Assert.Equal(1260, schedules); // 7! / (2 * 2)
+
+        // x/X and y/Y are begin/publish pairs. W dirties a by ID,
+        // R replaces b with a clean copy under a new ID, G loses the watch.
+        void Explore(string order)
+        {
+            const string events = "xXyYWRG";
+            if (order.Length == events.Length)
+            {
+                Check(order);
+                schedules++;
+                return;
+            }
+            foreach (char step in events)
+                if (!order.Contains(step) && (step != 'X' || order.Contains('x')) &&
+                    (step != 'Y' || order.Contains('y')))
+                    Explore(order + step);
+        }
+
+        void Check(string order)
+        {
+            var cache = new TrackedCache(index);
+            var fills = new CacheFills();
+            var tokens = new Dictionary<char, Guid>();
+            int write = order.IndexOf('W'), replace = order.IndexOf('R'), gap = order.IndexOf('G');
+            int newest = -1;
+            for (int i = 0; i < order.Length; i++)
+            {
+                char step = order[i];
+                if (step == 'W')
+                {
+                    cache.Invalidate((UInt128)1);
+                    fills.Observe((UInt128)1);
+                }
+                else if (step == 'R')
+                {
+                    cache.Invalidate(replacement);
+                    fills.Observe(replacement);
+                }
+                else if (step == 'G')
+                {
+                    fills.Clear();
+                    cache = new(index);
+                    newest = -1;
+                }
+                else if (step is 'x' or 'y')
+                    tokens[step] = fills.Begin(step, CacheKind.Tracked, "stat", cache.Count != 0);
+                else
+                {
+                    char reader = char.ToLowerInvariant(step);
+                    int start = order.IndexOf(reader);
+                    var ticket = fills.Take(reader, tokens[reader], out var ids, out var paths);
+                    if ((ticket == null) != (start < gap && gap < i))
+                        Assert.Fail($"Unexpected ticket after {order[..(i + 1)]}");
+                    if (ticket != null)
+                    {
+                        var data = Records((0, start < write ? 1u : 0u),
+                            (1, start < replace ? 2u : 4u), (2, 3u));
+                        Assert.True(cache.Apply(data, ids, paths), order);
+                        newest = Math.Max(newest, start);
+                    }
+                }
+
+                // Derive the expected snapshot from event order alone, using
+                // the latest start of any completed read since the gap.
+                bool a = newest >= 0 && i < write;
+                bool b = newest >= 0 && (i < replace || newest > replace);
+                int bits = (a ? 1 : 0) | (b ? 2 : 0) | (newest >= 0 ? 4 : 0);
+                uint id = !b ? 0u : i < replace ? 2u : 4u;
+                byte actual = cache.Bitmap()[0];
+                UInt128 actualId = cache.VerifiedId("b");
+                if (actual != bits || actualId != id)
+                    Assert.Fail($"After {order[..(i + 1)]} expected bitmap {bits} and b ID {id}, " +
+                        $"got {actual} and {actualId}");
+            }
+        }
+    }
+
+    [Fact]
     public void DuplicateIdsInvalidateEveryAliasWithinAndAcrossPublications()
     {
         var cache = new TrackedCache(Index("a", "b", "c", "d", "e", "f"));

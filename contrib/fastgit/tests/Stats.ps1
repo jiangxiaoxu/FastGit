@@ -73,11 +73,7 @@ function Test-Running([bool]$Watching) {
 		'renewalBlocker', 'candidateLimit', 'lastFallback') {
 		if ($old -in $before.PSObject.Properties.Name) { throw "Obsolete counter $old" }
 	}
-	if ($before.hits -ne $before.trackedHits + $before.directoryHits + $before.indexHits -or
-		$before.misses -ne $before.trackedMisses + $before.directoryMisses + $before.indexMisses -or
-		$before.directoryRefreshes -gt $before.directoryHits) {
-		throw "Inconsistent request counts in $before"
-	}
+	Assert-CacheCounters $before
 	$summary = Read-Stats stats --json
 	$alias = Read-Stats status --json
 	foreach ($view in $summary, $alias) {

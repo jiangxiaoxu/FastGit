@@ -66,6 +66,11 @@ test-portable $suite="smoke":
     pwsh -NoProfile -File {{backend}}/tests/Run-Portable.ps1 \
         -Root {{portable}} -Git {{base}}/cmd/git.exe -Suite $env:suite; exit $LASTEXITCODE
 
+# Check existing Trace2 events offline. Never replay the recorded commands.
+audit-trace $trace_file:
+    @$ErrorActionPreference = 'Stop'; \
+    & ./{{backend}}/tests/Audit-Trace.ps1 -Path $env:trace_file; exit $LASTEXITCODE
+
 # Test one or more previous ZIPs with one NativeAOT probe build.
 [extension(".ps1")]
 [positional-arguments]

@@ -555,6 +555,23 @@ versions and SHA-256 digests against the release inputs and checksum
 file. After an actual upgrade, run `cmd\git.exe --version` from the
 installation directory to confirm the version without opening the UI.
 
+For cache changes, [audit existing traces](#inspecting-cache-reuse)
+from the same build first. Group evidence by data type (tracked files,
+directories or index entries) and by reuse, invalidation and publication.
+Commands sharing a cache path can share this evidence. Keep small
+comparisons with matching stock Git at changed boundaries for output,
+diagnostics, exit codes and the resulting index. Never replay writes.
+
+For tracked files, the key question is whether an old read can certify
+a file after it changed. [CacheFills](src/FastGit/CacheFills.cs) records
+changes since each read began. [Publication](src/FastGit/Repository.cs)
+checks the ticket and index version again. A monitoring gap discards
+outstanding tickets. [TrackedCacheTests](tests/FastGit.Tests/TrackedCacheTests.cs)
+checks the bitmap and file identity after each step in all 1,260 legal
+orders of two read/publish pairs, an edit, a replacement and a gap.
+This bounded model assumes the notifications were delivered. Test actual
+delivery separately when changing the watcher.
+
 For comparisons with stock Git, run `just prepare` once and put the
 matching Git first on the test process's PATH.
 
@@ -565,15 +582,23 @@ $env:Path = "$stock\cmd;$env:Path"
 
 | Command | Default scope | Example selection |
 | --- | --- | --- |
-| `just test` | Managed unit tests | `just test 'FullyQualifiedName~IndexQueueTests'` |
-| `just test-cli` | Development launcher, `Integration` only | `just test-cli Formats,Listings` |
-| `just test-publish` | Standalone NativeAOT executable, `Integration` only | `just test-publish PathQueries` |
+| `just test` | Managed unit tests except `Category=Slow` | `just test 'FullyQualifiedName~IndexQueueTests'` |
+| `just test-cli` | Development launcher, `smoke` | `just test-cli Formats,Listings` |
+| `just test-publish` | Standalone NativeAOT executable, `smoke` | `just test-publish PathQueries` |
 | `just test-portable` | Packaged Git smoke test | `just test-portable WarmStatus` |
 
-`test-cli` and `test-publish` accept the same eight names. Choose from
-`Integration`, `Formats`, `PathQueries`, `CommitDiff`, `StatusOptions`,
-`WorktreeDiff`, `Listings` and `Refresh`. Pass multiple names in one
-command to build once.
+`just test unit` runs all managed tests without CLI comparisons. An
+explicit .NET filter replaces the default exclusion. Use
+`just test 'Category=Slow'` for the rename burst that overflows the
+directory watcher and the updater's retries when Windows denies deletion.
+
+Use `just test-cli` during development. `just test-publish` publishes
+the NativeAOT executable first. Both default to `smoke`, which
+samples command forwarding and `self` commands. Select `Integration`
+for broader comparisons with stock Git. Other suites are `Formats`,
+`PathQueries`, `CommitDiff`, `StatusOptions`, `WorktreeDiff`, `Listings`
+and `Refresh`. Selecting multiple CLI suites builds once and runs up to
+two suites at a time in separate `pwsh` processes.
 
 Use `just test-portable list` to see groups and script names. Combine
 them with commas, as in `just test-portable diff,WarmStatus`. Overlapping
@@ -582,7 +607,7 @@ selections run each script once. The default `smoke` checks versions,
 disposable worktree. Use a current `just portable` or `just package`
 build. Setup and updater checks need `just package`.
 
-For full coverage, `just test all` runs the unit tests and all eight
+For full coverage, `just test all` runs all managed tests and all eight
 development CLI comparisons. `just test-cli all` runs those comparisons
 alone. Use `just test-publish all` and `just test-portable all` for the
 full NativeAOT and packaged Git suites. The manual Windows CI job keeps
@@ -648,24 +673,40 @@ just test-hot-update @zips
 
 ### Inspecting cache reuse
 
-Use the packaged `cmd/git.exe` explicitly when stock Git is first on
-PATH. From the fork root, point `$repo` at a disposable worktree with
-a populated index. Passive `git fastgit stats --full --json` requests
-leave a stopped service stopped.
+From the fork root, scan an existing Trace2 EVENT JSONL file offline.
+This requires no FastGit build and runs no Git commands.
 
 ```powershell
-$names = & ./contrib/fastgit/scripts/Get-PackageNames.ps1
-$portable = [IO.Path]::GetFileNameWithoutExtension($names.Portable)
-$client = "$PWD\artifacts\dist\$portable\cmd\git.exe"
-$repo = 'D:\Repos\Example'
-& $client -C $repo fastgit stats --full --json
-foreach ($pass in 1..2) {
-    & $client -C $repo --no-optional-locks status --porcelain=v2 -uall
-    & $client -C $repo fastgit stats --full --json
-}
+just audit-trace D:\Temp\fastgit.jsonl
 ```
 
-- Compare the changes in `trackedHits`, `directoryHits` and `indexHits`
+The audit matches `start` and `exit` by session and separates threads
+and repositories. It checks that tracked hit and check counts occur in
+pairs, that `directory/checks` never exceeds `directory/reused` and
+that a complete directory hit visits no directories or paths in the
+same `read_directory` region.
+
+`Covered` counts commands with at least one of these observations.
+Check `TrackedBatches` and `DirectoryBatches` before interpreting a
+zero. A missing category has no measured hit rate. In particular, a
+shallow trace can omit directory data. `IndexWrites` counts Git's
+`write/cache_nr` events. These describe index serialization before
+the final rename. Trace2 does not report single-entry index cache hits.
+
+Exit `0` means complete FastGit evidence showed no rule violation.
+Exit `1` indicates a contradiction and `2` indicates insufficient
+evidence or malformed input. Git's own nonzero exits are counted
+separately. A clean audit cannot establish output or index equivalence.
+
+If evidence is missing, [trace the next planned operation](README.md#怎样确认缓存命中).
+Use the packaged `cmd/git.exe` explicitly if stock Git is first on PATH.
+Set `GIT_TRACE2_EVENT` to the absolute path of a new file outside the
+worktree and `GIT_TRACE2_EVENT_NESTING` to `8` just for that operation.
+Restore both settings afterward. Keep raw traces private as they can
+include paths and arguments.
+
+- `git fastgit stats --full --json` reads counters without starting the
+  service. Compare changes in `trackedHits`, `directoryHits` and `indexHits`
   for the same daemon PID. One Git command can hit several caches and
   still need local checks. `directoryRefreshes` counts
   directory hits that carried dirty paths. `cleanEntries` counts
@@ -674,8 +715,7 @@ foreach ($pass in 1..2) {
   `overflows` and `lastGap` when investigating repeated misses.
   `git fastgit report --json` summarizes logged cache, monitoring and
   lock events. Ordinary fast hits are omitted from the log.
-- Set `GIT_TRACE2_EVENT` to an absolute file outside the worktree for
-  one invocation. In category `fastgit`, compare `tracked/hits` with
+- In Trace2 category `fastgit`, compare `tracked/hits` with
   `tracked/checked` to see how many positions Git reused or checked.
   `directory/hit` marks a complete restore. `directory/reused` and
   `directory/checks` report reused subtrees and check-only decisions.

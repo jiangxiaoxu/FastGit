@@ -109,9 +109,12 @@ for Windows release. Verify downloads against the matching
 `FastGit-<version>-SHA256SUMS` file. Local builds are unsigned.
 
 During development, [test the affected area](contrib/fastgit/BUILD.md#validation).
-`just test` runs managed unit tests. For a built package, `just test-portable`
-runs a smoke test and `just test-portable list` shows the available groups
-and scripts.
+Use `just audit-trace <file>` to check cache activity in an existing
+[Trace2 event log](contrib/fastgit/BUILD.md#inspecting-cache-reuse) offline.
+`just test` runs managed tests except those marked `Category=Slow`.
+Use `just test unit` for all managed tests. For a built package,
+`just test-portable` runs a smoke test and `just test-portable list`
+shows the available groups and scripts.
 
 ## Origin and license
 
