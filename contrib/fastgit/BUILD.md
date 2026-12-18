@@ -58,16 +58,16 @@ Build a release from a clean commit. Each package carries its source at
 original source ZIP path to `just package`. When changing the sources,
 commit them in a Git repository before creating a new release.
 
-The FastGit prefix comes from `VERSION`. For example, a 0.5.15 build
+The FastGit prefix comes from `VERSION`. For example, a 0.5.16 build
 produces these files under `artifacts/dist`:
 
-- `FastGit-0.5.15-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.15-Update-Git-2.56.1.2-64-bit.exe`
-- `FastGit-0.5.15-PortableGit-2.56.1.2-64-bit.zip`
-- `FastGit-0.5.15-SHA256SUMS` with all three hashes
+- `FastGit-0.5.16-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.16-Update-Git-2.56.1.2-64-bit.exe`
+- `FastGit-0.5.16-PortableGit-2.56.1.2-64-bit.zip`
+- `FastGit-0.5.16-SHA256SUMS` with all three hashes
 
 The matching archive in `artifacts/source` is named
-`FastGit-0.5.15-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
+`FastGit-0.5.16-Git-2.56.1.2-64-bit-source.zip`. Package filenames do
 not change the installed Git identity. The local build is unsigned.
 
 ## GitHub release
@@ -510,8 +510,8 @@ It checks unregistered directories, same-version retries, altered files
 and broken links. For a live upgrade, pass the absolute path to a verified
 older FastGit portable ZIP on the same Git base. The test reconstructs
 the installed layout, keeps Git commands running and checks rollback,
-interruption, recovery, daemon replacement and cleanup. Check all nine
-supported upgrade paths for 0.5.15.
+interruption, recovery, daemon replacement and cleanup. Check all ten
+supported upgrade paths for 0.5.16.
 
 ```powershell
 just test-hot-update D:\Releases\FastGit-0.5.6-PortableGit-2.56.1.2-64-bit.zip
@@ -523,6 +523,7 @@ just test-hot-update D:\Releases\FastGit-0.5.11-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.12-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.13-PortableGit-2.56.1.2-64-bit.zip
 just test-hot-update D:\Releases\FastGit-0.5.14-PortableGit-2.56.1.2-64-bit.zip
+just test-hot-update D:\Releases\FastGit-0.5.15-PortableGit-2.56.1.2-64-bit.zip
 ```
 
 ### Inspecting cache reuse
