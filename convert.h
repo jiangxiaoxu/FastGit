@@ -66,7 +66,7 @@ struct checkout_metadata {
 	struct object_id treeish;
 	struct object_id blob;
 #ifdef WITH_FASTGIT
-	/* Only write_entry() can consume a file instead of a buffer. */
+	/* Only a caller writing a new regular file can accept a handle. */
 	struct fastgit_lfs_file *lfs_file;
 #endif
 };

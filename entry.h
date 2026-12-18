@@ -58,6 +58,13 @@ int finish_delayed_checkout(struct checkout *state, int show_progress);
 void unlink_entry(const struct cache_entry *ce, const char *super_prefix);
 
 void *read_blob_entry(const struct cache_entry *ce, size_t *size);
+/*
+ * Convert a blob to working tree format and write it to a newly created,
+ * exclusive file. The caller owns fd. Return 0 on success, -1 on error.
+ */
+int write_worktree_file(struct index_state *istate, const char *path,
+			unsigned int mode, const char *src, size_t len,
+			const struct checkout_metadata *meta, int fd);
 int fstat_checkout_output(int fd, const struct checkout *state, struct stat *st);
 void update_ce_after_write(const struct checkout *state, struct cache_entry *ce,
 			   struct stat *st);

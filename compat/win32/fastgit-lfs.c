@@ -320,14 +320,23 @@ int fastgit_lfs_write(const struct fastgit_lfs_file *file, int fd)
 	 */
 	if (!SetFilePointerEx(file->handle, pos, NULL, FILE_BEGIN) ||
 	    !SetFilePointerEx(dst, pos, NULL, FILE_BEGIN))
-		return -1;
+		goto win_error;
 	while (left) {
 		DWORD got, want = left > (int64_t)sizeof(buf) ?
 			sizeof(buf) : (DWORD)left;
-		if (!ReadFile(file->handle, buf, want, &got, NULL) || !got ||
-		    write_in_full(fd, buf, got) < 0)
+		if (!ReadFile(file->handle, buf, want, &got, NULL))
+			goto win_error;
+		if (!got) {
+			errno = EIO;
+			return -1;
+		}
+		if (write_in_full(fd, buf, got) < 0)
 			return -1;
 		left -= got;
 	}
 	return 0;
+
+win_error:
+	errno = err_win_to_posix(GetLastError());
+	return -1;
 }

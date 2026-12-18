@@ -295,6 +295,50 @@ void update_ce_after_write(const struct checkout *state, struct cache_entry *ce,
 	}
 }
 
+static int write_checkout_data(int fd, const char *src, size_t len,
+			       const struct checkout_metadata *meta MAYBE_UNUSED)
+{
+#ifdef WITH_FASTGIT
+	struct fastgit_lfs_file *file = meta ? meta->lfs_file : NULL;
+
+	if (file && file->handle) {
+		int ret = fastgit_lfs_write(file, fd);
+		fastgit_lfs_release(file);
+		return ret;
+	}
+#endif
+	return write_in_full(fd, src, len) < 0 ? -1 : 0;
+}
+
+int write_worktree_file(struct index_state *istate, const char *path,
+			unsigned int mode MAYBE_UNUSED, const char *src, size_t len,
+			const struct checkout_metadata *meta, int fd)
+{
+	struct strbuf buf = STRBUF_INIT;
+	int ret, saved_errno;
+#ifdef WITH_FASTGIT
+	struct checkout_metadata local = { 0 };
+	struct fastgit_lfs_file file = { 0 };
+
+	if (S_ISREG(mode)) {
+		if (meta)
+			local = *meta;
+		local.lfs_file = &file;
+		meta = &local;
+	}
+#endif
+
+	if (convert_to_working_tree(istate, path, src, len, &buf, meta)) {
+		src = buf.buf;
+		len = buf.len;
+	}
+	ret = write_checkout_data(fd, src, len, meta);
+	saved_errno = errno;
+	strbuf_release(&buf);
+	errno = saved_errno;
+	return ret;
+}
+
 /* Note: ca is used (and required) iff the entry refers to a regular file. */
 static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca,
 		       const struct checkout *state, int to_tempfile,
@@ -306,7 +350,6 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 	char *new_blob;
 	struct strbuf buf = STRBUF_INIT;
 	size_t size;
-	ssize_t wrote;
 	size_t newsize = 0;
 	struct stat st;
 	const struct submodule *sub;
@@ -350,8 +393,7 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 
 	case S_IFREG:
 #ifdef WITH_FASTGIT
-		if (!to_tempfile)
-			meta.lfs_file = &lfs_file;
+		meta.lfs_file = &lfs_file;
 #endif
 		/*
 		 * We do not send the blob in case of a retry, so do not
@@ -410,18 +452,12 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 			return error_errno("unable to create file %s", path);
 		}
 
-#ifdef WITH_FASTGIT
-		if (lfs_file.handle) {
-			wrote = fastgit_lfs_write(&lfs_file, fd);
-			fastgit_lfs_release(&lfs_file);
-		} else
-#endif
-			wrote = write_in_full(fd, new_blob, size);
+		ret = write_checkout_data(fd, new_blob, size, &meta);
 		if (!to_tempfile)
 			fstat_done = fstat_checkout_output(fd, state, &st);
 		close(fd);
 		free(new_blob);
-		if (wrote < 0)
+		if (ret < 0)
 			return error("unable to write file %s", path);
 		break;
 

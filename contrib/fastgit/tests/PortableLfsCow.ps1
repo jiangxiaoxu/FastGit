@@ -165,6 +165,54 @@ function Test-LfsInputs {
 	[File]::Delete($other.Work)
 }
 
+function Test-LfsTargets($Sample) {
+	# Reuse the staged addition. No checkout hook may rewrite the results.
+	$name = $Sample.Name
+	$patch = "$sandbox/new.patch"
+	$data = Invoke-LfsGit @('diff', '--cached', '--full-index', '--', $name) -PassThru
+	[File]::WriteAllBytes($patch, $data.Stdout)
+	[File]::WriteAllText("$sandbox/no-hooks", '')
+	foreach ($mode in 'default', 'disabled', 'stock') {
+		if ($mode -eq 'stock' -and !$Git) { continue }
+		$program = if ($mode -eq 'stock') { $Git } else { $portable }
+		$clone = $mode -eq 'default'
+		$extra = @{
+			TMPDIR = $sandbox
+			GIT_CONFIG_COUNT = '1'
+			GIT_CONFIG_KEY_0 = 'core.hooksPath'
+			GIT_CONFIG_VALUE_0 = "$sandbox/no-hooks"
+		}
+		if ($mode -eq 'disabled') { $extra.FASTGIT_LFS_COW = '0' }
+		$null = Invoke-LfsGit @('restore', '--staged', '--', $name)
+		[File]::Delete($Sample.Work)
+		$apply = 'apply', '--ignore-whitespace', '--3way', $patch
+		$null = Invoke-LfsGit $apply $extra $program
+		Assert-LfsPair $Sample "$mode apply" $clone
+		if ((Invoke-LfsGit @('cat-file', 'blob', ":$name")) -cne $Sample.Pointer) {
+			throw "$mode apply staged the wrong pointer"
+		}
+
+		$checkout = 'checkout-index', '--temp', '--', $name
+		$record = Invoke-LfsGit $checkout $extra $program
+		if ($record.TrimEnd() -cnotmatch '^(\.merge_file_[a-zA-Z0-9]{6})\t(.+)$' -or
+			$Matches[2] -cne $name) {
+			throw "Unexpected checkout-index result: $record"
+		}
+		$temp = $Sample.PSObject.Copy()
+		$temp.Work = "$repo/$($Matches[1])"
+		Assert-LfsPair $temp "$mode checkout-index --temp" $clone
+		[File]::Delete($temp.Work)
+
+		# Force a fresh temporary blob. Retain its file ID across Git's cleanup.
+		[File]::Delete($Sample.Work)
+		$tool = '-c', 'difftool.capture.cmd=ln -- "$REMOTE" "$MERGED"',
+			'difftool', '--tool=capture', '--no-prompt', '--trust-exit-code',
+			'--cached', '--', $name
+		$null = Invoke-LfsGit $tool $extra $program
+		Assert-LfsPair $Sample "$mode difftool" $clone
+	}
+}
+
 function Test-DiffClean {
 	$random = [Random]::new(219)
 	$base = New-LfsSample 'preview.bin' 64KB
@@ -215,6 +263,7 @@ function Test-DiffClean {
 		}
 		$base = $edit
 	}
+	Test-LfsTargets $base
 	$null = Invoke-LfsGit @('restore', '--staged', '--', $base.Name)
 	[File]::Delete($base.Work)
 }

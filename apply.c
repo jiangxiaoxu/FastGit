@@ -4529,7 +4529,6 @@ static int try_create_file(struct apply_state *state, const char *path,
 			   unsigned long size)
 {
 	int fd, res;
-	struct strbuf nbuf = STRBUF_INIT;
 
 	if (S_ISGITLINK(mode)) {
 		struct stat st;
@@ -4548,20 +4547,15 @@ static int try_create_file(struct apply_state *state, const char *path,
 	if (fd < 0)
 		return 1;
 
-	if (convert_to_working_tree(state->repo->index, path, buf, size, &nbuf, NULL)) {
-		size = nbuf.len;
-		buf  = nbuf.buf;
-	}
-
-	res = write_in_full(fd, buf, size) < 0;
+	res = write_worktree_file(state->repo->index, path, mode, buf, size,
+				  NULL, fd);
 	if (res)
 		error_errno(_("failed to write to '%s'"), path);
-	strbuf_release(&nbuf);
 
 	if (close(fd) < 0 && !res)
 		return error_errno(_("closing file '%s'"), path);
 
-	return res ? -1 : 0;
+	return res;
 }
 
 /*

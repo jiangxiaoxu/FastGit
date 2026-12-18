@@ -7,7 +7,7 @@ struct strbuf;
 
 #define FASTGIT_LFS_MIN_SIZE 65536
 
-/* Owned by write_entry() only after the filter's final success. */
+/* The writer takes ownership only after the filter's final success. */
 struct fastgit_lfs_file {
 	HANDLE handle;
 	int64_t size;

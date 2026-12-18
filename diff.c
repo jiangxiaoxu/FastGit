@@ -10,6 +10,7 @@
 #include "base85.h"
 #include "config.h"
 #include "convert.h"
+#include "entry.h"
 #include "environment.h"
 #include "gettext.h"
 #include "tempfile.h"
@@ -4648,7 +4649,6 @@ static void prep_temp_blob(struct index_state *istate,
 			   const struct object_id *oid,
 			   int mode)
 {
-	struct strbuf buf = STRBUF_INIT;
 	char *path_dup = xstrdup(path);
 	const char *base = basename(path_dup);
 	struct checkout_metadata meta;
@@ -4658,18 +4658,13 @@ static void prep_temp_blob(struct index_state *istate,
 	temp->tempfile = mks_tempfile_dt("git-blob-XXXXXX", base);
 	if (!temp->tempfile)
 		die_errno("unable to create temp-file");
-	if (convert_to_working_tree(istate, path,
-			(const char *)blob, (size_t)size, &buf, &meta)) {
-		blob = buf.buf;
-		size = buf.len;
-	}
-	if (write_in_full(temp->tempfile->fd, blob, size) < 0 ||
+	if (write_worktree_file(istate, path, mode, blob, size, &meta,
+				temp->tempfile->fd) < 0 ||
 	    close_tempfile_gently(temp->tempfile))
 		die_errno("unable to write temp-file");
 	temp->name = get_tempfile_path(temp->tempfile);
 	oid_to_hex_r(temp->hex, oid);
 	xsnprintf(temp->mode, sizeof(temp->mode), "%06o", mode);
-	strbuf_release(&buf);
 	free(path_dup);
 }
 
