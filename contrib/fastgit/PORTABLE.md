@@ -191,8 +191,8 @@ PID, memory use, CPU settings, monitoring and cache activity. Neither
 starts or restarts the daemon. Add `--full` for detailed counters and
 `--json` to either view for JSON. With no daemon, JSON reports
 `"running": false`, `clientVersion` and `"daemonVersion": null`.
-After a [hot update](#hot-update), the client and daemon versions
-may differ and an older daemon may omit newer fields.
+After a [hot update](#hot-update), a stopped daemon is normal until
+the next query that starts the cache.
 
 - `git fastgit start` starts the service without scanning.
 - `git fastgit cache invalidate` clears cached data and watches.
@@ -356,9 +356,13 @@ deselected Git LFS during setup, it stays uninstalled.
 
 Running commands can finish with their loaded code. Files switch one at
 a time, so wait for success before starting new commands. Then check
-`git --version`. The updater leaves running daemons alone. To switch
-the cache service immediately, run `git fastgit restart` in the worktree.
-No worktree scan is needed.
+`git --version`.
+
+Once the update commits, the installer asks older FastGit daemons for
+this installation to exit normally. Git commands and Git's built-in
+FSMonitor keep running. The new daemon starts on demand in each
+worktree. No manual restart is needed. A warning about a remaining
+daemon does not roll back the update.
 
 For a direct hot update, pass `/HOTUPDATE` to the installer. Use
 `/DIR="C:\Program Files\Git"` to select the registered copy. Silent

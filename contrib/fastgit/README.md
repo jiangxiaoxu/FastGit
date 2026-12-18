@@ -11,6 +11,8 @@ FastGit 在 Windows x64 上为 Git for Windows 提供工作树和索引数据缓
 
 集成版包含 Git for Windows, 无需另装 Git 或 .NET 运行时. 新装和升级使用同一个[安装包](https://github.com/jiangxiaoxu/FastGit/releases/latest). 如果安装向导提供 [Hot update](PORTABLE.md#hot-update), 可保留设置并让正在运行的 Git 命令继续执行. 安装完成后打开新终端. 安装选项和 [Git LFS 的 ReFS 优化](PORTABLE.md#git-lfs-on-refs)见[发行版手册](PORTABLE.md).
 
+热更新成功后, 安装程序只请求当前安装目录对应的旧版 FastGit 服务正常退出. 各工作树按需启动新服务, 无需手动重启.
+
 在目标工作树根目录运行以下命令. 如果有多个 Git, 先确认 `git --version` 显示 FastGit 标记. 从其他目录调用时, 在 `git` 后加 `-C D:\Repos\Example`.
 
 ```powershell

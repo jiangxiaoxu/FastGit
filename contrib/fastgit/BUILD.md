@@ -160,6 +160,9 @@ first rename, replaces files individually, publishes `fastgit-daemon.build`
 last and updates the registered FastGit version. After verification the
 journal becomes a cleanup receipt. Interrupted updates can restore the
 previous files and version. Old processes may hold backups until they exit.
+After committing a replacement, the updater signals only older FastGit
+daemons for this installation. It waits once for the group and warns
+if any remain. This step cannot roll back the update.
 See [Hot update](PORTABLE.md#hot-update) for recovery and cleanup.
 
 ## Git LFS data paths

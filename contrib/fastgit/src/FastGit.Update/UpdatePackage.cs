@@ -9,7 +9,7 @@ internal sealed class UpdatePackage : IDisposable
 {
     private const string Git = "ucrt64/bin/git.exe";
     private const string Client = "ucrt64/bin/fastgit-client.dll";
-    private const string Daemon = "ucrt64/libexec/fastgit/fastgit-daemon.exe";
+    internal const string Daemon = "ucrt64/libexec/fastgit/fastgit-daemon.exe";
     private const string Lfs = "ucrt64/bin/git-lfs.exe";
     private const string Build = "ucrt64/libexec/fastgit/fastgit-daemon.build";
     private const string Guide = "ucrt64/bin/git-update-git-for-windows";

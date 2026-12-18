@@ -101,6 +101,7 @@ internal static partial class Program
                     : $"FastGit {Version} is already installed."
             };
             message += "\n" + target.Root;
+            if (result.DaemonWarning != null) message += "\n" + result.DaemonWarning;
             if (result.PendingCleanup > 0)
                 message += $"\n{result.PendingCleanup} old files remain. " +
                     "Retry /HOTUPDATE after the old commands exit, or let the next update retry.";

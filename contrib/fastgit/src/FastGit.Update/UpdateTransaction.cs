@@ -39,7 +39,11 @@ internal static partial class UpdateTransaction
             }
             throw;
         }
-        return new(true, CleanupReceipts(root));
+        // Only a committed update may retire services. A busy daemon must
+        // never trigger rollback or prevent cleanup of unrelated backups.
+        var daemon = plan.Files.FirstOrDefault(file => file.Path == UpdatePackage.Daemon);
+        string? warning = daemon == null ? null : DaemonRetirement.Retire(root, daemon.NewHash);
+        return new(true, CleanupReceipts(root), warning);
     }
 
     internal static UpdateJournal Prepare(string root, UpdatePlan plan,
