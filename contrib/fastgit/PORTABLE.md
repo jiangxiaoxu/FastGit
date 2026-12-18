@@ -41,14 +41,14 @@ you deselected Git LFS during setup.
 .\cmd\git.exe -C D:\Repos\Example fastgit stats
 ```
 
-The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.16)`.
+The first command reports `git version 2.56.1.windows.2 (FastGit 0.5.17)`.
 Use `git version --build-options` for build details. To use portable Git
 by name in just the current shell, run
 `$env:Path = (Resolve-Path .\cmd).Path + ';' + $env:Path`.
 
 ## Git LFS on ReFS
 
-The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.16`.
+The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.17`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
 of 64 KiB or more, `git add`, working-tree diff previews and ordinary
 checkouts can share data blocks with the local LFS object on the same
@@ -357,7 +357,7 @@ Verify your new FastGit package against its published SHA-256 checksum.
 
 ### Hot update
 
-FastGit 0.5.16 can update registered copies of FastGit 0.5.6 through 0.5.15
+FastGit 0.5.17 can update registered copies of FastGit 0.5.6 through 0.5.16
 on Git for Windows `2.56.1.windows.2`. Choose **Hot update** when the
 installer offers it. If you have the standalone Update EXE, double-click
 it and confirm the installation path. Both use the same offline updater.
@@ -386,7 +386,7 @@ to change an all-users installation. `--check` inspects
 the installation without changing it. `--apply` runs without a prompt.
 
 ```powershell
-$update = '.\FastGit-0.5.16-Update-Git-2.56.1.2-64-bit.exe'
+$update = '.\FastGit-0.5.17-Update-Git-2.56.1.2-64-bit.exe'
 & $update --check
 if ($LASTEXITCODE -eq 0) { & $update --apply }
 ```
