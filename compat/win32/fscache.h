@@ -30,6 +30,21 @@ struct fscache;
 struct fscache *fscache_getcache(void);
 #define getcache_fscache() fscache_getcache()
 
+#ifdef WITH_FASTGIT
+struct fscache_path {
+	const char *name;
+	unsigned int len;
+};
+
+struct fscache_batch;
+struct fscache *fscache_begin_prefetch(void);
+struct fscache_batch *fscache_prefetch(struct fscache *cache,
+				      const struct fscache_path *paths, size_t nr);
+size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
+			      size_t *attempted);
+size_t fscache_end_prefetch(struct fscache *cache);
+#endif
+
 void fscache_merge(struct fscache *dest);
 #define merge_fscache(dest) fscache_merge(dest)
 

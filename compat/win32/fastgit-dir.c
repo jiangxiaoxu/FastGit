@@ -1,5 +1,6 @@
 #include "../../git-compat-util.h"
 #include "../../abspath.h"
+#include "../../config.h"
 #include "../../dir.h"
 #include "../../environment.h"
 #include "../../lockfile.h"
@@ -8,8 +9,10 @@
 #include "../../repository.h"
 #include "../../string-list.h"
 #include "../../symlinks.h"
+#include "../../thread-utils.h"
 #include "../../trace2.h"
 #include "fastgit.h"
+#include "wsl.h"
 
 #define DIRECTORY_LIMIT (64 * 1024 * 1024)
 #define CHECKED_LIMIT (96 * 1024 * 1024)
@@ -21,6 +24,7 @@ struct fastgit_directory {
 	int listing, writable, unsafe, begun;
 	int scoped, reuse_walks;
 	struct index_state *index;
+	struct fscache *prefetch;
 	struct fastgit_view view;
 	struct strbuf inputs;
 	struct string_list nested;
@@ -744,6 +748,98 @@ static int clean_prefix(struct fastgit_directory *cache, const char *path,
 	return clean_scope(cache, path, len) == 1;
 }
 
+struct prefetch_worker {
+	pthread_t thread;
+	struct fscache *cache;
+	const struct fscache_path *paths;
+	size_t nr;
+	struct fscache_batch *batch;
+};
+
+static void *prefetch_worker(void *arg)
+{
+	struct prefetch_worker *worker = arg;
+
+	worker->batch = fscache_prefetch(worker->cache, worker->paths, worker->nr);
+	return NULL;
+}
+
+/* The tracked preload cannot lend us listings from before this ticket.
+ * Use the sorted index only to predict directories. Git still decides
+ * which ones to visit and reads the ignore files during its own walk. */
+static void prefetch_directories(struct fastgit_directory *cache)
+{
+	struct prefetch_worker workers[4];
+	struct fscache_path *paths = NULL;
+	struct index_state *istate = cache->index;
+	const char *previous = "";
+	size_t alloc = 0, nr = 0, count, started = 0, attempted = 0, done = 0;
+	int preload = 1, saved_errno = errno;
+
+	if (!HAVE_THREADS || istate->cache_nr < 1000 || !core_fscache ||
+	    !is_fscache_enabled(".") || use_optional_locks())
+		return;
+	repo_config_get_bool(istate->repo, "core.preloadindex", &preload);
+	if (!preload)
+		return;
+	for (unsigned int i = 0; i < istate->cache_nr; i++) {
+		const struct cache_entry *ce = istate->cache[i];
+		const char *p = ce->name;
+
+		if (!ce_uptodate(ce) || !S_ISREG(ce->ce_mode) || ce_stage(ce) ||
+		    ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE | CE_INTENT_TO_ADD |
+				    CE_REMOVE | CE_UPDATE | CE_ADDED))
+			continue;
+		while (*p && *p == *previous) {
+			p++;
+			previous++;
+		}
+		previous = ce->name;
+		for (; (p = strchr(p, '/')); p++) {
+			ALLOC_GROW(paths, nr + 1, alloc);
+			paths[nr].name = ce->name;
+			paths[nr++].len = p - ce->name;
+		}
+	}
+	count = min(nr / 256, ARRAY_SIZE(workers));
+	if (count < 2)
+		goto out;
+	/* Resolve lazy Windows settings on the calling thread. */
+	are_long_paths_enabled();
+	are_wsl_compatible_mode_bits_enabled();
+	is_inside_windows_container();
+	cache->prefetch = fscache_begin_prefetch();
+	if (!cache->prefetch) {
+		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_watch_error",
+				   GetLastError());
+		goto out;
+	}
+	trace2_region_enter("fastgit", "directory-prefetch", istate->repo);
+	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_candidates", nr);
+	for (; started < count; started++) {
+		struct prefetch_worker *worker = workers + started;
+		size_t begin = nr * started / count;
+
+		worker->cache = cache->prefetch;
+		worker->paths = paths + begin;
+		worker->nr = nr * (started + 1) / count - begin;
+		if (pthread_create(&worker->thread, NULL, prefetch_worker, worker))
+			break;
+	}
+	for (size_t i = 0; i < started; i++)
+		if (pthread_join(workers[i].thread, NULL))
+			die("unable to join directory prefetch");
+	for (size_t i = 0; i < started; i++)
+		done += fscache_accept_prefetch(cache->prefetch, workers[i].batch, &attempted);
+	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_workers", started);
+	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_attempted", attempted);
+	trace2_data_intmax("fastgit", istate->repo, "directory/prefetched", done);
+	trace2_region_leave("fastgit", "directory-prefetch", istate->repo);
+out:
+	free(paths);
+	errno = saved_errno;
+}
+
 int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 			   const char *path, int len, const struct pathspec *ps)
 {
@@ -789,6 +885,9 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	 * collect complete rule evidence directly from the native walk. */
 	if (dir->untracked && !cache->writable)
 		dir->untracked = NULL;
+	if (!cache->view.hit && !cache->listing && !cache->writable &&
+	    !len && !ps->nr && !(dir->flags & DIR_SHOW_IGNORED_TOO))
+		prefetch_directories(cache);
 	return 0;
 }
 
@@ -862,6 +961,11 @@ void fastgit_store_directory(struct dir_struct *dir)
 	if (!cache || !cache->begun)
 		return;
 	fastgit_end_others(dir);
+	if (cache->prefetch) {
+		size_t unused = fscache_end_prefetch(cache->prefetch);
+
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_unused", unused);
+	}
 	trace2_data_intmax("fastgit", NULL, "directory/reused", cache->reused);
 	trace2_data_intmax("fastgit", NULL, "directory/checks", cache->reused_checks);
 	if (cache->unsafe || !dir->internal.visited_directories ||

@@ -5,6 +5,9 @@
 #include "../../dir.h"
 #include "../../abspath.h"
 #include "../../trace.h"
+#ifdef WITH_FASTGIT
+#include "../../trace2.h"
+#endif
 #include "config.h"
 #include "../../mem-pool.h"
 #include "ntifs.h"
@@ -23,6 +26,12 @@ CRITICAL_SECTION fscache_cs;
 struct fscache {
 	volatile long enabled;
 	struct hashmap map;
+#ifdef WITH_FASTGIT
+	struct hashmap prefetched;
+	HANDLE prefetch_watch;
+	volatile LONG prefetch_stop;
+	size_t prefetch_remaining;
+#endif
 	struct mem_pool mem_pool;
 	unsigned int lstat_requests;
 	unsigned int opendir_requests;
@@ -268,7 +277,7 @@ static struct fsentry *fseentry_create_entry(struct fscache *cache,
  * directory (not "."!).
  */
 static struct fsentry *fsentry_create_list(struct fscache *cache, const struct fsentry *dir,
-					   int *dir_not_found)
+					   int *dir_not_found, int speculative)
 {
 	wchar_t pattern[MAX_LONG_PATH];
 	NTSTATUS status;
@@ -331,14 +340,30 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 		}
 		goto Error;
 	}
+	/* One buffer is enough for most tracked directories. An ignored tree
+	 * with a tracked placeholder need not be scanned speculatively.
+	 * Probe with a separate buffer on the same handle: a full first page
+	 * alone never proves that enumeration has finished. */
+	if (speculative) {
+		if (status || !iosb.Information ||
+		    NtQueryDirectoryFile(h, NULL, 0, 0, &iosb, pattern, sizeof(pattern),
+					 FileFullDirectoryInformation, TRUE, NULL, FALSE)
+			    != STATUS_NO_MORE_FILES)
+			goto discard;
+	}
 	di = (PFILE_FULL_DIR_INFORMATION)(cache->buffer);
 	for (;;) {
-
+		/* Read ignore-file stat and contents together in the foreground. */
+		if (speculative && di->FileNameLength == 10 * sizeof(WCHAR) &&
+		    CompareStringOrdinal(di->FileName, 10, L".gitignore", 10, TRUE) == CSTR_EQUAL)
+			goto discard;
 		*phead = fseentry_create_entry(cache, list, di);
 		phead = &(*phead)->next;
 
 		/* If there is no offset in the entry, the buffer has been exhausted. */
 		if (di->NextEntryOffset == 0) {
+			if (speculative)
+				break;
 			status = NtQueryDirectoryFile(h, NULL, 0, 0, &iosb, cache->buffer,
 				sizeof(cache->buffer), FileFullDirectoryInformation, FALSE, NULL, FALSE);
 			if (!NT_SUCCESS(status)) {
@@ -362,10 +387,126 @@ Error:
 	trace_printf_key(&trace_fscache,
 			 "fscache: status(%ld) unable to query directory "
 			 "contents '%s'\n", status, dir->dirent.d_name);
+discard:
 	CloseHandle(h);
 	fsentry_release(list);
 	return NULL;
 }
+
+#ifdef WITH_FASTGIT
+/* The foreground walk chooses the spelling and order of directory names.
+ * Keep speculative listings out of its case-folded cache until it asks
+ * for that exact name. Only complete, successful enumerations qualify. */
+static int compare_prefetch(void *unused UNUSED, const struct fsentry *a,
+			    const struct fsentry *b, void *keydata UNUSED)
+{
+	return strcmp(a->dirent.d_name, b->dirent.d_name);
+}
+
+struct fscache *fscache_begin_prefetch(void)
+{
+	struct fscache *cache = fscache_getcache();
+	HANDLE watch = FindFirstChangeNotificationW(L".", TRUE,
+		FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+		FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
+		FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION |
+		FILE_NOTIFY_CHANGE_SECURITY);
+
+	if (watch == INVALID_HANDLE_VALUE)
+		return NULL;
+	cache->prefetch_watch = watch;
+	hashmap_init(&cache->prefetched, (hashmap_cmp_fn)compare_prefetch, NULL, 0);
+	return cache;
+}
+
+struct fscache_batch {
+	struct fscache local;
+	struct fsentry **lists;
+	size_t count, attempted;
+};
+
+/* The watch is never rearmed. Latch the first change (-1) or Windows
+ * error so a single failed wait invalidates every worker's predictions. */
+static int prefetch_stopped(struct fscache *cache)
+{
+	DWORD wait;
+	LONG reason;
+
+	if (InterlockedCompareExchange(&cache->prefetch_stop, 0, 0))
+		return 1;
+	wait = WaitForSingleObject(cache->prefetch_watch, 0);
+	if (wait == WAIT_TIMEOUT)
+		return 0;
+	reason = wait == WAIT_OBJECT_0 ? -1 : (LONG)GetLastError();
+	InterlockedCompareExchange(&cache->prefetch_stop,
+				   reason ? reason : ERROR_GEN_FAILURE, 0);
+	return 1;
+}
+
+struct fscache_batch *fscache_prefetch(struct fscache *cache,
+				      const struct fscache_path *paths, size_t nr)
+{
+	struct fscache_batch *batch;
+	struct heap_fsentry key;
+	size_t budget = max(8 * 1024 * 1024, st_mult(nr, 2048));
+
+	CALLOC_ARRAY(batch, 1);
+	mem_pool_init(&batch->local.mem_pool, 0);
+	ALLOC_ARRAY(batch->lists, nr);
+	for (size_t i = 0; i < nr; i++) {
+		struct fsentry *list;
+		int missing;
+
+		/* Bound speculative storage, including directories Git may ignore. */
+		if (batch->local.mem_pool.pool_alloc >= budget ||
+		    (!(i % 64) && prefetch_stopped(cache)))
+			break;
+		if (paths[i].len >= MAX_LONG_PATH)
+			continue;
+		fsentry_init(&key.u.ent, NULL, paths[i].name, paths[i].len);
+		batch->attempted++;
+		list = fsentry_create_list(&batch->local, &key.u.ent, &missing, 1);
+		if (list)
+			batch->lists[batch->count++] = list;
+	}
+	return batch;
+}
+
+/* Only the joining thread changes the destination or owns the watch. */
+size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
+			      size_t *attempted)
+{
+	size_t count = batch->count;
+
+	*attempted += batch->attempted;
+	cache->prefetch_remaining += count;
+	if (prefetch_stopped(cache)) {
+		if (batch->local.mem_pool.mp_block)
+			mem_pool_discard(&batch->local.mem_pool, 0);
+	} else {
+		for (size_t i = 0; i < count; i++)
+			hashmap_add(&cache->prefetched, &batch->lists[i]->ent);
+		mem_pool_combine(&cache->mem_pool, &batch->local.mem_pool);
+	}
+	free(batch->lists);
+	free(batch);
+	return count;
+}
+
+size_t fscache_end_prefetch(struct fscache *cache)
+{
+	size_t unused = cache->prefetch_remaining;
+
+	if (cache->prefetch_watch) {
+		FindCloseChangeNotification(cache->prefetch_watch);
+		cache->prefetch_watch = NULL;
+	}
+	cache->prefetch_stop = 0;
+	cache->prefetch_remaining = 0;
+	hashmap_clear(&cache->prefetched);
+	return unused;
+}
+#endif
 
 /*
  * Adds a directory listing to the cache.
@@ -387,6 +528,9 @@ static void fscache_clear(struct fscache *cache)
 	mem_pool_discard(&cache->mem_pool, 0);
 	mem_pool_init(&cache->mem_pool, 0);
 	hashmap_clear(&cache->map);
+#ifdef WITH_FASTGIT
+	fscache_end_prefetch(cache);
+#endif
 	hashmap_init(&cache->map, (hashmap_cmp_fn)fsentry_cmp, NULL, 0);
 	cache->lstat_requests = cache->opendir_requests = 0;
 	cache->fscache_misses = cache->fscache_requests = 0;
@@ -413,6 +557,7 @@ int fscache_enabled(const char *path)
 static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 {
 	struct fsentry *fse;
+	struct fsentry *directory = key->list ? key->list : key;
 	int dir_not_found;
 
 	cache->fscache_requests++;
@@ -439,7 +584,28 @@ static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 	}
 
 	/* create the directory listing */
-	fse = fsentry_create_list(cache, key->list ? key->list : key, &dir_not_found);
+#ifdef WITH_FASTGIT
+	if (cache->prefetch_watch) {
+		/* A rename between directories must not be hidden by a listing
+		 * obtained before Git reached its source or destination. */
+		if (!prefetch_stopped(cache)) {
+			fse = hashmap_remove_entry(&cache->prefetched, directory, ent, NULL);
+			if (fse)
+				cache->prefetch_remaining--;
+		} else {
+			if (cache->prefetch_stop == -1)
+				trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed",
+						   cache->prefetch_remaining);
+			else
+				trace2_data_intmax("fastgit", NULL, "directory/prefetch_watch_error",
+						   cache->prefetch_stop);
+			FindCloseChangeNotification(cache->prefetch_watch);
+			cache->prefetch_watch = NULL;
+		}
+	}
+#endif
+	if (!fse)
+		fse = fsentry_create_list(cache, directory, &dir_not_found, 0);
 
 	/* leave on error (errno set by fsentry_create_list) */
 	if (!fse) {
@@ -564,6 +730,9 @@ void fscache_disable(void)
 			cache->fscache_requests, cache->fscache_misses);
 		mem_pool_discard(&cache->mem_pool, 0);
 		hashmap_clear(&cache->map);
+#ifdef WITH_FASTGIT
+		fscache_end_prefetch(cache);
+#endif
 		free(cache);
 	}
 

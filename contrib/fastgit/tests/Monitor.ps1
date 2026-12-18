@@ -63,6 +63,43 @@ function Test-ShortDirectory([string]$Repo) {
     $null = Invoke-Program $client @('fastgit', 'stop')
 }
 
+function Test-DirectoryPrefetch([string]$Repo) {
+    $query = @('-c', 'core.fscache=true') + $readOnly
+    $index = "$repo/.git/index"
+    $initial = [IO.File]::ReadAllBytes($index)
+    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
+    $extra = "$repo/Assets/Models/Group-1/new.uasset"
+    foreach ($step in 'cold', 'partial', 'hot') {
+        if ($step -eq 'partial') { [IO.File]::WriteAllText($extra, 'new') }
+        $want = Invoke-Native ($scan + $status)
+        [IO.File]::WriteAllText($trace, '')
+        $got = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
+        Assert-ProgramEqual $got $want "directory prefetch $step"
+        if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+            ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
+            throw "Index changed during $step directory check"
+        }
+        $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
+        if ($step -eq 'cold') {
+            # Both parents and all 513 leaves are predicted. The parent
+            # listing may need more than one buffer and be read by Git.
+            $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
+            $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
+            if ($attempted -ne 515 -or $null -eq $unused -or
+                $ready - $unused -lt 513 -or
+                (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
+                throw "Incomplete prefetch. Tried $attempted, ready $ready, unused $unused"
+            }
+        } elseif ($null -ne $attempted -or
+            ($step -eq 'partial' -and (Get-FastGitTraceValue $trace 'directory/reused') -lt 1) -or
+            ($step -eq 'hot' -and (Get-FastGitTraceValue $trace 'directory/hit') -ne 1)) {
+            throw "Expected $step directory reuse without prefetch"
+        }
+    }
+    [IO.File]::Delete($extra)
+    $null = Invoke-Program $client @('fastgit', 'stop')
+}
+
 function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $null = [IO.Directory]::CreateDirectory($repo)
     $null = Invoke-Native @('init', '-q', '-b', 'main')
@@ -79,6 +116,7 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     }
     $null = Invoke-Native @('add', '--', 'Assets')
     $null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+    Test-DirectoryPrefetch $repo
     $null = [IO.Directory]::CreateDirectory("$repo/.git/hooks")
     [IO.File]::WriteAllText("$repo/.git/hooks/frozen", $Hook)
     $notify = $Hook + "printf 'Assets/Models/Group-%s/\0' 1 2 3 4`n"
