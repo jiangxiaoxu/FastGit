@@ -60,7 +60,10 @@ internal sealed partial class Repository(string root) : IDisposable
                 return new(default, existing, refs, [], []);
             }
 
-            string key = Convert.ToHexString(request.Key);
+            bool pair = request.Kind == CacheKind.Directory &&
+                request.Key.Length == CacheProtocol.DirectoryPairSize;
+            string key = Convert.ToHexString(request.Key.AsSpan(0,
+                pair ? CacheProtocol.KeySize : request.Key.Length));
             byte[]? data;
             byte[] dirty = [];
             switch (request.Kind)
@@ -89,7 +92,16 @@ internal sealed partial class Repository(string root) : IDisposable
                         directoryMisses++;
                         return null;
                     }
-                    data = directories.Get(key, out dirty);
+                    // Prefer a complete result before encoding any dirty
+                    // paths. Borrowing never retires changes in either view.
+                    data = pair ? directories.GetClean(key) : null;
+                    if (data == null && pair && directories.GetClean(
+                        Convert.ToHexString(request.Key.AsSpan(CacheProtocol.KeySize))) is { } borrowed)
+                    {
+                        directoryHits++;
+                        return new(default, true, refs, borrowed, []);
+                    }
+                    data ??= directories.Get(key, out dirty);
                     if (data == null) directoryMisses++;
                     else
                     {
@@ -125,9 +137,9 @@ internal sealed partial class Repository(string root) : IDisposable
                 return false;
             // Do not allow a concurrent Begin or a writer probe to consume
             // changes needed to verify this fill, including outside aliases.
-            if (!Drain(WatchRead.Publish) || checkIndex ||
+            if (!Drain(WatchRead.Publish) ||
                 fills.Take(pid, token, out var changed, out var delta) is not { } ticket ||
-                !CurrentIndex(layout))
+                !ReadIndex(layout, version, out _))
                 return false;
             if (ticket.Kind == CacheKind.Tracked)
             {

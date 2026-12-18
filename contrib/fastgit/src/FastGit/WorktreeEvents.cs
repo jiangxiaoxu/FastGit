@@ -65,24 +65,28 @@ internal sealed partial class Repository
             Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase);
             return false;
         }
-        if (changes.Index)
-        {
-            checkIndex = true;
-            fills.Clear();
-        }
-        if (changes.Rules) DropDirectories();
-        if (changes.Paths.Count > 0)
-        {
-            tracked?.Invalidate(changes.Paths);
-            fills.Observe(changes.Paths);
-            if (changes.ListingWrite == null) directories.Invalidate(changes.Paths);
-        }
+        ApplyChanges(changes);
         return true;
 
         void Observe(UInt128 id)
         {
             tracked?.Invalidate(id);
             fills.Observe(id);
+        }
+    }
+
+    // The journal has already revoked affected file IDs. An index
+    // notification alone requires a reread before publishing, but the
+    // same on-disk version can still accept a fully observed walk.
+    internal void ApplyChanges(Changes changes)
+    {
+        if (changes.Index) checkIndex = true;
+        if (changes.Rules) DropDirectories();
+        if (changes.Paths.Count > 0)
+        {
+            tracked?.Invalidate(changes.Paths);
+            fills.Observe(changes.Paths);
+            if (changes.ListingWrite == null) directories.Invalidate(changes.Paths);
         }
     }
 

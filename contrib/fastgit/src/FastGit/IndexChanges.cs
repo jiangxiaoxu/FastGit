@@ -2,15 +2,43 @@ namespace FastGit;
 
 internal sealed partial class Repository
 {
-    private static FileStream OpenIndex(RepositoryLayout target) =>
-        new(target.IndexPath, FileMode.Open, FileAccess.Read,
-            FileShare.Read | FileShare.Delete, 1, FileOptions.SequentialScan);
+    // Keep observing worktree changes across an index read failure.
+    // Probes must wait for a full reread and old fills cannot publish.
+    private bool RejectIndex(IndexVersion? actual = null)
+    {
+        // A late reader may still be using a previous index. Decline
+        // just that reader if the file still matches our generation.
+        if (index != null && (actual == version.Metadata || actual == version))
+            return false;
+        checkIndex = true;
+        fills.Clear();
+        return false;
+    }
+
+    private static FileStream? OpenIndex(RepositoryLayout target, out IndexVersion actual)
+    {
+        FileStream? file = null;
+        try
+        {
+            file = new(target.IndexPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete, 1, FileOptions.SequentialScan);
+            actual = FileIdentity.IndexVersionOf(file, target.HashLength);
+            return file;
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            file?.Dispose();
+            actual = default;
+            return null;
+        }
+    }
 
     private bool CurrentIndex(RepositoryLayout target)
     {
         if (index == null || checkIndex) return false;
-        using var file = OpenIndex(target);
-        return FileIdentity.IndexVersionOf(file, target.HashLength) == version.Metadata;
+        using var file = OpenIndex(target, out var actual);
+        if (file == null || actual != version.Metadata) return RejectIndex();
+        return true;
     }
 
     // The reader and the publisher each check identity on a real handle.
@@ -18,10 +46,10 @@ internal sealed partial class Repository
     private bool ReadIndex(RepositoryLayout target, IndexVersion? request, out bool existing)
     {
         existing = false;
-        using var file = OpenIndex(target);
-        var actual = FileIdentity.IndexVersionOf(file, target.HashLength);
+        using var file = OpenIndex(target, out var actual);
+        if (file == null) return RejectIndex();
         if (request is { } expected && expected.Metadata != actual)
-            return false;
+            return RejectIndex(actual);
 
         if (index != null && !checkIndex && version.Metadata == actual &&
             (request == null || request == version))
@@ -30,14 +58,28 @@ internal sealed partial class Repository
             return true;
         }
 
-        var retired = spare;
-        spare = null;
-        var next = GitIndex.Read(file, target.HashLength, index, retired, out var changed);
-        var loaded = actual.WithData(next);
-        if (FileIdentity.IndexVersionOf(file, target.HashLength) != actual ||
-            FileIdentity.At(target.IndexPath) != actual.Id ||
-            request != null && request != loaded)
-            return false;
+        GitIndex next;
+        IndexVersion loaded;
+        HashSet<string>? changed;
+        try
+        {
+            var retired = spare;
+            spare = null;
+            next = GitIndex.Read(file, target.HashLength, index, retired, out changed);
+            loaded = actual.WithData(next);
+            if (FileIdentity.IndexVersionOf(file, target.HashLength) != actual ||
+                FileIdentity.At(target.IndexPath) != actual.Id)
+                return RejectIndex();
+            if (request != null && request != loaded)
+            {
+                spare = next;
+                return RejectIndex(loaded);
+            }
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            return RejectIndex();
+        }
 
         // A Git writer may have published only stat, TREE, FSMN or UNTR.
         // Carry forward clean positions only across equal persisted fields.

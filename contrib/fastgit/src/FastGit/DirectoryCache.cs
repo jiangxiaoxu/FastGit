@@ -24,6 +24,8 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
         private HashSet<string> dirty = new(StringComparer.Ordinal);
         private int size, levels;
 
+        internal bool Clean => dirty.Count == 0;
+
         // Estimate UTF-16 names, string headers and the set's slots and buckets.
         internal long History => 2L * size + 24L * dirty.Count + 20L * dirty.Capacity;
 
@@ -80,6 +82,13 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
         dirty = [];
         if (!views.TryGetValue(key, out var view)) return null;
         dirty = view.Changes();
+        view.Used = ++clock;
+        return view.Data;
+    }
+
+    internal byte[]? GetClean(string key)
+    {
+        if (!views.TryGetValue(key, out var view) || !view.Clean) return null;
         view.Used = ++clock;
         return view.Data;
     }

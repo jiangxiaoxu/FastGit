@@ -2,8 +2,94 @@ using System.Text;
 
 namespace FastGit;
 
+[Collection("Volume journal")]
 public sealed class DirectoryCacheTests
 {
+    private static (CacheRequest Writable, CacheRequest Pair) Requests(
+        CacheRequest primary)
+    {
+        byte[] key = [.. primary.Key];
+        key[^1] ^= 1;
+        return (primary with { Key = key },
+            primary with { Key = [.. primary.Key, .. key] });
+    }
+
+    [Fact]
+    public void PairedWalksPreferThePrimaryUnlessTheWritableViewIsFresher() =>
+        RepositoryFixture.WithIndex((repo, primary) =>
+        {
+            var (writable, pair) = Requests(primary);
+            byte[] own = [1];
+            var cold = repo.Begin(1, pair)!;
+            Assert.False(cold.Hit);
+            Assert.True(repo.Publish(1, cold.Token, own, []));
+            Assert.Same(own, repo.Begin(1, primary)!.Data);
+            var fill = repo.Begin(1, writable)!;
+            Assert.False(fill.Hit);
+            Assert.True(repo.Publish(1, fill.Token, [2], []));
+            var clean = repo.Begin(1, pair)!;
+            Assert.True(clean.Hit);
+            Assert.Same(own, clean.Data);
+            Assert.NotEqual(Guid.Empty, clean.Token);
+            Assert.Empty(clean.Dirty);
+
+            // With both views dirty, Git must refresh the primary.
+            repo.ApplyChanges(new(false, false, false,
+                [new("dir/new", ChangeKind.Added),
+                 new("old", ChangeKind.Removed)], null, null));
+            var exact = repo.Begin(1, pair)!;
+            Assert.True(exact.Hit);
+            Assert.NotEqual(Guid.Empty, exact.Token);
+            Assert.Same(own, exact.Data);
+            Assert.Equal(0, exact.Dirty[^1]);
+            Assert.Equal(new[] { "dir/new", "old" },
+                Encoding.UTF8.GetString(exact.Dirty.AsSpan(..^1))
+                    .Split('\0').Order(StringComparer.Ordinal));
+
+            // Refreshing the writable view lets Git borrow it without
+            // retiring the primary's outstanding changes.
+            byte[] refreshed = [3];
+            var update = repo.Begin(1, writable)!;
+            Assert.Equal(exact.Dirty, update.Dirty);
+            Assert.True(repo.Publish(1, update.Token, refreshed, []));
+            var borrowed = repo.Begin(1, pair)!;
+            Assert.True(borrowed.Hit);
+            Assert.Equal(Guid.Empty, borrowed.Token);
+            Assert.Same(refreshed, borrowed.Data);
+            Assert.Empty(borrowed.Dirty);
+            var pending = repo.Begin(1, primary)!;
+            Assert.Same(own, pending.Data);
+            Assert.Equal(exact.Dirty, pending.Dirty);
+            Assert.True(repo.Publish(1, exact.Token, [4], []));
+        });
+
+    [Fact]
+    public void OnlyCleanWritableViewsCanBeBorrowedWithoutATicket() =>
+        RepositoryFixture.WithIndex((repo, primary) =>
+        {
+            var (writable, pair) = Requests(primary);
+            byte[] shared = [2];
+            var fill = repo.Begin(1, writable)!;
+            Assert.True(repo.Publish(1, fill.Token, shared, []));
+            var borrowed = repo.Begin(1, pair)!;
+            Assert.True(borrowed.Hit);
+            Assert.Equal(Guid.Empty, borrowed.Token);
+            Assert.Same(shared, borrowed.Data);
+            Assert.Empty(borrowed.Dirty);
+            Assert.False(repo.Publish(1, borrowed.Token, [1], []));
+            Assert.False(repo.Begin(1, primary)!.Hit);
+
+            // A miss must leave the writable walk's changes intact.
+            repo.ApplyChanges(new(false, false, false,
+                [new("dir/new", ChangeKind.Added)], null, null));
+            var miss = repo.Begin(1, pair)!;
+            Assert.False(miss.Hit);
+            Assert.True(repo.Publish(1, miss.Token, [1], []));
+            var pending = repo.Begin(1, writable)!;
+            Assert.Same(shared, pending.Data);
+            Assert.Equal("dir/new\0", Encoding.UTF8.GetString(pending.Dirty));
+        });
+
     [Fact]
     public void RefreshingOneWalkNeverConsumesAnotherWalksInvalidations()
     {
@@ -12,6 +98,7 @@ public sealed class DirectoryCacheTests
         Assert.True(cache.Put("normal", [2], []));
         var path = new PathChange("甲/part", ChangeKind.Modified);
         cache.Invalidate([path, path]);
+        Assert.Null(cache.GetClean("all"));
         Assert.Equal(new byte[] { 1 }, cache.Get("all", out var dirty));
         Assert.Equal("甲/part\0", Encoding.UTF8.GetString(dirty));
         Assert.True(cache.Put("all", [3, 4], [new("alias", ChangeKind.RenamedFrom)]));
@@ -95,11 +182,11 @@ public sealed class DirectoryCacheTests
     {
         var cache = new DirectoryCache();
         for (int i = 0; i < 32; i++) Assert.True(cache.Put($"k{i}", [(byte)i], []));
-        var borrowed = cache.Get("k0", out var dirty);
-        Assert.Empty(dirty);
+        var borrowed = cache.GetClean("k0");
         Assert.True(cache.Put("new", [33], []));
         Assert.Null(cache.Get("k1", out _));
-        Assert.Same(borrowed, cache.Get("k0", out _));
+        Assert.Same(borrowed, cache.Get("k0", out var dirty));
+        Assert.Empty(dirty);
         Assert.False(cache.Put("k0", [], []));
         Assert.False(cache.Put("k0", [34], [new("/", ChangeKind.Removed)]));
         Assert.Same(borrowed, cache.Get("k0", out _));
@@ -107,5 +194,6 @@ public sealed class DirectoryCacheTests
         cache.Clear();
         Assert.Equal(new byte[] { 0 }, borrowed);
         Assert.Null(cache.Get("new", out _));
+        Assert.Null(cache.GetClean("new"));
     }
 }

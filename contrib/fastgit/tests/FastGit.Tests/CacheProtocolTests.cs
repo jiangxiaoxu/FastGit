@@ -149,6 +149,28 @@ public sealed class CacheProtocolTests
     }
 
     [Fact]
+    public void OnlyAPairedDirectoryQueryCanBorrowACompleteView()
+    {
+        var primary = Request(CacheKind.Directory);
+        var pair = primary with { Key = [.. primary.Key, .. new byte[31], 1] };
+        var bytes = CacheProtocol.Encode(pair);
+        Assert.Equal(pair.Key, CacheProtocol.Decode(bytes).Key);
+        Assert.Throws<InvalidDataException>(() => CacheProtocol.Decode(bytes[..^1]));
+        Assert.Throws<InvalidDataException>(() => CacheProtocol.Decode([.. bytes, 0]));
+        Assert.Throws<InvalidDataException>(() =>
+            CacheProtocol.Encode(pair with { Kind = CacheKind.Tracked }));
+
+        var borrowed = new CacheHeader(0, 24, Hit: true);
+        Assert.True(borrowed.ValidReply(pair));
+        Assert.False(borrowed.ValidReply(primary));
+        Assert.False((borrowed with { Length = 0 }).ValidReply(pair));
+        Assert.False((borrowed with { Extra = 1 }).ValidReply(pair));
+        Assert.False(new CacheHeader(0).ValidReply(pair));
+        Assert.True(new CacheHeader(0, Token: Guid.NewGuid()).ValidReply(pair));
+        Assert.True((borrowed with { Token = Guid.NewGuid(), Extra = 1 }).ValidReply(pair));
+    }
+
+    [Fact]
     public void DirectoryAndIndexQueriesHaveDifferentReplyShapes()
     {
         var directory = Request(CacheKind.Directory);

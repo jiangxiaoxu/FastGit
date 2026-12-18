@@ -80,7 +80,10 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
         {
             CacheKind.Tracked => Token != default && Extra == 0 &&
                 (!Hit || Length == (request.Version.Entries + 7L) / 8),
-            CacheKind.Directory => Token != default,
+            // A compatible view belongs to the writable walk. A read-only
+            // caller may borrow a complete hit but cannot publish to it.
+            CacheKind.Directory => Token != default ||
+                request.Key.Length == CacheProtocol.DirectoryPairSize && Hit && Length > 0 && Extra == 0,
             CacheKind.Seed => Token == default && Length == 0 && Extra == 0,
             CacheKind.Lookup => Hit && Token == default && Extra == 0 &&
                 Length == sizeof(int) + request.Version.HashLength,
@@ -95,6 +98,8 @@ internal static class CacheProtocol
     internal const int DataLimit = 64 * 1024 * 1024;
     internal const int ExtraLimit = 4 * 1024 * 1024;
     internal const int DirtyLimit = 16 * 1024 * 1024;
+    internal const int KeySize = SHA256.HashSizeInBytes;
+    internal const int DirectoryPairSize = 2 * KeySize;
     internal const int VersionSize = 88;
     private const int Prefix = sizeof(int) + VersionSize;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -167,7 +172,8 @@ internal static class CacheProtocol
             version.HashLength is not (20 or 32) || version.Length < 0 ||
             version.Entries < -1 || (request.Kind switch
             {
-                CacheKind.Tracked or CacheKind.Directory => version.Entries < 0 || key.Length != 32,
+                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize,
+                CacheKind.Directory => version.Entries < 0 || key.Length is not (KeySize or DirectoryPairSize),
                 CacheKind.Seed => key.Length != 0 || version.Entries < 0,
                 CacheKind.Lookup => version != version.Metadata || key.Length < 2 || key[0] > 3 ||
                     key.AsSpan(1).Contains((byte)0) || Utf8.GetCharCount(key.AsSpan(1)) == 0,
