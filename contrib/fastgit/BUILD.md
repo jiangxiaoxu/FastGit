@@ -199,13 +199,24 @@ and accepts or declines before Git sends any data. It hashes the private
 snapshot after cloning. A failed clone rewinds the source and truncates
 the temporary file before copying.
 
-For smudge, only a regular checkout in `entry.c` can take a file.
-After applying skip, download and extension policies, Git LFS can offer
-an object ID and file identity. `compat/win32/fastgit-lfs.c` resolves
-the store from Git's own configuration. A mismatch requests the original
-stream. An accepted source stays open until the exclusive checkout file
-is ready. Git clones aligned ranges of at most 1 GiB and copies the
-remainder. Neither direction replays the filter.
+An unstaged diff can run the clean filter before an `add`. For a
+whole-file mapping in `diff_populate_filespec`, Git offers the open
+descriptor to the required LFS filter. The offer must match the mapped
+length. If the filter declines, Git sends the original mapping. This
+keeps a preview from filling the LFS store with a separate copy that
+a later `add` would reuse.
+
+For smudge, a caller creating an exclusive regular file can take an
+open source. This covers ordinary checkout, `checkout-index --temp`
+for merge tools, patch application in `apply.c` and temporary blobs for
+external diffs in `diff.c`. The latter two use `write_worktree_file`
+in `entry.c`. Each caller still creates and closes its destination.
+
+After applying skip, download and extension policies, Git LFS can
+offer an object ID and file identity. `compat/win32/fastgit-lfs.c`
+resolves the store from Git's own configuration. A mismatch requests
+the original stream. Git clones aligned ranges of at most 1 GiB and
+copies the remainder. Neither direction replays the filter.
 
 `lfs/local-transfer.patch` covers local remotes and reference stores.
 For eligible ReFS objects a busy source or failed clone uses a bounded
@@ -437,6 +448,10 @@ for coverage and limits.
 
 ### Index writers
 
+- Clients such as SourceGit set `credential.helper`, editor options,
+  comment markers and todo abbreviations on individual Git commands.
+  These options leave the repository, worktree and index unchanged.
+  They remain on Git's command line and allow normal writer checks.
 - `fastgit_before_write_v1` checks the worktree and default index after
   repository setup. `checkout-index`, `am` and `rebase` first resolve
   their options. `apply` waits only when a parsed patch needs the

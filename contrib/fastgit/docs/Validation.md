@@ -1,5 +1,19 @@
 # Windows x64 验证记录
 
+## 2026-12-18 SourceGit 的工作区查询和 LFS 块共享
+
+使用 [SourceGit 2026.25](https://github.com/sourcegit-org/sourcegit/tree/197646fd4e4cdd344bc9baa21aaedfbb4de53865/src/Commands) 的命令类和解析器, 由测试程序指定 Git 和临时仓路径. 未启动 GUI. 以 Git for Windows 2.56.1.windows.2 为对照, 分别检查实际启动参数, Git 退出码, 客户端解析结果和索引字节.
+
+在 1026 个已跟踪文件的 ReFS 仓库, `5b534416a0` 的 14 次查询均与对照一致. 首次打开后, 第一次无锁刷新复用 1026 项, 未打开目录. 改删各一项并新增两个未跟踪文件后, 复用 1024 项, 复查 2 项. Git 的 UNTR 复用 38 个候选叶目录中的 36 个, 实际打开 5 个目录. 另测 SourceGit 带 `-c credential.helper=manager` 的 `add`. 允许此配置后, 写入检查从 0 次恢复到 1 次, 索引内容仍与对照一致.
+
+在 4 KiB 簇的 ReFS 临时仓关闭项目 hook, 使用标准 LFS filter 和本地 `file://` 远端. 将 1048713 字节的资产改为 1114263 字节, 先预览工作树 diff 再暂存. 预览会先生成 LFS 对象. 修复前两步均未共享数据, 复用 Git 映射文件的描述符后两步均共享 1114112 字节, 剩余 151 字节单独存放. 直接暂存, 同尺寸改写后刷新, 切换分支, 恢复文件以及本地 LFS fetch 和 pull 也覆盖在内. 全部 14 个测点均共享完整簇, 14 次索引指针检查和 6 次双向改写隔离检查通过.
+
+另以 SourceGit 的 `apply` 和 `am` 各写入一个新文件. 为 `difftool` 和 `mergetool` 指定测试程序, 在外部工具退出前核对 Git 准备的两份历史版本和三份冲突输入. 临时目录与 LFS 对象同卷. 按生产源文件对照, 对应 `67cbb2dadd` 的开发构建在 7 个测点均未共享数据. 对应 `12684113a7` 的构建对同组输入均共享完整簇, 每个文件另有 97 字节尾部. 四条命令的退出码均为 0, 未启动 hook.
+
+在 `PortableLfsCow.ps1` 中, 同一条预览命令分别使用默认配置, `FASTGIT_LFS_COW=0` 和 `-c lfs.extension.identity.clean=cat`. 最后一组用 Trace 确认 LFS 请求数据流. 三组的补丁输出和索引指针都符合预期, 仅默认组共享 65536 字节. ReFS 上的 37 项检查均通过.
+
+同一对象已存在时, 对独立写入的同内容文件执行 `add` 不会重新共享已有数据. 重复 `git lfs pull` 或 `git lfs checkout` 也不会重新展开内容相同的工作树文件. 客户端直接把 `git lfs smudge` 的标准输出另存为文件时, 目标由客户端写入.
+
 ## 2026-12-18 复用 Git 原生预读
 
 在含 518086 个索引项的 ReFS 工作树运行 `git --no-optional-locks status --porcelain=v2 -z -uall`. 开启 FSCache, preload 和 UNTR, 关闭 Git FSMonitor. 官方 Git for Windows 2.56.1.windows.2 的读数来自较早一次相同索引和工作树状态的查询. 各查询只测一次, 启用 Trace2, 未清系统文件缓存. 首查包括首次启动 FastGit 服务. 不包含检出, 合并或项目 hook.

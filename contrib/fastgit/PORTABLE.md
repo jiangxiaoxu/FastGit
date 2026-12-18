@@ -50,10 +50,21 @@ by name in just the current shell, run
 
 The included Git LFS 3.8.1 identifies this build as `FastGit/0.5.16`.
 Use the standard `git-lfs filter-process` configuration. For LFS files
-of 64 KiB or more, `git add` and ordinary checkouts can share data
-blocks with the local LFS object on the same ReFS volume. Each file has
-its own identity. Editing the worktree does not change the stored bytes.
-Git LFS still computes the SHA-256 when adding content.
+of 64 KiB or more, `git add`, working-tree diff previews and ordinary
+checkouts can share data blocks with the local LFS object on the same
+ReFS volume. Each file has its own identity. Editing the worktree does
+not change the stored bytes. Git LFS still computes the SHA-256 when
+adding content.
+
+In a GUI such as SourceGit, select this distribution's `git.exe`.
+The normal Git commands can then use the worktree cache and block
+cloning without a project hook. Git can also clone files it creates
+when applying patches and preparing inputs for diff and merge tools.
+Temporary inputs must be on the same ReFS volume as the LFS object.
+An editor controls how it saves a merge result. A client that writes
+its own file from the output of `git lfs smudge` controls that copy.
+Adding the same content under a second name can reuse an existing
+LFS object without making the second file share its blocks.
 
 Local remotes and reference stores can also use block cloning.
 Custom filters, skipped downloads and transformed data keep their
