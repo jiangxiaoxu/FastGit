@@ -652,8 +652,17 @@ int cmd_add(int argc,
 	die_in_unpopulated_submodule(repo->index, prefix);
 	die_path_inside_submodule(repo->index, &pathspec);
 
-	/* We do not really re-read the index but update the up-to-date flags */
-	preload_index(repo->index, &pathspec, 0);
+#ifdef WITH_FASTGIT
+	/*
+	 * read_index_for_add() already preloaded this pathspec. The
+	 * submodule checks only read names and modes. Keep the second
+	 * pass for attribute diagnostics and fresh FSCache listings.
+	 */
+	if (!fastgit_writer_hints_enabled || getcache_fscache() ||
+	    repo->index->sparse_index || repo->index->split_index ||
+	    (pathspec.magic & PATHSPEC_ATTR))
+#endif
+		preload_index(repo->index, &pathspec, 0);
 
 	if (add_new_files) {
 		int baselen;

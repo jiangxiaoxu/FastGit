@@ -134,7 +134,9 @@ internal static unsafe partial class NativeClient
                 }
             }
             else FetchHints(hints, capacity);
-            return -1;
+            // Both negative results register Published. Only -2 enables
+            // writer hints, including an empty list after a later recheck.
+            return -2;
         }
         catch (Exception error) { return Failure(error); }
     }

@@ -120,28 +120,88 @@ function Assert-IdleService([string]$Action) {
 	}
 }
 
-function Get-WriterAnchor {
-	$read = Invoke-Program $git @('ls-files', '-mz', '--', 'anchor')
+function Get-WriterBaseline([switch]$Empty) {
+	$list = 'ls-files', '-mz'
+	if ($Empty) {
+		$total = $clean = 3
+	} else {
+		$list += '--', 'anchor'
+		$total = 8195
+		$clean = 1
+	}
+	$read = Invoke-Program $git $list
 	$before = Get-Stats
 	if ($read.Stdout.Length -or $read.Stderr.Length -or !$before.watching -or
-		$before.indexEntries -ne 8195 -or
-		($before.journal -and $before.cleanEntries -ne 1)) {
-		throw "Expected only anchor to be verified. $before"
+		$before.indexEntries -ne $total -or
+		($before.journal -and $before.cleanEntries -ne $clean)) {
+		throw "Expected $clean verified entries out of $total. $before"
 	}
 	$before
 }
 
-function Test-CoalescedHints {
+function Assert-WriterTrace([string]$Path, [hashtable]$Expected) {
+	$events = Get-Content -LiteralPath $Path | ConvertFrom-Json
+	foreach ($key in $Expected.Keys) {
+		$values = $events | Where-Object {
+			$_.sid -ceq $events[0].sid -and $_.event -ceq 'data' -and $_.key -ceq $key
+		} | ForEach-Object value
+		if (($values -join ',') -ne $Expected[$key]) {
+			throw "Expected one $key=$($Expected[$key]) in $Path. Got [$values]"
+		}
+	}
+}
+
+function Test-UntrackedHints([switch]$Empty) {
+	[Directory]::SetLastWriteTimeUtc("$repo/d", $old)
+	[Directory]::SetLastWriteTimeUtc($repo, $old)
+	foreach ($pass in 1, 2) {
+		if ((Get-NativeText @('status', '--porcelain')) -cne "?? d/old`n") {
+			throw 'Expected only d/old while priming the untracked cache'
+		}
+	}
+	$before = Get-WriterBaseline -Empty:$Empty
+	[File]::WriteAllText("$repo/d/new", 'new')
+	$status = '--no-optional-locks', 'status', '--porcelain'
+	if ((Get-NativeText $status) -cne "?? d/old`n") {
+		throw 'Frozen FSMonitor did not hide d/new'
+	}
+	$trace = "$sandbox/commit-$Empty.trace".Replace('\', '/')
+	$got = Invoke-Program $git @('commit', '--porcelain') -ExpectedExit 1 `
+		-Environment @{ GIT_TRACE2_EVENT = $trace }
+	Assert-Writer $before 'commit --porcelain'
+	if ($got.Stderr.Length -or $utf8.GetString($got.Stdout) -cne
+		"?? d/new`n?? d/old`n") {
+		throw 'Writer hints hid d/new from commit --porcelain'
+	}
+
+	# With complete evidence the writer must reopen d/ without falling
+	# back to "/" and checking all three tracked files.
+	if (!$Empty -or !$before.journal) { return }
+	$after = Get-Stats
+	if (!$after.journal -or $after.overflows -gt $before.overflows -or
+		$after.deferredProbes -gt $before.deferredProbes) { return }
+	Assert-WriterTrace $trace @{ apply_count = 0; 'refresh/sum_lstat' = 0; opendir = 1 }
+}
+
+function Test-WriterHints {
 	# Reuse the frozen hook with only anchor and d/ in the new index.
 	$null = Get-NativeText ($scan + @('checkout', '-qf', 'main'))
 	$null = Get-NativeText ($scan + @('switch', '--orphan', 'wide'))
 	$null = Get-NativeText @('config', 'core.longpaths', 'true')
+	$null = Get-NativeText @('config', 'core.fscache', 'false')
 	[void][Directory]::CreateDirectory("$repo/d")
 	foreach ($name in 'anchor', 'd/f', 'd/g') {
 		[File]::WriteAllText("$repo/$name", 'base')
 		[File]::SetLastWriteTimeUtc("$repo/$name", $old)
 	}
 	$null = Get-NativeText ($scan + @('add', '--', 'anchor', 'd'))
+	$null = Get-NativeText ($scan + @('commit', '-qm', 'small'))
+	$null = Get-NativeText @('config', 'core.untrackedCache', 'true')
+	[File]::WriteAllText("$repo/d/old", 'old')
+	Test-UntrackedHints -Empty
+	# Drop the verified d/f and d/g before warming just anchor.
+	$null = Invoke-Program $git @('fastgit', 'stop')
+	[File]::Delete("$repo/d/new")
 
 	# 8191 * 512 + 505 bytes, plus d/f and d/g including NULs, force
 	# the 4 MiB + 1 writer payload to collapse to d/. Keep it index-only.
@@ -159,36 +219,18 @@ function Test-CoalescedHints {
 	$null = Invoke-Program $git @('update-index', '--skip-worktree', '-z', '--stdin') `
 		-Environment $bypass -StdinBytes $names.Stdout
 	$null = Get-NativeText ($scan + @('commit', '-qm', 'wide'))
-
-	$null = Get-NativeText @('config', 'core.untrackedCache', 'true')
-	[File]::WriteAllText("$repo/d/old", 'old')
-	[Directory]::SetLastWriteTimeUtc("$repo/d", $old)
-	foreach ($pass in 1, 2) {
-		if ((Get-NativeText @('status', '--porcelain')) -cne "?? d/old`n") {
-			throw 'Expected only d/old while priming the untracked cache'
-		}
-	}
-	[File]::WriteAllText("$repo/d/new", 'new')
-	$status = '--no-optional-locks', 'status', '--porcelain'
-	if ((Get-NativeText $status) -cne "?? d/old`n") {
-		throw 'Frozen FSMonitor did not hide d/new'
-	}
-	$before = Get-WriterAnchor
-	$got = Invoke-Program $git @('commit', '--porcelain') -ExpectedExit 1
-	Assert-Writer $before 'commit --porcelain with directory hints'
-	if ($got.Stderr.Length -or $utf8.GetString($got.Stdout) -cne
-		"?? d/new`n?? d/old`n") {
-		throw 'Directory hints hid d/new from commit --porcelain'
-	}
+	Test-UntrackedHints
 
 	[File]::WriteAllText("$repo/d/f", 'hidden edit')
 	if ((Get-NativeText @('ls-files', '-f', '--', 'd/f', 'd/g')) -cne
 		"h d/f`nh d/g`n" -or (Get-NativeText @('diff-files', '--', 'd/f'))) {
 		throw 'Expected clean FSMN bits to hide d/f before scoped add'
 	}
-	$before = Get-WriterAnchor
-	$null = Invoke-Program $git @('add', '--', 'd/f')
+	$before = Get-WriterBaseline
+	$trace = "$sandbox/scoped-add.trace".Replace('\', '/')
+	$null = Invoke-Program $git @('add', '--', 'd/f') -Environment @{ GIT_TRACE2_EVENT = $trace }
 	Assert-Writer $before 'scoped add with directory hints'
+	Assert-WriterTrace $trace @{ 'preload/sum_lstat' = 1 }
 	if ((Get-NativeText @('cat-file', 'blob', ':d/f')) -cne 'hidden edit' -or
 		(Get-NativeText @('ls-files', '-f', '--', 'd/g')) -cne "h d/g`n") {
 		throw 'Directory hints lost the edit to d/f or cleared d/g'
@@ -669,7 +711,7 @@ try {
 		}
 	}
 
-	Test-CoalescedHints
+	Test-WriterHints
 	Write-Host 'Portable writer checks passed with frozen FSMonitor.'
 } finally {
 	Remove-TestSandbox @($repo)

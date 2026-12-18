@@ -58,6 +58,7 @@ static struct index_state *bound;
 static struct index_version version;
 static HANDLE index_read = INVALID_HANDLE_VALUE;
 int fastgit_active;
+int fastgit_writer_hints_enabled;
 /* Reserve the hint buffer only for writers. Leave a final NUL even
  * when the client uses the entire capacity. See WriterHints.cs. */
 #define WRITER_HINT_BYTES (4 * 1024 * 1024)
@@ -644,6 +645,8 @@ void fastgit_before_write(struct repository *repo)
 		     root, repo_get_index_file(repo));
 	if (result > 0 && result <= 255)
 		exit(result);
+	/* NativeClient.BeforeWrite opts in even when a recheck returns no paths. */
+	fastgit_writer_hints_enabled = result == -2;
 	/* A sequencer can publish conflicts even when the builtin fails. */
 	if (result < 0)
 		atexit(published);

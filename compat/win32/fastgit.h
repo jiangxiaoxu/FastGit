@@ -3,6 +3,7 @@
 
 /* Eligible builtin in this process, with acceleration enabled. */
 extern int fastgit_active;
+extern int fastgit_writer_hints_enabled;
 extern char *fastgit_dirty_paths;
 struct lock_file;
 struct object_id;

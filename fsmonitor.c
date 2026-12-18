@@ -832,11 +832,13 @@ apply_results:
 			istate->untracked->use_fsmonitor = 1;
 
 #ifdef WITH_FASTGIT
-		if (istate == the_repository->index && *fastgit_dirty_paths) {
-			apply_fastgit_hints(istate);
-			/* Tracked hints cannot verify a cached directory listing.
-			 * Let Git check directory timestamps before reusing UNTR. */
-			if (istate->untracked)
+		if (istate == the_repository->index) {
+			if (*fastgit_dirty_paths)
+				apply_fastgit_hints(istate);
+			/* Even a fully verified tracked set says nothing about
+			 * new files. Keep UNTR but check directory timestamps. */
+			if (istate->untracked &&
+			    (fastgit_writer_hints_enabled || *fastgit_dirty_paths))
 				istate->untracked->use_fsmonitor = 0;
 		}
 #endif
