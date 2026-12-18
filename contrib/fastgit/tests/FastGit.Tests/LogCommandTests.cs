@@ -8,16 +8,21 @@ public sealed class LogCommandTests
 	[Fact]
 	public void ReadsUseBoundedLimitsInEitherOptionOrder()
 	{
-		Assert.Equal((false, 20), LogCommand.Query([], report: false));
-		Assert.Equal((true, 20), LogCommand.Query(["--json"], report: false));
-		Assert.Equal((false, 1000), LogCommand.Query([], report: true));
-		Assert.Equal((true, 1000), LogCommand.Query(["--json"], report: true));
-		Assert.Equal((false, 37),
+		Assert.Equal((LogFormat.Text, 20), LogCommand.Query([], report: false));
+		Assert.Equal((LogFormat.Json, 20), LogCommand.Query(["--json"], report: false));
+		Assert.Equal((LogFormat.JsonLines, 20), LogCommand.Query(["--jsonl"], report: false));
+		Assert.Equal((LogFormat.Text, 1000), LogCommand.Query([], report: true));
+		Assert.Equal((LogFormat.Json, 1000), LogCommand.Query(["--json"], report: true));
+		Assert.Equal((LogFormat.Text, 37),
 			LogCommand.Query(["--limit", "37"], report: false));
-		Assert.Equal((true, 1),
+		Assert.Equal((LogFormat.Json, 1),
 			LogCommand.Query(["--json", "--limit", "1"], report: true));
-		Assert.Equal((true, 1000),
+		Assert.Equal((LogFormat.Json, 1000),
 			LogCommand.Query(["--limit", "1000", "--json"], report: false));
+		Assert.Equal((LogFormat.JsonLines, 1),
+			LogCommand.Query(["--jsonl", "--limit", "1"], report: false));
+		Assert.Equal((LogFormat.JsonLines, 1000),
+			LogCommand.Query(["--limit", "1000", "--jsonl"], report: false));
 	}
 
 	[Theory]
@@ -30,6 +35,12 @@ public sealed class LogCommandTests
 	[InlineData("--limit xyz")]
 	[InlineData("--limit 1 --limit 1")]
 	[InlineData("--json --json")]
+	[InlineData("--jsonl --jsonl")]
+	[InlineData("--json --jsonl")]
+	[InlineData("--jsonl --json")]
+	[InlineData("--jsonl --limit 0")]
+	[InlineData("--clear --jsonl")]
+	[InlineData("--jsonl --path")]
 	[InlineData("--clear --json")]
 	[InlineData("--json --path")]
 	[InlineData("--path --clear")]
@@ -55,10 +66,12 @@ public sealed class LogCommandTests
 		Assert.Equal(0, help.Code);
 		Assert.Contains("--limit", help.Utf8);
 		Assert.Contains("default 1000", help.Utf8);
+		Assert.DoesNotContain("--jsonl", help.Utf8);
 		Assert.Equal(help.Utf8, Local("help", "report").Utf8);
 		Assert.Contains("report", Local("capabilities").Utf8);
 		Assert.Equal(2, Local("report", "--clear").Code);
 		Assert.Equal(2, Local("report", "--path").Code);
+		Assert.Equal(2, Local("report", "--jsonl").Code);
 		var query = Local("report", "--limit", "5", "--json");
 		Assert.Equal(1, query.Code);
 		Assert.Empty(query.Output);
@@ -73,9 +86,10 @@ public sealed class LogCommandTests
 		Assert.Contains("--limit", help.Utf8);
 		Assert.Contains("--path", help.Utf8);
 		Assert.Contains("--clear", help.Utf8);
+		Assert.Contains("--jsonl", help.Utf8);
 		Assert.Equal(help.Utf8, Local("help", "logs").Utf8);
 		Assert.Contains("logs", Local("capabilities").Utf8);
-		foreach (var option in new[] { "--json", "--path", "--clear" })
+		foreach (var option in new[] { "--json", "--jsonl", "--path", "--clear" })
 		{
 			var result = Local("logs", option);
 			Assert.Equal(1, result.Code);
@@ -94,7 +108,7 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
-	public void JsonPreservesOrderAndSkipsBrokenRows()
+	public void JsonAndJsonLinesPreserveOrderAndSkipBrokenRows()
 	{
 		string[] lines =
 		[
@@ -102,7 +116,7 @@ public sealed class LogCommandTests
 			"""{"bad":"\ud800"}""", "{}{}", "{\"partial\":",
 			"{\"pid\":7,\"note\":\"\u009b31m\"}"
 		];
-		var result = LogCommand.Format(lines, true);
+		var result = LogCommand.Format(lines, LogFormat.Json);
 		Assert.Equal(0, result.Code);
 		Assert.Empty(result.Error);
 		Assert.DoesNotContain('\u001b', result.Utf8);
@@ -114,7 +128,14 @@ public sealed class LogCommandTests
 		Assert.Equal(7, items[1].GetProperty("pid").GetInt32());
 		Assert.Equal("\u009b31m",
 			items[1].GetProperty("note").GetString());
-		Assert.Equal("[]\n", LogCommand.Format([], true).Utf8);
+		Assert.Equal("[]\n", LogCommand.Format([], LogFormat.Json).Utf8);
+
+		var jsonl = LogCommand.Format(lines, LogFormat.JsonLines);
+		Assert.Equal(0, jsonl.Code);
+		Assert.Empty(jsonl.Error);
+		Assert.Equal($"{items[0].GetRawText()}\n{items[1].GetRawText()}\n", jsonl.Utf8);
+		Assert.Empty(LogCommand.Format([], LogFormat.JsonLines).Output);
+		Assert.Empty(LogCommand.Format(["null", "{bad"], LogFormat.JsonLines).Output);
 	}
 
 	[Fact]
@@ -128,10 +149,10 @@ public sealed class LogCommandTests
 			"""{"kind":"bad\u001b[31m","command":"foo\nbar"}""",
 			"truncated"
 		];
-		var result = LogCommand.Format(lines, false);
+		var result = LogCommand.Format(lines, LogFormat.Text);
 		Assert.Equal("2026-12-14T00:00:00Z       42 ms  " +
 			"slow status  gap\n-        - ms  ? ?\n", result.Utf8);
-		Assert.Contains("No events", LogCommand.Format([], false).Utf8);
+		Assert.Contains("No events", LogCommand.Format([], LogFormat.Text).Utf8);
 	}
 
 	[Fact]
@@ -149,13 +170,39 @@ public sealed class LogCommandTests
 			"""{"context":"shared","recoveredDeletes":"private"}""",
 			"""{"context":"shared","recoveredDeletes":5,"recovered\u0044eletes":6}"""
 		];
-		var result = LogCommand.Format(lines, false);
+		var result = LogCommand.Format(lines, LogFormat.Text);
 		Assert.Contains("USN missing parent (delete history incomplete)", result.Utf8);
 		Assert.Contains("recoveredDeletes=4", result.Utf8);
 		Assert.DoesNotContain("private", result.Utf8);
 		Assert.DoesNotContain("recoveredDeletes=-", result.Utf8);
-		using var doc = JsonDocument.Parse(LogCommand.Format(lines, true).Output);
+		using var doc = JsonDocument.Parse(LogCommand.Format(lines, LogFormat.Json).Output);
 		Assert.Equal(4, doc.RootElement.GetArrayLength());
+	}
+
+	[Fact]
+	public void LogsOnlyPrintValidDiagnosticCountsIncludingZero()
+	{
+		const string valid =
+			"{\"generation\":4294967296,\"changedPaths\":3,\"invalidatedEntries\":2," +
+			"\"dirtyViews\":1,\"droppedViews\":0,\"queueDrops\":4}";
+		string[] lines =
+		[
+			valid,
+			"""
+			{"generation":-1,"changedPaths":2147483648,"invalidatedEntries":"private",
+			 "dirtyViews":1.5,"droppedViews":null,"queueDrops":9223372036854775808}
+			"""
+		];
+		var text = LogCommand.Format(lines, LogFormat.Text).Utf8;
+		Assert.Contains("generation=4294967296", text);
+		Assert.Contains("changedPaths=3", text);
+		Assert.Contains("invalidatedEntries=2", text);
+		Assert.Contains("dirtyViews=1", text);
+		Assert.Contains("droppedViews=0", text);
+		Assert.Contains("queueDrops=4", text);
+		Assert.DoesNotContain("=", text.Split('\n')[1]);
+		Assert.Equal($"[{valid},{{}}]\n", LogCommand.Format(lines, LogFormat.Json).Utf8);
+		Assert.Equal($"{valid}\n{{}}\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
 	}
 
 	[Fact]
@@ -174,11 +221,11 @@ public sealed class LogCommandTests
 			"""{"renewalDetail":"temporary name"}""",
 			"""{"renewalBlocker":"lfs","renewalDetail":12345678901234}"""
 		];
-		var text = LogCommand.Format(lines, false).Utf8;
+		var text = LogCommand.Format(lines, LogFormat.Text).Utf8;
 		Assert.Contains("snapshot expired  renewalBlocker=lfs (temporary name)", text);
 		Assert.DoesNotContain("private", text);
 		Assert.DoesNotContain("12345678901234", text);
-		var json = LogCommand.Format(lines, true);
+		var json = LogCommand.Format(lines, LogFormat.Json);
 		Assert.DoesNotContain("private", json.Utf8);
 		using var doc = JsonDocument.Parse(json.Output);
 		Assert.Equal(lines.Length, doc.RootElement.GetArrayLength());
@@ -198,6 +245,6 @@ public sealed class LogCommandTests
 			"""{"command":"a\u2028b","reason":"\u009b31m"}"""
 		];
 		Assert.Equal("-        - ms  ok -  ?\n-        - ms  - ?  ?\n",
-			LogCommand.Format(lines, false).Utf8);
+			LogCommand.Format(lines, LogFormat.Text).Utf8);
 	}
 }

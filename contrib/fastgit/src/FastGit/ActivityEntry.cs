@@ -10,7 +10,8 @@ internal sealed class ActivityEntry(string kind, string command,
     double elapsedMs, string reason)
 {
     internal const int SlowMs = 500;
-    public string Kind { get; } = kind is "cache" or "gap" or "lock" ? kind : "other";
+    public string Kind { get; } = kind is "cache" or "gap" or "lock" or
+        "invalidate" or "reject" or "bypass" ? kind : "other";
     public string Command { get; } = kind == "lock" ? SafeCommand(command) :
         IsDataCommand(command) ? command : "other";
     public double ElapsedMs { get; } = elapsedMs;
@@ -28,12 +29,18 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? IndexEntries { get; init; }
     public long? Gaps { get; init; }
     public bool? Journal { get; init; }
+    public long? Generation { get; init; }
+    public int? ChangedPaths { get; init; }
+    public int? InvalidatedEntries { get; init; }
+    public int? DirtyViews { get; init; }
+    public int? DroppedViews { get; init; }
+    public long? QueueDrops { get; internal set; }
 
     internal static double Since(long start) =>
         Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
 
     internal static bool IsDataCommand(string? command) =>
-        command is "tracked" or "directory" or "index" or "watch";
+        command is "tracked" or "directory" or "index" or "watch" or "publish";
 
     internal static void Lock(string root, string command, long ms,
         long queueMs, bool timedOut, bool recovered)
@@ -147,6 +154,13 @@ internal sealed class ActivityEntry(string kind, string command,
         return reason switch
         {
             "cold fill" or "partial fill" or "stale fill" or "slow request" or
+            "worktree change" or "index update" or "stat settings changed" or
+            "tracked data rejected" or "directory data rejected" or "preload rejected" or
+            "index unavailable" or "rule conflict" or "rule limit" or
+            "repository layout changed" or "cache read unavailable" or
+            "cache fill unavailable" or "writer check unavailable" or
+            "worktree prefetch unavailable" or "incomplete worktree check" or
+            "journal unavailable" or "volume mismatch" or "probe deferred" or
             "index lock wait" or "index lock timeout" or "stale lock preserved" or
             "worktree changed during query" or "Git metadata changed" or
             "index changed during query" or "refs changed during query" or

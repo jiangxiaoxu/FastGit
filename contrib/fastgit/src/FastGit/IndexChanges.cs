@@ -10,6 +10,7 @@ internal sealed partial class Repository
         // just that reader if the file still matches our generation.
         if (index != null && (actual == version.Metadata || actual == version))
             return false;
+        BypassOnce(Bypass.Index, "index", "index unavailable");
         checkIndex = true;
         fills.Clear();
         return false;
@@ -87,8 +88,10 @@ internal sealed partial class Repository
         {
             if (loaded != version)
             {
+                int clean = tracked?.Count ?? 0, views = directories.Count, dirty = 0;
                 indexTransitions++;
                 generation++;
+                lastRejection = default;
                 lastInvalidation = "index update";
                 fills.Clear();
                 tracked?.Transition(next, changed!);
@@ -98,16 +101,19 @@ internal sealed partial class Repository
                     // treatment of its ancestors. Git can still reuse the
                     // unaffected subtrees of an unrestricted listing.
                     if (index.DirectoryChanges(next, changed) is { } paths)
-                        directories.Invalidate(paths);
+                        dirty = directories.Invalidate(paths);
                     else
                         DropDirectories();
                 }
+                Invalidation("index", lastInvalidation, clean - (tracked?.Count ?? 0),
+                    views - directories.Count, changed!.Count, dirty);
             }
             else
             {
                 existing = true;
                 spare = next;
                 checkIndex = false;
+                bypassed &= ~Bypass.Index;
                 return true;
             }
         }
@@ -115,6 +121,7 @@ internal sealed partial class Repository
         index = next;
         version = loaded;
         checkIndex = false;
+        bypassed &= ~Bypass.Index;
         watch!.SetIndex(version.Id);
         return true;
     }

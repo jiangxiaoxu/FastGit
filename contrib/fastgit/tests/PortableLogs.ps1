@@ -47,6 +47,9 @@ function Assert-Report {
 		'{"command":"status","kind":"native","elapsedMs":80,"nativeMs":50}'
 		'{"command":"directory","kind":"cache","elapsedMs":1.25,"reason":"partial fill"}'
 		'{"command":"watch","kind":"gap","gap":"invalid notification","reason":"invalid notification"}'
+		'{"command":"index","kind":"invalidate","reason":"index update","queueDrops":2}'
+		'{"command":"publish","kind":"reject","reason":"stale fill"}'
+		'{"command":"tracked","kind":"bypass","reason":"journal unavailable","queueDrops":3}'
 		'{"command":"add","kind":"lock","elapsedMs":100,"reason":"index lock timeout"}'
 	))
 	$full = Invoke-Program $client $query $repo $common
@@ -54,9 +57,14 @@ function Assert-Report {
 	Assert-ProgramEqual $full $self 'offline report'
 	$report = $utf8.GetString($full.Stdout) | ConvertFrom-Json
 	$text = Read-Logs @()
-	if ($full.Stderr.Length -or $report.loggedEvents -ne 6 -or
+	if ($full.Stderr.Length -or $report.loggedEvents -ne 9 -or
 		$report.cacheEvents -ne 1 -or $report.cacheMs -ne 1.25 -or
 		$report.gapEvents -ne 1 -or $report.lockEvents -ne 1 -or
+		$report.invalidationEvents -ne 1 -or $report.rejectedEvents -ne 1 -or
+		$report.bypassEvents -ne 1 -or $report.queueDrops -ne 5 -or
+		$report.eventReasons.reason -notcontains 'index update' -or
+		$report.eventReasons.reason -notcontains 'stale fill' -or
+		$report.eventReasons.reason -notcontains 'journal unavailable' -or
 		$report.eventReasons.reason -notcontains 'partial fill' -or
 		$report.eventReasons.reason -notcontains 'invalid notification' -or
 		$report.statusScans -ne 1 -or $report.forwardedScansWithGap -ne 1 -or
@@ -71,7 +79,8 @@ function Assert-Report {
 	if ($tail.Stderr.Length -or $last.loggedEvents -ne 1 -or
 		!$last.atLimit -or $last.statusScans -ne 0 -or $last.loggedRecoveredDeletes -ne 0 -or
 		$last.lockEvents -ne 1 -or $last.cacheEvents -or $last.gapEvents -or
-		(Read-Events).Count -ne 6 -or (Read-Service).running) {
+		$last.invalidationEvents -or $last.rejectedEvents -or $last.bypassEvents -or $last.queueDrops -or
+		(Read-Events).Count -ne 9 -or (Read-Service).running) {
 		throw 'Report must limit events before filtering and stay offline'
 	}
 	$null = Read-Logs @('--clear')
@@ -171,6 +180,7 @@ function Assert-LockEvent {
 	try {
 		$wait = $common + @{ FASTGIT_LOCK_TIMEOUT_MS = '100' }
 		$add = 'add', '--', $private
+		$started = [DateTimeOffset]::UtcNow
 		$result = Invoke-Program $client $add $repo $wait `
 			-ExpectedExit 75
 		$errorText = $utf8.GetString($result.Stderr)
@@ -186,7 +196,7 @@ function Assert-LockEvent {
 	}
 	$tail = Read-Events @('--limit', '1')
 	if ($tail.Count -ne 1 -or $tail[0].kind -ne 'lock' -or
-		$tail[0].command -ne 'add' -or
+		$tail[0].command -ne 'add' -or [DateTimeOffset]$tail[0].timeUtc -lt $started -or
 		$tail[0].reason -ne 'index lock timeout') {
 		throw 'Expected the last record to be an add timeout'
 	}
@@ -232,44 +242,29 @@ try {
 			'^fastgit-[0-9A-F]{64}\.jsonl$') {
 		throw 'Logs must use the isolated local app data folder'
 	}
-	if ((Read-Events).Count -or (Read-Service).running) {
+	$empty = Invoke-Program $client @('fastgit', 'logs', '--jsonl') $repo $common
+	if ($empty.Stdout.Length -or $empty.Stderr.Length -or (Read-Events).Count -or (Read-Service).running) {
 		throw 'Reading absent logs started a service or created events'
 	}
 
 	$hot = Get-HotReadStats {
-		$script:prior = (Read-Events @('--limit', '1000')).Count
+		$script:hotStart = [DateTimeOffset]::UtcNow
 		Assert-Status
 		Read-Service
 	}
-	$events = Read-Events @('--limit', '1000')
-	$cold = @($events | Where-Object { $_.kind -eq 'cache' -and $_.reason -eq 'cold fill' })
-	if (!$cold.Count -or $cold.command -notcontains 'directory' -or
-		(Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
-		($hot.journal -and ($cold.command -notcontains 'tracked' -or
-			(Get-FastGitTraceValue $trace 'tracked/hits') -lt 1))) {
-		throw 'Missing cold data events or warm reuse in native status'
-	}
-	foreach ($row in $cold) {
-		if ($row.pid -ne $hot.pid -or !$clients.Contains($row.clientPid) -or
-			$row.indexEntries -ne 3 -or $row.journal -isnot [bool] -or $row.elapsedMs -lt 0) {
-			throw "Cache event did not identify the Git client and index. $row"
-		}
+	$hotEnd = [DateTimeOffset]::UtcNow
+	if ((Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
+		($hot.journal -and (Get-FastGitTraceValue $trace 'tracked/hits') -lt 1)) {
+		throw 'Missing warm reuse in native status'
 	}
 	if ([DriveInfo]::new($repo).DriveType -eq [DriveType]::Fixed -and
 		$hot.watchBufferBytes -ne 16MB) {
 		throw 'A small local worktree should have a 16 MiB watch'
 	}
-	# A partial fill can still be slow even when the clean data was reused.
-	foreach ($row in ($events | Select-Object -Skip $prior)) {
-		if ($row.kind -ne 'cache' -or $row.reason -notin 'slow request', 'partial fill' -or
-			$row.elapsedMs -lt 500) {
-			throw 'Ordinary cache hits should not emit events'
-		}
-	}
 
-	# Git applies this caller's configuration before deciding whether
-	# it needs a directory listing. It can still reuse clean file stats.
-	$config = "$sandbox/private-config"
+	# Creating this untracked file dirties the warm directory view.
+	# The configured status skips that listing and can reuse clean stats.
+	$config = "$repo/private-config"
 	[File]::WriteAllText($config, "[status]`nshowUntrackedFiles = no`n")
 	Assert-Status ($common + @{ GIT_CONFIG_GLOBAL = $config })
 	$hidden = Read-Service
@@ -280,13 +275,55 @@ try {
 		throw 'Configured status should only request tracked data'
 	}
 	Assert-Differences
-	Assert-LockEvent
 
 	[File]::WriteAllText("$linked/$private", 'linked private')
 	Assert-Status $common $linked
-	Stop-Services
+	$daemon = [Diagnostics.Process]::GetProcessById($hot.pid)
+	try {
+		Stop-Services
+		if (!$daemon.WaitForExit(5000)) { throw 'Log writer did not stop' }
+	} finally { $daemon.Dispose() }
+	# The native timeout is synchronous. No queued daemon event can
+	# overtake it in the --limit 1 check after the service has exited.
+	Assert-LockEvent
 	$keep = Read-Logs @('--json') $linked
 	$json = Read-Logs @('--json')
+	$jsonl = Read-Logs @('--jsonl', '--limit', '1000')
+	$lines = $jsonl -split '\r?\n'
+	$events = @(foreach ($line in $lines) {
+		if (!$line.StartsWith('{')) { throw 'Expected one JSON object per log line' }
+		$line | ConvertFrom-Json
+	})
+	if ('[' + (($lines | Select-Object -Last 20) -join ',') + ']' -cne $json) {
+		throw 'JSONL records differ from the JSON log array'
+	}
+	# The daemon timestamps each event before queuing it. Use the time
+	# of the last successful status trial, independent of disk latency.
+	$initial = @($events | Where-Object { [DateTimeOffset]$_.timeUtc -le $hotEnd })
+	$cold = @($initial | Where-Object { $_.kind -eq 'cache' -and $_.reason -eq 'cold fill' })
+	if (!$cold.Count -or $cold.command -notcontains 'directory' -or
+		($hot.journal -and $cold.command -notcontains 'tracked')) {
+		throw 'Missing cold data events in native status'
+	}
+	foreach ($row in $cold) {
+		if ($row.pid -ne $hot.pid -or !$clients.Contains($row.clientPid) -or
+			$row.indexEntries -ne 3 -or $row.journal -isnot [bool] -or $row.elapsedMs -lt 0) {
+			throw "Cache event did not identify the Git client and index. $row"
+		}
+	}
+	foreach ($row in $initial) {
+		if ([DateTimeOffset]$row.timeUtc -lt $hotStart) { continue }
+		if ($row.kind -ne 'cache' -or $row.reason -notin 'slow request', 'partial fill' -or
+			$row.elapsedMs -lt 500) {
+			throw 'Ordinary cache hits should not emit events'
+		}
+	}
+	$changes = @($events | Where-Object {
+		$_.kind -eq 'invalidate' -and $_.command -eq 'watch' -and $_.reason -eq 'worktree change' -and
+			$_.pid -eq $hot.pid -and $_.generation -eq $hot.generation -and
+			$_.changedPaths -gt 0 -and $_.dirtyViews -gt 0
+	})
+	if (!$changes.Count) { throw 'Missing directory invalidation after creating an untracked file' }
 	$summary = Read-Logs @()
 	$read = 'self', 'logs', '--json'
 	$self = Invoke-Program $Exe $read $repo $common
@@ -299,13 +336,17 @@ try {
 	$report = Invoke-Program $client @('fastgit', 'report', '--json') $repo $common
 	$reportText = $utf8.GetString($report.Stdout)
 	$view = $reportText | ConvertFrom-Json
-	if ($report.Stderr.Length -or $view.cacheEvents -lt $cold.Count -or
+	if ($report.Stderr.Length -or $view.loggedEvents -ne $events.Count -or
+		$view.invalidationEvents -ne @($events | Where-Object kind -eq 'invalidate').Count -or
+		$view.rejectedEvents -ne @($events | Where-Object kind -eq 'reject').Count -or
+		$view.bypassEvents -ne @($events | Where-Object kind -eq 'bypass').Count -or
+		$view.eventReasons.reason -notcontains 'worktree change' -or $view.cacheEvents -lt $cold.Count -or
 		$view.lockEvents -lt 1 -or $view.statusScans -or
 		$view.eventReasons.reason -notcontains 'cold fill' -or
 		$view.eventReasons.reason -notcontains 'index lock timeout') {
-		throw 'Missing cache or lock event in the offline report'
+		throw 'Incorrect data events in the offline report'
 	}
-	$text = [File]::ReadAllText($file) + $summary + $json + $keep + $reportText
+	$text = [File]::ReadAllText($file) + $summary + $json + $jsonl + $keep + $reportText
 	$mode = [StringComparison]::OrdinalIgnoreCase
 	foreach ($value in [Path]::GetFileName($sandbox), $private, $tracked,
 		'private-old', 'private-new-content',
@@ -315,10 +356,10 @@ try {
 		}
 	}
 	# Normal differences never become command failures in the data log.
-	$events = Read-Events @('--limit', '1000')
 	$errors = $events | Where-Object {
-		$_.kind -notin 'cache', 'gap', 'lock' -or $_.reason -eq 'command failed' -or
-			($_.kind -ne 'lock' -and $_.command -notin 'tracked', 'directory', 'index', 'watch')
+		$_.kind -notin 'cache', 'gap', 'lock', 'invalidate', 'reject', 'bypass' -or
+			$_.reason -eq 'command failed' -or
+			($_.kind -ne 'lock' -and $_.command -notin 'tracked', 'directory', 'index', 'watch', 'publish')
 	} | ForEach-Object command
 	$null = Read-Logs @('--clear')
 	if ($keep -eq '[]' -or (Read-Logs @('--json') $linked) -cne $keep -or

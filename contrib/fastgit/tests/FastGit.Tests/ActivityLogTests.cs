@@ -18,6 +18,14 @@ public sealed class ActivityLogTests : IDisposable
 		store.Append(root, Encoding.UTF8.GetBytes(Line(n)));
 
 	[Fact]
+	public void LoggingDoesNotCreateChangesInsideTheWatchedWorktree()
+	{
+		var store = new LogStore(Logs);
+		Add(store, temp.FullName, 1);
+		Assert.False(Directory.Exists(Logs));
+	}
+
+	[Fact]
 	public void WorktreeIdentitiesSurviveMovesAndReadsDoNotCreateLogs()
 	{
 		var store = new LogStore(Logs);

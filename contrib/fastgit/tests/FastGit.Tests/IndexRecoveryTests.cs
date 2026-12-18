@@ -14,17 +14,12 @@ internal static class RepositoryFixture
 
     // Use only in the non-parallel Volume journal collection.
     internal static void WithIndex(Action<Repository, CacheRequest> run,
-        bool twoEntries = false)
+        bool twoEntries = false, Action<ActivityEntry>? log = null)
     {
         if (!OperatingSystem.IsWindows()) return;
-        var temp = Directory.CreateTempSubdirectory("fastgit-index-");
-        const string logs = "LOCALAPPDATA";
-        string? previous = Environment.GetEnvironmentVariable(logs);
+        var root = Directory.CreateTempSubdirectory("fastgit-index-");
         try
         {
-            // Keep cold fill logs outside the monitored tree.
-            Environment.SetEnvironmentVariable(logs, temp.FullName);
-            var root = temp.CreateSubdirectory("work");
             string git = root.CreateSubdirectory(".git").FullName;
             string path = Path.Combine(git, "index");
             byte[][] entries = twoEntries ? [Entry("a"), Entry("b")]
@@ -32,14 +27,13 @@ internal static class RepositoryFixture
             byte[] bytes = Create(2, entries, skipHash: true);
             File.WriteAllBytes(path, bytes);
             var version = Metadata(path).WithData(GitIndex.Parse(bytes));
-            using var repo = new Repository(root.FullName);
+            using var repo = new Repository(root.FullName, log);
             run(repo, new(root.FullName, git, git, path, version,
                 CacheKind.Directory, new byte[CacheProtocol.KeySize]));
         }
         finally
         {
-            Environment.SetEnvironmentVariable(logs, previous);
-            temp.Delete(true);
+            root.Delete(true);
         }
     }
 }
@@ -95,7 +89,9 @@ public sealed class IndexRecoveryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void MissingOrUnsupportedIndexKeepsTheView(bool missing) =>
+    public void MissingOrUnsupportedIndexKeepsTheView(bool missing)
+    {
+        var events = new List<ActivityEntry>();
         WithIndex((repo, view) =>
         {
             var first = repo.Begin(1, view)!;
@@ -111,16 +107,23 @@ public sealed class IndexRecoveryTests
                     Version = Metadata(path) with { Entries = 1 }
                 };
             }
-            Assert.Null(repo.Begin(2, attempt));
+            for (int i = 0; i < 2; i++)
+                Assert.Null(repo.Begin(2, attempt));
             File.Move(path + ".old", path, true);
             var restored = Metadata(path).WithData(GitIndex.Read(path));
             Assert.True(repo.Begin(2, view with { Version = restored })!.Hit);
-        });
+            var bypass = Assert.Single(events,
+                e => e.Kind == "bypass" && e.Command == "index");
+            Assert.Equal("index unavailable", bypass.Reason);
+        }, log: events.Add);
+    }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void SameIndexKeepsPendingChanges(bool anotherReader) =>
+    public void SameIndexKeepsPendingChanges(bool anotherReader)
+    {
+        var events = new List<ActivityEntry>();
         WithIndex((repo, view) =>
         {
             var pending = repo.Begin(1, view)!;
@@ -132,18 +135,32 @@ public sealed class IndexRecoveryTests
             Assert.True(repo.Publish(1, pending.Token, [1], []));
             var hit = repo.Begin(2, view)!;
             Assert.Equal("other\0"u8.ToArray(), hit.Dirty);
+            Assert.Single(events,
+                e => e.Kind == "cache" && e.Reason == "cold fill");
 
             // Reconfirming the index cannot restore revoked rules.
             repo.ApplyChanges(new(false, true, true, [], null, null));
             Assert.True(repo.Begin(3, Seed(view))!.Hit);
-            Assert.False(repo.Publish(2, hit.Token, [2], []));
+            for (int i = 0; i < 2; i++)
+                Assert.False(repo.Publish(2, hit.Token, [2], []));
             Assert.False(repo.Begin(3, view)!.Hit);
-        });
+            var rules = Assert.Single(events, e => e.Kind == "invalidate");
+            Assert.Equal(("watch", "configuration or rule changed"),
+                (rules.Command, rules.Reason));
+            Assert.Equal(1, rules.DroppedViews);
+            var stale = Assert.Single(events, e => e.Kind == "reject");
+            Assert.Equal(("publish", "stale fill"),
+                (stale.Command, stale.Reason));
+            Assert.Equal(2, stale.ClientPid);
+        }, log: events.Add);
+    }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void NewIndexRejectsTheOldTicket(bool anotherReader) =>
+    public void NewIndexRejectsTheOldTicket(bool anotherReader)
+    {
+        var events = new List<ActivityEntry>();
         WithIndex((repo, view) =>
         {
             var pending = repo.Begin(1, view)!;
@@ -163,7 +180,33 @@ public sealed class IndexRecoveryTests
             // already bound to the new one.
             Assert.Null(repo.Begin(1, view));
             Assert.True(repo.Publish(2, current.Token, [2], []));
-        });
+            var update = Assert.Single(events, e => e.Kind == "invalidate");
+            Assert.Equal(("index", "index update"),
+                (update.Command, update.Reason));
+            Assert.Equal(2, update.ChangedPaths);
+            Assert.Equal(2L, update.Generation);
+
+            events.Clear();
+            var batch = new Changes(false, false, false,
+                [new("one", ChangeKind.Added), new("two", ChangeKind.Removed)],
+                null, null);
+            repo.ApplyChanges(batch);
+            var dirty = Assert.Single(events);
+            Assert.Equal(("invalidate", "watch", "worktree change"),
+                (dirty.Kind, dirty.Command, dirty.Reason));
+            Assert.Equal(update.Generation, dirty.Generation);
+            Assert.Equal(2, dirty.ChangedPaths);
+            Assert.Equal(1, dirty.DirtyViews);
+            events.Clear();
+            repo.ApplyChanges(batch);
+            Assert.Empty(events);
+            repo.Execute(new(view.Root, ["cache", "invalidate"]));
+            var reset = Assert.Single(events);
+            Assert.Equal(("invalidate", "watch", "cache cleared"),
+                (reset.Kind, reset.Command, reset.Reason));
+            Assert.Equal(1, reset.DroppedViews);
+        }, log: events.Add);
+    }
 
     [Theory]
     [InlineData(false)]

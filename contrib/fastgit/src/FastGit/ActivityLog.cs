@@ -176,6 +176,10 @@ internal sealed class LogStore(string? directory = null,
 					(byte)'\r', (byte)'\n'))
 				return;
 			string path = PathFor(root);
+			// A repository can contain LOCALAPPDATA. Don't let the log
+			// itself keep invalidating the directory view it describes.
+			if (RepositoryLayout.WorktreeInput(root, path) != null)
+				return;
 			Locked(path, true, () => Write(path, json));
 		}
 		catch (Exception)

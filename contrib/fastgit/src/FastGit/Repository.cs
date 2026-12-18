@@ -5,7 +5,7 @@ namespace FastGit;
 
 // One consumer per worktree. No Git process, filter, formatter or index
 // writer runs here. The foreground Git can always finish without a reply.
-internal sealed partial class Repository(string root) : IDisposable
+internal sealed partial class Repository(string root, Action<ActivityEntry>? log = null) : IDisposable
 {
     private readonly CacheFills fills = new();
     private readonly DirectoryCache directories = new();
@@ -77,10 +77,14 @@ internal sealed partial class Repository(string root) : IDisposable
                     if (!watch.HasJournal || watch.RootIdentity.Volume != version.Id.Volume)
                     {
                         trackedMisses++;
+                        BypassOnce(Bypass.Tracked, "tracked",
+                            watch.HasJournal ? "volume mismatch" : "journal unavailable", pid);
                         return null;
                     }
                     if (statKey != key)
                     {
+                        if (tracked is { Count: > 0 })
+                            Invalidation("tracked", "stat settings changed", tracked.Count, 0);
                         fills.Drop(CacheKind.Tracked);
                         tracked = new(index!);
                         statKey = key;
@@ -93,6 +97,7 @@ internal sealed partial class Repository(string root) : IDisposable
                     if (!watch.CanRetainWorktree)
                     {
                         directoryMisses++;
+                        BypassOnce(Bypass.Directory, "directory", "journal unavailable", pid);
                         return null;
                     }
                     // A reused FSCache predates this directory ticket.
@@ -101,7 +106,12 @@ internal sealed partial class Repository(string root) : IDisposable
                     var prior = request.PreloadToken;
                     if (prior != default)
                     {
-                        if (preload != (prior, pid, generation, true)) return null;
+                        if (preload != (prior, pid, generation, true))
+                        {
+                            BypassOnce(Bypass.Preload, "directory", "preload rejected", pid);
+                            return null;
+                        }
+                        bypassed &= ~Bypass.Preload;
                         preload = default;
                     }
                     // Prefer a complete result before encoding any dirty
@@ -131,6 +141,7 @@ internal sealed partial class Repository(string root) : IDisposable
         }
         catch (Exception e) when (Unavailable(e))
         {
+            if (watch == null) BypassOnce(Bypass.Watch, "watch", "cache read unavailable", pid);
             Reset("cache read unavailable");
             return null;
         }
@@ -144,6 +155,8 @@ internal sealed partial class Repository(string root) : IDisposable
     public bool Publish(int pid, Guid token, byte[] data, byte[] extra)
     {
         bool accepted = false;
+        string source = "publish", reason = "stale fill";
+        int? dropped = null;
         try
         {
             if (watch == null || layout == null || !fills.Owns(pid, token) ||
@@ -152,11 +165,17 @@ internal sealed partial class Repository(string root) : IDisposable
             // Do not allow a concurrent Begin or a writer probe to consume
             // changes needed to verify this fill, including outside aliases.
             if (!Drain(WatchRead.Publish) ||
-                fills.Take(pid, token, out var changed, out var delta) is not { } ticket ||
-                !ReadIndex(layout, version, out _))
+                fills.Take(pid, token, out var changed, out var delta) is not { } ticket)
                 return false;
+            source = Source(ticket.Kind);
+            if (!ReadIndex(layout, version, out _))
+            {
+                reason = "index unavailable";
+                return false;
+            }
             if (ticket.Kind == CacheKind.Tracked)
             {
+                reason = "tracked data rejected";
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
                     (extra.Length == 0 ? data.Length == 0 : !ticket.Hit) ||
@@ -167,12 +186,17 @@ internal sealed partial class Repository(string root) : IDisposable
             }
             else
             {
+                reason = "directory data rejected";
                 // Merge only complete rule records. Other directory keys
                 // may still need evidence for subtrees skipped by this walk.
                 var inputs = new IgnoreInputs();
-                if (!inputs.Read(extra, root) || inputs.Intersects(changed) ||
+                if (!inputs.Read(extra, root)) return false;
+                if (inputs.Intersects(changed) ||
                     inputs.Changed(root, watch!.HasJournal ? watch.RootIdentity.Volume : null, delta))
+                {
+                    reason = "configuration or rule changed";
                     return false;
+                }
                 // A cold walk can reuse an evicted key without revisiting
                 // the old paths. Its rules belong to a separate view.
                 if (!ticket.Hit && !directories.Contains(ticket.Key) && rules.Detach(ticket.Key))
@@ -184,7 +208,13 @@ internal sealed partial class Repository(string root) : IDisposable
                 {
                     // A full table rejects this walk but leaves the evidence
                     // for previously published views intact.
-                    if (merge == IgnoreInputs.MergeResult.Conflict) DropDirectories();
+                    if (merge == IgnoreInputs.MergeResult.Conflict)
+                    {
+                        reason = "rule conflict";
+                        dropped = directories.Count;
+                        DropDirectories();
+                    }
+                    else reason = "rule limit";
                     return false;
                 }
                 if (!directories.Put(ticket.Key, data, delta)) return false;
@@ -192,6 +222,7 @@ internal sealed partial class Repository(string root) : IDisposable
                 directoryPublishes++;
             }
             accepted = true;
+            lastRejection = default;
             observedAt = DateTime.UtcNow;
             if (!ticket.Hit || ActivityEntry.Since(ticket.Start) >= ActivityEntry.SlowMs)
                 Record(pid, ticket.Kind, ticket.Start, ticket.Hit ? "partial fill" : "cold fill");
@@ -199,12 +230,13 @@ internal sealed partial class Repository(string root) : IDisposable
         }
         catch (Exception e) when (Unavailable(e))
         {
+            reason = "cache fill unavailable";
             Reset("cache fill unavailable");
             return false;
         }
         finally
         {
-            if (!accepted) rejectedPublishes++;
+            if (!accepted) Rejected(pid, source, reason, dropped);
         }
     }
 
@@ -228,10 +260,12 @@ internal sealed partial class Repository(string root) : IDisposable
         fills.Drop(CacheKind.Directory);
     }
 
-    private void Reset(string reason)
+    private void Reset(string reason, bool gap = false, int? cleanBefore = null)
     {
         if (watch != null)
         {
+            if (reason != "stopped")
+                Invalidation("watch", reason, cleanBefore ?? tracked?.Count ?? 0, directories.Count, gap: gap);
             RecordWatch(watch);
             lastInvalidation = reason;
             watch.Dispose();

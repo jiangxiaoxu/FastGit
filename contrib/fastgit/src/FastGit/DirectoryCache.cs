@@ -93,16 +93,25 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
         return view.Data;
     }
 
-    internal void Invalidate(IReadOnlyList<PathChange> paths)
+    // Count transitions during the existing walk, not repeated notifications
+    // for a view that already needs refreshing.
+    internal int Invalidate(IReadOnlyList<PathChange> paths)
     {
+        int dirty = 0;
         foreach (var (key, view) in views)
         {
             long before = view.History;
+            bool clean = view.Clean;
             bool valid = view.Invalidate(paths, dirtyLimit);
             history += view.History - before;
             if (!valid) Remove(key);
-            else Trim();
+            else
+            {
+                if (clean && !view.Clean) dirty++;
+                Trim();
+            }
         }
+        return dirty;
     }
 
     internal bool Put(string key, byte[] data, IReadOnlyList<PathChange> concurrent)

@@ -5,8 +5,16 @@ using System.Text.Json;
 
 namespace FastGit;
 
+internal enum LogFormat { Text, Json, JsonLines }
+
 internal static class LogCommand
 {
+	private static readonly string[] Counters =
+	[
+		"generation", "changedPaths", "invalidatedEntries",
+		"dirtyViews", "droppedViews", "queueDrops"
+	];
+
 	public static Result Run(Route route)
 	{
 		string command = route.Args[0];
@@ -25,8 +33,8 @@ internal static class LogCommand
 		{
 			var lines = ActivityLog.Tail(root, read.Limit);
 			return report
-				? ActivityReport.Format(lines, read.Limit, read.Json)
-				: Format(lines, read.Json);
+				? ActivityReport.Format(lines, read.Limit, read.Format == LogFormat.Json)
+				: Format(lines, read.Format);
 		}
 		if (args is ["--clear"])
 		{
@@ -36,26 +44,34 @@ internal static class LogCommand
 		return Result.Text(ActivityLog.PathFor(root));
 	}
 
-	internal static (bool Json, int Limit)? Query(ReadOnlySpan<string> args,
+	internal static (LogFormat Format, int Limit)? Query(ReadOnlySpan<string> args,
 		bool report)
 	{
-		bool json = args is ["--json", ..] or [.., "--json"];
-		if (json) args = args[0] == "--json" ? args[1..] : args[..^1];
-		if (args.IsEmpty) return (json, report ? 1000 : 20);
+		var format = args switch
+		{
+			["--json", ..] or [.., "--json"] => LogFormat.Json,
+			["--jsonl", ..] or [.., "--jsonl"] when !report => LogFormat.JsonLines,
+			_ => LogFormat.Text
+		};
+		if (format != LogFormat.Text)
+			args = args[0] is "--json" or "--jsonl" ? args[1..] : args[..^1];
+		if (args.IsEmpty) return (format, report ? 1000 : 20);
 		if (args is ["--limit", var n] &&
 			int.TryParse(n, NumberStyles.None,
 				CultureInfo.InvariantCulture, out int limit) &&
 			limit is >= 1 and <= 1000)
-			return (json, limit);
+			return (format, limit);
 		return null;
 	}
 
-	internal static Result Format(IReadOnlyList<string> lines, bool json)
+	internal static Result Format(IReadOnlyList<string> lines, LogFormat format)
 	{
 		var items = new List<string>(lines.Count);
-		Read(lines, entry => items.Add(json ? Encode(entry) : Summary(entry)));
-		if (json)
+		Read(lines, entry => items.Add(format == LogFormat.Text ? Summary(entry) : Encode(entry)));
+		if (format == LogFormat.Json)
 			return Result.Text("[" + string.Join(',', items) + "]");
+		if (format == LogFormat.JsonLines && items.Count == 0)
+			return Result.Ok([]);
 		return Result.Text(items.Count == 0
 			? "No events recorded for this worktree."
 			: string.Join('\n', items));
@@ -97,6 +113,16 @@ internal static class LogCommand
 		return count;
 	}
 
+	internal static long? Counter(JsonElement entry, string name)
+	{
+		if (!entry.TryGetProperty(name, out var value) ||
+			value.ValueKind != JsonValueKind.Number ||
+			!value.TryGetInt64(out long count) || count < 0)
+			return null;
+		return count <= int.MaxValue || name is "generation" or "queueDrops"
+			? count : null;
+	}
+
 	// Encode each object separately so malformed strings cannot leave
 	// partial JSON or unescaped terminal controls in the output.
 	private static string Encode(JsonElement entry)
@@ -106,7 +132,8 @@ internal static class LogCommand
 		{
 			writer.WriteStartObject();
 			foreach (var field in entry.EnumerateObject())
-				if (ActivityEntry.IsSafeRenewalField(entry, field))
+				if (ActivityEntry.IsSafeRenewalField(entry, field) &&
+					(!Counters.Contains(field.Name) || Counter(entry, field.Name) != null))
 					field.WriteTo(writer);
 			writer.WriteEndObject();
 		}
@@ -133,12 +160,16 @@ internal static class LogCommand
 			gap != "other" && gap != reason)
 			reason += $"  {gap}";
 		long recovered = RecoveredDeletes(entry);
-		return $"{Field("timeUtc")}  {Field("elapsedMs"),7} ms  " +
+		string line = $"{Field("timeUtc")}  {Field("elapsedMs"),7} ms  " +
 			$"{Field("kind")} {Field("command")}" +
 			(reason.Length == 0 ? "" : $"  {reason}") +
 			(detail == null ? "" : $" ({detail})") +
 			(renewal == null ? "" : $"  renewalBlocker=lfs ({renewal})") +
 			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
+		foreach (string name in Counters)
+			if (Counter(entry, name) is { } count)
+				line += $"  {name}={count}";
+		return line;
 	}
 
 	private static bool Printable(char c) =>

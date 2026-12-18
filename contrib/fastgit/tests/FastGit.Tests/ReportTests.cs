@@ -40,6 +40,49 @@ public sealed class ReportTests
 	}
 
 	[Fact]
+	public void DiagnosticsCountBatchesSeparatelyFromCacheTimeAndLegacyScans()
+	{
+		string[] lines =
+		[
+			"""{"command":"status","context":"shared","treeMs":10,"invalidation":"snapshot expired"}""",
+			"""{"kind":"cache","command":"tracked","reason":"cold fill","elapsedMs":2,"queueDrops":3}""",
+			"""{"kind":"invalidate","command":"watch","reason":"worktree change","changedPaths":9}""",
+			"""{"kind":"invalidate","command":"watch","reason":"worktree change","changedPaths":4}""",
+			"""{"kind":"reject","command":"publish","reason":"stale fill","elapsedMs":20,"queueDrops":2}""",
+			"""{"kind":"bypass","command":"watch","reason":"journal unavailable","elapsedMs":30}"""
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 20, true).Output);
+		var report = doc.RootElement;
+		Assert.Equal(lines.Length, report.GetProperty("loggedEvents").GetInt32());
+		Assert.Equal(1, report.GetProperty("statusScans").GetInt32());
+		Assert.Equal(1, report.GetProperty("cacheEvents").GetInt32());
+		Assert.Equal(2m, report.GetProperty("cacheMs").GetDecimal());
+		Assert.Equal(2, report.GetProperty("invalidationEvents").GetInt32());
+		Assert.Equal(1, report.GetProperty("rejectedEvents").GetInt32());
+		Assert.Equal(1, report.GetProperty("bypassEvents").GetInt32());
+		Assert.Equal(5m, report.GetProperty("queueDrops").GetDecimal());
+		var reasons = report.GetProperty("eventReasons");
+		Assert.Equal(4, reasons.GetArrayLength());
+		Check("invalidate", "watch", "worktree change", 2);
+		Check("reject", "publish", "stale fill", 1);
+		Check("bypass", "watch", "journal unavailable", 1);
+		var summary = ActivityReport.Format(lines, 20, false).Utf8;
+		Assert.Contains("Invalidations 2", summary);
+		Assert.Contains("rejected fills 1", summary);
+		Assert.Contains("bypasses 1", summary);
+		Assert.Contains("Reported queue drops: 5", summary);
+
+		void Check(string kind, string command, string reason, int events)
+		{
+			var row = Assert.Single(reasons.EnumerateArray(),
+				r => r.GetProperty("kind").GetString() == kind);
+			Assert.Equal(command, row.GetProperty("command").GetString());
+			Assert.Equal(reason, row.GetProperty("reason").GetString());
+			Assert.Equal(events, row.GetProperty("events").GetInt32());
+		}
+	}
+
+	[Fact]
 	public void UntrustedCacheDetailsAndInvalidTimesDoNotReachReports()
 	{
 		string[] lines =
@@ -47,6 +90,10 @@ public sealed class ReportTests
 			"""{"kind":"cache","command":"tracked","reason":"private","elapsedMs":-1}""",
 			"""{"kind":"cache","command":"index","reason":"slow request","elapsedMs":1e300}""",
 			"""{"kind":"cache","command":"private","reason":"private","elapsedMs":1}""",
+			"""{"kind":"invalidate","command":"watch","reason":"worktree change: private"}""",
+			"""{"kind":"reject","command":"private","reason":"private"}""",
+			"""{"kind":"reject","command":"status","context":"shared","treeMs":1,"recoveredDeletes":2}""",
+			"""{"kind":"bypass","command":"watch","reason":"journal unavailable: private"}""",
 			"""{"kind":"gap","command":"watch","gap":"private","gapDetail":"delete in Git metadata: private"}""",
 			"""{"kind":"lock","command":"private","reason":"private"}"""
 		];
@@ -58,6 +105,9 @@ public sealed class ReportTests
 			if (!json) continue;
 			using var doc = JsonDocument.Parse(result.Output);
 			Assert.Equal(0m, doc.RootElement.GetProperty("cacheMs").GetDecimal());
+			Assert.Equal(2, doc.RootElement.GetProperty("rejectedEvents").GetInt32());
+			Assert.Equal(0, doc.RootElement.GetProperty("statusScans").GetInt32());
+			Assert.Equal(0m, doc.RootElement.GetProperty("loggedRecoveredDeletes").GetDecimal());
 		}
 	}
 
@@ -192,22 +242,20 @@ public sealed class ReportTests
 		Assert.Contains("delete parent in scope", summary);
 	}
 
-	[Fact]
-	public void IgnoresInvalidRecoveryCountsAndSumsWithoutWrapping()
+	[Theory]
+	[InlineData("recoveredDeletes", "loggedRecoveredDeletes")]
+	[InlineData("queueDrops", "queueDrops")]
+	public void IgnoresInvalidCountsAndSumsWithoutWrapping(string field, string total)
 	{
+		string Row(string value) => $$"""{"context":"shared","{{field}}":{{value}}}""";
 		string[] lines =
 		[
-			"""{"context":"shared","recoveredDeletes":1,"recoveredDeletes":2}""",
-			"""{"context":"shared","recoveredDeletes":"3"}""",
-			"""{"context":"shared","recoveredDeletes":-4}""",
-			"""{"context":"shared","recoveredDeletes":5.5}""",
-			"""{"context":"shared","recoveredDeletes":9223372036854775808}""",
-			"""{"context":"shared","recoveredDeletes":9223372036854775807}""",
-			"""{"context":"shared","recoveredDeletes":1}"""
+			$$"""{"context":"shared","{{field}}":1,"{{field}}":2}""",
+			Row("\"3\""), Row("-4"), Row("5.5"), Row("9223372036854775808"),
+			Row("9223372036854775807"), Row("1")
 		];
 		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 20, true).Output);
-		Assert.Equal(9223372036854775808m,
-			doc.RootElement.GetProperty("loggedRecoveredDeletes").GetDecimal());
+		Assert.Equal(9223372036854775808m, doc.RootElement.GetProperty(total).GetDecimal());
 	}
 
 	[Fact]
@@ -218,6 +266,10 @@ public sealed class ReportTests
 		var report = doc.RootElement;
 		Assert.Equal(0, report.GetProperty("loggedEvents").GetInt32());
 		Assert.Equal(0, report.GetProperty("cacheEvents").GetInt32());
+		Assert.Equal(0, report.GetProperty("invalidationEvents").GetInt32());
+		Assert.Equal(0, report.GetProperty("rejectedEvents").GetInt32());
+		Assert.Equal(0, report.GetProperty("bypassEvents").GetInt32());
+		Assert.Equal(0m, report.GetProperty("queueDrops").GetDecimal());
 		Assert.Empty(report.GetProperty("eventReasons").EnumerateArray());
 		Assert.Equal(0, report.GetProperty("loggedRecoveredDeletes").GetInt64());
 		Assert.False(report.GetProperty("atLimit").GetBoolean());

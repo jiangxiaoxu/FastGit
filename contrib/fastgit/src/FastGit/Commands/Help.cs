@@ -13,11 +13,13 @@ internal static class Help
         ["status"] = "status [--full] [--json]  Alias for stats. Never start or restart the daemon.",
         ["stats"] = "stats [--full] [--json]   Show client and daemon versions, CPU, memory and cache activity.\n" +
             "                          Use --full for all counters and diagnostics.",
-        ["logs"] = "logs [--json] [--limit <n>]  Show recent worktree events " +
+        ["logs"] = "logs [--json | --jsonl] [--limit <n>]  Show recent worktree events " +
             "(1-1000, default 20).\n" +
+            "                          Use --json for an array or --jsonl for one event per line.\n" +
             "logs --path               Print the current log file path.\n" +
             "logs --clear              Clear this worktree's logs.",
-        ["report"] = "report [--json] [--limit <n>]  Summarize cache, watch and lock events offline " +
+        ["report"] = "report [--json] [--limit <n>]  Summarize cache activity, invalidations, " +
+            "rejected fills, bypasses, monitoring gaps and locks offline " +
             "(1-1000 events, default 1000).",
         ["doctor"] = "doctor [--json]           Check the repository and report cache availability.",
         ["index"] = "index inspect [--json]    Read version, object format, checksum and extensions.\nindex plan                Show Git diff-files candidates without writing.\nindex verify              Compare index entries against git ls-files --stage -z.",

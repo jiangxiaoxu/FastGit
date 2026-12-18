@@ -14,6 +14,9 @@ internal sealed class ActivityReport(int limit)
 	public int LoggedEvents { get; private set; }
 	public bool AtLimit => LoggedEvents == Limit;
 	public int CacheEvents { get; private set; }
+	public int InvalidationEvents { get; private set; }
+	public int RejectedEvents { get; private set; }
+	public int BypassEvents { get; private set; }
 	public int GapEvents { get; private set; }
 	public int LockEvents { get; private set; }
 	public decimal CacheMs { get; private set; }
@@ -26,6 +29,7 @@ internal sealed class ActivityReport(int limit)
 		.ThenBy(r => r.GapDetail, StringComparer.Ordinal).ToArray();
 
 	// Up to 1000 positive Int64 deltas can exceed Int64 in a damaged log.
+	public decimal QueueDrops { get; private set; }
 	public decimal LoggedRecoveredDeletes { get; private set; }
 	// A single Git invocation can consult several independent caches.
 	// Count older status scans separately.
@@ -60,10 +64,11 @@ internal sealed class ActivityReport(int limit)
 	{
 		string? kind = Text(entry, "kind");
 		string? command = Text(entry, "command");
-		if (kind == "lock" ||
+		if (kind is "lock" or "invalidate" or "reject" or "bypass" ||
 			kind is "cache" or "gap" && ActivityEntry.IsDataCommand(command))
 		{
-			string name = kind == "lock" ? ActivityEntry.SafeCommand(command ?? "") : command!;
+			string name = kind == "lock" ? ActivityEntry.SafeCommand(command ?? "") :
+				ActivityEntry.IsDataCommand(command) ? command! : "other";
 			string reason = ActivityEntry.SafeReason(
 				(kind == "gap" ? Text(entry, "gap") : null) ?? Text(entry, "reason")) ?? "unknown";
 			string? detail = kind == "gap" ? ActivityEntry.SafeGapDetail(Text(entry, "gapDetail")) : null;
@@ -78,6 +83,9 @@ internal sealed class ActivityReport(int limit)
 					elapsed.TryGetDecimal(out var ms) && ms is > 0 and <= long.MaxValue)
 					CacheMs += ms;
 			}
+			else if (kind == "invalidate") InvalidationEvents++;
+			else if (kind == "reject") RejectedEvents++;
+			else if (kind == "bypass") BypassEvents++;
 			else if (kind == "gap") GapEvents++;
 			else LockEvents++;
 		}
@@ -86,6 +94,7 @@ internal sealed class ActivityReport(int limit)
 			if (command == "status") AddScan(entry, kind);
 			LoggedRecoveredDeletes += LogCommand.RecoveredDeletes(entry);
 		}
+		QueueDrops += LogCommand.Counter(entry, "queueDrops") ?? 0;
 		LoggedEvents++;
 	}
 
@@ -157,13 +166,17 @@ internal sealed class ActivityReport(int limit)
 		[
 			$"Recent worktree events: {LoggedEvents}{capped}. Normal fast hits are omitted."
 		];
+		if (QueueDrops > 0) lines.Add($"Reported queue drops: {QueueDrops}");
 		if (events.Count > 0)
 		{
 			lines.Add($"Cache events {CacheEvents} ({CacheMs:F2} ms)   monitoring gaps {GapEvents}" +
 				$"   lock events {LockEvents}");
-			lines.Add("\nEvents  Kind   Source           Reason");
+			if (InvalidationEvents + RejectedEvents + BypassEvents > 0)
+				lines.Add($"Invalidations {InvalidationEvents}   rejected fills {RejectedEvents}" +
+					$"   bypasses {BypassEvents}");
+			lines.Add("\nEvents  Kind        Source           Reason");
 			foreach (var r in EventReasons)
-				lines.Add($"{r.Events,6}  {r.Kind,-5}  {r.Command,-15}  {r.Reason}" +
+				lines.Add($"{r.Events,6}  {r.Kind,-10}  {r.Command,-15}  {r.Reason}" +
 					(r.GapDetail == null ? "" : $" ({r.GapDetail})"));
 		}
 		if (StatusScans > 0)

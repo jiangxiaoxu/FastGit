@@ -336,11 +336,12 @@ internal static partial class Service
         using var mutex = new Mutex(true, name, out bool created);
         if (!created) return 0;
 
-        using var repository = new Repository(root);
         using var stop = new EventWaitHandle(false,
             EventResetMode.ManualReset, StopEventName(install, Environment.ProcessId));
         using var published = new EventWaitHandle(false,
             EventResetMode.AutoReset, name + ".published");
+        using var activity = new ActivityWriter(entry => entry.Save(root));
+        using var repository = new Repository(root, activity.Enqueue);
         byte[] build = Build.Value;
 
         // Directory notifications cover children, not a move of the root.

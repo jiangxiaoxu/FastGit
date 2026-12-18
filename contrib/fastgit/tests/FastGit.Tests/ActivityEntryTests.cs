@@ -9,6 +9,9 @@ public sealed class ActivityEntryTests
     [InlineData("cache", "directory", "partial fill")]
     [InlineData("cache", "index", "stale fill")]
     [InlineData("cache", "tracked", "slow request")]
+    [InlineData("invalidate", "index", "index update")]
+    [InlineData("reject", "publish", "stale fill")]
+    [InlineData("bypass", "watch", "journal unavailable")]
     [InlineData("gap", "watch", "USN missing parent")]
     [InlineData("lock", "add", "index lock timeout")]
     [InlineData("lock", "lock", "stale lock preserved")]
@@ -28,12 +31,34 @@ public sealed class ActivityEntryTests
         Assert.True(json.GetProperty("journal").GetBoolean());
         Assert.False(json.TryGetProperty("gap", out _));
         Assert.False(json.TryGetProperty("context", out _));
+        Assert.False(json.TryGetProperty("generation", out _));
+        Assert.False(json.TryGetProperty("queueDrops", out _));
+    }
+
+    [Fact]
+    public void InvalidationRecordsBatchCountsAndKnownZeros()
+    {
+        var entry = new ActivityEntry("invalidate", "watch", 0, "worktree change")
+        {
+            Generation = 4294967296, ChangedPaths = 5, InvalidatedEntries = 3,
+            DirtyViews = 2, DroppedViews = 0, QueueDrops = 4294967297
+        };
+        var json = JsonSerializer.SerializeToElement(entry, ActivityJson.Default.ActivityEntry);
+        Assert.Equal(4294967296, json.GetProperty("generation").GetInt64());
+        Assert.Equal(5, json.GetProperty("changedPaths").GetInt32());
+        Assert.Equal(3, json.GetProperty("invalidatedEntries").GetInt32());
+        Assert.Equal(2, json.GetProperty("dirtyViews").GetInt32());
+        Assert.Equal(0, json.GetProperty("droppedViews").GetInt32());
+        Assert.Equal(4294967297, json.GetProperty("queueDrops").GetInt64());
     }
 
     [Theory]
     [InlineData("cache")]
     [InlineData("gap")]
     [InlineData("lock")]
+    [InlineData("invalidate")]
+    [InlineData("reject")]
+    [InlineData("bypass")]
     [InlineData("private-kind")]
     public void UntrustedNamesAndDetailsNeverReachTheLog(string kind)
     {
@@ -67,6 +92,10 @@ public sealed class ActivityEntryTests
     [InlineData("partial fill")]
     [InlineData("stale fill")]
     [InlineData("slow request")]
+    [InlineData("worktree change")]
+    [InlineData("index update")]
+    [InlineData("journal unavailable")]
+    [InlineData("preload rejected")]
     public void OnlyAcceptsExactReasons(string reason)
     {
         Assert.Equal(reason, ActivityEntry.SafeReason(reason));

@@ -40,7 +40,9 @@ git fastgit stats --full --json
 
 ## 怎样确认缓存命中
 
-优先复用同一构建已有的 Trace2 EVENT 日志. 在 FastGit 源码根目录运行 `just audit-trace <文件路径>` 可离线审计一个 JSONL 文件, 无需构建或再次运行 Git. [活动日志](PORTABLE.md#activity-logs)会省略普通的快速命中, 不能据此判断未命中.
+排查缓存失效时, 先在工作树根目录用 `git fastgit report --json` 查看原因分布, 再用 `git fastgit logs --jsonl --limit 50` 查看最近的失效批次 (`invalidate`), 回填拒绝 (`reject`) 和回退 (`bypass`). 默认的[活动日志](PORTABLE.md#activity-logs)按工作树保存为 JSONL, 省略路径和命令行. 服务在后台写入, 队列满时丢弃日志. 普通快速命中不会记录, 日志为空也可能命中.
+
+确认单次命令的复用情况时, 优先使用同一构建已有的 Git Trace2 EVENT 日志. 在 FastGit 源码根目录运行 `just audit-trace <文件路径>` 可离线审计这类 JSONL 文件, 无需构建或再次运行 Git.
 
 没有现成记录时, 只跟踪原本要做的操作. 下面以集成版 Git 查询目标工作树为例. 确保临时目录在工作树外, 每次用新文件. 不要全局开启跟踪, 也不要重放写操作. 原始日志可能含路径和命令参数, 请勿公开.
 
@@ -86,7 +88,8 @@ just audit-trace $trace
 | --- | --- |
 | `start`, `restart`, `stop` | 启动, 重启或停止服务. `start` 不扫描工作树, `stop` 不会启动服务. |
 | `doctor --json` | 核查工作树和索引路径, 查看服务状态. 此命令可能启动服务. |
-| `logs --json --limit 50`, `report --json` | 读取最近的[活动日志](PORTABLE.md#activity-logs)或汇总最近 1000 条事件. 服务停止后仍可用. |
+| `logs --path`, `logs --jsonl`, `logs --json` | 查看[活动日志](PORTABLE.md#activity-logs)路径, 逐行读取最近 20 条事件或以 JSON 数组读取. |
+| `report --json` | 汇总最近 1000 条事件. `report` 和 `logs` 读取时均可用 `--limit N` 选择 1 到 1000 条, 服务停止后仍可用. |
 | `cache invalidate`, `cache rebuild` | 清空内存缓存. `rebuild` 还会运行一次只读 Git 状态查询. |
 | `snapshot` | 当场执行只读 `git status --porcelain=v2 -z` 并输出原始字节. |
 | `index inspect --json`, `index plan` | 查看索引格式和扩展, 或用 `git diff-files` 列出可能变化的条目. 两者均不写索引. |

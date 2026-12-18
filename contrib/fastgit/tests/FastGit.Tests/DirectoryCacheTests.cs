@@ -16,7 +16,7 @@ public sealed class DirectoryCacheTests
     }
 
     private static void WithPreload(
-        Action<Repository, CacheRequest, CacheRequest, byte[]> run) =>
+        Action<Repository, CacheRequest, CacheRequest, byte[]> run, Action<ActivityEntry>? log = null) =>
         RepositoryFixture.WithIndex((repo, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
@@ -30,7 +30,7 @@ public sealed class DirectoryCacheTests
             key[8] = 1;
             run(repo, view, view with { Kind = CacheKind.Tracked, Key = key },
                 record);
-        });
+        }, log: log);
 
     private static CacheRequest After(CacheRequest view, CacheReply fill) =>
         view with { Key = [.. view.Key, .. fill.Token.ToByteArray()] };
@@ -65,7 +65,9 @@ public sealed class DirectoryCacheTests
         });
 
     [Fact]
-    public void RejectedPartialAndWarmFillsCannotTransfer() =>
+    public void RejectedPartialAndWarmFillsCannotTransfer()
+    {
+        var events = new List<ActivityEntry>();
         WithPreload((repo, view, tracked, record) =>
         {
             var failed = repo.Begin(1, tracked)!;
@@ -81,7 +83,19 @@ public sealed class DirectoryCacheTests
             Assert.True(repo.Publish(1, warm.Token, record, []));
             Assert.Null(repo.Begin(1, After(view, warm)));
             Assert.NotNull(repo.Begin(1, view));
-        });
+            var failedFill = Assert.Single(events, e => e.Kind == "reject");
+            Assert.Equal(("tracked", "tracked data rejected"), (failedFill.Command, failedFill.Reason));
+            var bypass = Assert.Single(events, e => e.Kind == "bypass");
+            Assert.Equal(("directory", "preload rejected"), (bypass.Command, bypass.Reason));
+
+            events.Clear();
+            repo.ApplyChanges(new(false, false, false,
+                [new("a", ChangeKind.Modified), new("a", ChangeKind.Modified)], null, null));
+            var edit = Assert.Single(events);
+            Assert.Equal(1, edit.InvalidatedEntries);
+            Assert.Equal(2, edit.ChangedPaths);
+        }, events.Add);
+    }
 
     [Theory]
     [InlineData(false, false)]
@@ -211,7 +225,8 @@ public sealed class DirectoryCacheTests
         Assert.True(cache.Put("all", [1], []));
         Assert.True(cache.Put("normal", [2], []));
         var path = new PathChange("甲/part", ChangeKind.Modified);
-        cache.Invalidate([path, path]);
+        Assert.Equal(2, cache.Invalidate([path, path]));
+        Assert.Equal(0, cache.Invalidate([path]));
         Assert.Null(cache.GetClean("all"));
         Assert.Equal(new byte[] { 1 }, cache.Get("all", out var dirty));
         Assert.Equal("甲/part\0", Encoding.UTF8.GetString(dirty));
@@ -221,7 +236,7 @@ public sealed class DirectoryCacheTests
         Assert.Equal(new byte[] { 2 }, cache.Get("normal", out dirty));
         Assert.Equal("甲/part\0", Encoding.UTF8.GetString(dirty));
         Assert.Equal(3, cache.Bytes);
-        cache.Invalidate([new("", ChangeKind.Removed)]);
+        Assert.Equal(0, cache.Invalidate([new("", ChangeKind.Removed)]));
         Assert.Equal(0, cache.Count);
         Assert.Equal(0, cache.Bytes);
     }
@@ -285,7 +300,7 @@ public sealed class DirectoryCacheTests
         Assert.Equal(before, after);
 
         Assert.True(cache.Put("other", [3], []));
-        cache.Invalidate([extra]);
+        Assert.Equal(1, cache.Invalidate([extra]));
         Assert.Null(cache.Get("full", out _));
         Assert.Equal(new byte[] { 3 }, cache.Get("other", out var dirty));
         Assert.Equal("x\0", Encoding.UTF8.GetString(dirty));

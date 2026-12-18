@@ -26,6 +26,8 @@ internal sealed partial class Repository
         openedAt = Environment.TickCount64;
         baselineStarts++;
         generation++;
+        bypassed = default;
+        lastRejection = default;
     }
 
     // Only the service thread advances the journal or consumes the
@@ -42,12 +44,19 @@ internal sealed partial class Repository
         }
 
         bool probe = phase is WatchRead.Lookup or WatchRead.Writer;
+        // The journal can withdraw IDs before returning any paths, even
+        // for a write through a hard link outside this worktree.
+        int cleanBefore = tracked?.Count ?? 0;
         var changes = watch.Drain(Observe, !probe, tracked);
         if (changes.Deferred)
         {
             // Only a short probe may decline and leave the watch alive.
             // Every other caller needs either a complete drain or a reset.
-            if (probe) deferredProbes++;
+            if (probe)
+            {
+                deferredProbes++;
+                BypassOnce(Bypass.Probe, "watch", "probe deferred");
+            }
             else Reset("incomplete worktree check");
             return false;
         }
@@ -62,10 +71,11 @@ internal sealed partial class Repository
                     retryJournalAt = now + Observation.WatchOnlyLifetimeMs;
                 blockedAt = now;
             }
-            Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase);
+            Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase, cleanBefore);
             return false;
         }
-        ApplyChanges(changes);
+        bypassed &= ~Bypass.Probe;
+        ApplyChanges(changes, cleanBefore);
         return true;
 
         void Observe(UInt128 id)
@@ -78,8 +88,10 @@ internal sealed partial class Repository
     // The journal has already revoked affected file IDs. An index
     // notification alone requires a reread before publishing, but the
     // same on-disk version can still accept a fully observed walk.
-    internal void ApplyChanges(Changes changes)
+    internal void ApplyChanges(Changes changes, int? cleanBefore = null)
     {
+        int clean = cleanBefore ?? tracked?.Count ?? 0;
+        int views = directories.Count, dirty = 0;
         if (changes.Index) checkIndex = true;
         if (changes.Rules) DropDirectories();
         if (changes.Paths.Count > 0)
@@ -87,21 +99,22 @@ internal sealed partial class Repository
             preload = default;
             tracked?.Invalidate(changes.Paths);
             fills.Observe(changes.Paths);
-            if (changes.ListingWrite == null) directories.Invalidate(changes.Paths);
+            if (changes.ListingWrite == null) dirty = directories.Invalidate(changes.Paths);
         }
+
+        int removed = clean - (tracked?.Count ?? 0), dropped = views - directories.Count;
+        if (removed != 0 || dropped != 0 || dirty != 0)
+            Invalidation("watch", changes.Rules ? "configuration or rule changed" : "worktree change",
+                removed, dropped, changes.Paths.Count, dirty);
     }
 
-    private void Lost(string reason, string? detail, WatchRead phase)
+    private void Lost(string reason, string? detail, WatchRead phase, int? cleanBefore = null)
     {
         lastGap = ActivityEntry.SafeReason(reason);
         lastGapDetail = ActivityEntry.SafeGapDetail(detail);
         lastGapPhase = phase.ToString().ToLowerInvariant();
         overflows++;
-        Reset(lastGap ?? "watcher overflow");
-        new ActivityEntry("gap", "watch", 0, lastGap ?? "watcher overflow")
-        {
-            Gap = lastGap, GapDetail = lastGapDetail, Gaps = 1
-        }.Save(root);
+        Reset(lastGap ?? "watcher overflow", gap: true, cleanBefore);
     }
 
     // Rearm the watch while Git is doing the expensive part in its own

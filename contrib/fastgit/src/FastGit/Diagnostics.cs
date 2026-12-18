@@ -96,18 +96,56 @@ internal sealed partial class Repository
             : Result.Failure("unknown service command.", 2);
     }
 
-    private void Record(int pid, CacheKind kind, long start, string reason)
+    private static string Source(CacheKind kind) => kind switch
     {
-        string subject = kind switch
+        CacheKind.Tracked => "tracked",
+        CacheKind.Directory => "directory",
+        _ => "index"
+    };
+
+    private void Record(int pid, CacheKind kind, long start, string reason) =>
+        log?.Invoke(new ActivityEntry("cache", Source(kind), ActivityEntry.Since(start), reason)
         {
-            CacheKind.Tracked => "tracked",
-            CacheKind.Directory => "directory",
-            _ => "index"
-        };
-        new ActivityEntry("cache", subject, ActivityEntry.Since(start), reason)
+            ClientPid = pid, IndexEntries = index?.Entries.Length,
+            Journal = watch?.HasJournal, Generation = generation
+        });
+
+    private void Invalidation(string source, string reason, int entries, int dropped,
+        int? paths = null, int? dirty = null, bool gap = false) =>
+        log?.Invoke(new ActivityEntry(gap ? "gap" : "invalidate", source, 0, reason)
         {
-            ClientPid = pid, IndexEntries = index?.Entries.Length, Journal = watch?.HasJournal
-        }.Save(root);
+            Journal = watch?.HasJournal, Generation = generation, ChangedPaths = paths,
+            InvalidatedEntries = entries, DirtyViews = dirty, DroppedViews = dropped,
+            Gap = gap ? lastGap : null, GapDetail = gap ? lastGapDetail : null,
+            Gaps = gap ? 1 : null
+        });
+
+    // Log the start of an unavailable period. A sustained fallback can
+    // otherwise produce a diagnostic for every single Git invocation.
+    [Flags]
+    private enum Bypass { Tracked = 1, Directory = 2, Index = 4, Probe = 8, Preload = 16, Watch = 32 }
+    private Bypass bypassed;
+    private (string? Source, string? Reason) lastRejection;
+
+    private void BypassOnce(Bypass flag, string source, string reason, int? pid = null)
+    {
+        if ((bypassed & flag) != 0) return;
+        bypassed |= flag;
+        log?.Invoke(new ActivityEntry("bypass", source, 0, reason)
+        {
+            ClientPid = pid, Journal = watch?.HasJournal, Generation = generation
+        });
+    }
+
+    private void Rejected(int pid, string source, string reason, int? dropped)
+    {
+        rejectedPublishes++;
+        if (lastRejection == (source, reason)) return;
+        lastRejection = (source, reason);
+        log?.Invoke(new ActivityEntry("reject", source, 0, reason)
+        {
+            ClientPid = pid, Journal = watch?.HasJournal, Generation = generation, DroppedViews = dropped
+        });
     }
 
     private void RecordWatch(Observation current)
