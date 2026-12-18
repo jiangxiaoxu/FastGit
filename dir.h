@@ -191,6 +191,10 @@ struct untracked_cache_dir {
 	/* all data except 'dirs' in this struct are good */
 	unsigned int valid : 1;
 	unsigned int recurse : 1;
+#ifdef WITH_FASTGIT
+	/* The persisted UNTR subtree matches the last writable walk. */
+	unsigned int fastgit_verified : 1;
+#endif
 	/* null object ID means this directory does not have .gitignore */
 	struct object_id exclude_oid;
 	char name[FLEX_ARRAY];

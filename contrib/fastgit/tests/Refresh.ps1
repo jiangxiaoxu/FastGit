@@ -32,7 +32,8 @@ function Write-FixtureFile([string]$Name, [string]$Content, [int]$Minute = 0) {
     [IO.File]::SetLastWriteTimeUtc("$repo/$Name", $baseTime.AddMinutes($Minute))
 }
 
-function Invoke-RefreshGit([string[]]$Arguments, [int]$ExitCode, [int]$Writes, [hashtable]$Environment = @{}) {
+function Invoke-RefreshGit([string[]]$Arguments, [int]$ExitCode, [int]$Writes, [hashtable]$Environment = @{},
+    [switch]$DirectoryHit, [int]$MaxVisits) {
     [IO.File]::WriteAllText($trace, '')
     $envs = $settings + $Environment + @{ GIT_TRACE2_EVENT = $trace }
     if ($bundled) { $before = Get-Stats }
@@ -52,6 +53,22 @@ function Invoke-RefreshGit([string[]]$Arguments, [int]$ExitCode, [int]$Writes, [
         if (!$after.running -or $before.pid -ne $after.pid) { throw "Daemon restarted during $Arguments" }
         if ($command -eq 'status' -and $after.writerChecks -ne $before.writerChecks) {
             throw "Optional status requested writer hints for $Arguments"
+        }
+        if ($before.journal -and $after.journal -and $before.overflows -eq $after.overflows) {
+            if ($DirectoryHit -and (Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
+                throw "Expected a hot directory read for $Arguments"
+            }
+            if ($MaxVisits) {
+                $visits = @($events | Where-Object {
+                    $_.sid -eq $calls[0].sid -and $_.event -eq 'data' -and $_.key -eq 'directories-visited'
+                } | ForEach-Object { [int]$_.value })
+                if ($visits.Count -ne 1 -or $visits[0] -notin 1..$MaxVisits) {
+                    throw "Expected 1..$MaxVisits directory visits for $Arguments, got [$visits]"
+                }
+                if ((Get-FastGitTraceValue $trace 'directory/checks') -lt 1) {
+                    throw "No cached sibling checks reused for $Arguments"
+                }
+            }
         }
     }
     $result
@@ -163,6 +180,109 @@ function Get-UntrackedCache([string]$Path = $index) {
     if ($offset -lt 0) { throw 'Missing index extension UNTR' }
     $length = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($raw, $offset + 4))
     $bytes.Substring($offset + 8, $length)
+}
+
+function Test-UntrackedTransitions {
+    $command = 'status', '-sb', '-unormal'
+    $null = Invoke-Program $git @('config', 'status.showUntrackedFiles', 'normal')
+    [void][IO.Directory]::CreateDirectory("$repo/other/deep")
+    Write-FixtureFile other/deep/anchor tracked
+    $null = Invoke-Program $git @('add', '--', 'other/deep/anchor')
+    foreach ($dir in 'other/deep', 'other', '.') {
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime.AddMinutes(9))
+    }
+
+    # Advance stock Git's index independently, including across an external restore.
+    $reference = @{ GIT_INDEX_FILE = "$sandbox/reference.index" }
+    [IO.File]::Copy($index, $reference.GIT_INDEX_FILE, $true)
+    function Assert-UntrackedStatus([string]$Context, [switch]$Hot, [switch]$Racy, [int]$MaxVisits) {
+        $before = Get-UntrackedCache $reference.GIT_INDEX_FILE
+        $stamp = [IO.File]::GetLastWriteTimeUtc($reference.GIT_INDEX_FILE)
+        $expected = Invoke-Program $git $command -Environment $reference
+        $updated = Get-UntrackedCache $reference.GIT_INDEX_FILE
+        if (!$updated.Contains("untracked.txt`0") -or $before.Equals($updated) -ne ($Hot -or $Racy) -or
+            ($Racy -and [IO.File]::GetLastWriteTimeUtc($reference.GIT_INDEX_FILE) -eq $stamp)) {
+            throw "Unexpected stock UNTR transition for $Context"
+        }
+        $actual = Invoke-RefreshGit $command 0 ([int](!$Hot)) -DirectoryHit:$Hot -MaxVisits $MaxVisits
+        Assert-ProgramEqual $actual $expected $Context
+        if (!$updated.Equals((Get-UntrackedCache))) { throw "UNTR differs for $Context" }
+    }
+
+    Assert-UntrackedStatus 'Initial UNTR'
+    Assert-UntrackedStatus 'Warm UNTR' -Hot
+    # Restoring the same bytes with a racy timestamp still requires a write.
+    foreach ($file in $index, $reference.GIT_INDEX_FILE) {
+        [IO.File]::SetLastWriteTimeUtc($file, $baseTime.AddMinutes(9))
+    }
+    Assert-UntrackedStatus 'Racy UNTR' -Racy
+    Assert-UntrackedStatus 'Settled UNTR' -Hot
+    $saved = "$sandbox/saved.index"
+    foreach ($change in 'add', 'remove', 'nested') {
+        [IO.File]::Copy($reference.GIT_INDEX_FILE, $saved, $true)
+        $dir = if ($change -eq 'nested') { 'other/deep' } else { 'sub' }
+        if ($change -eq 'remove') { [IO.File]::Delete("$repo/$dir/fresh.txt") }
+        else { Write-FixtureFile "$dir/fresh.txt" fresh }
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime.AddMinutes(10 + [int]($change -eq 'remove')))
+        Assert-UntrackedStatus "Publish $change"
+        # Restore immediately after removal, before any read of the new index.
+        if ($change -ne 'remove') { Assert-UntrackedStatus "Confirm $change" -Hot }
+        [IO.File]::Copy($saved, $reference.GIT_INDEX_FILE, $true)
+        [IO.File]::Copy($saved, "$index.lock")
+        [IO.File]::Move("$index.lock", $index, $true)
+        if ($change -eq 'nested') {
+            Write-FixtureFile sub/sibling.txt sibling
+            [IO.Directory]::SetLastWriteTimeUtc("$repo/sub", $baseTime.AddMinutes(12))
+        }
+        Assert-UntrackedStatus "Restore before $change"
+        Assert-UntrackedStatus "Settled after $change" -Hot
+    }
+
+    # Git can stop at the first visible file but must retain later cached siblings.
+    foreach ($group in 'g0', 'g1', 'g2') {
+        foreach ($leaf in 'a', 'p1', 'Z') {
+            $dir = "Build/$group/$leaf"
+            [void][IO.Directory]::CreateDirectory("$repo/$dir")
+            Write-FixtureFile "$dir/cache.ignored" ignored
+            [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime)
+        }
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/Build/$group", $baseTime)
+    }
+    [IO.Directory]::SetLastWriteTimeUtc("$repo/Build", $baseTime)
+    [IO.Directory]::SetLastWriteTimeUtc($repo, $baseTime.AddMinutes(13))
+    Assert-UntrackedStatus 'Ignored tree'
+    Assert-UntrackedStatus 'Warm ignored tree' -Hot
+
+    # UNTR visits Z before a, unlike NTFS. Refresh Z before stopping at a.
+    Write-FixtureFile Build/g1/Z/new.ignored ignored
+    Write-FixtureFile Build/g1/a/output.txt visible
+    foreach ($leaf in 'a', 'Z') {
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/Build/g1/$leaf", $baseTime.AddMinutes(14))
+    }
+    Assert-UntrackedStatus 'Visible file in ignored tree'
+    Assert-UntrackedStatus 'Warm visible file' -Hot
+    [IO.File]::Delete("$repo/Build/g1/a/output.txt")
+    [IO.Directory]::SetLastWriteTimeUtc("$repo/Build/g1/a", $baseTime.AddMinutes(15))
+    # Only the root, Build, g1 and a need a visit after the early stop.
+    Assert-UntrackedStatus 'Removed visible file' -MaxVisits 4
+    Assert-UntrackedStatus 'Warm ignored tree after removal' -Hot
+
+    if (!$bundled) { return }
+    [void][IO.Directory]::CreateDirectory("$repo/loose/child")
+    Write-FixtureFile loose/child/visible visible
+    foreach ($dir in 'loose/child', 'loose', '.') {
+        [IO.Directory]::SetLastWriteTimeUtc("$repo/$dir", $baseTime.AddMinutes(16))
+    }
+    Assert-UntrackedStatus 'Folded directory'
+    if (!(Get-UntrackedCache).Contains("loose/`0")) { throw 'Missing folded loose/ in UNTR' }
+    Assert-UntrackedStatus 'Warm folded directory' -Hot
+    [IO.File]::Delete("$repo/loose/child/visible")
+    [IO.Directory]::SetLastWriteTimeUtc("$repo/loose/child", $baseTime.AddMinutes(17))
+    # Stock Git can still list loose/ from the parent cache. Use the disk as oracle.
+    $expected = Invoke-Program $git ($uncached + $command)
+    Assert-ProgramEqual (Invoke-RefreshGit $command 0 1) $expected 'Removed last visible child'
+    $reread = Invoke-Program $git @('--no-optional-locks', 'status', '-sb')
+    Assert-ProgramEqual $reread $expected 'Stock Git after folded directory refresh'
 }
 
 function Test-UntrackedWrite {
@@ -447,6 +567,7 @@ try {
             $null = Invoke-Program $git @('config', 'status.showUntrackedFiles', 'yes')
             [IO.File]::SetLastWriteTimeUtc("$repo/refresh.txt", $baseTime.AddMinutes(6))
             Assert-Refresh $refresh -ExitCode 1
+            Test-UntrackedTransitions
         } else {
             $blob = Invoke-Program $git @('cat-file', 'blob', ':map.asset')
             if (![Text.Encoding]::UTF8.GetString($blob.Stdout).StartsWith('version https://git-lfs.github.com/spec/v1')) {

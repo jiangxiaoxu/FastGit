@@ -56,6 +56,9 @@ struct cached_dir {
 	int d_type;
 	const char *file;
 	struct untracked_cache_dir *ucd;
+#ifdef WITH_FASTGIT
+	struct string_list ordered;
+#endif
 };
 
 static enum path_treatment read_directory_recursive(struct dir_struct *dir,
@@ -1049,7 +1052,7 @@ static void trim_trailing_spaces(char *buf)
 /*
  * Given a subdirectory name and "dir" of the current directory,
  * search the subdir in "dir" and return it, or create a new one if it
- * does not exist in "dir".
+ * does not exist in "dir" and "uc" is supplied.
  *
  * If "name" has the trailing slash, it'll be excluded in the search.
  */
@@ -1080,6 +1083,8 @@ static struct untracked_cache_dir *lookup_untracked(struct untracked_cache *uc,
 		first = next+1;
 	}
 
+	if (!uc)
+		return NULL;
 	uc->dir_created++;
 	FLEX_ALLOC_MEM(d, name, name, len);
 
@@ -1825,6 +1830,9 @@ static void prep_exclude(struct dir_struct *dir,
 		     * been executed and set untracked->valid) ..
 		     */
 		    (!untracked || !untracked->valid ||
+#ifdef WITH_FASTGIT
+		     fastgit_directory_refreshing(dir) ||
+#endif
 		     /*
 		      * .. and .gitignore does not exist before
 		      * (i.e. null exclude_oid). Then we can skip
@@ -2631,14 +2639,6 @@ static int valid_cached_dir(struct dir_struct *dir,
 	if (untracked->check_only != !!check_only)
 		return 0;
 
-#ifdef WITH_FASTGIT
-	/* A fill will reopen even an otherwise valid directory. Let the
-	 * normal walk read its rules after clearing the valid bit instead
-	 * of assuming a previously absent .gitignore is still absent. */
-	if (fastgit_directory_refreshing(dir))
-		return 1;
-#endif
-
 	/*
 	 * prep_exclude will be called eventually on this directory,
 	 * but it's called much later in last_matching_pattern(). We
@@ -2657,6 +2657,54 @@ static int valid_cached_dir(struct dir_struct *dir,
 	return untracked->valid;
 }
 
+#ifdef WITH_FASTGIT
+/* A valid check_only node visits its cached children in byte order
+ * before other names. Preserve that order even when enumerating the
+ * directory for evidence: the first visible child ends the walk. */
+static int compare_reopened_entries(const void *a, const void *b)
+{
+	const struct string_list_item *left = a, *right = b;
+
+	if (left->util || right->util)
+		return !!left->util - !!right->util;
+	return strcmp(left->string, right->string);
+}
+
+static void order_reopened_directory(struct cached_dir *cdir,
+				     struct untracked_cache_dir *node)
+{
+	struct string_list *list = &cdir->ordered;
+	struct dirent *de;
+	unsigned int remaining = 0;
+
+	for (unsigned int i = 0; i < node->dirs_nr; i++)
+		remaining += node->dirs[i]->recurse;
+	/* Leave the tail on the original stream: a single visible file
+	 * can spare us reading the rest of a large generated directory. */
+	string_list_init_dup(list);
+	while (remaining) {
+		struct string_list_item *item;
+		struct untracked_cache_dir *child = NULL;
+
+		errno = 0;
+		de = readdir_skip_dot_and_dotdot(cdir->fdir);
+		if (!de) {
+			if (errno)
+				fastgit_check_others = 0;
+			break;
+		}
+		if (DTYPE(de) == DT_DIR)
+			child = lookup_untracked(NULL, node, de->d_name, strlen(de->d_name));
+		item = string_list_append(list, de->d_name);
+		if (child && child->recurse)
+			remaining--;
+		else
+			item->util = (void *)(intptr_t)(DTYPE(de) + 1);
+	}
+	STABLE_QSORT(list->items, list->nr, compare_reopened_entries);
+}
+#endif
+
 static int open_cached_dir(struct cached_dir *cdir,
 			   struct dir_struct *dir,
 			   struct untracked_cache_dir *untracked,
@@ -2671,10 +2719,13 @@ static int open_cached_dir(struct cached_dir *cdir,
 	if (valid_cached_dir(dir, untracked, istate, path, check_only)) {
 #ifdef WITH_FASTGIT
 		if (fastgit_directory_refreshing(dir)) {
-			/* Collect missing rule and nested-repository evidence.
-			 * This alone does not justify rewriting the index. */
+			/* Reopen for evidence, but leave this valid UNTR node as
+			 * Git would when iterating its cached children. A child
+			 * can stop the walk early without dropping later siblings
+			 * or adding its folded name to the parent's file list. */
 			dir->internal.fastgit_reopened++;
-			untracked->valid = 0;
+			untracked->recurse = 1;
+			cdir->untracked = NULL;
 		} else
 #endif
 			return 0;
@@ -2688,11 +2739,16 @@ static int open_cached_dir(struct cached_dir *cdir,
 		warning_errno(_("could not open directory '%s'"), c_path);
 	}
 	if (dir->untracked) {
-		invalidate_directory(dir->untracked, untracked);
+		if (cdir->untracked)
+			invalidate_directory(dir->untracked, cdir->untracked);
 		dir->untracked->dir_opened++;
 	}
 	if (!cdir->fdir)
 		return -1;
+#ifdef WITH_FASTGIT
+	if (check_only && untracked && !cdir->untracked && untracked->dirs_nr)
+		order_reopened_directory(cdir, untracked);
+#endif
 	return 0;
 }
 
@@ -2702,6 +2758,13 @@ static int read_cached_dir(struct cached_dir *cdir)
 
 	if (cdir->fdir) {
 #ifdef WITH_FASTGIT
+		if ((size_t)cdir->nr_files < cdir->ordered.nr) {
+			struct string_list_item *item = &cdir->ordered.items[cdir->nr_files++];
+
+			cdir->d_name = item->string;
+			cdir->d_type = item->util ? (int)(intptr_t)item->util - 1 : DT_DIR;
+			return 0;
+		}
 		if (fastgit_check_others)
 			errno = 0;
 #endif
@@ -2740,6 +2803,9 @@ static int read_cached_dir(struct cached_dir *cdir)
 
 static void close_cached_dir(struct cached_dir *cdir)
 {
+#ifdef WITH_FASTGIT
+	string_list_clear(&cdir->ordered, 0);
+#endif
 	if (cdir->fdir)
 		closedir(cdir->fdir);
 	/*
@@ -2753,7 +2819,6 @@ static void close_cached_dir(struct cached_dir *cdir)
 }
 
 static void add_path_to_appropriate_result_list(struct dir_struct *dir,
-	struct untracked_cache_dir *untracked,
 	struct cached_dir *cdir,
 	struct index_state *istate,
 	struct strbuf *path,
@@ -2778,7 +2843,7 @@ static void add_path_to_appropriate_result_list(struct dir_struct *dir,
 			break;
 		dir_add_name(dir, istate, path->buf, path->len);
 		if (cdir->fdir)
-			add_untracked(untracked, path->buf + baselen);
+			add_untracked(cdir->untracked, path->buf + baselen);
 		break;
 
 	default:
@@ -2902,14 +2967,14 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 			/* abort early if maximum state has been reached */
 			if (dir_state == path_untracked) {
 				if (cdir.fdir)
-					add_untracked(untracked, path.buf + baselen);
+					add_untracked(cdir.untracked, path.buf + baselen);
 				break;
 			}
 			/* skip the add_path_to_appropriate_result_list() */
 			continue;
 		}
 
-		add_path_to_appropriate_result_list(dir, untracked, &cdir,
+		add_path_to_appropriate_result_list(dir, &cdir,
 						    istate, &path, baselen,
 						    pathspec, state);
 	}
@@ -3006,7 +3071,7 @@ static int treat_leading_path(struct dir_struct *dir,
 		if (len <= baselen)
 			break; /* finished checking */
 	}
-	add_path_to_appropriate_result_list(dir, NULL, &cdir, istate,
+	add_path_to_appropriate_result_list(dir, &cdir, istate,
 					    &sb, baselen, pathspec,
 					    state);
 

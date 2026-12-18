@@ -13,7 +13,7 @@
 
 #define DIRECTORY_LIMIT (64 * 1024 * 1024)
 #define INPUT_LIMIT (4 * 1024 * 1024)
-#define DIRECTORY_FORMAT 3
+#define DIRECTORY_FORMAT 4
 #define WALKED_EMPTY (path_untracked + 1)
 
 struct fastgit_directory {
@@ -327,9 +327,13 @@ static void restore_name(struct dir_entry ***entries, int *nr, int *alloc,
 static int clean_scope(struct fastgit_directory *cache, const char *prefix, int bytes)
 {
 	size_t lo = 0, hi = cache->dirty_nr;
-	int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, prefix, bytes,
-				      cache->scratch, MAX_LONG_PATH);
+	int len;
 
+	/* An older UNTR can need repair without any new worktree event. */
+	if (!hi)
+		return 1;
+	len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, prefix, bytes,
+				  cache->scratch, MAX_LONG_PATH);
 	if (!len)
 		return -1;
 	cache->scratch[len] = 0;
@@ -438,7 +442,8 @@ int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 	if (untracked) {
 		struct stat st;
 
-		if (!untracked->valid || untracked->check_only != !!check)
+		if (!untracked->fastgit_verified || !untracked->valid ||
+		    untracked->check_only != !!check)
 			return 0;
 		if (check && !!untracked->untracked_nr !=
 		    (decision(cache->old_checks[first]) == path_untracked))
@@ -466,8 +471,7 @@ int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 			restore_name(&dir->entries, &dir->nr, &dir->internal.alloc,
 				     cache->names[pos++]);
 	}
-	/* Carry forward only checks in this reused scope. A newly walked
-	 * parent can stop earlier than before and must not retain old answers. */
+	/* Copy the checks belonging to this reused scope. */
 	while (first < cache->old_check_nr &&
 	       starts_with(cache->old_checks[first], prefix)) {
 		const char *name = cache->old_checks[first++];
@@ -479,14 +483,145 @@ int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 	return 1;
 }
 
-/* Same-build Windows payload: format plus four uint32 counts, two sorted
- * arrays of NUL-terminated names, then nested and walk decisions
- * as sorted (result byte, NUL-terminated directory) pairs.
+/*
+ * A writer can restore an older UNTR with identical tracked entries and
+ * a valid root. Bind a writable walk to the records Git is about to save,
+ * not the index it opened before walking. Match by path so an ordinary
+ * add invalidating one branch need not discard every other subtree.
+ */
+struct untracked_records {
+	struct strbuf path;
+	struct strbuf *out;
+	struct dir_struct *dir;
+	const unsigned char *saved;
+	const struct index_state *check_racy;
+	size_t nr, rawsz;
+};
+
+static int compare_record(const void *a, const void *b)
+{
+	return memcmp(a, b, GIT_SHA256_RAWSZ);
+}
+
+static int negative_check(int state)
+{
+	return state == path_none || state == path_excluded;
+}
+
+static int checked_empty(struct untracked_records *records)
+{
+	struct fastgit_directory *cache = records->dir->internal.fastgit;
+	struct string_list_item *item = string_list_lookup(&cache->checked, records->path.buf);
+
+	return item && negative_check((intptr_t)item->util);
+}
+
+/* Git can retain "dir/" in a valid parent's file list after the last
+ * visible file below it disappears. A later native reader would emit that
+ * name even after checking the now empty child. Remove only names disproved
+ * by this walk, leaving unvisited siblings alone. */
+static void prune_empty_names(struct untracked_records *records,
+			      struct untracked_cache_dir *node)
+{
+	size_t len = records->path.len;
+	int empty = node->check_only && checked_empty(records);
+	unsigned int nr = 0;
+
+	for (unsigned int i = 0; i < node->untracked_nr; i++) {
+		char *name = node->untracked[i];
+		int drop = empty;
+
+		if (!drop && ends_with(name, "/")) {
+			strbuf_addstr(&records->path, name);
+			drop = checked_empty(records);
+			strbuf_setlen(&records->path, len);
+		}
+		if (drop)
+			free(name);
+		else
+			node->untracked[nr++] = name;
+	}
+	if (nr != node->untracked_nr) {
+		node->untracked_nr = nr;
+		records->dir->untracked->dir_invalidated++;
+	}
+}
+
+static void hash_untracked_node(const struct untracked_records *records,
+				const struct untracked_cache_dir *node,
+				unsigned char *digest)
+{
+	struct git_hash_ctx ctx;
+	/* Follow write_one_dir(): omit unused children and the transient
+	 * fields of invalid nodes. Never change Git's copy to hash it. */
+	uint32_t fields[] = { node->valid, node->valid && node->check_only,
+			      node->valid ? node->untracked_nr : 0 };
+
+	git_hash_init(&ctx, &hash_algos[GIT_HASH_SHA256]);
+	git_hash_update(&ctx, records->path.buf, records->path.len + 1);
+	git_hash_update(&ctx, fields, sizeof(fields));
+	git_hash_update(&ctx, node->exclude_oid.hash, records->rawsz);
+	if (node->valid) {
+		git_hash_update(&ctx, &node->stat_data, sizeof(node->stat_data));
+		for (unsigned int i = 0; i < node->untracked_nr; i++)
+			git_hash_update(&ctx, node->untracked[i], strlen(node->untracked[i]) + 1);
+	}
+	for (unsigned int i = 0; i < node->dirs_nr; i++)
+		if (node->dirs[i]->recurse)
+			git_hash_update(&ctx, node->dirs[i]->name, strlen(node->dirs[i]->name) + 1);
+	git_hash_final(digest, &ctx);
+}
+
+static int visit_untracked(struct untracked_records *records,
+			   struct untracked_cache_dir *node)
+{
+	unsigned char digest[GIT_SHA256_RAWSZ];
+	size_t len = records->path.len;
+	int same = 1;
+
+	if (*node->name) {
+		strbuf_addstr(&records->path, node->name);
+		strbuf_addch(&records->path, '/');
+	}
+	if (records->out && node->valid && node->untracked_nr &&
+	    records->dir->internal.fastgit->checked.nr)
+		prune_empty_names(records, node);
+	hash_untracked_node(records, node, digest);
+	if (records->out) {
+		if (sizeof(digest) > DIRECTORY_LIMIT - records->out->len)
+			return 0;
+		strbuf_add(records->out, digest, sizeof(digest));
+		records->nr++;
+	} else {
+		same = !!bsearch(digest, records->saved, records->nr,
+				 sizeof(digest), compare_record);
+		/* The same bytes with an older index timestamp can require
+		 * Git to reopen this directory and advance the timestamp. */
+		if (records->check_racy && node->valid &&
+		    is_racy_stat(records->check_racy, &node->stat_data))
+			same = 0;
+	}
+	for (unsigned int i = 0; i < node->dirs_nr; i++) {
+		if (node->dirs[i]->recurse && !visit_untracked(records, node->dirs[i])) {
+			if (records->out)
+				return 0;
+			same = 0;
+		}
+	}
+	strbuf_setlen(&records->path, len);
+	if (!records->out)
+		node->fastgit_verified = same;
+	return same;
+}
+
+/* Same-build Windows payload: format plus five uint32 counts, optional
+ * sorted UNTR digests, two sorted arrays of NUL-terminated names, then
+ * nested and walk decisions as sorted (result byte, directory) pairs.
  * Parse the entire record before touching either output array. */
 static int restore_directory(struct dir_struct *dir, int partial)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
-	uint32_t header[5];
+	uint32_t header[6];
 	const char *cursor = (const char *)cache->view.data, *end;
 	const char *previous = NULL;
 	size_t total;
@@ -501,6 +636,23 @@ static int restore_directory(struct dir_struct *dir, int partial)
 		return 0;
 	end = cursor + cache->view.len;
 	cursor += sizeof(header);
+	if (cache->writable && dir->untracked) {
+		struct untracked_records records = {
+			.path = STRBUF_INIT, .saved = (const unsigned char *)cursor,
+			.check_racy = dir->untracked->use_fsmonitor ? NULL : cache->index,
+			.nr = header[5], .rawsz = cache->index->repo->hash_algo->rawsz
+		};
+		struct untracked_cache_dir *root = dir->untracked->root;
+
+		if (!records.nr || records.nr > (size_t)(end - cursor) / GIT_SHA256_RAWSZ)
+			return 0;
+		if (!visit_untracked(&records, root) || !root->valid)
+			partial = 1;
+		strbuf_release(&records.path);
+		cursor += records.nr * GIT_SHA256_RAWSZ;
+	} else if (header[5]) {
+		return 0;
+	}
 	/* The empty list is a usable baseline for a later single-file edit. */
 	ALLOC_ARRAY(cache->names, total + 1);
 	for (size_t i = 0; i < total; i++) {
@@ -638,12 +790,6 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	invalidate_lstat_cache();
 	fastgit_begin_others(dir);
 	partial = cache->view.dirty_len != 0;
-	/* A mode switch can replace the UNTR root without changing
-	 * an index entry. Refill the empty tree before Git saves it.
-	 * Partial walks already validate each UNTR child separately. */
-	if (!partial && cache->writable && dir->untracked &&
-	    !dir->untracked->root->valid)
-		return 0;
 	if (cache->view.hit && partial && can_reuse_subtrees(dir) &&
 	    (len || cache->reuse_walks) && prepare_dirty(cache)) {
 		if (len && clean_prefix(cache, path, len, ps))
@@ -670,11 +816,71 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	return 0;
 }
 
+/* A folded directory stops at the first visible child. Do not throw
+ * away previously checked, untouched siblings when that child appears:
+ * deleting it would otherwise cause a full walk of an ignored tree.
+ * Keep only negative checks without an external nested-repository input.
+ * Fresh decisions always supersede older ones, including ambiguous runs. */
+static void store_checks(struct fastgit_directory *cache, struct strbuf *data,
+			 uint32_t *header)
+{
+	size_t i = 0, j = 0;
+	size_t old_nr = cache->dirty_nr ? cache->old_check_nr : 0;
+	const char *stopped = NULL;
+
+	while (i < cache->checked.nr || j < old_nr) {
+		const struct string_list_item *item = i < cache->checked.nr ?
+			&cache->checked.items[i] : NULL;
+		const char *old = j < old_nr ? cache->old_checks[j] : NULL;
+		int cmp = !item ? -1 : !old ? 1 : strcmp(old, item->string);
+		const char *name;
+		int state;
+		size_t len;
+
+		if (cmp < 0) {
+			size_t nested;
+
+			j++;
+			if (!stopped || !starts_with(old, stopped) ||
+			    !negative_check(decision(old)) ||
+			    clean_scope(cache, old, strlen(old)) != 1)
+				continue;
+			nested = first_name(cache->old_nested, cache->old_nested_nr, old);
+			if (nested < cache->old_nested_nr && starts_with(cache->old_nested[nested], old))
+				continue;
+			name = old;
+			state = decision(old);
+		} else {
+			if (!cmp)
+				j++;
+			name = item->string;
+			state = (intptr_t)item->util;
+			i++;
+			if ((i > 1 && !strcmp(name, item[-1].string)) ||
+			    (i < cache->checked.nr && !strcmp(name, item[1].string)))
+				continue;
+			/* A formerly empty scoped walk need not have checked
+			 * all the children of a newly folded directory. */
+			if (!cmp && decision(old) != WALKED_EMPTY && state == path_untracked &&
+			    (!stopped || !starts_with(name, stopped)) &&
+			    !clean_scope(cache, name, strlen(name)))
+				stopped = name;
+		}
+		len = strlen(name) + 1;
+		if (len + 1 > DIRECTORY_LIMIT - data->len ||
+		    header[1] + header[2] + header[3] + header[4] >= DIRECTORY_LIMIT / 32)
+			break;
+		strbuf_addch(data, state);
+		strbuf_add(data, name, len);
+		header[4]++;
+	}
+}
+
 void fastgit_store_directory(struct dir_struct *dir)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	struct strbuf data = STRBUF_INIT;
-	uint32_t header[5];
+	uint32_t header[6];
 	int published;
 
 	if (!cache || !cache->begun)
@@ -691,7 +897,22 @@ void fastgit_store_directory(struct dir_struct *dir)
 	header[2] = dir->ignored_nr;
 	header[3] = cache->nested.nr;
 	header[4] = 0;
+	header[5] = 0;
 	strbuf_add(&data, header, sizeof(header));
+	string_list_sort(&cache->checked);
+	if (cache->writable && dir->untracked) {
+		struct untracked_records records = {
+			.path = STRBUF_INIT, .out = &data, .dir = dir,
+			.rawsz = cache->index->repo->hash_algo->rawsz
+		};
+		int ok = visit_untracked(&records, dir->untracked->root);
+
+		strbuf_release(&records.path);
+		if (!ok)
+			goto out;
+		header[5] = records.nr;
+		qsort(data.buf + sizeof(header), records.nr, GIT_SHA256_RAWSZ, compare_record);
+	}
 	for (int i = 0; i < dir->nr + dir->ignored_nr; i++) {
 		const struct dir_entry *ent = i < dir->nr ?
 			dir->entries[i] : dir->ignored[i - dir->nr];
@@ -707,22 +928,7 @@ void fastgit_store_directory(struct dir_struct *dir)
 		strbuf_addch(&data, (intptr_t)item->util - 1);
 		strbuf_add(&data, item->string, len);
 	}
-	string_list_sort(&cache->checked);
-	for (size_t i = 0; i < cache->checked.nr; i++) {
-		struct string_list_item *item = &cache->checked.items[i];
-		size_t len = strlen(item->string) + 1;
-		/* A pathspec check can return path_recurse and be followed by
-		 * an ordinary walk. Do not retain ambiguous evidence. */
-		if ((i && !strcmp(item->string, item[-1].string)) ||
-		    (i + 1 < cache->checked.nr && !strcmp(item->string, item[1].string)))
-			continue;
-		if (len + 1 > DIRECTORY_LIMIT - data.len ||
-		    header[1] + header[2] + header[3] + header[4] >= DIRECTORY_LIMIT / 32)
-			break;
-		strbuf_addch(&data, (intptr_t)item->util);
-		strbuf_add(&data, item->string, len);
-		header[4]++;
-	}
+	store_checks(cache, &data, header);
 	memcpy(data.buf, header, sizeof(header));
 	published = fastgit_cache_publish(&cache->view, data.buf, data.len,
 					  cache->inputs.buf, cache->inputs.len);

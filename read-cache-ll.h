@@ -431,6 +431,7 @@ void *read_blob_data_from_index(struct index_state *, const char *, size_t *);
 #define CE_MATCH_REFRESH		0x10
 /* don't refresh_fsmonitor state or do stat comparison even if CE_FSMONITOR_VALID is true */
 #define CE_MATCH_IGNORE_FSMONITOR 0X20
+int is_racy_stat(const struct index_state *istate, const struct stat_data *sd);
 int is_racy_timestamp(const struct index_state *istate,
 		      const struct cache_entry *ce);
 int has_racy_timestamp(struct index_state *istate);

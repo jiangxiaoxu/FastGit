@@ -493,7 +493,23 @@ function Test-FoldedListings([string]$Repo) {
 	$null = Read-Checked $folded '^src/new\0$'
 	[File]::WriteAllText("$repo/build/d1/visible", 'new')
 	[File]::WriteAllText("$repo/empty/visible", 'new')
-	$null = Read-Pair $folded '^build/\0empty/\0src/new\0$' directory
+	$shown = '^build/\0empty/\0src/new\0$'
+	$before = Read-Pair $folded $shown directory
+	[File]::Delete("$repo/build/d1/visible")
+	$after = Read-Checked $folded '^empty/\0src/new\0$' -Trace
+	if ((Test-DirectoryCache $before) -and $before.overflows -eq $after.overflows -and
+		(Get-FastGitTraceValue $tracePath 'directory/checks') -lt ($leaves - 1)) {
+		throw 'An early stop in build/d1 discarded the untouched siblings'
+	}
+
+	# A sibling changed while the walk still stopped at d1. Its old
+	# negative result must not reappear when d1 becomes empty again.
+	[File]::WriteAllText("$repo/build/d1/visible", 'first')
+	$null = Read-Checked $folded $shown
+	[File]::WriteAllText("$repo/build/d8/visible", 'later')
+	$null = Read-Checked $folded $shown
+	[File]::Delete("$repo/build/d1/visible")
+	$null = Read-Checked $folded $shown
 }
 
 function Test-WorktreeListings([string]$Repo) {
@@ -773,6 +789,33 @@ function Test-ScopedRefresh([string]$Repo) {
 			$before = $after
 		}
 	}
+	# Retain only completed checks for these exact pathspecs when d1
+	# temporarily makes the rest of Hotfix/ unnecessary.
+	[File]::WriteAllText("$repo/Source/Hotfix/d1/visible", 'new')
+	foreach ($case in $cases.Where({ $_.Checks })) {
+		$before = Read-Checked $case.Command 'Source/Hotfix/\0'
+	}
+	[File]::Delete("$repo/Source/Hotfix/d1/visible")
+	foreach ($case in $cases.Where({ $_.Checks })) {
+		$after = Read-Checked $case.Command -Trace
+		if ((Test-DirectoryCache $before) -and $before.overflows -eq $after.overflows -and
+			(Get-FastGitTraceValue $tracePath 'directory/checks') -lt ($leaves - 1)) {
+			throw "Discarded untouched siblings for $($case.Command)"
+		}
+		$before = $after
+	}
+
+	# A new rule in a skipped sibling must instead invalidate its check.
+	$command = $normal + '--', '.'
+	[File]::WriteAllText("$repo/Source/Hotfix/d1/visible", 'new')
+	$null = Read-Checked $command 'Source/Hotfix/\0'
+	[File]::WriteAllText("$repo/Source/Hotfix/d8/.gitignore", ".gitignore`n!*.tmp`n")
+	$null = Read-Checked $command 'Source/Hotfix/\0'
+	[File]::Delete("$repo/Source/Hotfix/d1/visible")
+	$null = Read-Checked $command 'Source/Hotfix/\0'
+	[File]::Delete("$repo/Source/Hotfix/d8/.gitignore")
+	$before = Read-Checked ($normal + $roots)
+
 	# Keep the index count fixed. Opening a formerly folded Plugins/ must
 	# also expose Deep/, even if its first check stopped at anchor.cpp.
 	$null = Invoke-Native @('update-index', '--force-remove', '--', 'reserve')

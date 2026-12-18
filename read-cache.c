@@ -362,8 +362,7 @@ static int ce_match_stat_basic(const struct cache_entry *ce, struct stat *st)
 	return changed;
 }
 
-static int is_racy_stat(const struct index_state *istate,
-			const struct stat_data *sd)
+int is_racy_stat(const struct index_state *istate, const struct stat_data *sd)
 {
 	return (istate->timestamp.sec &&
 #ifdef USE_NSEC
