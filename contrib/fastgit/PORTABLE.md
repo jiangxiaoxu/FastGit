@@ -356,20 +356,9 @@ deselected Git LFS during setup, it stays uninstalled.
 
 Running commands can finish with their loaded code. Files switch one at
 a time, so wait for success before starting new commands. Then check
-`git --version`. The updater leaves running daemons alone. At the
-worktree root, check which service the updated client can reach.
-
-```powershell
-git fastgit stats
-git --no-optional-locks status --short -uall
-git fastgit stats
-```
-
-The first report can show an older daemon. If the previous version
-used a different protocol, it can show a stopped service instead.
-Once a query starts or reloads the cache service, the second report
-should show matching versions.
-Use `git fastgit restart` to switch immediately without a scan.
+`git --version`. The updater leaves running daemons alone. To switch
+the cache service immediately, run `git fastgit restart` in the worktree.
+No worktree scan is needed.
 
 For a direct hot update, pass `/HOTUPDATE` to the installer. Use
 `/DIR="C:\Program Files\Git"` to select the registered copy. Silent
@@ -382,9 +371,23 @@ leave `.fastgit-update` intact, resolve any reported file lock or
 permission error and retry the hot update. The installer restores the
 previous version before retrying an interrupted update.
 
-If old commands still hold backups, let them exit and retry
-`/HOTUPDATE` to clean up. Before reinstalling or
-uninstalling, finish any update or recovery and clear remaining backups.
+#### Old files
+
+An old process can keep a `.old` backup mapped after a successful update.
+The next update retries cleanup. For immediate cleanup, query the backup
+handle with `NtQueryInformationFile(FileProcessIdsUsingFileInformation)`.
+The process may still report the original `git.exe` path. If the owner is
+Git's built-in file monitor, run `git -C <worktree> fsmonitor--daemon stop`
+for that worktree. Let other commands finish.
+
+For manual cleanup, first confirm that no update is active and
+`.fastgit-update` has no `lock`, `preparing` or `pending` file. Delete only
+an unused `<id>.<n>.old` whose SHA-256 matches `Plan.Files[n].OldHash` in
+`<id>.journal`. Remove the receipt only when it is the last file for that ID.
+Keep all recovery files if an update was interrupted.
+
+Before reinstalling or uninstalling, finish any update or recovery and
+clear remaining backups.
 The 0.5.6 uninstaller cannot detect a hot update or clean up its backups.
 
 ### Full setup
