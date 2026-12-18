@@ -278,6 +278,21 @@ and a 32-byte build digest.
 3. Release every successful begin with `fastgit_cache_release`, which
    calls `fastgit_cache_free_v1` for the reply allocation.
 
+Tracked fills use 20-byte records with an index position and file ID.
+A zero ID revokes a clean bit. If the revocations take less space as a
+bitmap or the records exceed 64 MiB, Git can send all revocations in
+the extra field and reserve the records for positive checks. The bitmap
+uses the same positions as the reply. It fits in 4 MiB because each
+supported index entry needs at least 64 bytes in a file under 2 GiB.
+The service checks both fields together before changing any clean bit.
+
+Directory fills use up to 64 MiB for the walk and 4 MiB for rule
+evidence. Optional subtree checks use the space left after required
+records. If the combined rules would exceed 16 MiB, the service first
+reclaims rules used only by evicted views. It retires dependent tickets
+before dropping their evidence. If space still runs out, it declines
+the new fill. Conflicting versions invalidate all directory views.
+
 ### Native cache users
 
 - `compat/win32/fastgit-preload.c` shares verified stat matches across
@@ -288,6 +303,11 @@ and a 32-byte build digest.
   single-link regular file can establish a clean bit. Racy timestamps,
   explicit FSMonitor notifications and possible 8.3 directory aliases
   require fresh checks.
+- For multiple literal pathspecs, eligible `diff-files` and
+  `ls-files -v --stage -z` queries search the sorted index for exact
+  names and directory ranges. A bitmap preserves the index order and
+  stages when ranges overlap. Mixed pathspecs and modes requiring
+  per-pattern match information use Git's normal matcher.
 - `dir.c` and `compat/win32/fastgit-dir.c` store Git's sorted untracked
   and ignored names, nested repository decisions and directory checks
   for `status` and `ls-files`. Git keys the walk by its flags, prefix,
@@ -303,6 +323,14 @@ and a 32-byte build digest.
   only a status holding the optional index lock with Git's write
   policy enabled can consume changes from the forced-update view.
   A new UNTR root must be filled even on a directory hit.
+- A cold, unscoped `git --no-optional-locks status` can prefetch
+  directories from the sorted index when FSCache and index preload
+  are enabled. Up to four workers enumerate directories after the
+  service issues a ticket. Git accepts only complete, exact-name
+  listings that fit in one buffer and contain no `.gitignore`. A
+  temporary watch cancels unused predictions on any change or error.
+  Git still chooses where to descend and reads the ignore rules.
+  Writable status keeps its usual traversal order for UNTR updates.
 - An index-only `ls-files` can seed the service's index. For selected
   `rev-parse`, `cat-file` and `show` invocations with a single `:<path>`
   or `:<stage>:<path>`, `object-name.c` can query an existing service
@@ -319,6 +347,23 @@ verified file ID can account for a single child's USN writes without
 opening its parent. The file itself still loses its clean bit. Mixed
 edits and ambiguous names keep the normal parent checks.
 
+On ReFS a single batch can remove a directory and create siblings.
+The journal counts direct and nested changes separately. The service
+matches them against the watch before narrowing the rescan. A surviving
+sibling reported as modified needs its own physical parent evidence
+and a notification for a direct child. Git revisits affected subtrees.
+If a dirty path list outgrows its frame, the service can send parent
+paths that cover the original changes.
+
+`Monitoring/DirectoryRotation.cs` handles a narrower case where a
+publisher stages a replacement, moves the old directory aside and
+removes the temporary tree. The service matches the journal's ordered
+file IDs against the watch, checks the surviving files and verifies
+that the exchange stayed below a single, stable, non-root directory.
+It invalidates that entire subtree, including pending fills. A change
+to a repository input, an incomplete sequence or an unverified move
+keeps the original fallback.
+
 The single-object lookup and writer probes have a 50 ms IPC deadline.
 If only the short USN read budget expires, the caller gets no reusable
 answer. The service preserves the cursor and unlink evidence, keeps
@@ -326,10 +371,23 @@ collecting notifications and defers more probes until a full read.
 That read must validate the entire interval. A gap, a lost watch or a
 failed full read invalidates the cached data.
 
+For a busy full read, queued worktree notifications can extend the
+40 ms budget up to one second. A directory moved into the worktree
+can generate one notification for an entire tree. Up to 256 children
+retain the existing untimed identity checks. For larger imports, a
+matched move can allow 1 ms per distinct local child in addition to the
+40 ms base. Both allowances run from the same start and share the
+one-second ceiling. Later pages and changes elsewhere on the volume
+cannot renew the deadline. A short probe can leave a large import for
+a full read before consuming the notifications.
+
 `Monitoring/IndexUnlinks.cs` records verified single-link index files on
 ReFS. A late close after replacement needs a complete USN history, a
 matching directory and a different current index. Every other metadata
 file in the same batch still needs independent evidence.
+`Monitoring/InitialUnlinks.cs` can use a filtered journal read at
+startup to locate an earlier unlink. It must replay the unfiltered
+range and verify the file identity and deletion state before reuse.
 `Monitoring/LfsSnapshots.cs` recognizes temporary files in the shared
 `lfs/tmp` directory by their USN history on NTFS.
 `Monitoring/NtfsDeletes.cs` independently verifies the unlink
@@ -343,9 +401,15 @@ for coverage and limits.
   their options. `apply` waits only when a parsed patch needs the
   default index lock. `WriterHints.cs` supplies extra
   paths for `fsmonitor.c` to invalidate. The hint probe contacts only
-  an existing service. The budget is the larger of 4,096 paths and 1%
-  of the index rounded up, with a 4 MiB limit on the NUL-delimited
-  UTF-8 list. An incomplete or oversized list requires a full recheck.
+  an existing service. It sends exact paths while the NUL-delimited
+  UTF-8 list fits in 4 MiB. Larger lists use parent directories, then
+  top-level directories if needed. A trailing slash tells Git to recheck
+  the entire subtree. Root files keep their names. If complete coverage
+  still cannot fit, the writer requests a full recheck.
+  For a scoped `add`, Git limits these extra directory checks to the
+  pathspec. When the writer receives hints, Git checks directory
+  timestamps before reusing its untracked cache. Only file metadata
+  reads can run in parallel. The main thread applies the results.
   Explicit FSMonitor flag edits bypass hints.
 - `sequencer.c` rechecks after an external command or a todo editor.
   `fastgit_published_v1` can wake the service on exit, including after
@@ -559,7 +623,13 @@ foreach ($pass in 1..2) {
   `tracked/checked` to see how many positions Git reused or checked.
   `directory/hit` marks a complete restore. `directory/reused` and
   `directory/checks` report reused subtrees and check-only decisions.
-  `tracked/published` counts accepted records, including revocations.
+  `tracked/published` counts accepted positions, including revocations.
+  `tracked/revoked_bytes` reports the size of a separate revocation bitmap.
+  `pathspec/literals` counts literal arguments handled by the index bitmap.
+  `directory/prefetch_attempted` counts speculative enumerations.
+  Subtract `directory/prefetch_unused` from `directory/prefetched` for
+  the number of listings Git consumed. `directory/prefetch_changed`
+  marks a cancellation after a worktree change.
   `directory/published` reports whether Git's fill was accepted.
 
 ### Benchmarks

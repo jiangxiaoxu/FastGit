@@ -128,6 +128,9 @@ in the same invocation.
   walk from the default `status`. If Git maintains its own untracked
   cache, a writable status tracks updates separately from read-only
   queries so it can still refresh that part of the index.
+  On a cold read, `git --no-optional-locks status` can also read
+  directories in parallel when FSCache and index preload are enabled.
+  A worktree change stops the prefetch. Git continues the walk.
 - **Index entries.** An index listing such as `ls-files --stage` can
   load the index into the service. A later `git show :README.md`,
   `git cat-file -s :README.md` or `git rev-parse :README.md` can look up
@@ -146,6 +149,13 @@ metadata requires journal coverage and file IDs. This lets the daemon
 notice writes through names outside the worktree. Without the journal,
 FastGit also skips directory reuse on ReFS. A monitoring gap discards
 the cache. Git may need to scan again on the next request.
+
+After a large checkout, FastGit can match deleted directories and newly
+created siblings in the same batch. When a list of changed paths grows
+too large to send, the service can send parent directories instead.
+Git then checks a wider area while retaining unaffected records.
+Unconfirmed deletions, memory pressure and timeouts can still require
+a full scan.
 
 ### Manage the service
 
