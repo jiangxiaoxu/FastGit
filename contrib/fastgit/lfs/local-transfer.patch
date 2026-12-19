@@ -1,9 +1,9 @@
 diff --git a/lfs/fastgit_transfer_windows_test.go b/lfs/fastgit_transfer_windows_test.go
 new file mode 100644
-index 000000000000..0ceffffffc70
+index 000000000000..9d6d0d41fd58
 --- /dev/null
 +++ b/lfs/fastgit_transfer_windows_test.go
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,62 @@
 +package lfs
 +
 +import (
@@ -20,27 +20,40 @@ index 000000000000..0ceffffffc70
 +)
 +
 +func TestFastGitLocalTransfer(t *testing.T) {
++	t.Run("tiny", func(t *testing.T) { testFastGitLocalTransfer(t, []byte("a")) })
++	t.Run("large", func(t *testing.T) { testFastGitLocalTransfer(t, bytes.Repeat([]byte("local"), 15201)) })
++}
++
++func testFastGitLocalTransfer(t *testing.T, data []byte) {
 +	root := t.TempDir()
 +	cfg := config.NewIn(root, "")
 +	cfg.Git = config.NewFrom(config.Values{}).Git
 +	src := filepath.Join(root, "asset.bin")
-+	data := bytes.Repeat([]byte("local"), 15201)
 +	size := int64(len(data))
 +	oid := fmt.Sprintf("%x", sha256.Sum256(data))
 +	require.NoError(t, os.WriteFile(src, data, 0644))
-+	f, err := os.OpenFile(src, os.O_RDWR, 0)
++	f, err := os.Open(src)
 +	require.NoError(t, err)
-+	defer f.Close()
-+	if !tools.IsReFS(f) {
++	refs := tools.IsReFS(f)
++	require.NoError(t, f.Close())
++	if !refs {
 +		t.Skip("local object cloning requires ReFS")
 +	}
 +	t.Setenv("FASTGIT_BYPASS", "")
 +	t.Setenv("FASTGIT_LFS_COW", "1")
++	stable := filepath.Join(root, "stable")
++	require.NoError(t, LinkOrCopy(cfg, src, stable, oid, size))
++	f, err = os.OpenFile(src, os.O_RDWR, 0)
++	require.NoError(t, err)
++	defer f.Close()
 +	busy := filepath.Join(root, "busy")
 +	require.NoError(t, LinkOrCopy(cfg, src, busy, oid, size))
 +	_, err = f.WriteAt([]byte("x"), 0)
 +	require.NoError(t, err)
-+	got, err := os.ReadFile(busy)
++	got, err := os.ReadFile(stable)
++	require.NoError(t, err)
++	require.True(t, bytes.Equal(data, got))
++	got, err = os.ReadFile(busy)
 +	require.NoError(t, err)
 +	require.True(t, bytes.Equal(data, got))
 +	// Do not replace an existing destination with an unverified copy.
@@ -67,7 +80,7 @@ index 576a6a3ba08c..682de8b15dbd 100644
  				break
  			}
 diff --git a/lfs/util.go b/lfs/util.go
-index d1a0753bd5e0..2bc9cdadcdc4 100644
+index d1a0753bd5e0..9e1b092ac4be 100644
 --- a/lfs/util.go
 +++ b/lfs/util.go
 @@ -13,6 +13,7 @@ import (
@@ -87,7 +100,7 @@ index d1a0753bd5e0..2bc9cdadcdc4 100644
  	if src == dst {
  		return nil
  	}
-+	if size >= 64*1024 && tools.FastGitFilesEnabled() {
++	if size > 0 && tools.FastGitFilesEnabled() {
 +		in, err := os.Open(src)
 +		if err != nil {
 +			return err

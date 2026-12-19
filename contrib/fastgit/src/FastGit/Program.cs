@@ -8,6 +8,10 @@ internal static class Program
 
     public static int Main(string[] args)
     {
+        if (args is ["--flush-volume", ..] &&
+            typeof(Program).Assembly.GetName().Name == "fastgit-daemon")
+            return VolumeFlush.Run(args);
+
         try
         {
             if (args is ["self", "__serve", var root, var bundle] &&

@@ -1,5 +1,5 @@
 diff --git a/commands/command_filter_process.go b/commands/command_filter_process.go
-index 0eeae0997861..6d4faed60d31 100644
+index 0eeae0997861..6b9fbd00b0ca 100644
 --- a/commands/command_filter_process.go
 +++ b/commands/command_filter_process.go
 @@ -5,6 +5,7 @@ import (
@@ -10,7 +10,16 @@ index 0eeae0997861..6d4faed60d31 100644
  	"strings"
  	"sync"
  
-@@ -52,13 +53,8 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -47,20 +48,17 @@ func filterCommand(cmd *cobra.Command, args []string) {
+ 		ExitWithError(err)
+ 	}
+ 
+-	caps, err := s.NegotiateCapabilities()
++	skip := filterSmudgeSkip || cfg.Os.Bool("GIT_LFS_SKIP_SMUDGE", false)
++	caps, err := s.NegotiateCapabilities(func() bool {
++		return fastGitLocalAllowed(cfg, skip)
++	})
+ 	if err != nil {
  		ExitWithError(err)
  	}
  
@@ -21,12 +30,15 @@ index 0eeae0997861..6d4faed60d31 100644
 -			break
 -		}
 -	}
+-
+-	skip := filterSmudgeSkip || cfg.Os.Bool("GIT_LFS_SKIP_SMUDGE", false)
 +	supportsDelay := slices.Contains(caps, "capability=delay")
 +	fastGitFiles := slices.Contains(caps, git.FastGitFileCapability)
- 
- 	skip := filterSmudgeSkip || cfg.Os.Bool("GIT_LFS_SKIP_SMUDGE", false)
++
  	filter := filepathfilter.New(cfg.FetchIncludePaths(), cfg.FetchExcludePaths(), filepathfilter.GitIgnore, cfg.Git)
-@@ -81,11 +77,10 @@ func filterCommand(cmd *cobra.Command, args []string) {
+ 
+ 	ptrs := make(map[string]*lfs.Pointer)
+@@ -81,11 +79,10 @@ func filterCommand(cmd *cobra.Command, args []string) {
  
  		switch req.Header["command"] {
  		case "clean":
@@ -39,7 +51,7 @@ index 0eeae0997861..6d4faed60d31 100644
  
  			if ptr != nil {
  				n = ptr.Size
-@@ -114,10 +109,14 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -114,10 +111,14 @@ func filterCommand(cmd *cobra.Command, args []string) {
  			}
  
  			w = pktline.NewPktlineWriter(os.Stdout, smudgeFilterBufferCapacity)
@@ -55,7 +67,7 @@ index 0eeae0997861..6d4faed60d31 100644
  
  				if delayed {
  					ptrs[req.Header["pathname"]] = ptr
-@@ -129,7 +128,7 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -129,7 +130,7 @@ func filterCommand(cmd *cobra.Command, args []string) {
  					break
  				}
  
@@ -66,19 +78,30 @@ index 0eeae0997861..6d4faed60d31 100644
  				}
 diff --git a/commands/fastgit.go b/commands/fastgit.go
 new file mode 100644
-index 000000000000..ab4933381c1e
+index 000000000000..62b6ee1c5a74
 --- /dev/null
 +++ b/commands/fastgit.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,68 @@
 +package commands
 +
 +import (
 +	"io"
 +	"os"
 +
++	"github.com/git-lfs/git-lfs/v3/config"
 +	"github.com/git-lfs/git-lfs/v3/git"
 +	"github.com/git-lfs/git-lfs/v3/lfs"
 +)
++
++// Local smudge skips per-path requests only for ordinary, untransformed
++// objects in the default store. A miss still goes through the normal filter.
++func fastGitLocalAllowed(c *config.Configuration, skip bool) bool {
++	_, storage := c.Git.Get("lfs.storage")
++	progress, _ := c.Os.Get("GIT_LFS_PROGRESS")
++	return !skip && !storage && progress == "" && !c.AutoDetectRemoteEnabled() &&
++		len(c.FetchIncludePaths()) == 0 && len(c.FetchExcludePaths()) == 0 &&
++		len(c.Extensions()) == 0 && !c.Git.Bool("lfs.largefilewarning", !git.IsGitVersionAtLeast("2.34.0"))
++}
 +
 +func cleanFilterRequest(gf *lfs.GitFilter, s *git.FilterProcessScanner, to io.Writer, fastGitFiles bool) (*lfs.Pointer, error) {
 +	req := s.Request()
@@ -144,7 +167,7 @@ index 000000000000..fb9eee9aebef
 +func fastGitFileToken(*os.File) (string, int64) { return "", -1 }
 diff --git a/commands/fastgit_windows.go b/commands/fastgit_windows.go
 new file mode 100644
-index 000000000000..df263846af72
+index 000000000000..a5492223c19f
 --- /dev/null
 +++ b/commands/fastgit_windows.go
 @@ -0,0 +1,55 @@
@@ -189,7 +212,7 @@ index 000000000000..df263846af72
 +
 +func fastGitFileToken(f *os.File) (string, int64) {
 +	info, err := f.Stat()
-+	if err != nil || !info.Mode().IsRegular() || info.Size() < 64*1024 || !tools.IsReFS(f) {
++	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || !tools.IsReFS(f) {
 +		return "", -1
 +	}
 +	defer runtime.KeepAlive(f)
@@ -205,10 +228,10 @@ index 000000000000..df263846af72
 +}
 diff --git a/commands/fastgit_windows_test.go b/commands/fastgit_windows_test.go
 new file mode 100644
-index 000000000000..fde90ac11031
+index 000000000000..d0e6d24a64d5
 --- /dev/null
 +++ b/commands/fastgit_windows_test.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,86 @@
 +package commands
 +
 +import (
@@ -217,16 +240,45 @@ index 000000000000..fde90ac11031
 +	"strings"
 +	"testing"
 +
++	"github.com/git-lfs/git-lfs/v3/config"
 +	"github.com/stretchr/testify/require"
 +	"golang.org/x/sys/windows"
 +)
++
++func TestFastGitLocalPolicy(t *testing.T) {
++	for _, tc := range []struct {
++		name, key, value        string
++		skip, progress, allowed bool
++	}{
++		{"default", "", "", false, false, true},
++		{"skip", "", "", true, false, false},
++		{"progress", "", "", false, true, false},
++		{"include", "lfs.fetchinclude", "src/**", false, false, false},
++		{"exclude", "lfs.fetchexclude", "*.dat", false, false, false},
++		{"storage", "lfs.storage", "../cache", false, false, false},
++		{"extension", "lfs.extension.test.smudge", "convert", false, false, false},
++		{"warnings", "lfs.largefilewarning", "true", false, false, false},
++		{"remote", "lfs.remote.autodetect", "true", false, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			v := config.Values{Git: make(map[string][]string)}
++			if tc.key != "" {
++				v.Git[tc.key] = []string{tc.value}
++			}
++			if tc.progress {
++				v.Os = map[string][]string{"GIT_LFS_PROGRESS": {"progress.log"}}
++			}
++			require.Equal(t, tc.allowed, fastGitLocalAllowed(config.NewFrom(v), tc.skip))
++		})
++	}
++}
 +
 +func TestFastGitFileIdentity(t *testing.T) {
 +	root := t.TempDir()
 +	dir := filepath.Join(root, "sub")
 +	require.NoError(t, os.Mkdir(dir, 0755))
 +	name := "sub/asset file.bin"
-+	data := make([]byte, 65537)
++	data := make([]byte, 1001)
 +	for _, path := range []string{name, "other.bin"} {
 +		require.NoError(t, os.WriteFile(filepath.Join(root, path), data, 0644))
 +	}
@@ -242,7 +294,7 @@ index 000000000000..fde90ac11031
 +		require.Empty(t, token)
 +		t.Skip("positive file identity tests require a ReFS temp directory")
 +	}
-+	require.Regexp(t, "^[0-9a-f]{48}:65537$", token)
++	require.Regexp(t, "^[0-9a-f]{48}:1001$", token)
 +	require.Equal(t, int64(len(data)), size)
 +	src, got := openFastGitSource(root, name, token)
 +	require.NotNil(t, src)
@@ -261,17 +313,17 @@ index 000000000000..fde90ac11031
 +		require.Nil(t, src, path)
 +		require.Equal(t, int64(-1), got)
 +	}
-+	for _, bad := range []string{"", token + "1", token[:48] + ":065537"} {
++	for _, bad := range []string{"", token + "1", token[:48] + ":01001"} {
 +		src, _ = openFastGitSource(root, name, bad)
 +		require.Nil(t, src)
 +	}
 +}
 diff --git a/git/fastgit_test.go b/git/fastgit_test.go
 new file mode 100644
-index 000000000000..8a6f17af3c9b
+index 000000000000..b665132c4885
 --- /dev/null
 +++ b/git/fastgit_test.go
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,115 @@
 +package git
 +
 +import (
@@ -286,36 +338,50 @@ index 000000000000..8a6f17af3c9b
 +
 +func TestFastGitNegotiation(t *testing.T) {
 +	for _, tc := range []struct {
-+		name        string
-+		offer       bool
-+		bypass, cow string
-+		active      bool
++		name                      string
++		file, local, delay, allow bool
++		bypass, cow               string
++		wantFile, wantLocal       bool
 +	}{
-+		{"stock", false, "", "", false},
-+		{"enabled", true, "", "", runtime.GOOS == "windows"},
-+		{"daemon", true, "client", "", runtime.GOOS == "windows"},
-+		{"daemon disabled", true, "client", "0", false},
-+		{"disabled", true, "", "0", false},
-+		{"bypass", true, "1", "1", false},
++		{"stock", false, false, true, true, "", "", false, false},
++		{"file only", true, false, true, true, "", "", true, false},
++		{"local only", false, true, true, true, "", "", false, false},
++		{"without delay", true, true, false, true, "", "", true, false},
++		{"policy declined", true, true, true, false, "", "", true, false},
++		{"enabled", true, true, true, true, "", "", true, true},
++		{"daemon", true, true, true, true, "client", "", true, true},
++		{"daemon disabled", true, true, true, true, "client", "0", false, false},
++		{"disabled", true, true, true, true, "", "0", false, false},
++		{"bypass", true, true, true, true, "1", "1", false, false},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			t.Setenv("FASTGIT_BYPASS", tc.bypass)
 +			t.Setenv("FASTGIT_LFS_COW", tc.cow)
 +			var in, out bytes.Buffer
-+			offer := []string{"capability=clean", "capability=smudge", "capability=delay"}
-+			if tc.offer {
++			offer := []string{"capability=clean", "capability=smudge"}
++			if tc.delay {
++				offer = append(offer, "capability=delay")
++			}
++			want := append([]string(nil), offer...)
++			if tc.file {
 +				offer = append(offer, FastGitFileCapability)
 +			}
-+			require.NoError(t, pktline.NewPktline(nil, &in).WritePacketList(offer))
-+			got, err := NewFilterProcessScanner(&in, &out).NegotiateCapabilities()
-+			require.NoError(t, err)
-+			if !tc.active {
-+				offer = offer[:3]
++			if tc.local {
++				offer = append(offer, FastGitLocalCapability)
 +			}
-+			require.Equal(t, offer, got)
++			if tc.wantFile && runtime.GOOS == "windows" {
++				want = append(want, FastGitFileCapability)
++			}
++			if tc.wantLocal && runtime.GOOS == "windows" {
++				want = append(want, FastGitLocalCapability)
++			}
++			require.NoError(t, pktline.NewPktline(nil, &in).WritePacketList(offer))
++			got, err := NewFilterProcessScanner(&in, &out).NegotiateCapabilities(func() bool { return tc.allow })
++			require.NoError(t, err)
++			require.Equal(t, want, got)
 +			reply, err := pktline.NewPktline(&out, nil).ReadPacketList()
 +			require.NoError(t, err)
-+			require.Equal(t, offer, reply)
++			require.Equal(t, want, reply)
 +		})
 +	}
 +}
@@ -374,10 +440,10 @@ index 000000000000..8a6f17af3c9b
 +	}
 +}
 diff --git a/git/filter_process_scanner.go b/git/filter_process_scanner.go
-index 0021cc67dc17..db690bfcd3fb 100644
+index 0021cc67dc17..21474663c1f3 100644
 --- a/git/filter_process_scanner.go
 +++ b/git/filter_process_scanner.go
-@@ -8,11 +8,14 @@ import (
+@@ -8,9 +8,15 @@ import (
  	"strings"
  
  	"github.com/git-lfs/git-lfs/v3/errors"
@@ -385,24 +451,39 @@ index 0021cc67dc17..db690bfcd3fb 100644
  	"github.com/git-lfs/git-lfs/v3/tr"
  	"github.com/git-lfs/pktline"
  	"github.com/rubyist/tracerx"
++)
++
++const (
++	FastGitFileCapability  = "capability=fastgit-file-v1"
++	FastGitLocalCapability = "capability=fastgit-local-v1"
  )
  
-+const FastGitFileCapability = "capability=fastgit-file-v1"
-+
  // FilterProcessScanner provides a scanner-like interface capable of
- // initializing the filter process with the Git parent, and scanning for
- // requests across the protocol.
-@@ -111,6 +114,9 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+@@ -100,7 +106,8 @@ func (o *FilterProcessScanner) Init() error {
+ // capabilities given to LFS by Git, an error will be returned. If there was an
+ // error reading or writing capabilities between the two, an error will be
+ // returned.
+-func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
++// allowLocal is consulted only for clients offering direct local smudge.
++func (o *FilterProcessScanner) NegotiateCapabilities(allowLocal func() bool) ([]string, error) {
+ 	reqCaps := []string{"capability=clean", "capability=smudge"}
+ 
+ 	supCaps, err := o.pl.ReadPacketList()
+@@ -110,6 +117,13 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+ 
  	if slices.Contains(supCaps, "capability=delay") {
  		reqCaps = append(reqCaps, "capability=delay")
- 	}
++	}
 +	if tools.FastGitFilesEnabled() && slices.Contains(supCaps, FastGitFileCapability) {
 +		reqCaps = append(reqCaps, FastGitFileCapability)
-+	}
++		if slices.Contains(reqCaps, "capability=delay") && slices.Contains(supCaps, FastGitLocalCapability) &&
++			allowLocal != nil && allowLocal() {
++			reqCaps = append(reqCaps, FastGitLocalCapability)
++		}
+ 	}
  
  	for _, reqCap := range reqCaps {
- 		if !slices.Contains(supCaps, reqCap) {
-@@ -123,7 +129,50 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
+@@ -123,7 +137,50 @@ func (o *FilterProcessScanner) NegotiateCapabilities() ([]string, error) {
  		return nil, errors.New(tr.Tr.Get("writing filter-process capabilities failed with %s", err))
  	}
  
@@ -454,12 +535,34 @@ index 0021cc67dc17..db690bfcd3fb 100644
  }
  
  // Request represents a single command sent to LFS from the parent Git process.
+diff --git a/git/filter_process_scanner_test.go b/git/filter_process_scanner_test.go
+index 8bbc08b078c3..a1a0759ed372 100644
+--- a/git/filter_process_scanner_test.go
++++ b/git/filter_process_scanner_test.go
+@@ -71,7 +71,7 @@ func TestFilterProcessScannerNegotitatesSupportedCapabilities(t *testing.T) {
+ 	}))
+ 
+ 	fps := NewFilterProcessScanner(&from, &to)
+-	caps, err := fps.NegotiateCapabilities()
++	caps, err := fps.NegotiateCapabilities(nil)
+ 
+ 	assert.Contains(t, caps, "capability=clean")
+ 	assert.Contains(t, caps, "capability=smudge")
+@@ -92,7 +92,7 @@ func TestFilterProcessScannerDoesNotNegotitatesUnsupportedCapabilities(t *testin
+ 	}))
+ 
+ 	fps := NewFilterProcessScanner(&from, &to)
+-	caps, err := fps.NegotiateCapabilities()
++	caps, err := fps.NegotiateCapabilities(nil)
+ 
+ 	require.NotNil(t, err)
+ 	assert.Empty(t, caps)
 diff --git a/lfs/fastgit_test.go b/lfs/fastgit_test.go
 new file mode 100644
-index 000000000000..40960cd44309
+index 000000000000..041cd98a24df
 --- /dev/null
 +++ b/lfs/fastgit_test.go
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,98 @@
 +package lfs
 +
 +import (
@@ -471,6 +574,7 @@ index 000000000000..40960cd44309
 +	"testing"
 +
 +	"github.com/git-lfs/git-lfs/v3/config"
++	"github.com/git-lfs/git-lfs/v3/errors"
 +	"github.com/git-lfs/git-lfs/v3/tools"
 +	"github.com/stretchr/testify/require"
 +)
@@ -510,6 +614,36 @@ index 000000000000..40960cd44309
 +	require.True(t, bytes.Equal(data, content))
 +}
 +
++func TestFastGitCleanSmallInput(t *testing.T) {
++	root := t.TempDir()
++	cfg := config.NewIn(root, "")
++	cfg.Git = config.NewFrom(config.Values{}).Git
++	gf := NewGitFilter(cfg)
++	path := filepath.Join(root, "asset.bin")
++	pointer := []byte(fmt.Sprintf("version https://git-lfs.github.com/spec/v1\r\noid sha256:%x\r\nsize 1\r\n", sha256.Sum256([]byte{0})))
++	for _, data := range [][]byte{pointer, {0}, make([]byte, BlobSizeCutoff-1), make([]byte, BlobSizeCutoff)} {
++		require.NoError(t, os.WriteFile(path, data, 0644))
++		f, err := os.Open(path)
++		require.NoError(t, err)
++		src := &FastGitSource{File: f}
++		asset, err := gf.Clean(src, path, int64(len(data)), nil)
++		src.Release()
++		if bytes.Equal(data, pointer) {
++			require.Nil(t, asset)
++			require.True(t, errors.IsCleanPointerError(err))
++			require.Equal(t, pointer, errors.GetContext(err, "bytes"))
++			continue
++		}
++		require.NoError(t, err)
++		require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(data)), asset.Oid)
++		require.Equal(t, int64(len(data)), asset.Size)
++		content, err := os.ReadFile(asset.Filename)
++		require.NoError(t, err)
++		require.Equal(t, data, content)
++		require.NoError(t, asset.Teardown())
++	}
++}
++
 +func TestFastGitCleanRejectsSizeChange(t *testing.T) {
 +	root := t.TempDir()
 +	cfg := config.NewIn(root, "")
@@ -528,16 +662,16 @@ index 000000000000..40960cd44309
 +	require.ErrorIs(t, err, os.ErrNotExist)
 +}
 diff --git a/lfs/gitfilter_clean.go b/lfs/gitfilter_clean.go
-index 46888cc533b9..9fedf68c6c24 100644
+index 46888cc533b9..587be8360052 100644
 --- a/lfs/gitfilter_clean.go
 +++ b/lfs/gitfilter_clean.go
-@@ -9,8 +9,56 @@ import (
+@@ -9,7 +9,67 @@ import (
  
  	"github.com/git-lfs/git-lfs/v3/errors"
  	"github.com/git-lfs/git-lfs/v3/tools"
 +	"github.com/rubyist/tracerx"
  )
- 
++
 +// FastGitSource is a whole file verified against the input Git has open.
 +// Other callers, including stdin redirected from a file, stay streams.
 +type FastGitSource struct{ *os.File }
@@ -552,6 +686,18 @@ index 46888cc533b9..9fedf68c6c24 100644
 +}
 +
 +func (s *FastGitSource) copyTo(tmp *os.File, want int64, cb tools.CopyCallback) (string, int64, error) {
++	// A small worktree file may itself be a pointer after a skipped smudge.
++	// Preserve its original bytes, including non-canonical line endings.
++	if want < BlobSizeCutoff {
++		data := make([]byte, want)
++		if _, err := io.ReadFull(s.File, data); err != nil {
++			return "", 0, err
++		}
++		if ptr, err := DecodePointer(bytes.NewReader(data)); err == nil {
++			return "", 0, errors.NewCleanPointerError(ptr, data)
++		}
++	}
++
 +	hash := sha256.New()
 +	var reader io.Reader = s.File
 +	var writer io.Writer = hash
@@ -584,16 +730,14 @@ index 46888cc533b9..9fedf68c6c24 100644
 +	}
 +	return hex.EncodeToString(hash.Sum(nil)), n, nil
 +}
-+
+ 
  type cleanedAsset struct {
  	Filename string
- 	*Pointer
-@@ -65,6 +113,18 @@ func (f *GitFilter) copyToTemp(reader io.Reader, fileSize int64, cb tools.CopyCa
+@@ -65,6 +125,17 @@ func (f *GitFilter) copyToTemp(reader io.Reader, fileSize int64, cb tools.CopyCa
  		return
  	}
  
-+	// A verified, full-sized input cannot already be an LFS pointer.
-+	if source, ok := reader.(*FastGitSource); ok && fileSize >= BlobSizeCutoff {
++	if source, ok := reader.(*FastGitSource); ok && fileSize > 0 {
 +		oid, size, err = source.copyTo(tmp, fileSize, cb)
 +		if closeErr := tmp.Close(); err == nil {
 +			err = closeErr

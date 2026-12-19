@@ -21,6 +21,7 @@
 #include "merge-ll.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit-lfs.h"
+#include "compat/win32/fastgit-checkout.h"
 #include "compat/win32/fastgit-preload.h"
 #endif
 
@@ -751,11 +752,15 @@ static int apply_single_file_filter(const char *path, const char *src, size_t le
 #define CAP_DELAY    (1u<<2)
 #ifdef WITH_FASTGIT
 #define CAP_FASTGIT_FILE (1u<<3)
+#define CAP_FASTGIT_LOCAL (1u<<4)
 #endif
 
 struct cmd2process {
 	struct subprocess_entry subprocess; /* must be the first member! */
 	unsigned int supported_capabilities;
+#ifdef WITH_FASTGIT
+	bool worktree_add;
+#endif
 };
 
 static int subprocess_map_initialized;
@@ -763,6 +768,7 @@ static struct hashmap subprocess_map;
 
 static int start_multi_file_filter_fn(struct subprocess_entry *subprocess)
 {
+	struct cmd2process *entry = (struct cmd2process *)subprocess;
 	static int versions[] = {2, 0};
 	struct subprocess_capability capabilities[] = {
 		{ "clean",  CAP_CLEAN  },
@@ -770,10 +776,10 @@ static int start_multi_file_filter_fn(struct subprocess_entry *subprocess)
 		{ "delay",  CAP_DELAY  },
 #ifdef WITH_FASTGIT
 		{ fastgit_lfs_capability(subprocess->cmd), CAP_FASTGIT_FILE },
+		{ entry->worktree_add ? "fastgit-local-v1" : NULL, CAP_FASTGIT_LOCAL },
 #endif
 		{ NULL, 0 }
 	};
-	struct cmd2process *entry = (struct cmd2process *)subprocess;
 	return subprocess_handshake(subprocess, "git-filter", versions, NULL,
 				    capabilities,
 				    &entry->supported_capabilities);
@@ -834,6 +840,9 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 	if (!entry) {
 		entry = xmalloc(sizeof(*entry));
 		entry->supported_capabilities = 0;
+#ifdef WITH_FASTGIT
+		entry->worktree_add = meta && meta->fastgit_checkout;
+#endif
 
 		if (subprocess_start(&subprocess_map, &entry->subprocess, cmd, start_multi_file_filter_fn)) {
 			free(entry);
@@ -844,6 +853,16 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 
 	if (!(entry->supported_capabilities & wanted_capability))
 		return 0;
+
+#ifdef WITH_FASTGIT
+	if (wanted_capability == CAP_SMUDGE && meta && meta->fastgit_checkout &&
+	    meta->lfs_file && dco && dco->state == CE_CAN_DELAY &&
+	    (entry->supported_capabilities & CAP_DELAY) &&
+	    (entry->supported_capabilities & CAP_FASTGIT_FILE) &&
+	    (entry->supported_capabilities & CAP_FASTGIT_LOCAL) &&
+	    fastgit_checkout_local(meta->fastgit_checkout, meta->lfs_file, src, len))
+		return 1;
+#endif
 
 	if (wanted_capability & CAP_CLEAN)
 		filter_type = "clean";
@@ -1517,7 +1536,7 @@ int fastgit_convert_mapped(struct index_state *istate, const char *path,
 	int ret;
 
 	convert_attrs(istate, &ca, path);
-	if (len < FASTGIT_LFS_MIN_SIZE || !ca.drv || !ca.drv->required ||
+	if (!ca.drv || !ca.drv->required ||
 	    !ca.drv->process || !fastgit_lfs_capability(ca.drv->process)) {
 		close(fd);
 		fd = -1;

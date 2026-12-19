@@ -183,11 +183,12 @@ child PID and time. See [Diagnostics](PORTABLE.md#diagnostics).
 
 `convert.c` offers `fastgit-file-v1` only to the standard
 `git-lfs filter-process` command. Both ends must agree. A clean request
-can describe an open ReFS file by its Windows volume serial, 128-bit ID
-and length. Git LFS reopens the matching worktree file without writers
-and accepts or declines before Git sends any data. It hashes the private
-snapshot after cloning. A failed clone rewinds the source and truncates
-the temporary file before copying.
+can describe any nonempty ReFS file by its Windows volume serial,
+128-bit ID and length. Git LFS reopens the matching worktree file
+without writers and accepts or declines before Git sends any data.
+It checks small inputs for existing pointers and preserves their bytes.
+For new content it hashes the private snapshot after cloning. A failed
+clone rewinds the source and truncates the temporary file before copying.
 
 An unstaged diff can run the clean filter before an `add`. For a
 whole-file mapping in `diff_populate_filespec`, Git offers the open
@@ -205,12 +206,47 @@ in `entry.c`. Each caller still creates and closes its destination.
 After applying skip, download and extension policies, Git LFS can
 offer an object ID and file identity. `compat/win32/fastgit-lfs.c`
 resolves the store from Git's own configuration. A mismatch requests
-the original stream. Git clones aligned ranges of at most 1 GiB and
-copies the remainder. Neither direction replays the filter.
+the original stream. Git clones ranges of at most 64 MiB, tries to
+include the final partial cluster and copies any remaining bytes.
+Neither direction replays the filter.
 
 `lfs/local-transfer.patch` covers local remotes and reference stores.
 For eligible ReFS objects a busy source or failed clone uses a bounded
 copy checked against the expected SHA-256 before publication.
+
+### Linked worktree checkout
+
+`git worktree add` marks its initial `reset --hard` for this optimization.
+The reset checks that the index is empty before enabling it.
+When the default LFS store and new worktree share a ReFS volume,
+`convert.c` offers `fastgit-local-v1` alongside `fastgit-file-v1` and
+`delay`. Git LFS declines direct reads for skipped smudges, fetch
+include or exclude rules, custom storage, extensions, remote
+autodetection, large file warnings or a nonempty `GIT_LFS_PROGRESS`.
+
+On the first smudge attempt, `compat/win32/fastgit-checkout.c` can
+resolve a canonical three-line pointer to a nonempty object in the
+shared store. It opens the object without write sharing, checks its
+size against the pointer and copies from the same handle. Other
+pointers, missing or busy objects, size mismatches and delayed retries
+go through Git LFS.
+
+Git checks leading directories in index order. Up to eight workers
+open local objects and create the destination files exclusively,
+with at most six simultaneous block clones. Before processing a case
+alias, another filter or a non-regular entry, Git drains pending work.
+It updates the index in queue order using metadata collected after
+close. `GIT_TRACE` reports local hits, queued files, bytes handled by
+clone and copy, and successful flushes in `fastgit-lfs: worktree`.
+Use a physical extent check to measure actual sharing at EOF.
+
+After 4,800 local hits, `fastgit-flush.c` tries to open the fixed ReFS
+volume for `FlushFileBuffers`. On access denial it can request elevation
+once for the installed `fastgit-daemon.exe --flush-volume` helper.
+`VolumeFlush.cs` checks the volume GUID and type, handles flush requests
+and exits on stop, parent exit or idle timeout. See
+[Adding a linked worktree](PORTABLE.md#adding-a-linked-worktree) for
+the flush schedule and controls.
 
 ## Integration points
 

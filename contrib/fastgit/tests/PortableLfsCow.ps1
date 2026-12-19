@@ -15,6 +15,7 @@ if ($Git) {
 }
 $sandbox = New-TestSandbox
 $repo = "$sandbox/LFS with spaces"
+$linked = [Collections.Generic.List[string]]::new()
 $failures = [Collections.Generic.List[string]]::new()
 $isolated = @{
 	USERPROFILE = $sandbox
@@ -74,7 +75,8 @@ function New-LfsSample([string]$Name, [int]$Size, [string]$Store = 'lfs') {
 	}
 }
 
-function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone, [switch]$BeforeAdd) {
+function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone, [switch]$BeforeAdd,
+	[string]$Peer) {
 	$work = $Sample.Work
 	$media = $Sample.Media
 	$oid = $Sample.Oid
@@ -102,7 +104,8 @@ function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone, [switch]$BeforeA
 	$middle = [int]($Sample.Size / 2)
 	Switch-Bit $work 0
 	$changed = Get-Digest $work
-	if ($changed -ceq $oid -or (Get-Digest $media) -cne $oid) {
+	if ($changed -ceq $oid -or (Get-Digest $media) -cne $oid -or
+		($Peer -and (Get-Digest $Peer) -cne $oid)) {
 		throw "$label did not isolate worktree writes"
 	}
 	Switch-Bit $media $middle
@@ -120,10 +123,112 @@ function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone, [switch]$BeforeA
 function Test-Checkout([string]$Label, [bool]$Clone,
 	[hashtable]$Extra = @{}, [string]$Program = $portable) {
 	foreach ($sample in $samples) { [File]::Delete($sample.Work) }
+	if ($refs -and $Clone) {
+		$trace = "$sandbox/checkout.log"
+		$Extra = $Extra + @{ GIT_TRACE = $trace }
+	}
 	$null = Invoke-LfsGit $checkout $Extra $Program
+	# A sub-cluster clone may succeed or fall back to copying the tail.
+	if ($refs -and $Clone -and [File]::ReadAllText($trace) -cnotmatch
+		'fastgit-lfs: checkout cloned=(0|1001) size=1001\b') {
+		throw 'Tiny checkout did not reach the ReFS clone path'
+	}
 	foreach ($sample in $samples) {
-		$expected = $Clone -and $sample.Size -ge 64KB
-		Assert-LfsPair $sample $Label $expected
+		Assert-LfsPair $sample $Label $Clone
+	}
+}
+
+function Test-LfsWorktree {
+	$stage = 'ls-files', '--stage', '-z'
+	$index = Invoke-LfsGit $stage -PassThru
+	foreach ($case in 'default', 'writer', 'disabled', 'skip', 'exclude') {
+		if ($case -eq 'writer' -and !$refs) { continue }
+		$dir = "$sandbox/linked $case"
+		$linked.Add($dir)
+		$trace = "$sandbox/worktree-$case.log"
+		$extra = @{ GIT_TRACE = $trace }
+		$command = @('worktree', 'add', '--detach', $dir)
+		$writer = $null
+		$expected = 0
+		switch ($case) {
+			'default' { if ($refs) { $expected = $samples.Count } }
+			'writer' {
+				# sample.check follows sample.bin in index order. Its filter must
+				# see the completed file even with local writes still queued.
+				$command = @('-c', 'filter.previous.smudge=cat >/dev/null && cat sample.bin') + $command
+				# The local reader denies writers. Ordinary smudge can still read.
+				$busy = $samples | Where-Object Name -eq 'middle.bin'
+				$writer = [File]::Open($busy.Media, 'Open', 'Write', 'ReadWrite, Delete')
+				$expected = $samples.Count - 1
+			}
+			'disabled' { $extra.FASTGIT_LFS_COW = '0' }
+			'skip' { $extra.GIT_LFS_SKIP_SMUDGE = '1' }
+			'exclude' { $command = @('-c', 'lfs.fetchexclude=middle.bin') + $command }
+		}
+		try {
+			$null = Invoke-LfsGit $command $extra
+		} finally {
+			if ($writer) { $writer.Dispose() }
+		}
+		$hits = [regex]::Matches([File]::ReadAllText($trace), 'fastgit-lfs: worktree local=(\d+)')
+		$localCount = 0
+		foreach ($hit in $hits) { $localCount += [int]$hit.Groups[1].Value }
+		if ($localCount -ne $expected) {
+			throw "$case worktree add expanded $localCount locally, expected $expected"
+		}
+		if ($case -eq 'writer' -and
+			(Get-Digest "$dir/sample.check") -cne (Get-Digest "$repo/sample.bin")) {
+			throw 'Custom smudge did not see the completed LFS file'
+		}
+		$actual = Invoke-LfsGit (@('-C', $dir) + $stage) -PassThru
+		Assert-ProgramEqual $actual $index "$case worktree index"
+		foreach ($sample in $samples) {
+			$copy = $sample.PSObject.Copy()
+			$copy.Work = "$dir/$($sample.Name)"
+			$middle = $sample.Name -eq 'middle.bin'
+			if ($case -eq 'skip' -or ($case -eq 'exclude' -and $middle)) {
+				if ([File]::ReadAllText($copy.Work) -cne $sample.Pointer) {
+					throw "$case worktree add changed the pointer for $($sample.Name)"
+				}
+				continue
+			}
+			$clone = $case -ne 'disabled' -and !($case -eq 'writer' -and $middle)
+			Assert-LfsPair $copy "$case worktree add" $clone -Peer $sample.Work
+		}
+	}
+}
+
+function Test-LfsCaseAliases {
+	# Build both spellings without creating aliases in the source worktree.
+	$dir = "$sandbox/linked aliases"
+	$linked.Add($dir)
+	$temp = @{ GIT_INDEX_FILE = "$sandbox/alias.index" }
+	$attrs, $first, $last = (Invoke-LfsGit @('rev-parse', ':.gitattributes',
+		':middle.bin', ':one-cluster.bin')).TrimEnd().Split("`n")
+	$upper = 'Ä.bin'
+	$lower = 'ä.bin'
+	$config = '-c', 'core.ignorecase=false'
+	$null = Invoke-LfsGit ($config + @('update-index', '--add',
+		'--cacheinfo', "100644,$attrs,.gitattributes",
+		'--cacheinfo', "100644,$first,$upper",
+		'--cacheinfo', "100644,$last,$lower")) $temp
+	$tree = (Invoke-LfsGit @('write-tree') $temp).Trim()
+	$commitId = (Invoke-LfsGit @('-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
+		'commit-tree', $tree, '-m', 'Case aliases')).Trim()
+	$null = Invoke-LfsGit ($config + @('worktree', 'add', '--detach', $dir, $commitId))
+	$stage = 'ls-files', '--stage', '-z'
+	$expected = Invoke-LfsGit ($config + $stage) $temp -PassThru
+	$actual = Invoke-LfsGit ($config + @('-C', $dir) + $stage) -PassThru
+	Assert-ProgramEqual $actual $expected 'Case alias index'
+
+	# Probe this directory: case sensitivity can differ on the same volume.
+	[File]::WriteAllText("$dir/$upper.probe", '')
+	$alias = [File]::Exists("$dir/$lower.probe")
+	$winner = Get-Digest "$repo/one-cluster.bin"
+	$earlier = if ($alias) { $winner } else { Get-Digest "$repo/middle.bin" }
+	if ((Get-Digest "$dir/$lower") -cne $winner -or
+		(Get-Digest "$dir/$upper") -cne $earlier) {
+		throw 'LFS checkout did not preserve index order for Unicode case aliases'
 	}
 }
 
@@ -339,6 +444,10 @@ try {
 	}
 	$null = Invoke-LfsGit @('lfs', 'install', '--local')
 	$null = Invoke-LfsGit @('lfs', 'track', '*.bin')
+	if ($refs) {
+		[File]::AppendAllText("$repo/.gitattributes", "sample.check filter=previous`n")
+		[File]::WriteAllText("$repo/sample.check", 'probe')
+	}
 	$commit = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
 		'commit', '-qm', 'Track LFS fixtures'
 	$random = [Random]::new(218)
@@ -347,20 +456,21 @@ try {
 		$mode = if ($enabled) { 'default' } else { 'FASTGIT_LFS_COW=0' }
 		$extra = @{}
 		if (!$enabled) { $extra.FASTGIT_LFS_COW = '0' }
-		# File, stream, file on one process. The last file exercises
-		# a tail outside either ReFS cluster size.
+		# Exercise pointer-sized data, both ReFS cluster sizes and a partial tail.
 		$name = "assets dir/$([char]0x6570) $([char]0x636e).bin"
 		$samples = @(
 			New-LfsSample $name 64KB
+			New-LfsSample 'tiny.bin' 1001
+			New-LfsSample 'one-cluster.bin' 4097
 			New-LfsSample 'middle.bin' (64KB - 1)
 			New-LfsSample 'sample.bin' (4MB + 137)
 		)
 		$add = @('add', '--', '.gitattributes') + $samples.Name
+		if ($refs) { $add += 'sample.check' }
 		$checkout = @('checkout', '--') + $samples.Name
 		$null = Invoke-LfsGit $add $extra
 		foreach ($sample in $samples) {
-			$clone = $enabled -and $sample.Size -ge 64KB
-			Assert-LfsPair $sample "$mode add" $clone
+			Assert-LfsPair $sample "$mode add" $enabled
 		}
 		$null = Invoke-LfsGit $commit $extra
 		foreach ($sample in $samples) {
@@ -371,6 +481,8 @@ try {
 		}
 		Test-Checkout "$mode checkout" $enabled $extra
 		if ($enabled) {
+			Test-LfsWorktree
+			if ($refs) { Test-LfsCaseAliases }
 			if ($Git) {
 				Test-Checkout 'stock' $false @{} $Git
 			}
@@ -385,6 +497,9 @@ try {
 					throw 'Skip-smudge changed a pointer'
 				}
 			}
+			# Force clean to see the pointer itself, even if the stat cache matches.
+			$null = Invoke-LfsGit (@('add', '--renormalize', '--') + $samples.Name)
+			$null = Invoke-LfsGit @('diff', '--cached', '--exit-code', 'HEAD')
 			$null = Invoke-LfsGit @('lfs', 'checkout')
 			foreach ($sample in $samples) {
 				Assert-LfsPair $sample 'lfs checkout' $true
@@ -409,5 +524,5 @@ try {
 	if ($failures.Count) { throw ($failures -join '; ') }
 	Write-Host "Portable LFS data and isolation checks passed on $format."
 } finally {
-	Remove-TestSandbox @($repo)
+	Remove-TestSandbox (@($repo) + $linked.ToArray())
 }

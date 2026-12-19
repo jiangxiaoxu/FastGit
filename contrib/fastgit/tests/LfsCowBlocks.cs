@@ -92,6 +92,11 @@ namespace FastGit.Tests
                 || x.SequenceEqual(y) || a.Length != b.Length)
                 throw new IOException("Expected distinct files on one volume");
 
+            // Inline data can return ERROR_HANDLE_EOF. There is no complete
+            // cluster to count, even if ReFS accepted the clone request.
+            if (a.Length < cluster)
+                return 0;
+
             long[] left = Blocks(a, cluster), right = Blocks(b, cluster);
 
             // Count only complete, distinct data clusters at matching offsets.

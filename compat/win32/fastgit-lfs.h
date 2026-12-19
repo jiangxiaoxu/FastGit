@@ -5,12 +5,12 @@ struct child_process;
 struct index_state;
 struct strbuf;
 
-#define FASTGIT_LFS_MIN_SIZE 65536
-
 /* The writer takes ownership only after the filter's final success. */
 struct fastgit_lfs_file {
 	HANDLE handle;
 	int64_t size;
+	struct cache_entry *candidate;
+	int queued;
 };
 
 const char *fastgit_lfs_capability(const char *cmd);
@@ -27,6 +27,8 @@ int fastgit_lfs_receive(struct child_process *process,
 			struct fastgit_lfs_file *dest,
 			struct strbuf *body, struct strbuf *status);
 int fastgit_lfs_write(const struct fastgit_lfs_file *file, int fd);
+int fastgit_lfs_write_bounded(const struct fastgit_lfs_file *file, int fd,
+			      HANDLE lanes, int64_t *cloned);
 void fastgit_lfs_release(struct fastgit_lfs_file *file);
 
 #endif

@@ -17,6 +17,7 @@
 #include "parallel-checkout.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit-lfs.h"
+#include "compat/win32/fastgit-checkout.h"
 #endif
 
 static void create_directories(const char *path, int path_len,
@@ -51,6 +52,12 @@ static void create_directories(const char *path, int path_len,
 		 * one more time to create the directory.
 		 */
 		if (mkdir(buf, 0777)) {
+#ifdef WITH_FASTGIT
+			if (errno == EEXIST && state->force && state->meta.fastgit_checkout) {
+				fastgit_checkout_wait(state);
+				errno = EEXIST;
+			}
+#endif
 			if (errno == EEXIST && state->force &&
 			    !unlink_or_warn(buf) && !mkdir(buf, 0777)) {
 				flush_fscache();
@@ -394,6 +401,8 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 	case S_IFREG:
 #ifdef WITH_FASTGIT
 		meta.lfs_file = &lfs_file;
+		if (!to_tempfile && !nr_checkouts && state->meta.fastgit_checkout)
+			lfs_file.candidate = ce;
 #endif
 		/*
 		 * We do not send the blob in case of a retry, so do not
@@ -442,6 +451,13 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 		 * filter is required), then we would have died already.
 		 */
 
+#ifdef WITH_FASTGIT
+		if (lfs_file.queued) {
+			free(new_blob);
+			flush_fscache();
+			return 0;
+		}
+#endif
 	write_file_entry:
 		fd = open_output_fd(path, ce, to_tempfile);
 		if (fd < 0) {
@@ -497,13 +513,15 @@ delayed:
  * This is like 'lstat()', except it refuses to follow symlinks
  * in the path, after skipping "skiplen".
  */
-static int check_path(const char *path, int len, struct stat *st, int skiplen)
+static int check_path(const char *path, int len, struct stat *st, int skiplen,
+		      int *parent_exists)
 {
 	const char *slash = path + len;
 
 	while (path < slash && *slash != '/')
 		slash--;
-	if (!has_dirs_only_path(path, slash - path, skiplen)) {
+	*parent_exists = has_dirs_only_path(path, slash - path, skiplen);
+	if (!*parent_exists) {
 		errno = ENOENT;
 		return -1;
 	}
@@ -557,6 +575,7 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
 	static struct strbuf path = STRBUF_INIT;
 	struct stat st;
 	struct conv_attrs ca_buf;
+	int exists, parent_exists;
 
 	if (ce->ce_flags & CE_WT_REMOVE) {
 		if (topath)
@@ -581,7 +600,16 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
 	strbuf_add(&path, state->base_dir, state->base_dir_len);
 	strbuf_add(&path, ce->name, ce_namelen(ce));
 
-	if (!check_path(path.buf, path.len, &st, state->base_dir_len)) {
+	exists = !check_path(path.buf, path.len, &st, state->base_dir_len, &parent_exists);
+#ifdef WITH_FASTGIT
+	/* A case collision can expose a file still being written. */
+	if (exists && state->meta.fastgit_checkout) {
+		fastgit_checkout_wait(state);
+		flush_fscache();
+		exists = !check_path(path.buf, path.len, &st, state->base_dir_len, &parent_exists);
+	}
+#endif
+	if (exists) {
 		const struct submodule *sub;
 		unsigned changed = ie_match_stat(state->istate, ce, &st,
 						 CE_MATCH_IGNORE_VALID | CE_MATCH_IGNORE_SKIP_WORKTREE);
@@ -650,7 +678,11 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
 	} else if (state->not_new)
 		return 0;
 
-	create_directories(path.buf, path.len, state);
+#ifdef WITH_FASTGIT
+	/* A new leaf under an already checked directory needs no second walk. */
+	if (!state->meta.fastgit_checkout || !parent_exists || exists)
+#endif
+		create_directories(path.buf, path.len, state);
 
 	if (S_ISREG(ce->ce_mode) && !ca) {
 		convert_attrs(state->istate, &ca_buf, ce->name);

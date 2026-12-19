@@ -86,6 +86,9 @@ struct unpack_trees_options {
 	struct index_state *src_index;
 
 	struct checkout_metadata meta;
+#ifdef WITH_FASTGIT
+	bool fastgit_worktree_add;
+#endif
 
 	struct unpack_trees_options_internal {
 		unsigned int nontrivial_merge,

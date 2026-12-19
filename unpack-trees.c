@@ -33,6 +33,7 @@
 #include "setup.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
+#include "compat/win32/fastgit-checkout.h"
 #endif
 
 /*
@@ -486,6 +487,10 @@ static int check_updates(struct unpack_trees_options *o,
 	get_parallel_checkout_configs(&pc_workers, &pc_threshold);
 
 	enable_delayed_checkout(&state);
+#ifdef WITH_FASTGIT
+	if (o->fastgit_worktree_add)
+		state.meta.fastgit_checkout = fastgit_checkout_begin();
+#endif
 	if (pc_workers > 1)
 		init_parallel_checkout();
 	for (i = 0; i < index->cache_nr; i++) {
@@ -498,12 +503,21 @@ static int check_updates(struct unpack_trees_options *o,
 				BUG("both update and delete flags are set on %s",
 				    ce->name);
 			ce->ce_flags &= ~CE_UPDATE;
-			errs |= checkout_entry(ce, &state, NULL, NULL);
+#ifdef WITH_FASTGIT
+			if (state.meta.fastgit_checkout)
+				errs |= fastgit_checkout_entry(&state, ce);
+			else
+#endif
+				errs |= checkout_entry(ce, &state, NULL, NULL);
 
 			if (last_pc_queue_size == pc_queue_size())
 				display_progress(progress, ++cnt);
 		}
 	}
+#ifdef WITH_FASTGIT
+	if (state.meta.fastgit_checkout)
+		errs |= fastgit_checkout_finish(&state);
+#endif
 	if (pc_workers > 1)
 		errs |= run_parallel_checkout(&state, pc_workers, pc_threshold,
 					      progress, &cnt);

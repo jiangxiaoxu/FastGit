@@ -52,6 +52,7 @@ void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run);
 
 void fastgit_initialize(void);
+int fastgit_runtime_path(wchar_t *path, DWORD capacity, const wchar_t *suffix);
 HANDLE fastgit_index_owner(const char *path);
 
 /* Only "git fastgit" runs here. Writers wait after repository setup. */

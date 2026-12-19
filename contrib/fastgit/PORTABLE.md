@@ -41,11 +41,12 @@ Use `git version --build-options` for build details.
 ## Git LFS on ReFS
 
 The included Git LFS 3.8.1 identifies this build as `FastGit/<version>`.
-Use the standard `git-lfs filter-process` configuration. For LFS files
-of 64 KiB or more, `git add`, working-tree diff previews and ordinary
-checkouts can share data blocks with the local LFS object on the same
-ReFS volume. Each file has its own identity. Editing the worktree does
-not change the stored bytes. Git LFS still computes the SHA-256 when
+Use the standard `git-lfs filter-process` configuration. `git add`,
+working-tree diff previews and ordinary checkouts can share data
+blocks with the local LFS object on the same ReFS volume. Nonempty
+files of any size qualify, though small files may have no blocks to
+share. Each file has its own identity. Editing the worktree does not
+change the stored bytes. Git LFS still computes the SHA-256 when
 adding content.
 
 In a GUI such as SourceGit, select this distribution's `git.exe`.
@@ -64,6 +65,28 @@ usual behavior. Cross-volume copies and NTFS cannot use this ReFS
 optimization. Existing objects and worktrees are not rewritten on
 upgrade. Use `FASTGIT_LFS_COW=0` to disable the extra FastGit paths
 for comparison. Git LFS's own `git lfs checkout` support is unchanged.
+
+### Adding a linked worktree
+
+Run `git worktree add` as usual. With the default LFS store on the same
+ReFS volume, FastGit can read local objects directly and write up to
+eight files at once, with up to six concurrent block clones. Git LFS
+handles missing or busy objects and honors settings such as
+`GIT_LFS_SKIP_SMUDGE`, `lfs.fetchinclude` and `lfs.fetchexclude`.
+
+After writing 4,800 files directly from the local store, FastGit tries
+to flush pending writes on the **entire volume**, including writes by
+other applications. It repeats the flush every 4,800 such files and
+after a final partial batch. Set `FASTGIT_LFS_FLUSH=0` to skip these
+flushes and keep block cloning.
+
+FastGit first uses the caller's permissions on a fixed local ReFS
+volume. If access is denied, an interactive session can show one UAC
+prompt for a separate `fastgit-daemon.exe` flush helper. Git and Git LFS
+keep their original permissions. There is no prompt with
+`GIT_TERMINAL_PROMPT=0`, with `CI` or `SSH_CONNECTION` set, or without
+a visible desktop. If you decline, the helper is unavailable or a flush
+fails, checkout continues without further flushes.
 
 ## CPU scheduling
 

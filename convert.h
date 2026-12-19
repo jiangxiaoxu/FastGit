@@ -68,6 +68,7 @@ struct checkout_metadata {
 #ifdef WITH_FASTGIT
 	/* Only a caller writing a new regular file can accept a handle. */
 	struct fastgit_lfs_file *lfs_file;
+	struct fastgit_checkout *fastgit_checkout;
 #endif
 };
 

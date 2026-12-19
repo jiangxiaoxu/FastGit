@@ -275,30 +275,29 @@ static int single_index_object(const char *cmd, int argc, const char **argv)
 	return 1;
 }
 
-static HMODULE load_client(wchar_t *path, DWORD capacity)
+int fastgit_runtime_path(wchar_t *path, DWORD capacity, const wchar_t *suffix)
 {
 	static const wchar_t * const directories[] = {
 		L"\\ucrt64\\bin\\",
 		L"\\ucrt64\\libexec\\git-core\\"
 	};
-	static const wchar_t dll[] = L"\\ucrt64\\bin\\fastgit-client.dll";
 	DWORD len = GetModuleFileNameW(NULL, path, capacity);
 	const wchar_t *name;
-	size_t name_len;
+	size_t name_len, size = wcslen(suffix) + 1;
 
 	/* Never search PATH, the working tree or a custom GIT_EXEC_PATH. */
 	if (!len || len >= capacity)
-		return NULL;
+		return 0;
 	name = wcsrchr(path, L'\\');
 	if (!name || !name[1])
-		return NULL;
+		return 0;
 	name++;
 	name_len = wcslen(name);
 	/* Installed dashed builtins are hardlinks to the same git image. */
 	if (_wcsicmp(name, L"git.exe") &&
 	    (name_len < 8 || _wcsnicmp(name, L"git-", 4) ||
 	     _wcsicmp(name + name_len - 4, L".exe")))
-		return NULL;
+		return 0;
 
 	for (size_t i = 0; i < ARRAY_SIZE(directories); i++) {
 		size_t dir_len = wcslen(directories[i]);
@@ -307,14 +306,21 @@ static HMODULE load_client(wchar_t *path, DWORD capacity)
 		if (len <= suffix_len ||
 		    _wcsnicmp(path + len - suffix_len, directories[i], dir_len))
 			continue;
-		if (len - suffix_len + ARRAY_SIZE(dll) > capacity)
-			return NULL;
-		memcpy(path + len - suffix_len, dll, sizeof(dll));
-		return LoadLibraryExW(path, NULL,
-				      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-				      LOAD_LIBRARY_SEARCH_SYSTEM32);
+		if (len - suffix_len + size > capacity)
+			return 0;
+		wmemcpy(path + len - suffix_len, suffix, size);
+		return 1;
 	}
-	return NULL;
+	return 0;
+}
+
+static HMODULE load_client(wchar_t *path, DWORD capacity)
+{
+	if (!fastgit_runtime_path(path, capacity,
+				  L"\\ucrt64\\bin\\fastgit-client.dll"))
+		return NULL;
+	return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+			      LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 int fastgit_prepare(int global_argc, const char **global_argv,

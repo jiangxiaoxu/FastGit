@@ -1155,9 +1155,21 @@ static int is_local_named_pipe_path(const char *filename)
 		filename[9]);
 }
 
+static NTSTATUS (NTAPI *last_nt_status)(void);
+
+static BOOL CALLBACK init_last_nt_status(PINIT_ONCE once UNUSED, void *arg UNUSED,
+					 void **context UNUSED)
+{
+	DECLARE_PROC_ADDR(ntdll.dll, NTSTATUS, NTAPI, RtlGetLastNtStatus, void);
+
+	last_nt_status = INIT_PROC_ADDR(RtlGetLastNtStatus);
+	return TRUE;
+}
+
 int mingw_open (const char *filename, int oflags, ...)
 {
 	static int append_atomically = -1;
+	static INIT_ONCE status_once = INIT_ONCE_STATIC_INIT;
 	typedef int (*open_fn_t)(wchar_t const *wfilename, int oflags, ...);
 	va_list args;
 	unsigned mode;
@@ -1165,8 +1177,6 @@ int mingw_open (const char *filename, int oflags, ...)
 	wchar_t wfilename[MAX_LONG_PATH];
 	open_fn_t open_fn;
 	WIN32_FILE_ATTRIBUTE_DATA fdata;
-
-	DECLARE_PROC_ADDR(ntdll.dll, NTSTATUS, NTAPI, RtlGetLastNtStatus, void);
 
 	va_start(args, oflags);
 	mode = va_arg(args, int);
@@ -1211,6 +1221,10 @@ int mingw_open (const char *filename, int oflags, ...)
 		return -1;
 	}
 
+	/* Parallel creators can fail together. Resolve the function once,
+	 * before the open, so the loader cannot disturb its NT status. */
+	if (create)
+		InitOnceExecuteOnce(&status_once, init_last_nt_status, NULL, NULL);
 	fd = open_fn(wfilename, oflags, mode);
 
 	/*
@@ -1226,7 +1240,7 @@ int mingw_open (const char *filename, int oflags, ...)
 	 * another process wants to acquire it.
 	 */
 	if (fd < 0 && create && GetLastError() == ERROR_ACCESS_DENIED &&
-	    INIT_PROC_ADDR(RtlGetLastNtStatus) && RtlGetLastNtStatus() == STATUS_DELETE_PENDING)
+	    last_nt_status && last_nt_status() == STATUS_DELETE_PENDING)
 		errno = EEXIST;
 	else if ((oflags & O_CREAT) && fd >= 0 && are_wsl_compatible_mode_bits_enabled()) {
 		_mode_t wsl_mode = S_IFREG | (mode&0777);

@@ -273,11 +273,12 @@ try {
 		throw 'LFS smudge did not restore the original bytes'
 	}
 	$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo))
+	$path = "lfs/objects/$prefix/$oid"
+	$media = "$repo/.git/$path"
 	if ($drive.DriveFormat -eq 'ReFS') {
 		Add-Type -Path "$PSScriptRoot/LfsCowBlocks.cs"
 		$cluster = [FastGit.Tests.LfsCowBlocks]::ClusterSize($repo)
-		$path = "lfs/objects/$prefix/$oid"
-		$from = "$repo/.git/$path"
+		$from = $media
 		# Local push, fetch, then a delayed checkout after download.
 		foreach ($to in "$bare/$path", "$clone/.git/$path", $file) {
 			$shared = [FastGit.Tests.LfsCowBlocks]::SharedBytes(
@@ -320,7 +321,19 @@ try {
 	[IO.File]::WriteAllText("$repo/ordinary/base", 'base')
 	$null = Invoke-PortableGit @('add', '--', 'ordinary')
 	$null = Invoke-PortableGit @('commit', '-qm', 'Exercise native status')
-	$null = Invoke-PortableGit @('worktree', 'add', '-q', '--detach', $linked)
+	# Force a worker miss. The original file:// remote still has the object.
+	[IO.File]::Move($media, "$sandbox/held-object")
+	$trace = "$sandbox/worktree-miss.log"
+	$add = 'worktree', 'add', '-q', '--detach', $linked
+	$null = Invoke-Program $git $add $repo ($isolated + @{ GIT_TRACE = $trace })
+	if ($drive.DriveFormat -eq 'ReFS' -and
+		[IO.File]::ReadAllText($trace) -cnotmatch 'fastgit-lfs: worktree local=0 queued=1\b') {
+		throw 'Expected a queued LFS miss during worktree add'
+	}
+	if ((Get-FileHash -LiteralPath $media).Hash -cne $hash.Hash -or
+		(Invoke-PortableGit @('cat-file', 'blob', ':sample.bin') $linked) -cne $pointer) {
+		throw 'Worktree add failed to restore the LFS object or preserve its staged pointer'
+	}
 	Test-LfsStatus
 	if ([IO.FileInfo]::new("$sandbox/empty.config").Length) {
 		throw 'Local LFS installation changed the global config'
