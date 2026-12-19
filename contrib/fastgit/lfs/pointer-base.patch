@@ -136,11 +136,12 @@ diff --git a/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base.go b/
 new file mode 100644
 --- /dev/null
 +++ b/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base.go
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,76 @@
 +package pack
 +
 +import (
 +	"bytes"
++	"crypto/fips140"
 +	"crypto/sha1"
 +	"crypto/sha256"
 +	"fmt"
@@ -154,9 +155,13 @@ new file mode 100644
 +}
 +
 +func (s *Storage) EnableFastGitPointerReuse() {
++	strict := fips140.Enforced()
 +	slot := new(fastGitSlot)
 +	for _, group := range s.packs.m {
 +		for _, p := range group {
++			if strict && p.hash.Size() == sha1.Size {
++				continue
++			}
 +			p.fastGit = slot
 +		}
 +	}
@@ -197,8 +202,12 @@ new file mode 100644
 +	default:
 +		return data, nil
 +	}
-+	fmt.Fprintf(h, "blob %d\x00", len(data))
-+	h.Write(data)
++	if _, err := fmt.Fprintf(h, "blob %d\x00", len(data)); err != nil {
++		return data, nil
++	}
++	if _, err := h.Write(data); err != nil {
++		return data, nil
++	}
 +	if bytes.Equal(h.Sum(nil), c.oid) {
 +		c.pack.fastGit.last = &fastGitBase{c.pack, c.offset, append([]byte(nil), data...)}
 +	}
@@ -208,11 +217,12 @@ diff --git a/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base_test.
 new file mode 100644
 --- /dev/null
 +++ b/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base_test.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,92 @@
 +package pack
 +
 +import (
 +	"bytes"
++	"crypto/fips140"
 +	"crypto/sha1"
 +	"crypto/sha256"
 +	"fmt"
@@ -235,6 +245,18 @@ new file mode 100644
 +	ptr := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 1\n"
 +	large := ptr + strings.Repeat("x", 1024-len(ptr))
 +	for _, newHash := range []func() hash.Hash{sha1.New, sha256.New} {
++		p := &Packfile{hash: newHash()}
++		s := &Storage{packs: &Set{m: map[byte][]*Packfile{0: {p}}}}
++		s.EnableFastGitPointerReuse()
++		if fips140.Enforced() && p.hash.Size() == sha1.Size {
++			if p.fastGit != nil {
++				t.Fatal("SHA-1 pointer reuse enabled in strict FIPS mode")
++			}
++			continue
++		}
++		if p.fastGit == nil {
++			t.Fatal("pointer reuse disabled for a permitted hash")
++		}
 +		for _, tc := range []struct {
 +			name     string
 +			typ      PackedObjectType
@@ -257,7 +279,7 @@ new file mode 100644
 +			if tc.wrongOID {
 +				oid[0] ^= 1
 +			}
-+			p := &Packfile{hash: newHash(), fastGit: &fastGitSlot{}}
++			p.fastGit.last = nil
 +			src := fastGitTestChain{tc.typ, []byte(tc.data), tc.err}
 +			got, err := (&fastGitCandidate{Chain: src, pack: p, offset: 2, oid: oid}).Unpack()
 +			base := p.fastGit.last

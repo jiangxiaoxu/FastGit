@@ -463,14 +463,13 @@ try {
 	[IO.File]::WriteAllText("$repo/ordinary/base", 'base')
 	$null = Invoke-PortableGit @('add', '--', 'ordinary')
 	$null = Invoke-PortableGit @('commit', '-qm', 'Exercise native status')
-	# Force a worker miss. The original file:// remote still has the object.
+	# A missing source must reach LFS before any local write is queued.
 	[IO.File]::Move($media, "$sandbox/held-object")
 	$trace = "$sandbox/worktree-miss.log"
 	$add = 'worktree', 'add', '-q', '--detach', $linked
 	$null = Invoke-Program $git $add $repo ($checkoutEnv + @{ GIT_TRACE = $trace })
-	if ($drive.DriveFormat -eq 'ReFS' -and
-		[IO.File]::ReadAllText($trace) -cnotmatch 'fastgit-lfs: worktree local=0 queued=1\b') {
-		throw 'Expected a queued LFS miss during worktree add'
+	if ([IO.File]::ReadAllText($trace) -cmatch 'fastgit-lfs: worktree .*queued=[1-9]') {
+		throw 'Worktree add queued an unavailable LFS object'
 	}
 	if ((Get-FileHash -LiteralPath $media).Hash -cne $hash.Hash -or
 		(Invoke-PortableGit @('cat-file', 'blob', ':sample.bin') $linked) -cne $pointer) {

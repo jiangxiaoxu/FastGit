@@ -23,7 +23,7 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
     private readonly ManualResetEvent _ready = new(false);
     private readonly SafeFileHandle _file;
     private readonly Lock _gate = new();
-    private bool _pending;
+    private RegisteredWaitHandle? _wait;
 
     private LfsReadLease(string path)
     {
@@ -65,14 +65,15 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
                 ((LfsReadLease)state!).Complete(), this, Timeout.Infinite, executeOnlyOnce: true);
             try
             {
-                _pending = DeviceIoControl(_file, requestOplock, &request->Version, request->Length,
-                    request->Output, 24, 0, &request->Operation) == 0 &&
-                    Marshal.GetLastPInvokeError() == ioPending;
-                return _pending;
+                if (DeviceIoControl(_file, requestOplock, &request->Version, request->Length,
+                    request->Output, 24, 0, &request->Operation) != 0 ||
+                    Marshal.GetLastPInvokeError() != ioPending) return false;
+                _wait = wait;
+                return true;
             }
             finally
             {
-                if (!_pending) wait.Unregister(null);
+                if (_wait == null) wait.Unregister(null);
             }
         }
     }
@@ -84,7 +85,7 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
             const int ioIncomplete = 996;
             lock (_gate)
             fixed (Request* request = _request)
-                return _pending && !_file.IsClosed && !_ready.WaitOne(0) &&
+                return _wait != null && !_file.IsClosed && !_ready.WaitOne(0) &&
                     GetOverlappedResult(_file, &request->Operation, out _, 0) == 0 &&
                     Marshal.GetLastPInvokeError() == ioIncomplete;
         }
@@ -92,12 +93,17 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
 
     private void Complete()
     {
+        RegisteredWaitHandle? wait;
         lock (_gate)
         {
-            _pending = false;
+            wait = _wait;
+            _wait = null;
             _file.Dispose(); // Closing acknowledges a rename or delete break.
             _ready.Dispose();
         }
+        // The Windows thread pool keeps a reference to the event even
+        // after a one-shot callback. Release it without waiting for GC.
+        wait?.Unregister(null);
     }
 
     public void Dispose()
@@ -109,7 +115,7 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
             // the request together. CancelIoEx first would briefly leave
             // an ordinary handle blocking an overwrite. The one-shot wait
             // retains the pinned request until the kernel signals completion.
-            if (!_pending) _ready.Dispose();
+            if (_wait == null) _ready.Dispose();
             _file.Dispose();
         }
     }

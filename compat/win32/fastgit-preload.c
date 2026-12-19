@@ -36,11 +36,6 @@ typedef BOOL (WINAPI *stat_by_name_fn)(LPCWSTR, int, void *, ULONG);
 typedef NTSTATUS (NTAPI *relative_stat_fn)(POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
 					   PVOID, ULONG, FILE_INFORMATION_CLASS);
 
-struct relative_lookup {
-	relative_stat_fn query;
-	int by_name;
-};
-
 /* Also the wire format. A zero ID revokes an earlier clean bit. */
 struct tracked_entry {
 	uint32_t pos;
@@ -53,12 +48,12 @@ struct fastgit_listing {
 	stat_by_name_fn stat_by_name;
 	relative_stat_fn relative_stat;
 	HANDLE root;
-	volatile LONG by_name;
+	volatile LONG by_name, unverified;
 	struct tracked_entry *entries;
 	size_t alloc;
 	unsigned int full_nr, next_pos;
 	unsigned int nr, hits, checked;
-	int ticket, filtered, use_fscache;
+	int ticket, filtered, use_fscache, warm_fscache;
 	struct cache_def leading;
 };
 
@@ -276,7 +271,8 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	int saved_errno = errno;
 	const struct repo_config_values *cfg = repo_config_values(istate->repo);
 	unsigned char key[32] = {
-		1, !!cfg->check_stat, !!cfg->trust_ctime, !!cfg->trust_executable_bit,
+		/* Version 2 requires a single-link check even after enumeration. */
+		2, !!cfg->check_stat, !!cfg->trust_ctime, !!cfg->trust_executable_bit,
 		!!cfg->ignore_case, !!cfg->has_symlinks, !!are_long_paths_enabled(),
 		!!are_wsl_compatible_mode_bits_enabled(), !!use_fscache,
 		/* An insensitive Win32 lookup cannot prove an exact FSCache name. */
@@ -307,6 +303,7 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	if (!scan->ticket)
 		scan->view.hit = 0;
 	scan->use_fscache = use_fscache && (!scan->view.hit || !cfg->ignore_case);
+	scan->warm_fscache = use_fscache && !scan->use_fscache;
 	/* No leading-path result from before the ticket can certify a file. */
 	flush_fscache();
 	invalidate_lstat_cache();
@@ -340,17 +337,23 @@ static int use_stat(const struct fastgit_listing *scan, const char *path,
 	return 1;
 }
 
+static int query_by_name(const struct fastgit_listing *scan, const char *path,
+			 struct file_stat_by_name *info)
+{
+	wchar_t name[MAX_LONG_PATH];
+
+	return scan->ticket && xutftowcs_long_path(name, path) >= 0 &&
+		scan->stat_by_name(name, 3, info, sizeof(*info));
+}
+
 static int read_stat(const struct fastgit_listing *scan, const char *path,
 		     struct stat *st, unsigned char *id)
 {
 	struct file_stat_by_name info;
-	wchar_t name[MAX_LONG_PATH];
 
-	if (!scan->ticket || xutftowcs_long_path(name, path) < 0 ||
-	    !scan->stat_by_name(name, 3, &info, sizeof(info)) ||
-	    !use_stat(scan, path, &info, st, id))
-		return mingw_lstat(path, st);
-	return 0;
+	if (query_by_name(scan, path, &info) && use_stat(scan, path, &info, st, id))
+		return 0;
+	return mingw_lstat(path, st);
 }
 
 static void prepare_relative_stat(struct fastgit_listing *scan)
@@ -371,50 +374,55 @@ static void prepare_relative_stat(struct fastgit_listing *scan)
 	errno = saved_errno;
 }
 
-/* Resolve the entire path and get the single-link identity in one lookup.
- * On any failure, including a reparse, keep Git's leading-path check. */
-static int try_relative_stat(const struct fastgit_listing *scan,
-			     struct relative_lookup *lookup, const struct cache_entry *ce,
-			     struct stat *st, unsigned char *id)
+/* FSCache already checked the leading path and can lend its directory
+ * handle. Direct scans resolve the entire path from the worktree root. */
+static int query_relative(const struct fastgit_listing *scan,
+			  struct fastgit_lookup *lookup, const struct cache_entry *ce,
+			  struct file_stat_by_name *info)
 {
-	struct file_stat_by_name info;
 	OBJECT_ATTRIBUTES attrs = { 0 };
 	IO_STATUS_BLOCK io = { 0 };
 	NTSTATUS status;
 	UNICODE_STRING name;
 	wchar_t buf[MAX_PATH];
-	int len = xutftowcs_path(buf, ce->name);
+	int len, base = 0;
 
+	if (!scan->relative_stat || lookup->unsupported)
+		return 0;
+	len = xutftowcs_path(buf, ce->name);
 	/* Leave long paths and Win32 name translation to the regular path. */
 	if (len <= 0 || is_dir_sep(buf[0]) || buf[1] == L':' ||
 	    !verify_path(ce->name, ce->ce_mode))
 		return 0;
 	for (int i = 0; i < len; i++) {
-		if (buf[i] == L'/')
+		if (buf[i] == L'/') {
 			buf[i] = L'\\';
+			if (lookup->parent)
+				base = i + 1;
+		}
 		/* Win32 also recognizes COM/LPT with superscript digits. */
 		else if (buf[i] == 0xb9 || buf[i] == 0xb2 || buf[i] == 0xb3)
 			return 0;
 	}
-	name.Buffer = buf;
-	name.Length = len * sizeof(*buf);
-	name.MaximumLength = sizeof(buf);
+	name.Buffer = buf + base;
+	name.Length = (len - base) * sizeof(*buf);
+	name.MaximumLength = sizeof(buf) - base * sizeof(*buf);
 	InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-				   scan->root, NULL);
+				   lookup->parent ? lookup->parent : scan->root, NULL);
 	/* FileStatBasicInformation postdates the API. Stop probing unsupported
 	 * systems in this worker, but keep trying after path-specific errors. */
-	status = lookup->query(&attrs, &io, &info, sizeof(info), (FILE_INFORMATION_CLASS)77);
+	status = scan->relative_stat(&attrs, &io, info, sizeof(*info), (FILE_INFORMATION_CLASS)77);
 	if (!status)
 		status = io.Status;
-	if (status || io.Information != sizeof(info)) {
+	if (status || io.Information != sizeof(*info)) {
 		if (!status || status == STATUS_INVALID_PARAMETER ||
 		    status == STATUS_INVALID_INFO_CLASS || status == STATUS_INFO_LENGTH_MISMATCH ||
 		    status == STATUS_NOT_IMPLEMENTED || status == STATUS_NOT_SUPPORTED ||
 		    status == STATUS_INVALID_DEVICE_REQUEST)
-			lookup->query = NULL;
+			lookup->unsupported = 1;
 		return 0;
 	}
-	return use_stat(scan, ce->name, &info, st, id);
+	return 1;
 }
 
 static int match_entry(struct fastgit_listing *scan, const struct cache_entry *ce,
@@ -487,6 +495,7 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		}
 		scan->nr = scan->alloc = istate->cache_nr;
 		CALLOC_ARRAY(scan->entries, scan->nr);
+		prepare_relative_stat(scan);
 		if (scan->view.hit) {
 			/* With core.ignoreCase=false, use Git's exact lookup for
 			 * misses even on a warm cache. Leave clean slots alone. */
@@ -533,28 +542,55 @@ int fastgit_preload_uses_fscache(const struct fastgit_listing *scan)
 }
 
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
-			    const unsigned char id[16])
+			    const unsigned char id[16], struct fastgit_lookup *lookup)
 {
-	if (regular_entry(scan->index->cache[pos])) {
-		scan->entries[pos].pos = pos;
-		memcpy(scan->entries[pos].id, id, 16);
+	static const unsigned char zero[16];
+	const struct cache_entry *ce = scan->index->cache[pos];
+	struct tracked_entry *entry = scan->entries + pos;
+	struct file_stat_by_name info;
+	struct stat st;
+
+	/* A directory entry can lag a write through another name. Its ID
+	 * alone cannot establish the link count, even if unique in the index.
+	 * Keep Git's result for this command, but publish only a fresh match
+	 * for the same single-link file, checked in the preload worker. */
+	if (!regular_entry(ce) || !memcmp(id, zero, sizeof(zero)))
+		return;
+	entry->pos = pos;
+	if (query_relative(scan, lookup, ce, &info)) {
+		if (lookup->parent)
+			lookup->by_name++;
+	} else if (!query_by_name(scan, ce->name, &info)) {
+		return;
 	}
+	if (!memcmp(id, info.id, sizeof(info.id)) &&
+	    use_stat(scan, ce->name, &info, &st, entry->id))
+		match_entry(scan, ce, entry, &st, 0);
 }
 
 static int check_entry(struct fastgit_listing *scan, struct cache_def *cache,
-		       struct tracked_entry *entry, struct relative_lookup *lookup)
+		       struct tracked_entry *entry, struct fastgit_lookup *lookup)
 {
 	struct cache_entry *ce = scan->index->cache[entry->pos];
+	struct file_stat_by_name info;
 	struct stat st;
+	int relative = lookup && query_relative(scan, lookup, ce, &info);
 	int err = 0;
 
-	if (lookup && lookup->query &&
-	    try_relative_stat(scan, lookup, ce, &st, entry->id)) {
+	if (relative && use_stat(scan, ce->name, &info, &st, entry->id)) {
 		lookup->by_name++;
 	} else {
 		if (threaded_has_symlink_leading_path(cache, ce->name, ce_namelen(ce)))
 			return 0;
-		err = read_stat(scan, ce->name, &st, entry->id);
+		err = relative ? mingw_lstat(ce->name, &st) :
+			read_stat(scan, ce->name, &st, entry->id);
+		/* A directory can still list a name too long for a direct lookup.
+		 * Keep direct refresh for missing paths and dirty single links. */
+		if (scan->warm_fscache && !has_id(entry) &&
+		    (!err || (errno != ENOENT && errno != ENOTDIR))) {
+			InterlockedExchange(&scan->unverified, 1);
+			return 1;
+		}
 	}
 	if (match_entry(scan, ce, entry, &st, err))
 		ce_mark_uptodate(ce);
@@ -619,7 +655,7 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count)
 {
 	struct cache_def cache = CACHE_DEF_INIT;
-	struct relative_lookup lookup = { .query = scan->relative_stat };
+	struct fastgit_lookup lookup = { 0 };
 	int checked = 0;
 
 	if (offset >= scan->nr)
@@ -638,10 +674,13 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat)
 {
 	unsigned int added = 0;
 
+	if (scan->unverified)
+		direct = NULL;
 	if (scan->relative_stat) {
 		CloseHandle(scan->root);
-		trace2_data_intmax("fastgit", scan->index->repo, "tracked/by_name",
-				   scan->by_name);
+		if (!scan->use_fscache)
+			trace2_data_intmax("fastgit", scan->index->repo, "tracked/by_name",
+					   scan->by_name);
 	}
 
 	if (scan->use_fscache) {

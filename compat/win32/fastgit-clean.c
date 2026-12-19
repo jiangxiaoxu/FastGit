@@ -1,6 +1,7 @@
 #include "../../git-compat-util.h"
 #include "../../strbuf.h"
 #include "fastgit-clean.h"
+#include "fastgit-lfs.h"
 #include <winioctl.h>
 
 /* One event and one file per pending conversion. Do not evict the earlier
@@ -81,9 +82,31 @@ miss:
 	return NULL;
 }
 
+/* A normal clean republishes missing media and rejects a size mismatch.
+ * A pointer already in the worktree passes through without needing media;
+ * leave that and any other ambiguous conversion to the filter. */
+static int valid_clean_media(const char *pointer, size_t len, off_t worktree_size)
+{
+	int64_t size;
+	const char *oid = fastgit_lfs_pointer(pointer, len, &size);
+	LARGE_INTEGER actual;
+	HANDLE media;
+	int ok;
+
+	if (!oid || size != worktree_size || size == (int64_t)len)
+		return 0;
+	media = fastgit_lfs_open_object(oid);
+	if (media == INVALID_HANDLE_VALUE)
+		return 0;
+	ok = GetFileSizeEx(media, &actual) && actual.QuadPart == size;
+	CloseHandle(media);
+	return ok;
+}
+
 /* A replacement can leave the old file and its oplock intact. Reopen
  * without writers, verify identity, then check for any intervening write. */
-int fastgit_clean_matches(struct fastgit_clean_watch *watch, const char *path)
+int fastgit_clean_matches(struct fastgit_clean_watch *watch, const char *path,
+			  const char *pointer, size_t len, off_t worktree_size)
 {
 	wchar_t name[MAX_LONG_PATH];
 	FILE_ID_INFO id;
@@ -91,7 +114,8 @@ int fastgit_clean_matches(struct fastgit_clean_watch *watch, const char *path)
 	DWORD bytes;
 	int ok;
 
-	if (!watch || xutftowcs_long_path(name, path) < 0)
+	if (!watch || !valid_clean_media(pointer, len, worktree_size) ||
+	    xutftowcs_long_path(name, path) < 0)
 		return 0;
 	current = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
 			      NULL, OPEN_EXISTING, 0, NULL);

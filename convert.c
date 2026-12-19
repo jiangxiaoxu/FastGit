@@ -958,7 +958,8 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 			err = fastgit_lfs_receive(process, lfs_file, &nbuf,
 						  &filter_status);
 			/* A stream refusal also uses the extended status protocol. */
-			if (!err && lfs_clean && fd == -1)
+			if (!err && lfs_clean && fd == -1 &&
+			    (entry->supported_capabilities & CAP_FASTGIT_LOCAL))
 				*lfs_clean = 1;
 			goto done;
 		}

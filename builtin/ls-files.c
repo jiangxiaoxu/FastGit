@@ -416,6 +416,7 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 	const char *request = getenv("FASTGIT_LFS_SPARSE");
 	int lfs_checkout = request && !strcmp(request, "1") &&
 		show_cached && show_sparse_dirs && format && !line_terminator &&
+		!strcmp(format, "%(objectmode) %(objecttype) %(objectname) %(objectsize)\t%(path)") &&
 		pathspec.nr == 1 &&
 		!strcmp(pathspec.items[0].original, ":(top,attr:filter=lfs)");
 #endif
@@ -441,6 +442,10 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 		return;
 
 #ifdef WITH_FASTGIT
+	/* Only this private -z scan advertises guarded refresh records.
+	 * A Git without this extension still receives ordinary pathnames. */
+	if (lfs_checkout)
+		printf("fastgit-lfs-index-v1%c", 0);
 	if (listing)
 		match_flags = CE_MATCH_IGNORE_FSMONITOR;
 	/* prune_index() leaves full names in a shorter, sorted index. Use
@@ -462,10 +467,9 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 		int stat_err;
 
 #ifdef WITH_FASTGIT
-		/* --sparse leaves directories collapsed, but a full index also
-		 * has individual skip-worktree entries. Omit both before LFS
-		 * looks up a pointer or schedules a download. */
-		if (lfs_checkout && ce_skip_worktree(ce))
+		/* Ordinary LFS checkout and pull need a selected stage 0.
+		 * Explicit conflict exports read the requested stage separately. */
+		if (lfs_checkout && (ce_skip_worktree(ce) || ce_stage(ce)))
 			continue;
 		if (matches && !bitmap_get(matches, i))
 			continue;

@@ -18,10 +18,13 @@ struct fastgit_lfs_file {
 
 const char *fastgit_lfs_capability(const char *cmd);
 int fastgit_lfs_store(struct strbuf *path);
+/* The returned object name points to 64 hex digits within src. */
+const char *fastgit_lfs_pointer(const char *src, size_t len, int64_t *size);
+HANDLE fastgit_lfs_open_object(const char *oid);
 int fastgit_lfs_plain_filter(struct index_state *istate, const char *path);
 struct fastgit_lfs_index *fastgit_lfs_index_begin(void);
-const struct cache_entry *fastgit_lfs_index_next(struct fastgit_lfs_index *index,
-						const char *path, struct stat *st);
+int fastgit_lfs_index_next(struct fastgit_lfs_index *index,
+			    const struct cache_entry *ce, struct stat *st);
 void fastgit_lfs_index_end(struct fastgit_lfs_index *index);
 /* Convert a whole-file mapping and close its descriptor. A returned
  * watch belongs to the converted buffer until that buffer is freed. */

@@ -1,0 +1,154 @@
+diff --git a/lfs/fastgit_snapshot_other.go b/lfs/fastgit_snapshot_other.go
+new file mode 100644
+--- /dev/null
++++ b/lfs/fastgit_snapshot_other.go
+@@ -0,0 +1,7 @@
++//go:build !windows
++
++package lfs
++
++import "os"
++
++func fastGitSnapshotTemp(string, os.FileMode) (*os.File, *os.File) { return nil, nil }
+diff --git a/lfs/fastgit_snapshot_windows.go b/lfs/fastgit_snapshot_windows.go
+new file mode 100644
+--- /dev/null
++++ b/lfs/fastgit_snapshot_windows.go
+@@ -0,0 +1,41 @@
++package lfs
++
++import (
++	"math/rand/v2"
++	"os"
++	"path/filepath"
++	"strconv"
++
++	"golang.org/x/sys/windows"
++)
++
++// Keep the same file object from creation through publication. Closing
++// and reopening by name would let a writer change the clone before hashing.
++// The read-only duplicate retains the original sharing mode across rename.
++func fastGitSnapshotTemp(dir string, perm os.FileMode) (*os.File, *os.File) {
++	if dir == "" {
++		return nil, nil
++	}
++	name := filepath.Join(dir, strconv.FormatUint(uint64(rand.Uint32()), 10))
++	path, err := windows.UTF16PtrFromString(name)
++	if err != nil {
++		return nil, nil
++	}
++	// Match TempFile's os.Chmod on Windows.
++	attrs := uint32(windows.FILE_ATTRIBUTE_NORMAL)
++	if perm&0200 == 0 {
++		attrs = windows.FILE_ATTRIBUTE_READONLY
++	}
++	h, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE,
++		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE, nil, windows.CREATE_NEW, attrs, 0)
++	if err != nil {
++		return nil, nil
++	}
++	tmp := os.NewFile(uintptr(h), name)
++	var reader windows.Handle
++	process := windows.CurrentProcess()
++	if windows.DuplicateHandle(process, h, process, &reader, windows.FILE_GENERIC_READ, false, 0) != nil {
++		return tmp, nil
++	}
++	return tmp, os.NewFile(uintptr(reader), name)
++}
+diff --git a/lfs/fastgit_snapshot_windows_test.go b/lfs/fastgit_snapshot_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/lfs/fastgit_snapshot_windows_test.go
+@@ -0,0 +1,39 @@
++package lfs
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/git-lfs/git-lfs/v3/config"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitSnapshotHandle(t *testing.T) {
++	root := t.TempDir()
++	cfg := config.NewIn(root, "")
++	cfg.Git = config.NewFrom(config.Values{}).Git
++	path := filepath.Join(root, "input")
++	data := []byte("asset")
++	require.NoError(t, os.WriteFile(path, data, 0644))
++	f, err := os.Open(path)
++	require.NoError(t, err)
++	var snapshot *os.File
++	src := &FastGitSource{File: f, OnSnapshot: func(file *os.File) { snapshot = file }}
++	defer src.Release()
++	_, _, tmp, err := NewGitFilter(cfg).copyToTemp(src, int64(len(data)), nil)
++	require.NoError(t, err)
++	require.NotNil(t, snapshot)
++	defer snapshot.Close()
++	_, err = snapshot.WriteAt([]byte("x"), 0)
++	require.Error(t, err)
++	media := filepath.Join(root, "media")
++	require.NoError(t, os.Rename(tmp.Name(), media))
++	require.Error(t, os.WriteFile(media, []byte("other"), 0644))
++	got := make([]byte, len(data))
++	_, err = snapshot.ReadAt(got, 0)
++	require.NoError(t, err)
++	require.Equal(t, data, got)
++	require.NoError(t, snapshot.Close())
++	require.NoError(t, os.WriteFile(media, []byte("other"), 0644))
++}
+diff --git a/lfs/gitfilter_clean.go b/lfs/gitfilter_clean.go
+--- a/lfs/gitfilter_clean.go
++++ b/lfs/gitfilter_clean.go
+@@ -14,7 +14,12 @@
+ 
+ // FastGitSource is a whole file verified against the input Git has open.
+ // Other callers, including stdin redirected from a file, stay streams.
+-type FastGitSource struct{ *os.File }
++type FastGitSource struct {
++	*os.File
++	// OnSnapshot takes ownership of a read handle that has excluded
++	// other writers since creation. It may be unavailable on fallback.
++	OnSnapshot func(*os.File)
++}
+ 
+ // Release lets writers resume as soon as the snapshot is complete. The
+ // caller also defers Release for fallback and error paths.
+@@ -120,18 +125,30 @@
+ }
+ 
+ func (f *GitFilter) copyToTemp(reader io.Reader, fileSize int64, cb tools.CopyCallback) (oid string, size int64, tmp *os.File, err error) {
+-	tmp, err = TempFile(f.cfg, "")
+-	if err != nil {
+-		return
++	source, _ := reader.(*FastGitSource)
++	var snapshot *os.File
++	if source != nil && fileSize > 0 && source.OnSnapshot != nil {
++		tmp, snapshot = fastGitSnapshotTemp(f.cfg.TempDir(), f.cfg.RepositoryPermissions(false))
++	}
++	if tmp == nil {
++		tmp, err = TempFile(f.cfg, "")
++		if err != nil {
++			return
++		}
+ 	}
+ 
+-	if source, ok := reader.(*FastGitSource); ok && fileSize > 0 {
++	if source != nil && fileSize > 0 {
+ 		oid, size, err = source.copyTo(tmp, fileSize, cb)
+ 		if closeErr := tmp.Close(); err == nil {
+ 			err = closeErr
+ 		}
+ 		if err != nil {
++			if snapshot != nil {
++				snapshot.Close()
++			}
+ 			os.Remove(tmp.Name())
++		} else if snapshot != nil {
++			source.OnSnapshot(snapshot)
+ 		}
+ 		return
+ 	}

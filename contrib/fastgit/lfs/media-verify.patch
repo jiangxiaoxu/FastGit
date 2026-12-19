@@ -1,0 +1,88 @@
+diff --git a/tools/fastgit_media.go b/tools/fastgit_media.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_media.go
+@@ -0,0 +1,42 @@
++package tools
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"math"
++	"os"
++	"sync"
++
++	"github.com/rubyist/tracerx"
++)
++
++var mediaBuffers = sync.Pool{New: func() any {
++	buf := make([]byte, 128*1024)
++	return &buf
++}}
++
++// VerifyFastGitMedia checks the exact bytes that will be used, without
++// changing the file offset. The caller excludes writers throughout use.
++func VerifyFastGitMedia(source *os.File, oid string, size int64) error {
++	if size < 0 || size == math.MaxInt64 {
++		return fmt.Errorf("invalid LFS object size %d for %s", size, oid)
++	}
++	// The extra byte distinguishes a valid prefix from the whole file.
++	h := sha256.New()
++	buf := mediaBuffers.Get().(*[]byte)
++	n, err := io.CopyBuffer(h, io.NewSectionReader(source, 0, size+1), *buf)
++	mediaBuffers.Put(buf)
++	if err != nil {
++		return fmt.Errorf("reading LFS object %s: %w", oid, err)
++	}
++	if n != size {
++		return fmt.Errorf("LFS object %s does not match expected size %d", oid, size)
++	}
++	if actual := hex.EncodeToString(h.Sum(nil)); actual != oid {
++		return fmt.Errorf("LFS object %s has SHA-256 %s", oid, actual)
++	}
++	tracerx.Printf("fastgit-lfs: media verified=%d", size)
++	return nil
++}
+diff --git a/tools/fastgit_media_test.go b/tools/fastgit_media_test.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_media_test.go
+@@ -0,0 +1,36 @@
++package tools
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"io"
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitMedia(t *testing.T) {
++	data := bytes.Repeat([]byte("01234567"), 32769)
++	oid := fmt.Sprintf("%x", sha256.Sum256(data))
++	f, err := os.CreateTemp(t.TempDir(), "media")
++	require.NoError(t, err)
++	defer f.Close()
++	_, err = f.Write(data)
++	require.NoError(t, err)
++	size := int64(len(data))
++	require.NoError(t, VerifyFastGitMedia(f, oid, size))
++	offset, err := f.Seek(0, io.SeekCurrent)
++	require.NoError(t, err)
++	require.Equal(t, size, offset)
++
++	prefix := fmt.Sprintf("%x", sha256.Sum256(data[:size-1]))
++	require.Error(t, VerifyFastGitMedia(f, prefix, size-1))
++	require.Error(t, VerifyFastGitMedia(f, oid, size+1))
++	_, err = f.WriteAt([]byte("x"), size-1)
++	require.NoError(t, err)
++	require.ErrorContains(t, VerifyFastGitMedia(f, oid, size), oid)
++	require.NoError(t, f.Close())
++	require.Error(t, VerifyFastGitMedia(f, oid, size))
++}

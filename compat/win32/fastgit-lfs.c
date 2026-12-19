@@ -181,7 +181,37 @@ int fastgit_lfs_store(struct strbuf *path)
 	return 1;
 }
 
-static HANDLE open_object(const char *oid)
+/* This is deliberately a subset of the Git LFS pointer grammar. Every
+ * other input, including an extension or a delayed retry, stays with LFS. */
+const char *fastgit_lfs_pointer(const char *src, size_t len, int64_t *size)
+{
+	static const char header[] = "version https://git-lfs.github.com/spec/v1\noid sha256:";
+	static const char empty[] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+	const size_t fixed = sizeof(header) - 1 + GIT_SHA256_HEXSZ + 6;
+	const char *oid, *p;
+	int64_t n = 0;
+
+	if (!src || len < fixed + 2 || len > fixed + 20 ||
+	    memcmp(src, header, sizeof(header) - 1) || src[len - 1] != '\n' ||
+	    memcmp(src + fixed - 6, "\nsize ", 6))
+		return NULL;
+	oid = src + sizeof(header) - 1;
+	if (strspn(oid, hex) != GIT_SHA256_HEXSZ ||
+	    !memcmp(oid, empty, GIT_SHA256_HEXSZ))
+		return NULL;
+	p = src + fixed;
+	if (*p == '0')
+		return NULL;
+	for (; p != src + len - 1; p++) {
+		if (*p < '0' || *p > '9' || n > (INT64_MAX - (*p - '0')) / 10)
+			return NULL;
+		n = n * 10 + (*p - '0');
+	}
+	*size = n;
+	return oid;
+}
+
+HANDLE fastgit_lfs_open_object(const char *oid)
 {
 	struct strbuf path = STRBUF_INIT;
 	wchar_t name[MAX_LONG_PATH];
@@ -209,7 +239,7 @@ static void open_offer(const char *offer, struct fastgit_lfs_file *file)
 	if (strspn(offer, hex) != GIT_SHA256_HEXSZ ||
 	    offer[GIT_SHA256_HEXSZ] != ':')
 		return;
-	src = open_object(offer);
+	src = fastgit_lfs_open_object(offer);
 	if (src == INVALID_HANDLE_VALUE)
 		return;
 

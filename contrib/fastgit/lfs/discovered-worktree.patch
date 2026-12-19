@@ -1,0 +1,159 @@
+diff --git a/commands/command_checkout.go b/commands/command_checkout.go
+--- a/commands/command_checkout.go
++++ b/commands/command_checkout.go
+@@ -24,10 +24,10 @@
+ )
+ 
+ func checkoutCommand(cmd *cobra.Command, args []string) {
+-	setupRepository()
++	setupLFSRepository()
+ 
+ 	// TODO: After suitable advance public notice, replace this block
+-	// and the preceding call to setupRepository() with a single call to
++	// and the preceding call to setupLFSRepository() with a single call to
+ 	// setupWorkingCopy(), which will perform the same check for a bare
+ 	// repository but will exit non-zero, as other commands already do.
+ 	if cfg.LocalWorkingDir() == "" {
+diff --git a/commands/command_filter_process.go b/commands/command_filter_process.go
+--- a/commands/command_filter_process.go
++++ b/commands/command_filter_process.go
+@@ -38,7 +38,7 @@
+ 
+ func filterCommand(cmd *cobra.Command, args []string) {
+ 	requireStdin(tr.Tr.Get("This command should be run by the Git filter process"))
+-	setupRepository()
++	setupLFSRepository()
+ 	installHooks(false)
+ 
+ 	s := git.NewFilterProcessScanner(os.Stdin, os.Stdout)
+diff --git a/commands/command_pull.go b/commands/command_pull.go
+--- a/commands/command_pull.go
++++ b/commands/command_pull.go
+@@ -18,7 +18,7 @@
+ 
+ func pullCommand(cmd *cobra.Command, args []string) {
+ 	requireGitVersion()
+-	setupRepository()
++	setupLFSRepository()
+ 
+ 	if len(args) > 0 {
+ 		// Remote is first arg
+diff --git a/commands/commands.go b/commands/commands.go
+--- a/commands/commands.go
++++ b/commands/commands.go
+@@ -332,6 +332,16 @@
+ 		Print(tr.Tr.Get("This operation must be run in a work tree."))
+ 		ExitWithCode(128)
+ 	}
++}
++
++// These commands operate on one repository. Keep the original handling
++// for bare repositories and incomplete discovery.
++func setupLFSRepository() {
++	if cfg.DiscoverWorktree() {
++		setupWorkingCopy()
++		return
++	}
++	setupRepository()
+ }
+ 
+ func setupRepository() {
+diff --git a/config/config.go b/config/config.go
+--- a/config/config.go
++++ b/config/config.go
+@@ -50,6 +50,7 @@
+ 	fs         *fs.Filesystem
+ 	gitDir     *string
+ 	workDir    string
++	discovered worktreeLocation
+ 	loading    sync.Mutex // guards initialization of gitConfig and remotes
+ 	loadingGit sync.Mutex // guards initialization of local git and working dirs
+ 	remotes    []string
+@@ -78,7 +79,8 @@
+ 
+ 	c.Git = &delayedEnvironment{
+ 		callback: func() Environment {
+-			sources, err := gitConf.Sources(c.LocalWorkingDir(), ".lfsconfig")
++			dir := c.LocalWorkingDir()
++			sources, err := gitConf.Sources(dir, ".lfsconfig", c.sameWorktree())
+ 			if err != nil {
+ 				fmt.Fprintln(os.Stderr, tr.Tr.Get("Error reading `git config`: %s", err))
+ 			}
+@@ -384,10 +386,42 @@
+ 	c.loadingGit.Lock()
+ 	defer c.loadingGit.Unlock()
+ 
+-	if c.gitDir != nil {
+-		return
+-	}
+-
++	if c.gitDir == nil {
++		c.discoverGitDirs()
++	}
++}
++
++type worktreeLocation struct {
++	cwd, gitDir, workTree, commonDir string
++}
++
++func currentWorktree() worktreeLocation {
++	cwd, _ := os.Getwd()
++	return worktreeLocation{cwd, os.Getenv("GIT_DIR"), os.Getenv("GIT_WORK_TREE"), os.Getenv("GIT_COMMON_DIR")}
++}
++
++func (c *Configuration) sameWorktree() bool {
++	return c.discovered.cwd != "" && c.discovered == currentWorktree()
++}
++
++// A successful rev-parse --show-toplevel already proves that this
++// repository has a worktree. Only remember an automatic discovery.
++// Recheck the location when lazily reading .lfsconfig after a chdir.
++func (c *Configuration) DiscoverWorktree() bool {
++	c.loadingGit.Lock()
++	defer c.loadingGit.Unlock()
++	if c.gitDir != nil || c.gitConfig.GitDir != "" {
++		return false
++	}
++	at := currentWorktree()
++	if c.discoverGitDirs() != nil || *c.gitDir == "" || c.workDir == "" {
++		return false
++	}
++	c.discovered = at
++	return c.sameWorktree()
++}
++
++func (c *Configuration) discoverGitDirs() error {
+ 	gitdir, workdir, err := git.GitAndRootDirs()
+ 	if err != nil {
+ 		errMsg := err.Error()
+@@ -401,6 +435,7 @@
+ 	gitdir = tools.ResolveSymlinks(gitdir)
+ 	c.gitDir = &gitdir
+ 	c.workDir = tools.ResolveSymlinks(workdir)
++	return err
+ }
+ 
+ func (c *Configuration) LocalGitStorageDir() string {
+diff --git a/git/config.go b/git/config.go
+--- a/git/config.go
++++ b/git/config.go
+@@ -174,14 +174,17 @@
+ 	return c.gitConfigWrite("--unset", key)
+ }
+ 
+-func (c *Configuration) Sources(dir string, optionalFilename string) ([]*ConfigurationSource, error) {
++func (c *Configuration) Sources(dir string, optionalFilename string, confirmedWorktree bool) ([]*ConfigurationSource, error) {
+ 	gitconfig, err := c.Source()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	configs := make([]*ConfigurationSource, 0, 2)
+ 
+-	bare, err := IsBare()
++	var bare bool
++	if !confirmedWorktree {
++		bare, err = IsBare()
++	}
+ 	if err == nil {
+ 		// First try to read from the working directory and then the index if
+ 		// the file is missing from the working directory.

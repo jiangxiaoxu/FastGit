@@ -16,7 +16,7 @@ diff --git a/tools/fastgit_flush_windows.go b/tools/fastgit_flush_windows.go
 new file mode 100644
 --- /dev/null
 +++ b/tools/fastgit_flush_windows.go
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,264 @@
 +package tools
 +
 +import (
@@ -188,7 +188,7 @@ new file mode 100644
 +	}
 +	args := fmt.Sprintf("--flush-volume %s %d %s", id, os.Getpid(), nonce)
 +	f.process = fastGitRunAs(helper, args)
-+	return f.process != 0 && f.waitAck()
++	return f.process != 0 && f.waitAck(false)
 +}
 +
 +// SHELLEXECUTEINFOW is not exposed by the pinned x/sys/windows.
@@ -231,8 +231,23 @@ new file mode 100644
 +	return info.process
 +}
 +
-+func (f *FastGitVolumeFlush) waitAck() bool {
++func (f *FastGitVolumeFlush) waitAck(requested bool) bool {
 +	event, err := windows.WaitForMultipleObjects([]windows.Handle{f.process, f.ack}, false, 30000)
++	if requested && err == nil && event == uint32(windows.WAIT_TIMEOUT) {
++		return f.resolveTimeout()
++	}
++	return err == nil && event == windows.WAIT_OBJECT_0+1
++}
++
++// Only one request is outstanding. A zero-time wait atomically retracts
++// its auto-reset signal unless the helper already took it. Once claimed,
++// wait for completion or exit, just like a direct flush.
++func (f *FastGitVolumeFlush) resolveTimeout() bool {
++	state, err := windows.WaitForSingleObject(f.request, 0)
++	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
++		return false
++	}
++	event, err := windows.WaitForMultipleObjects([]windows.Handle{f.process, f.ack}, false, windows.INFINITE)
 +	return err == nil && event == windows.WAIT_OBJECT_0+1
 +}
 +
@@ -245,7 +260,7 @@ new file mode 100644
 +		if windows.FlushFileBuffers(f.volume) == nil {
 +			return true
 +		}
-+	} else if f.process != 0 && windows.SetEvent(f.request) == nil && f.waitAck() {
++	} else if f.process != 0 && windows.SetEvent(f.request) == nil && f.waitAck(true) {
 +		return true
 +	}
 +	f.Close()
@@ -270,7 +285,7 @@ diff --git a/tools/fastgit_flush_windows_test.go b/tools/fastgit_flush_windows_t
 new file mode 100644
 --- /dev/null
 +++ b/tools/fastgit_flush_windows_test.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,86 @@
 +package tools
 +
 +import (
@@ -301,6 +316,24 @@ new file mode 100644
 +	state, err := windows.WaitForSingleObject(f.request, 0)
 +	require.NoError(t, err)
 +	require.Equal(t, uint32(windows.WAIT_OBJECT_0), state)
++	state, err = windows.WaitForSingleObject(f.ack, 0)
++	require.NoError(t, err)
++	require.Equal(t, uint32(windows.WAIT_TIMEOUT), state)
++
++	// The timeout wins: the pending request cannot be consumed later.
++	require.NoError(t, windows.SetEvent(f.request))
++	require.False(t, f.resolveTimeout())
++	state, err = windows.WaitForSingleObject(f.request, 0)
++	require.NoError(t, err)
++	require.Equal(t, uint32(windows.WAIT_TIMEOUT), state)
++
++	// The helper wins: a late reply is consumed before returning.
++	require.NoError(t, windows.SetEvent(f.request))
++	state, err = windows.WaitForSingleObject(f.request, 0)
++	require.NoError(t, err)
++	require.Equal(t, uint32(windows.WAIT_OBJECT_0), state)
++	require.NoError(t, windows.SetEvent(f.ack))
++	require.True(t, f.resolveTimeout())
 +	state, err = windows.WaitForSingleObject(f.ack, 0)
 +	require.NoError(t, err)
 +	require.Equal(t, uint32(windows.WAIT_TIMEOUT), state)

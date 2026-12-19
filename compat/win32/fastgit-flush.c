@@ -92,11 +92,20 @@ static HANDLE create_event(const wchar_t *nonce, const wchar_t *kind, BOOL manua
 	return event;
 }
 
-static int wait_ack(struct fastgit_flush *flush)
+static int wait_ack(struct fastgit_flush *flush, int requested)
 {
 	HANDLE handles[] = { flush->process, flush->ack };
-	return WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE,
-				      30000) == WAIT_OBJECT_0 + 1;
+	DWORD result = WaitForMultipleObjects(ARRAY_SIZE(handles), handles,
+					      FALSE, 30000);
+
+	/* Only one request is outstanding. A zero-time wait atomically
+	 * retracts its auto-reset signal unless the helper already took it.
+	 * Once claimed, wait for completion or exit, just like a direct flush. */
+	if (requested && result == WAIT_TIMEOUT &&
+	    WaitForSingleObject(flush->request, 0) == WAIT_TIMEOUT)
+		result = WaitForMultipleObjects(ARRAY_SIZE(handles), handles,
+						FALSE, INFINITE);
+	return result == WAIT_OBJECT_0 + 1;
 }
 
 /* VolumeFlush.cs accepts a single fixed operation for this process.
@@ -148,7 +157,7 @@ static int start_helper(struct fastgit_flush *flush, const wchar_t *volume)
 	if (ShellExecuteExW(&info))
 		flush->process = info.hProcess;
 	CoUninitialize();
-	return flush->process && wait_ack(flush);
+	return flush->process && wait_ack(flush, 0);
 }
 
 struct fastgit_flush *fastgit_flush_begin(const char *worktree)
@@ -180,7 +189,7 @@ int fastgit_flush_run(struct fastgit_flush *flush)
 		return -1;
 	if (flush->volume != INVALID_HANDLE_VALUE)
 		return FlushFileBuffers(flush->volume) ? 0 : -1;
-	return SetEvent(flush->request) && wait_ack(flush) ? 0 : -1;
+	return SetEvent(flush->request) && wait_ack(flush, 1) ? 0 : -1;
 }
 
 void fastgit_flush_end(struct fastgit_flush *flush)

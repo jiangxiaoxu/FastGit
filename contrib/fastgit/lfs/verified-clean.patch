@@ -1,7 +1,7 @@
 diff --git a/commands/fastgit.go b/commands/fastgit.go
 --- a/commands/fastgit.go
 +++ b/commands/fastgit.go
-@@ -41,6 +41,14 @@
+@@ -74,6 +74,14 @@
  	if err := s.WriteStatus(git.StatusSuccess); err != nil {
  		ExitWithError(err)
  	}
@@ -16,20 +16,129 @@ diff --git a/commands/fastgit.go b/commands/fastgit.go
  	return clean(gf, to, from, name, size)
  }
  
+diff --git a/commands/command_clean.go b/commands/command_clean.go
+--- a/commands/command_clean.go
++++ b/commands/command_clean.go
+@@ -6,6 +6,7 @@
+ 
+ 	"github.com/git-lfs/git-lfs/v3/errors"
+ 	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/tools"
+ 	"github.com/git-lfs/git-lfs/v3/tr"
+ 	"github.com/rubyist/tracerx"
+ 	"github.com/spf13/cobra"
+@@ -23,6 +24,10 @@
+ // If the object read from "from" is _already_ a clean pointer, then it will be
+ // written out verbatim to "to", without trying to make it a pointer again.
+ func clean(gf *lfs.GitFilter, to io.Writer, from io.Reader, fileName string, fileSize int64) (*lfs.Pointer, error) {
++	return cleanWithMedia(gf, to, from, fileName, fileSize, nil)
++}
++
++func cleanWithMedia(gf *lfs.GitFilter, to io.Writer, from io.Reader, fileName string, fileSize int64, publish func(*os.File, *lfs.Pointer)) (*lfs.Pointer, error) {
+ 	cb, file, err := gf.CopyCallbackFile("clean", fileName, 1, 1)
+ 	if file != nil {
+ 		defer file.Close()
+@@ -31,10 +36,17 @@
+ 		Error(err.Error())
+ 	}
+ 
++	var snapshot *os.File
++	if src, ok := from.(*lfs.FastGitSource); ok && publish != nil {
++		src.OnSnapshot = func(f *os.File) { snapshot = f }
++	}
+ 	cleaned, err := gf.Clean(from, fileName, fileSize, cb)
+ 
+ 	if cleaned != nil {
+ 		defer cleaned.Teardown()
++	}
++	if snapshot != nil {
++		defer snapshot.Close()
+ 	}
+ 
+ 	if errors.IsCleanPointerError(err) {
+@@ -56,12 +68,20 @@
+ 		Panic(err, tr.Tr.Get("Unable to get local media path."))
+ 	}
+ 
+-	if stat, _ := os.Stat(mediafile); stat != nil {
++	stat, statErr := os.Stat(mediafile)
++	if statErr == nil {
+ 		if stat.Size() != cleaned.Size && len(cleaned.Pointer.Extensions) == 0 {
++			cleaned.Teardown()
+ 			Exit("%s\n%s\n%s", tr.Tr.Get("Files don't match:"), mediafile, tmpfile)
+ 		}
+ 		tracerx.Printf("%s exists", mediafile)
++		// The private snapshot proves nothing about a pre-existing object.
++		snapshot = nil
+ 	} else {
++		if !os.IsNotExist(statErr) {
++			cleaned.Teardown()
++			ExitWithError(statErr)
++		}
+ 		if err := os.Rename(tmpfile, mediafile); err != nil {
+ 			Panic(err, tr.Tr.Get("Unable to move %s to %s", tmpfile, mediafile))
+ 		}
+@@ -69,8 +89,42 @@
+ 		tracerx.Printf("Writing %s", mediafile)
+ 	}
+ 
++	// New content was hashed by Clean. An existing object of equal size
++	// must independently match before Git receives a pointer. Keep the
++	// file stable through encoding and registration of both read leases.
++	if cleaned.Size > 0 && (publish != nil || stat != nil && stat.Size() == cleaned.Size) {
++		held, err := verifiedCleanMedia(mediafile, cleaned.Pointer, snapshot)
++		if err != nil {
++			cleaned.Teardown()
++			ExitWithError(errors.Wrap(err, tr.Tr.Get("Error verifying Git LFS object %q", mediafile)))
++		}
++		defer held.Close()
++		if publish != nil {
++			publish(held, cleaned.Pointer)
++		}
++	}
++
+ 	_, err = lfs.EncodePointer(to, cleaned.Pointer)
+ 	return cleaned.Pointer, err
++}
++
++func verifiedCleanMedia(path string, p *lfs.Pointer, snapshot *os.File) (*os.File, error) {
++	if snapshot != nil {
++		if media := publishedFastGitSnapshot(path, snapshot); media != nil {
++			return media, nil
++		}
++		// Release the private writer's sharing mode before reopening.
++		snapshot.Close()
++	}
++	media, err := openFastGitCleanMedia(path)
++	if err != nil {
++		return nil, err
++	}
++	if err := tools.VerifyFastGitMedia(media, p.Oid, p.Size); err != nil {
++		media.Close()
++		return nil, err
++	}
++	return media, nil
+ }
+ 
+ func cleanCommand(cmd *cobra.Command, args []string) {
 diff --git a/commands/fastgit_clean_other.go b/commands/fastgit_clean_other.go
 new file mode 100644
 --- /dev/null
 +++ b/commands/fastgit_clean_other.go
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +//go:build !windows
 +
 +package commands
 +
 +import (
 +	"io"
++	"os"
 +
 +	"github.com/git-lfs/git-lfs/v3/lfs"
 +)
++
++func openFastGitCleanMedia(name string) (*os.File, error) { return os.Open(name) }
++func publishedFastGitSnapshot(string, *os.File) *os.File  { return nil }
 +
 +func cleanFastGitFile(gf *lfs.GitFilter, to io.Writer, src *lfs.FastGitSource, name string, size int64, _ string, _ bool) (*lfs.Pointer, error) {
 +	return clean(gf, to, src, name, size)
@@ -38,7 +147,7 @@ diff --git a/commands/fastgit_clean_windows.go b/commands/fastgit_clean_windows.
 new file mode 100644
 --- /dev/null
 +++ b/commands/fastgit_clean_windows.go
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,185 @@
 +package commands
 +
 +import (
@@ -46,6 +155,7 @@ new file mode 100644
 +	"io"
 +	"os"
 +	"path/filepath"
++	"runtime"
 +	"strings"
 +	"sync"
 +	"syscall"
@@ -56,13 +166,14 @@ new file mode 100644
 +	"golang.org/x/sys/windows"
 +)
 +
-+// fastgit_lfs_clean_v1. Identity is the FILE_ID_INFO from the already
-+// verified input. A nonzero ticket commits a previously observed miss.
++// fastgit_lfs_clean_v2. Both identities use native FILE_ID_INFO.
++// A nonzero ticket commits a previously observed miss.
 +type fastGitCleanRecord struct {
 +	id     [24]byte
 +	size   int64
 +	ticket [16]byte
 +	oid    [32]byte
++	media  [24]byte
 +}
 +
 +type fastGitCleanClient struct {
@@ -97,21 +208,79 @@ new file mode 100644
 +	if err != nil {
 +		return nil
 +	}
-+	call, err := windows.GetProcAddress(module, "fastgit_lfs_clean_v1")
++	call, err := windows.GetProcAddress(module, "fastgit_lfs_clean_v2")
 +	if err != nil {
 +		return nil
 +	}
 +	return &fastGitCleanClient{windows.StringToUTF16Ptr(path), call}
 +})
 +
-+func (c *fastGitCleanClient) exchange(root, path *uint16, r *fastGitCleanRecord, preview bool) uint32 {
++func (c *fastGitCleanClient) exchange(root, path *uint16, r *fastGitCleanRecord, preview bool, media *uint16) uint32 {
 +	var allowFill uintptr
 +	if preview {
 +		allowFill = 1
 +	}
 +	result, _, _ := syscall.SyscallN(c.call, uintptr(unsafe.Pointer(c.path)),
-+		uintptr(unsafe.Pointer(root)), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(r)), allowFill)
++		uintptr(unsafe.Pointer(root)), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(r)),
++		allowFill, uintptr(unsafe.Pointer(media)))
 +	return uint32(result)
++}
++
++func fastGitMediaID(file *os.File) ([24]byte, error) {
++	defer runtime.KeepAlive(file)
++	var aligned [3]uint64
++	id := (*[24]byte)(unsafe.Pointer(&aligned))
++	err := windows.GetFileInformationByHandleEx(windows.Handle(file.Fd()), windows.FileIdInfo, &id[0], uint32(len(id)))
++	return *id, err
++}
++
++func openFastGitCleanMedia(name string) (*os.File, error) {
++	path, err := windows.UTF16PtrFromString(name)
++	if err != nil {
++		return nil, err
++	}
++	h, err := windows.CreateFile(path, windows.GENERIC_READ, windows.FILE_SHARE_READ,
++		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
++	if err != nil {
++		return nil, &os.PathError{Op: "open", Path: name, Err: err}
++	}
++	return os.NewFile(uintptr(h), name), nil
++}
++
++// A read-only duplicate retains the private writer's sharing mode across
++// rename. Open the published name without delete sharing and match the
++// exact file before handing it to the service.
++func publishedFastGitSnapshot(path string, snapshot *os.File) *os.File {
++	media, err := os.Open(path)
++	if err != nil {
++		return nil
++	}
++	want, wantErr := fastGitMediaID(snapshot)
++	got, gotErr := fastGitMediaID(media)
++	if wantErr == nil && gotErr == nil && got == want {
++		return media
++	}
++	media.Close()
++	return nil
++}
++
++// The first reply only identifies a candidate. A write can occur before
++// we open it, even without a size or timestamp change. Confirm both leases
++// again while the input and the actual object now exclude writers.
++func confirmFastGitMedia(path string, record fastGitCleanRecord, lookup func(*fastGitCleanRecord) uint32) *os.File {
++	media, err := openFastGitCleanMedia(path)
++	if err != nil {
++		return nil
++	}
++	info, statErr := media.Stat()
++	id, idErr := fastGitMediaID(media)
++	check := fastGitCleanRecord{id: record.id, size: record.size}
++	if statErr == nil && info.Mode().IsRegular() && info.Size() == record.size &&
++		idErr == nil && id == record.media && lookup(&check) == 1 && check == record {
++		return media
++	}
++	media.Close()
++	return nil
 +}
 +
 +func cleanFastGitFile(gf *lfs.GitFilter, to io.Writer, src *lfs.FastGitSource, name string, size int64, token string, preview bool) (*lfs.Pointer, error) {
@@ -133,51 +302,151 @@ new file mode 100644
 +	// A preview can start observing the file before taking a snapshot.
 +	// Writers only query a running daemon. A broken oplock disqualifies
 +	// the ticket even if an edit preserves both length and mtime.
-+	state := client.exchange(root, path, &record, preview)
++	state := client.exchange(root, path, &record, preview, nil)
 +	if state == 1 {
 +		oid := hex.EncodeToString(record.oid[:])
-+		// If the object is gone or no longer has the correct size, let
-+		// the normal clean publish it or report the original error.
-+		if cfg.LFSObjectExists(oid, size) {
++		held := confirmFastGitMedia(cfg.Filesystem().ObjectPathname(oid), record, func(check *fastGitCleanRecord) uint32 {
++			return client.exchange(root, path, check, false, nil)
++		})
++		if held != nil {
++			defer held.Close()
 +			p := lfs.NewPointer(oid, size, nil)
 +			_, err := p.Encode(to)
++			tracerx.Printf("fastgit-lfs: media reused=%d", size)
 +			tracerx.Printf("fastgit-lfs: clean reused=%d", size)
 +			return p, err
 +		}
 +	}
-+	p, err := clean(gf, to, src, name, size)
-+	if preview && state == 2 && err == nil && p != nil && p.Size == size && len(p.Extensions) == 0 &&
-+		len(p.Oid) == 2*len(record.oid) && record.ticket != [16]byte{} {
++	if !preview || state != 2 || record.ticket == [16]byte{} {
++		return clean(gf, to, src, name, size)
++	}
++	return cleanWithMedia(gf, to, src, name, size, func(media *os.File, p *lfs.Pointer) {
++		if p.Size != size || len(p.Extensions) != 0 || len(p.Oid) != 2*len(record.oid) {
++			return
++		}
++		full, pathErr := windows.UTF16PtrFromString(media.Name())
++		id, idErr := fastGitMediaID(media)
++		record.media = id
 +		if _, decodeErr := hex.Decode(record.oid[:], []byte(p.Oid)); decodeErr == nil &&
-+			client.exchange(root, path, &record, true) == 1 {
++			pathErr == nil && idErr == nil && client.exchange(root, path, &record, true, full) == 1 {
 +			tracerx.Printf("fastgit-lfs: clean cached=%d", size)
 +		}
-+	}
-+	return p, err
++	})
 +}
 diff --git a/commands/fastgit_clean_windows_test.go b/commands/fastgit_clean_windows_test.go
 new file mode 100644
 --- /dev/null
 +++ b/commands/fastgit_clean_windows_test.go
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,112 @@
 +package commands
 +
 +import (
++	"crypto/sha256"
++	"os"
++	"path/filepath"
 +	"testing"
 +	"unsafe"
 +
 +	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/windows"
 +)
 +
 +func TestFastGitCleanClient(t *testing.T) {
 +	var r fastGitCleanRecord
-+	require.Equal(t, uintptr(80), unsafe.Sizeof(r))
++	require.Equal(t, uintptr(104), unsafe.Sizeof(r))
 +	require.Equal(t, uintptr(24), unsafe.Offsetof(r.size))
 +	require.Equal(t, uintptr(32), unsafe.Offsetof(r.ticket))
 +	require.Equal(t, uintptr(48), unsafe.Offsetof(r.oid))
++	require.Equal(t, uintptr(80), unsafe.Offsetof(r.media))
 +	require.Equal(t, `C:\Fast Git\ucrt64\bin\fastgit-client.dll`,
 +		fastGitCleanLibrary(`C:\Fast Git\ucrt64\bin\git-lfs.exe`))
 +	for _, exe := range []string{`git-lfs.exe`, `.\ucrt64\bin\git-lfs.exe`, `C:\work\git-lfs.exe`, `C:\ucrt64\bin\git.exe`} {
 +		require.Empty(t, fastGitCleanLibrary(exe))
 +	}
++}
++
++func TestFastGitCleanConfirmMedia(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "media")
++	data := []byte("object")
++	require.NoError(t, os.WriteFile(path, data, 0644))
++	f, err := os.Open(path)
++	require.NoError(t, err)
++	media, err := fastGitMediaID(f)
++	require.NoError(t, f.Close())
++	require.NoError(t, err)
++	first := fastGitCleanRecord{id: [24]byte{1}, size: int64(len(data)), oid: sha256.Sum256(data), media: media}
++	name, err := windows.UTF16PtrFromString(path)
++	require.NoError(t, err)
++	probe := func(access uint32) error {
++		h, err := windows.CreateFile(name, access,
++			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
++			nil, windows.OPEN_EXISTING, 0, 0)
++		if err != nil {
++			return err
++		}
++		return windows.CloseHandle(h)
++	}
++
++	changedOID, changedMedia := first, first
++	changedOID.oid[0] ^= 1
++	changedMedia.media[0] ^= 1
++	for _, tc := range []struct {
++		name   string
++		second fastGitCleanRecord
++		state  uint32
++		reuse  bool
++	}{
++		{"confirmed", first, 1, true},
++		{"invalidated", first, 0, false},
++		{"miss", first, 2, false},
++		{"changed oid", changedOID, 1, false},
++		{"changed media", changedMedia, 1, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			checkHeld := func() {
++				t.Helper()
++				require.ErrorIs(t, probe(windows.GENERIC_WRITE), windows.ERROR_SHARING_VIOLATION)
++				require.ErrorIs(t, probe(windows.DELETE), windows.ERROR_SHARING_VIOLATION)
++			}
++			calls := 0
++			held := confirmFastGitMedia(path, first, func(r *fastGitCleanRecord) uint32 {
++				calls++
++				checkHeld()
++				require.Equal(t, first.id, r.id)
++				require.Equal(t, first.size, r.size)
++				require.Equal(t, [16]byte{}, r.ticket)
++				*r = tc.second
++				return tc.state
++			})
++			require.Equal(t, 1, calls)
++			if tc.reuse {
++				require.NotNil(t, held)
++				checkHeld()
++				require.NoError(t, held.Close())
++			} else {
++				require.Nil(t, held)
++			}
++			require.NoError(t, probe(windows.GENERIC_WRITE|windows.DELETE))
++		})
++	}
++
++	// A local mismatch must fall back without another service request.
++	reject := func() {
++		t.Helper()
++		require.Nil(t, confirmFastGitMedia(path, first, func(*fastGitCleanRecord) uint32 {
++			t.Fatal("unexpected lookup")
++			return 0
++		}))
++	}
++	writer, err := os.OpenFile(path, os.O_WRONLY, 0)
++	require.NoError(t, err)
++	reject()
++	require.NoError(t, writer.Truncate(1))
++	require.NoError(t, writer.Close())
++	reject()
++	// Keep the original alive so the same-size replacement has a different ID.
++	require.NoError(t, os.Rename(path, path+".old"))
++	require.NoError(t, os.WriteFile(path, []byte("edited"), 0644))
++	reject()
++	require.NoError(t, probe(windows.GENERIC_WRITE|windows.DELETE))
 +}

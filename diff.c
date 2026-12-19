@@ -4158,11 +4158,15 @@ static void release_lfs_clean(struct diff_filespec *s)
 	}
 }
 
-static int valid_lfs_clean(struct index_state *istate, struct diff_filespec *s)
+static int valid_lfs_clean(struct index_state *istate, struct diff_filespec *s,
+			   off_t worktree_size)
 {
-	if ((s->data ? s->size : fastgit_clean_buffer(s->lfs_clean)->len) &&
-	    fastgit_lfs_plain_filter(istate, s->path) &&
-	    fastgit_clean_matches(s->lfs_clean, s->path))
+	struct strbuf *saved = fastgit_clean_buffer(s->lfs_clean);
+	const char *data = s->data ? s->data : saved->buf;
+	size_t len = s->data ? s->size : saved->len;
+
+	if (fastgit_lfs_plain_filter(istate, s->path) &&
+	    fastgit_clean_matches(s->lfs_clean, s->path, data, len, worktree_size))
 		return 1;
 	release_lfs_clean(s);
 	return 0;
@@ -4594,7 +4598,7 @@ int diff_populate_filespec(struct repository *r,
 			return 0;
 		}
 #ifdef WITH_FASTGIT
-		if (s->lfs_clean && valid_lfs_clean(r->index, s)) {
+		if (s->lfs_clean && valid_lfs_clean(r->index, s, st.st_size)) {
 			s->data = strbuf_detach(fastgit_clean_buffer(s->lfs_clean),
 						&s->size);
 			s->should_free = 1;
@@ -5025,7 +5029,8 @@ static void run_diff_cmd(const struct external_diff *pgm,
 }
 
 #ifdef WITH_FASTGIT
-static int fill_lfs_oid(struct diff_filespec *s, struct diff_options *o)
+static int fill_lfs_oid(struct diff_filespec *s, struct diff_options *o,
+			 off_t worktree_size)
 {
 	struct index_state *istate = o->repo->index;
 	struct strbuf buf = STRBUF_INIT;
@@ -5036,7 +5041,7 @@ static int fill_lfs_oid(struct diff_filespec *s, struct diff_options *o)
 	if (s->lfs_clean) {
 		struct strbuf *saved;
 
-		if (!valid_lfs_clean(istate, s))
+		if (!valid_lfs_clean(istate, s, worktree_size))
 			return 0;
 		saved = fastgit_clean_buffer(s->lfs_clean);
 		hash_object_file(o->repo->hash_algo, s->data ? s->data : saved->buf,
@@ -5082,7 +5087,7 @@ static void diff_fill_oid_info(struct diff_filespec *one, struct diff_options *o
 			if (lstat(one->path, &st) < 0)
 				die_errno("stat '%s'", one->path);
 #ifdef WITH_FASTGIT
-			if (S_ISREG(st.st_mode) && fill_lfs_oid(one, o))
+			if (S_ISREG(st.st_mode) && fill_lfs_oid(one, o, st.st_size))
 				return;
 #endif
 			if (index_path(istate, &one->oid, one->path, &st, 0))

@@ -181,6 +181,13 @@ times to check the threshold, a reversed clock and a busy log file.
 `scripts/Measure-LfsVersion.ps1` correlates the event with Trace2 by
 child PID and time. See [Diagnostics](PORTABLE.md#diagnostics).
 
+`lfs/discovered-worktree.patch` uses the working directory returned by
+`git rev-parse --show-toplevel` during checkout, pull and filter startup.
+Successful discovery rules out a bare repository, saving two extra Git
+processes. A change in the current directory or repository environment
+restores the usual check when Git LFS reads `.lfsconfig`. Bare
+repositories, failed discovery and supplied roots retain the probes.
+
 `convert.c` offers `fastgit-file-v1` only to the standard
 `git-lfs filter-process` command. Both ends must agree. A clean request
 can describe any nonempty ReFS file by its Windows volume serial,
@@ -190,28 +197,39 @@ It checks small inputs for existing pointers and preserves their bytes.
 For new content it hashes the private snapshot after cloning. A failed
 clone rewinds the source and truncates the temporary file before copying.
 
+`lfs/verified-snapshot.patch` can keep the hashed snapshot open across
+publication. Its digest applies only if the published file ID matches.
+An existing object needs its own SHA-256 check before clean emits a
+new pointer, unless the service confirms a prior verification.
+
 For a whole-file mapping in `diff_populate_filespec`, Git offers the
 open descriptor to the required LFS filter. The offer must match the
 mapped length. If the filter declines, Git sends the original mapping.
-For an unchanged file with plain LFS attributes, `diff_fill_oid_info`
-can hash the resulting pointer for the patch header and avoid a second
-clean. `GIT_TRACE` reports `fastgit-lfs: diff reused`.
+For plain LFS attributes and a confirmed default store,
+`diff_fill_oid_info` can hash the resulting pointer for the patch
+header and avoid a second clean. Reuse requires the same file ID,
+an unbroken read-handle oplock and a local object of the expected
+length. Ambiguous inputs such as an existing pointer go back to the
+filter. `GIT_TRACE` reports `fastgit-lfs: diff reused` on a hit.
 
 `lfs/verified-clean.patch` lets a later clean reuse a SHA-256 through
-the worktree service. For files of at least 1 MiB, read commands such
-as `diff` and `status` mark the request with `fastgit-preview=1`. The
-filter can then register the source before taking its snapshot. A
-direct `add` only queries an existing service. It cannot start one
-or register a new file. The service keeps up to 4,096 observations
-per worktree for up to three minutes. Each diff can independently
-observe up to 4,096 files, including smaller ones.
+the worktree service. For ReFS files of at least 1 MiB, `diff` and
+`status` can send `fastgit-preview=1` to register the source before
+taking a snapshot. A cold preview shares a 250 ms wait budget across
+service startup, connection and reply. A direct `add` only queries a
+running service. The service observes up to 4,096 source paths per
+worktree for up to three minutes. Each diff can independently observe
+up to 4,096 files, including smaller ones.
 
-Both paths check the current file identity and require an unbroken
-read-handle oplock. A separate callback closes the handle on a break
-so an editor can replace the file even while Git is busy. Git LFS
-also checks the stored object's size on a service hit. Failed checks
-fall back to the normal clean. `GIT_TRACE` reports the file size with
-`fastgit-lfs: clean cached` and `fastgit-lfs: clean reused`.
+`fastgit_lfs_clean_v2` exchanges a 104-byte record containing both
+file IDs, the length, a ticket and the SHA-256. Cross-command reuse
+requires continuous read-handle oplocks on the source and the stored
+object on the same volume. Several sources can share one object
+observation. Git LFS opens the object without write sharing and checks
+the result again with the service. A break, replacement or failed
+check forces a normal clean. `GIT_TRACE` reports `fastgit-lfs: clean cached`
+on publication and `fastgit-lfs: clean reused` with
+`fastgit-lfs: media reused` when both checks pass.
 
 For smudge, a caller creating an exclusive regular file can take an
 open source. This covers ordinary checkout, `checkout-index --temp`
@@ -234,6 +252,12 @@ the original stream. Git clones ranges of at most 64 MiB, tries to
 include the final partial cluster and copies any remaining bytes.
 Neither direction replays the filter.
 
+`lfs/media-size.patch` requires a zero size exactly when the OID
+identifies the empty object. On a size mismatch, Git LFS checks the
+local object's SHA-256 before replacing it. A valid object stays in
+the store and the bad pointer triggers an error. A download can still
+replace a truncated object.
+
 `lfs/local-transfer.patch` covers local remotes and reference stores.
 For eligible ReFS objects a busy source or failed clone uses a bounded
 copy checked against the expected SHA-256 before publication.
@@ -247,9 +271,11 @@ an existing LFS object directory on the worktree's ReFS volume.
 
 `convert.c` offers `fastgit-local-v1` alongside `fastgit-file-v1` and
 `delay`, even if a clean starts the filter before a branch switch.
-Git LFS declines direct reads for an explicit `--skip`, fetch include
-or exclude rules, custom storage, extensions, remote autodetection,
-large file warnings or a nonempty `GIT_LFS_PROGRESS`.
+Git LFS checks that its store matches Git's default under the common
+directory. An explicit `GIT_COMMON_DIR`, an ambiguous `commondir` or
+a different store disables direct reads. So do an explicit `--skip`,
+fetch include or exclude rules, custom storage, extensions, remote
+autodetection, large file warnings and a nonempty `GIT_LFS_PROGRESS`.
 
 On the first smudge attempt Git can resolve a canonical three-line
 pointer to a nonempty local object. It checks the size and reads from
@@ -258,32 +284,35 @@ objects, size mismatches and delayed retries go through Git LFS.
 After applying its filters, Git LFS can still offer an object for the
 same queue. Git verifies the file identity before queuing the handle.
 
-Git checks leading directories in index order. In an existing worktree
-it opens the source and checks its size before moving on to the next
-destination. The first checkout into an uninitialized index can also
-open sources on workers for new paths. Up to
-eight workers create files exclusively and write them with at most
-six simultaneous block clones. Before processing a case
-alias, a parent or child of a pending path, another filter or a
-non-regular entry, Git drains pending work. It updates the index in
-queue order using metadata collected after close. In `GIT_TRACE`,
-`fastgit-lfs: worktree` separates direct reads (`local`) from accepted
-filter offers (`offered`). Both count toward the flush interval.
+Git checks directories and opens local sources in index order, even
+on the first checkout. A failed lookup goes to Git LFS before Git
+advances to the next destination. Up to eight workers create files
+exclusively and write them with at most six simultaneous block clones.
+Git drains pending writes before handling a case alias, a parent or
+child of a pending path, a different filter or a non-regular entry.
+Git updates the index in queue order using metadata collected after
+close. In `GIT_TRACE`, `fastgit-lfs: worktree` separates direct reads
+(`local`) from accepted filter offers (`offered`). Both count toward
+the flush interval.
 Use a physical extent check to measure actual sharing at EOF.
 
 ### Git LFS checkout and pull
 
-`lfs/sparse-checkout.patch` marks only the `ls-files` child used by
-these commands. `builtin/ls-files.c` omits effective `skip-worktree`
-entries from that index snapshot before pointer lookup or download.
-This covers full and sparse indexes independently of block cloning.
-Public `ls-files` output and `git lfs fetch` are unchanged.
+`lfs/sparse-checkout.patch` asks Git to resolve a relative
+`GIT_INDEX_FILE` before changing directories. Only the internal
+`ls-files` scan overrides `GIT_LITERAL_PATHSPECS` for its attribute
+pathspec. It omits `skip-worktree` entries and nonzero stages before
+pointer lookup or download, with either a full or a sparse index.
+Explicit conflict exports use a separate stage lookup. Public
+`ls-files` output and `git lfs fetch` are unchanged.
 
 `lfs/parallel-checkout.patch` keeps Git LFS's path selection and
 download queue. `git lfs checkout` uses local objects only. For
 `git lfs pull`, both the scanner and the download watcher can queue
 files. Eight workers share six block clone slots. The coordinator
 handles fallback, progress and index refresh in submission order.
+Scan, write and index errors propagate to the command's exit status.
+A skipped checkout for missing local content remains nonfatal.
 `GIT_TRACE` reports local writes, fallbacks and successful flushes in
 `fastgit-lfs: checkout`.
 
@@ -292,19 +321,37 @@ one slot across the primary packs. It retains the previous blob only
 if it is under 1,024 bytes, starts with the LFS v1 header and matches
 its Git object ID. Only an `OFS_DELTA` referencing that exact offset in
 the same open pack can reuse it. Git LFS still parses the pointer.
+Strict FIPS mode skips this optimization for SHA-1 packs.
+
+Before expanding a pointer, both the serial and parallel paths verify
+the size and SHA-256 on the same open object they read, excluding
+writers throughout. For objects of at least 1 MiB, parallel readers
+can share a check in progress if the volume and file ID, OID and size
+all match. The result expires before the first handle closes.
+`lfs/media-verify.patch` reports `fastgit-lfs: media verified` and the
+byte count after a full check here or during clean. Readers sharing
+that check report `fastgit-lfs: media reused`. Ordinary Git checkout
+still relies on size for local hits.
 
 `lfs/fast-checkout-file.patch` opens a writable, single-link pointer
 without sharing writes or deletes. It checks the pointer's object ID
-and size and opens the matching same-volume ReFS object without
-writers. Ineligible paths return to Git LFS before any write. If a
-copy fails after cloning, the worker attempts to restore the original
-pointer and reports the error without replaying the checkout.
+and size before writing in place. Ineligible paths return to Git LFS
+before any write. If a copy fails after cloning, the worker attempts
+to restore the pointer and reports the error without replaying checkout.
 
-`git update-index -q --refresh --stdin` still receives the original
-paths. With the standard filter, same-volume storage and no
-`GIT_LFS_PROGRESS` log, `lfs/index-proof.patch` can hold each file and publish
-its file identity, size and LFS OID in a shared ring keyed by input
-line. For payloads below 1 KiB, Git LFS checks the source for a nested
+The private `ls-files` scan starts with a NUL-terminated
+`fastgit-lfs-index-v1` record. With that header, Git LFS runs
+`git update-index -q --unmerged --refresh -z --stdin` with
+`FASTGIT_LFS_INDEX=1`. Each NUL-terminated record contains the original
+mode, Git blob ID and path in `--cacheinfo` format. Under the index
+lock, Git rejects a missing, unmerged or skipped entry and any change
+to the selected mode or blob. Unrelated conflicts remain untouched.
+Without the header, Git LFS sends ordinary newline-separated paths.
+
+With the standard filter, same-volume storage and no `GIT_LFS_PROGRESS`
+log, `lfs/index-proof.patch` can hold each file and publish
+its file identity, size and LFS OID in a shared ring keyed by record
+number. For payloads below 1 KiB, Git LFS checks the source for a nested
 pointer first. Nested pointers, noncanonical pointers and files of at
 least 4 GiB with `lfs.largefilewarning` enabled keep the normal clean
 filter.
@@ -312,15 +359,14 @@ filter.
 `compat/win32/fastgit-lfs-index.c` checks the live Git LFS process,
 record sequence, file identity, size, attributes and indexed pointer.
 A match lets Git reuse the pointer blob ID without rereading and
-hashing the expanded file. This trusts local objects of the expected
-size. Missing, expired or mismatched records use the normal refresh.
+hashing the expanded file. Missing, expired or mismatched records
+use the normal refresh.
 Trace2 reports `lfs/index_lines`, `lfs/index_verified` and `lfs/index_bytes`.
 
-For this exact command at the worktree root, a valid handoff from the
-running `git-lfs.exe` lets Git defer the full refresh until it has read
-all of stdin. This avoids scanning pointers while Git LFS is replacing
-them. Git keeps its usual order if it cannot lock the index, there are
-unmerged entries, `core.ignoreStat` is enabled or the handoff is absent.
+For this exact command at the worktree root, Git can defer the full
+refresh until it has read all of stdin. This avoids scanning pointers
+while Git LFS is replacing them. It requires a locked index, a valid
+handoff from the running `git-lfs.exe` and `core.ignoreStat=false`.
 
 ### ReFS volume flushes
 
@@ -334,6 +380,9 @@ and exits on stop, parent exit or idle timeout. See
 for the flush schedule and controls.
 
 Both Git and Git LFS wait for each flush before starting the next batch.
+After 30 seconds without a reply, the caller retracts an unclaimed
+request and disables further flushes. If the helper already took the
+request, the caller waits for completion or helper exit.
 The [ReFS experiment](docs/Validation.md#2026-12-19-refs-卷刷新保留同步方案)
 records the reported system stalls and the decision to keep this order.
 
@@ -427,9 +476,9 @@ the new fill. Conflicting versions invalidate all directory views.
   `status`, worktree comparisons in `diff`, `diff-files` and `diff-index`,
   `ls-files -m`, `ls-files -d` and eligible `update-index --refresh` calls.
   `Index/TrackedCache.cs` stores a bitmap by index position and Git's
-  stat settings. A clean bit requires an eligible regular file, a file ID
-  and a successful Git stat comparison. For individual checks, supported
-  Windows versions can return stat data, link count and the full file ID
+  stat settings. A clean bit requires a regular file with one link,
+  a file ID and a successful Git stat comparison. Supported Windows
+  versions can return stat data, link count and the full file ID
   in one worktree-relative lookup. Racy timestamps, explicit FSMonitor
   notifications and possible 8.3 directory aliases require fresh checks.
 - For a cold, unscoped `status` with untracked files, FSCache and threaded
@@ -438,12 +487,14 @@ the new fill. Conflicting versions invalidate all directory views.
   per worker and limits the pool to one worker per physical CPU core.
   FSCache asks for `FileIdExtdDirectoryInformation` to obtain file IDs
   with each listing. Git merges the workers' caches for the rest of
-  the command. The ninth byte of the tracked key identifies a preload
-  request. With `core.ignoreCase=false`, the tenth byte keeps exact
-  FSCache results separate from case-insensitive Win32 lookups. Only
-  unresolved names require a fresh check. Directory entries do
-  not include link counts. The daemon withdraws colliding IDs and skips
-  the batch shortcut that depends on known single links.
+  the command. Directory listings lack link counts. Before publishing
+  a match, a worker checks the volume, file ID and single link with a
+  separate lookup and repeats Git's stat comparison. The worker can
+  reuse its last directory handle to look up a child of that directory.
+  Unverified results stay local to the command. The first byte of the
+  tracked key is 2 for this rule. The ninth identifies preload requests.
+  With `core.ignoreCase=false`, the tenth keeps exact FSCache results
+  separate from case-insensitive Win32 lookups.
 - For multiple literal pathspecs, eligible `diff-files` and
   `ls-files -v --stage -z` queries search the sorted index for exact
   names and directory ranges. A bitmap preserves the index order and
@@ -749,14 +800,22 @@ Use disposable repositories for all writes, including
 target volume for file system checks. Cover both NTFS and ReFS when
 changing behavior that differs between them.
 
+Use `just test-portable PortableTrackedLinks` for writes through a
+hard link outside the worktree while the writer remains open and for
+long paths where only the parent directory can be enumerated.
 `just test-lfs` covers the Go protocol, snapshots, local transfers,
 checkout, index handoff, volume flushes and `gitobj` pack delta reuse.
 Use `just test 'FullyQualifiedName~LfsCleanCacheTests'` for the managed
-digest cache. `just test-portable lfs` covers sparse selection, batch
-checkout and diff-to-add reuse in the packaged build. Set `TEMP` and
-`TMP` to a ReFS directory for `PortableLfsReuse.ps1` and physical
-checks. `LfsCowBlocks.cs` flushes dense fixtures and uses
-retrieval pointers to compare allocated clusters and distinct file IDs.
+digest cache and select `CacheProtocolTests` for the request format.
+
+`just test-portable lfs` runs the packaged LFS group. Select
+`PortableLfsSparse` for conflicts and scan errors, `PortableLfsStore`
+for store selection and integrity, `PortableLfsDiff` for changes during
+a diff and `PortableLfsCow` for checkout order and block sharing.
+Use a ReFS directory for `TEMP` and `TMP` when running
+`PortableLfsReuse` or physical checks. `LfsCowBlocks.cs` flushes dense
+fixtures and uses retrieval pointers to compare allocated clusters
+and distinct file IDs.
 NTFS exercises the normal stream and content checks. Run Git's
 `t0021-conversion.sh` when changing the packet protocol.
 
@@ -826,6 +885,8 @@ include paths and arguments.
   `overflows` and `lastGap` when investigating repeated misses.
 - In Trace2 category `fastgit`, compare `tracked/hits` with
   `tracked/checked` to see how many positions Git reused or checked.
+  `tracked/by_parent` counts successful lookups relative to the
+  directory handle from the worker's most recent enumeration.
   `directory/hit` marks a complete restore. `directory/reused` and
   `directory/checks` report reused subtrees and check-only decisions.
   `tracked/published` counts accepted positions, including revocations.

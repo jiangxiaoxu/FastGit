@@ -838,6 +838,52 @@ static int parse_new_style_cacheinfo(const char *arg,
 	return 0;
 }
 
+#ifdef WITH_FASTGIT
+static int read_lfs_record(struct strbuf *buf, FILE *input)
+{
+	if (strbuf_getwholeline(buf, input, 0) == EOF) {
+		if (ferror(input))
+			die_errno("cannot read LFS index record");
+		return EOF;
+	}
+	/* EOF in the middle of a pathname could select a different file. */
+	if (!buf->len || buf->buf[buf->len - 1])
+		die("truncated LFS index record");
+	strbuf_setlen(buf, buf->len - 1);
+	return 0;
+}
+
+/* A transfer can finish long after ls-files selected this path. Check
+ * the original Git blob and mode under the index lock before either a
+ * verified refresh or the ordinary clean filter can change the entry. */
+static void update_lfs_path(const char *record, struct fastgit_lfs_index *proofs)
+{
+	struct index_state *istate = the_repository->index;
+	const struct cache_entry *ce;
+	const char *path;
+	struct object_id oid;
+	struct stat st;
+	unsigned int mode;
+	int pos;
+
+	if (parse_new_style_cacheinfo(record, &mode, &oid, &path) || !*path)
+		die("invalid LFS index record");
+	pos = index_name_pos(istate, path, strlen(path));
+	if (pos < 0)
+		die(_("cannot refresh missing or unmerged LFS path '%s'"), path);
+	ce = istate->cache[pos];
+	if (ce_skip_worktree(ce) || ce->ce_mode != mode || !oideq(&ce->oid, &oid))
+		die(_("index entry changed during LFS checkout for '%s'"), path);
+
+	if (proofs && fastgit_lfs_index_next(proofs, ce, &st)) {
+		if (add_one_path(ce, path, ce_namelen(ce), &st, &ce->oid))
+			die("Unable to process path %s", path);
+	} else {
+		update_one(path);
+	}
+}
+#endif
+
 static enum parse_opt_result cacheinfo_callback(
 	struct parse_opt_ctx_t *ctx, const struct option *opt UNUSED,
 	const char *arg, int unset)
@@ -961,6 +1007,10 @@ int cmd_update_index(int argc,
 	int parseopt_state = PARSE_OPT_UNKNOWN;
 	struct repository *r = the_repository;
 	struct odb_transaction *transaction;
+#ifdef WITH_FASTGIT
+	const char *lfs_request = getenv("FASTGIT_LFS_INDEX");
+	int lfs_checkout;
+#endif
 	struct option options[] = {
 		OPT_BIT('q', NULL, &refresh_args.flags,
 			N_("continue refresh even when index needs update"),
@@ -1140,12 +1190,14 @@ int cmd_update_index(int argc,
 
 	the_repository->index->updated_skipworktree = 1;
 #ifdef WITH_FASTGIT
-	/* Conflicts must be reported before an update can resolve them.
-	 * With core.ignoreStat, refresh preserves a cleared CE_VALID bit. */
-	if (argc == 4 && !prefix_length && !strcmp(argv[1], "-q") &&
-	    !strcmp(argv[2], "--refresh") && !strcmp(argv[3], "--stdin") &&
-	    newfd >= 0 && !assume_unchanged && getenv("FASTGIT_LFS_REFRESH") &&
-	    !unmerged_index(r->index))
+	lfs_checkout = lfs_request && !strcmp(lfs_request, "1") &&
+		argc == 6 && !prefix_length && !strcmp(argv[1], "-q") &&
+		!strcmp(argv[2], "--unmerged") && !strcmp(argv[3], "--refresh") &&
+		!strcmp(argv[4], "-z") && !strcmp(argv[5], "--stdin");
+	if (lfs_checkout && newfd < 0)
+		unable_to_lock_die(repo_get_index_file(r), lock_error);
+	/* With core.ignoreStat, refresh preserves a cleared CE_VALID bit. */
+	if (lfs_checkout && !assume_unchanged && getenv("FASTGIT_LFS_REFRESH"))
 		refresh_args.lfs = fastgit_lfs_index_begin();
 #endif
 
@@ -1239,8 +1291,18 @@ int cmd_update_index(int argc,
 		struct strbuf unquoted = STRBUF_INIT;
 
 		setup_work_tree(the_repository);
+#ifdef WITH_FASTGIT
+		if (lfs_checkout)
+			getline_fn = read_lfs_record;
+#endif
 		while (getline_fn(&buf, stdin) != EOF) {
 			char *p;
+#ifdef WITH_FASTGIT
+			if (lfs_checkout) {
+				update_lfs_path(buf.buf, refresh_args.lfs);
+				continue;
+			}
+#endif
 			if (!nul_term_line && buf.buf[0] == '"') {
 				strbuf_reset(&unquoted);
 				if (unquote_c_style(&unquoted, buf.buf, NULL))
@@ -1248,20 +1310,6 @@ int cmd_update_index(int argc,
 				strbuf_swap(&buf, &unquoted);
 			}
 			p = prefix_path(the_repository, prefix, prefix_length, buf.buf);
-#ifdef WITH_FASTGIT
-			if (refresh_args.lfs) {
-				struct stat st;
-				const struct cache_entry *ce =
-					fastgit_lfs_index_next(refresh_args.lfs, p, &st);
-
-				if (ce) {
-					if (add_one_path(ce, p, ce_namelen(ce), &st, &ce->oid))
-						die("Unable to process path %s", p);
-					free(p);
-					continue;
-				}
-			}
-#endif
 			update_one(p);
 			if (set_executable_bit)
 				chmod_path(set_executable_bit, p);

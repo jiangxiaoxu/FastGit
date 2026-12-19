@@ -1,0 +1,428 @@
+diff --git a/commands/command_smudge.go b/commands/command_smudge.go
+index e14033297653..4ae66e79600f 100644
+--- a/commands/command_smudge.go
++++ b/commands/command_smudge.go
+@@ -72,6 +72,9 @@ func delayedSmudge(gf *lfs.GitFilter, s *git.FilterProcessScanner, to io.Writer,
+ 		}
+ 
+ 		n, err := gf.Smudge(to, ptr, filename, false, nil, nil)
++		if err != nil && lfs.IsPointerSizeError(err) {
++			Error("%s: %v", filename, err)
++		}
+ 		return n, false, ptr, err
+ 	}
+ 
+@@ -138,7 +141,7 @@ func smudge(gf *lfs.GitFilter, to io.Writer, from io.Reader, filename string, sk
+ 		}
+ 
+ 		LoggedError(err, tr.Tr.Get("Error downloading object: %s (%s): %s", filename, oid, err))
+-		if !cfg.SkipDownloadErrors() {
++		if lfs.IsPointerSizeError(err) || !cfg.SkipDownloadErrors() {
+ 			ExitWithCode(2)
+ 		}
+ 	}
+diff --git a/commands/commands.go b/commands/commands.go
+index 1df0b543e860..065ba30e8aab 100644
+--- a/commands/commands.go
++++ b/commands/commands.go
+@@ -151,6 +151,9 @@ func buildFilepathFilterWithPatternType(config *config.Configuration, includeArg
+ 
+ func downloadTransfer(p *lfs.WrappedPointer) (name, path, oid string, size int64, missing bool, err error) {
+ 	path, err = cfg.Filesystem().ObjectPath(p.Oid)
++	if err == nil {
++		err = lfs.CheckPointerSize(path, p.Oid, p.Size)
++	}
+ 	return p.Name, path, p.Oid, p.Size, false, err
+ }
+ 
+diff --git a/lfs/fastgit_media_size.go b/lfs/fastgit_media_size.go
+new file mode 100644
+index 000000000000..e550348b4fd4
+--- /dev/null
++++ b/lfs/fastgit_media_size.go
+@@ -0,0 +1,113 @@
++package lfs
++
++import (
++	"fmt"
++	"io"
++	"os"
++
++	"github.com/git-lfs/git-lfs/v3/errors"
++	"github.com/git-lfs/git-lfs/v3/fs"
++	"github.com/git-lfs/git-lfs/v3/tools"
++)
++
++type pointerSizeError string
++
++func (e pointerSizeError) Error() string { return string(e) }
++
++func IsPointerSizeError(err error) bool {
++	_, ok := errors.Cause(err).(pointerSizeError)
++	return ok
++}
++
++func checkEmptyObject(oid string, size int64) error {
++	if (size == 0) != (oid == fs.EmptyObjectSHA256) {
++		return pointerSizeError(fmt.Sprintf("LFS pointer size %d conflicts with OID %s", size, oid))
++	}
++	return nil
++}
++
++func sizeConflict(oid string, size, actual int64) error {
++	return pointerSizeError(fmt.Sprintf("LFS pointer size %d for %s does not match local object size %d", size, oid, actual))
++}
++
++// CheckPointerSize protects a local object before a reference or transfer
++// can replace it. Only a size mismatch warrants hashing the old contents.
++func CheckPointerSize(path, oid string, size int64) error {
++	if err := checkEmptyObject(oid, size); err != nil || size == 0 {
++		return err
++	}
++	in, err := openSmudgeObject(path, oid, size)
++	if in != nil {
++		in.Close()
++	}
++	return err
++}
++
++// A missing or confirmed corrupt object may be downloaded. Do not remove
++// the old pathname, even when it appears truncated, before a valid transfer.
++func openSmudgeObject(path, oid string, size int64) (*os.File, error) {
++	in, err := tools.RobustOpen(path)
++	if os.IsNotExist(err) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	info, err := in.Stat()
++	if err == nil && info.Size() == size {
++		return in, nil
++	}
++	defer in.Close()
++	if err != nil {
++		return nil, err
++	}
++	stable, err := tools.ReopenWithoutWriters(in)
++	if err != nil {
++		return nil, err
++	}
++	defer stable.Close()
++	h := tools.NewHashingReader(stable)
++	n, err := io.Copy(io.Discard, h)
++	if err != nil {
++		return nil, err
++	}
++	if h.Hash() == oid {
++		return nil, sizeConflict(oid, size, n)
++	}
++	return nil, nil
++}
++
++// Resolve and verify the exact handle before replacing a checkout target.
++// A missing object is handled by writing a pointer, never by reopening it.
++func (f *GitFilter) openCheckoutSource(ptr *Pointer) (*os.File, error) {
++	if err := checkEmptyObject(ptr.Oid, ptr.Size); err != nil || ptr.Size == 0 {
++		return nil, err
++	}
++	if len(f.cfg.LocalReferenceDirs()) != 0 {
++		LinkOrCopyFromReference(f.cfg, ptr.Oid, ptr.Size)
++	}
++	in, err := tools.RobustOpen(f.fs.ObjectPathname(ptr.Oid))
++	if os.IsNotExist(err) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	source, err := tools.ReopenWithoutWriters(in)
++	in.Close()
++	if err != nil {
++		return nil, err
++	}
++	info, err := source.Stat()
++	if err == nil && info.Size() != ptr.Size {
++		err = sizeConflict(ptr.Oid, ptr.Size, info.Size())
++	}
++	if err == nil {
++		err = tools.VerifyFastGitMedia(source, ptr.Oid, ptr.Size)
++	}
++	if err != nil {
++		source.Close()
++		return nil, err
++	}
++	return source, nil
++}
+diff --git a/lfs/fastgit_media_size_test.go b/lfs/fastgit_media_size_test.go
+new file mode 100644
+index 000000000000..ad222b43216d
+--- /dev/null
++++ b/lfs/fastgit_media_size_test.go
+@@ -0,0 +1,86 @@
++//go:build windows
++
++package lfs
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/git-lfs/git-lfs/v3/config"
++	"github.com/git-lfs/git-lfs/v3/errors"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitMediaSize(t *testing.T) {
++	root := t.TempDir()
++	cfg := config.NewIn(root, filepath.Join(root, ".git"))
++	mock := config.NewFrom(config.Values{})
++	cfg.Git, cfg.Os = mock.Git, mock.Os
++	f := NewGitFilter(cfg)
++	data := []byte("asset")
++	oid := fmt.Sprintf("%x", sha256.Sum256(data))
++	size := int64(len(data))
++	dst, err := f.ObjectPath(oid)
++	require.NoError(t, err)
++	require.NoError(t, os.WriteFile(dst, data, 0644))
++	checkMedia := func() {
++		t.Helper()
++		got, err := os.ReadFile(dst)
++		require.NoError(t, err)
++		require.Equal(t, data, got)
++	}
++	smudge := func(ptr *Pointer) error {
++		t.Helper()
++		var out bytes.Buffer
++		n, err := f.Smudge(&out, ptr, "asset.bin", false, nil, nil)
++		require.Zero(t, n)
++		require.Zero(t, out.Len())
++		return err
++	}
++
++	require.NoError(t, smudge(EmptyPointer()))
++	empty := EmptyPointer()
++	empty.Size = 1
++	require.True(t, IsPointerSizeError(smudge(empty)))
++	for _, wrong := range []int64{0, size - 1, size + 1} {
++		require.True(t, IsPointerSizeError(smudge(NewPointer(oid, wrong, nil))), "size %d", wrong)
++		checkMedia()
++	}
++
++	// A reference can match the bad pointer's size while the target has the right OID.
++	src := filepath.Join(root, "reference")
++	require.NoError(t, os.WriteFile(src, data[:size-1], 0644))
++	require.Error(t, LinkOrCopy(cfg, src, dst, oid, size-1))
++	checkMedia()
++
++	// Simulate an edit after the scanner selected a pointer for checkout.
++	work := filepath.Join(root, "asset.bin")
++	p := &WrappedPointer{Name: work, Pointer: NewPointer(oid, size, nil)}
++	require.NoError(t, os.WriteFile(work, []byte("local edit"), 0644))
++	require.ErrorContains(t, f.SmudgeToFile(work, p), "changed during LFS checkout")
++	edit, err := os.ReadFile(work)
++	require.NoError(t, err)
++	require.Equal(t, "local edit", string(edit))
++
++	require.NoError(t, os.Truncate(dst, size-1))
++	err = smudge(NewPointer(oid, size, nil))
++	require.True(t, errors.IsDownloadDeclinedError(err), "truncated media: %v", err)
++	got, err := os.ReadFile(dst)
++	require.NoError(t, err)
++	require.Equal(t, data[:size-1], got)
++
++	t.Run("missing source for --to", func(t *testing.T) {
++		require.NoError(t, os.Remove(dst))
++		output := filepath.Join(root, "existing-output")
++		require.NoError(t, os.WriteFile(output, edit, 0644))
++		err := f.SmudgeToFile(output, p)
++		require.True(t, errors.IsDownloadDeclinedError(err), "missing media: %v", err)
++		got, err := os.ReadFile(output)
++		require.NoError(t, err)
++		require.Equal(t, edit, got)
++	})
++}
+diff --git a/lfs/gitfilter_smudge.go b/lfs/gitfilter_smudge.go
+index dc468674a971..14579244c7cb 100644
+--- a/lfs/gitfilter_smudge.go
++++ b/lfs/gitfilter_smudge.go
+@@ -15,43 +15,77 @@ import (
+ 	"github.com/rubyist/tracerx"
+ )
+ 
+-func (f *GitFilter) SmudgeToFile(path string, ptr *WrappedPointer, download bool, manifest tq.Manifest, cb tools.CopyCallback) error {
++func (f *GitFilter) SmudgeToFile(path string, ptr *WrappedPointer) (err error) {
++	// If the target is absent now, let O_EXCL detect any later creation.
++	stat, statErr := os.Lstat(path)
++	if statErr != nil && !os.IsNotExist(statErr) {
++		return statErr
++	}
++	source, err := f.openCheckoutSource(ptr.Pointer)
++	if err != nil {
++		return err
++	}
++	if source != nil {
++		defer source.Close()
++	}
++
+ 	// When no pointer file exists on disk, we should use the permissions
+ 	// defined for the file in Git, since the executable mode may be set.
+ 	// However, to conform with our legacy behaviour, we do not do this
+ 	// at present.
+ 	var mode os.FileMode = 0666
+-	if stat, _ := os.Lstat(path); stat != nil && stat.Mode().IsRegular() {
+-		if ptr.Size == 0 && stat.Size() == 0 {
+-			return nil
++	if stat != nil {
++		if source == nil && ptr.Size != 0 {
++			return errors.NewDownloadDeclinedError(os.ErrNotExist, tr.Tr.Get("smudge filter"))
++		}
++		if stat.Mode().IsRegular() {
++			if ptr.Size == 0 && stat.Size() == 0 {
++				return nil
++			}
++			mode = stat.Mode().Perm()
+ 		}
+ 
+-		mode = stat.Mode().Perm()
+-	}
+-
+-	if err := tools.RobustRemove(path); err != nil && !os.IsNotExist(err) {
+-		return errors.Wrap(err, tr.Tr.Get("could not remove working directory file %q", path))
++		// Checking a large object may outlive the caller's initial pointer
++		// check. Only --to explicitly selects a different output path.
++		if path == ptr.Name {
++			current, err := DecodePointerFromFile(path)
++			if err != nil || current.Oid != ptr.Oid || current.Encoded() != ptr.Encoded() {
++				return fmt.Errorf("working tree file %q changed during LFS checkout", path)
++			}
++		}
++		if err := tools.RobustRemove(path); err != nil && !os.IsNotExist(err) {
++			return errors.Wrap(err, tr.Tr.Get("could not remove working directory file %q", path))
++		}
+ 	}
+ 
+ 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+ 	if err != nil {
+ 		return errors.Wrap(err, tr.Tr.Get("could not create working directory file %q", path))
+ 	}
+-	defer file.Close()
+-	if _, err := f.Smudge(file, ptr.Pointer, ptr.Name, download, manifest, cb); err != nil {
+-		if errors.IsDownloadDeclinedError(err) {
+-			// write placeholder data instead
+-			file.Seek(0, io.SeekStart)
+-			ptr.Encode(file)
++	defer func() {
++		if closeErr := file.Close(); closeErr != nil && (err == nil || errors.IsDownloadDeclinedError(err)) {
++			err = closeErr
++		}
++	}()
++	if source == nil {
++		if ptr.Size == 0 {
++			return nil
++		}
++		if _, err := ptr.Encode(file); err != nil {
+ 			return err
+-		} else {
+-			return errors.New(tr.Tr.Get("could not write working directory file: %v", err))
+ 		}
++		return errors.NewDownloadDeclinedError(os.ErrNotExist, tr.Tr.Get("smudge filter"))
++	}
++	if _, err := f.readOpenFile(file, ptr.Pointer, source, ptr.Name, nil); err != nil {
++		return errors.New(tr.Tr.Get("could not write working directory file: %v", err))
+ 	}
+ 	return nil
+ }
+ 
+ func (f *GitFilter) Smudge(writer io.Writer, ptr *Pointer, workingfile string, download bool, manifest tq.Manifest, cb tools.CopyCallback) (int64, error) {
++	if err := checkEmptyObject(ptr.Oid, ptr.Size); err != nil || ptr.Size == 0 {
++		return 0, err
++	}
+ 	mediafile, err := f.ObjectPath(ptr.Oid)
+ 	if err != nil {
+ 		return 0, err
+@@ -59,36 +93,30 @@ func (f *GitFilter) Smudge(writer io.Writer, ptr *Pointer, workingfile string, d
+ 
+ 	LinkOrCopyFromReference(f.cfg, ptr.Oid, ptr.Size)
+ 
+-	stat, statErr := os.Stat(mediafile)
+-	if statErr == nil && stat != nil {
+-		fileSize := stat.Size()
+-		if fileSize != ptr.Size {
+-			tracerx.Printf("Removing %s, size %d is invalid", mediafile, fileSize)
+-			os.RemoveAll(mediafile)
+-			stat = nil
+-		}
++	reader, err := openSmudgeObject(mediafile, ptr.Oid, ptr.Size)
++	if err != nil {
++		return 0, err
+ 	}
+ 
+ 	var n int64
+ 
+-	if ptr.Size == 0 {
+-		return 0, nil
+-	} else if statErr != nil || stat == nil {
++	if reader == nil {
+ 		if download {
+ 			n, err = f.downloadFile(writer, ptr, workingfile, mediafile, manifest, cb)
+ 
+ 			// In case of a cherry-pick the newly created commit is likely not yet
+ 			// be found in the history of a remote branch. Thus, the first attempt might fail.
+-			if err != nil && f.cfg.SearchAllRemotesEnabled() {
++			if err != nil && !IsPointerSizeError(err) && f.cfg.SearchAllRemotesEnabled() {
+ 				tracerx.Printf("git: smudge: default remote failed. searching alternate remotes")
+ 				n, err = f.downloadFileFallBack(writer, ptr, workingfile, mediafile, manifest, cb)
+ 			}
+ 
+ 		} else {
+-			return 0, errors.NewDownloadDeclinedError(statErr, tr.Tr.Get("smudge filter"))
++			return 0, errors.NewDownloadDeclinedError(os.ErrNotExist, tr.Tr.Get("smudge filter"))
+ 		}
+ 	} else {
+-		n, err = f.readLocalFile(writer, ptr, mediafile, workingfile, cb)
++		defer reader.Close()
++		n, err = f.readOpenFile(writer, ptr, reader, workingfile, cb)
+ 	}
+ 
+ 	if err != nil {
+@@ -162,12 +190,17 @@ func (f *GitFilter) readLocalFile(writer io.Writer, ptr *Pointer, mediafile stri
+ 	}
+ 	defer reader.Close()
+ 
+-	if ptr.Size == 0 {
+-		if stat, _ := os.Stat(mediafile); stat != nil {
+-			ptr.Size = stat.Size()
+-		}
++	info, err := reader.Stat()
++	if err != nil {
++		return 0, err
++	}
++	if info.Size() != ptr.Size {
++		return 0, sizeConflict(ptr.Oid, ptr.Size, info.Size())
+ 	}
++	return f.readOpenFile(writer, ptr, reader, workingfile, cb)
++}
+ 
++func (f *GitFilter) readOpenFile(writer io.Writer, ptr *Pointer, reader *os.File, workingfile string, cb tools.CopyCallback) (int64, error) {
+ 	if len(ptr.Extensions) > 0 {
+ 		registeredExts := f.cfg.Extensions()
+ 		extensions := make(map[string]config.Extension)
+diff --git a/lfs/util.go b/lfs/util.go
+index 9e1b092ac4be..c0f263012a57 100644
+--- a/lfs/util.go
++++ b/lfs/util.go
+@@ -241,6 +241,9 @@ func LinkOrCopy(cfg *config.Configuration, src, dst, oid string, size int64) err
+ 	if src == dst {
+ 		return nil
+ 	}
++	if err := CheckPointerSize(dst, oid, size); err != nil {
++		return err
++	}
+ 	if size > 0 && tools.FastGitFilesEnabled() {
+ 		in, err := os.Open(src)
+ 		if err != nil {

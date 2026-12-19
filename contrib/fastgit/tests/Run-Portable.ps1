@@ -27,6 +27,7 @@ $cases = [ordered]@{
 	Stress              = 'stress',  $exe
 	DeferredDeletes     = 'watch',   $pair
 	DeferredNtfsDeletes = 'watch',   $pair
+	PortableTrackedLinks = 'watch',  $pair
 	ClientReuse         = 'clients', $exe
 	SubmoduleReuse      = 'clients', $exe
 	CommitDiff          = 'diff',    $exe
@@ -52,6 +53,9 @@ $cases = [ordered]@{
 	PortableLfs         = 'lfs',     $bundle
 	PortableLfsCow      = 'lfs',     $pair
 	PortableLfsReuse    = 'lfs',     $bundle
+	PortableLfsSparse   = 'lfs',     $bundle
+	PortableLfsStore    = 'lfs',     $bundle
+	PortableLfsDiff     = 'lfs',     $bundle
 }
 $groups = [ordered]@{}
 foreach ($name in $cases.Keys) {

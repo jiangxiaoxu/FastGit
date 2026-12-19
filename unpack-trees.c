@@ -489,8 +489,7 @@ static int check_updates(struct unpack_trees_options *o,
 	enable_delayed_checkout(&state);
 #ifdef WITH_FASTGIT
 	if (o->fastgit_checkout)
-		state.meta.fastgit_checkout = fastgit_checkout_begin(
-			o->src_index && is_index_unborn(o->src_index));
+		state.meta.fastgit_checkout = fastgit_checkout_begin();
 #endif
 	if (pc_workers > 1)
 		init_parallel_checkout();

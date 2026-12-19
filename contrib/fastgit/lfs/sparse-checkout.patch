@@ -1,35 +1,296 @@
+diff --git a/commands/commands.go b/commands/commands.go
+index 1df0b543e860..1df1889e06df 100644
+--- a/commands/commands.go
++++ b/commands/commands.go
+@@ -387,6 +387,27 @@ func changeToWorkingCopy() {
+ 	}
+ }
+ 
++// Git resolves a relative index after repository setup. Ask it before LFS
++// changes directory so the scan and update use the same index as ls-files.
++func resolveCheckoutIndex(index string) {
++	cmd, err := subprocess.ExecCommand("git", "rev-parse", "--path-format=absolute", "--git-path", "index")
++	if err != nil {
++		ExitWithError(err)
++	}
++	cmd.Env = append(cmd.Environ(), "GIT_INDEX_FILE="+index)
++	path, err := subprocess.Output(cmd)
++	if err != nil {
++		ExitWithError(err)
++	}
++	if !filepath.IsAbs(path) {
++		Exit("Invalid Git index path %q", path)
++	}
++	if err := os.Setenv("GIT_INDEX_FILE", path); err != nil {
++		ExitWithError(err)
++	}
++	subprocess.ResetEnvironment()
++}
++
+ func canonicalizeEnvironment() {
+ 	vars := []string{"GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
+ 	for _, v := range vars {
+diff --git a/commands/run.go b/commands/run.go
+index cb1073e39b13..28cefbab1122 100644
+--- a/commands/run.go
++++ b/commands/run.go
+@@ -141,7 +141,15 @@ Simply type ` + root.Name() + ` help [path to command] for full details.`,
+ 
+ 	root.Flags().BoolVarP(&rootVersion, "version", "v", false, "")
+ 
++	index := os.Getenv("GIT_INDEX_FILE")
+ 	canonicalizeEnvironment()
++	if index != "" && !filepath.IsAbs(index) {
++		root.PersistentPreRun = func(cmd *cobra.Command, _ []string) {
++			if cmd.Name() == "checkout" || cmd.Name() == "pull" {
++				resolveCheckoutIndex(index)
++			}
++		}
++	}
+ 
+ 	cfg = config.New()
+ 
 diff --git a/git/git.go b/git/git.go
-index 9c799bd69e6c..1b35312ac987 100644
+index 9c799bd69e6c..365c204b1eb9 100644
 --- a/git/git.go
 +++ b/git/git.go
-@@ -326,7 +326,7 @@ func LsTree(ref string) (*subprocess.BufferedCmd, error) {
+@@ -313,8 +313,8 @@ func LsRemote(remote, remoteRef string) (string, error) {
+ 	return gitNoLFSSimple("ls-remote", remote, remoteRef)
+ }
  
- func LsFilesLFS() (*subprocess.BufferedCmd, error) {
+-func LsTree(ref string) (*subprocess.BufferedCmd, error) {
+-	return gitNoLFSBuffered(
++func LsTree(ref string) (*subprocess.Cmd, error) {
++	return gitNoLFS(
+ 		"ls-tree",
+ 		"-r",          // recurse
+ 		"-l",          // report object size (we'll need this)
+@@ -324,9 +324,10 @@ func LsTree(ref string) (*subprocess.BufferedCmd, error) {
+ 	)
+ }
+ 
+-func LsFilesLFS() (*subprocess.BufferedCmd, error) {
++func LsFilesLFS() (*subprocess.Cmd, error) {
  	// This requires Git 2.42.0 for `--format` with `objecttype`.
 -	return gitNoLFSBuffered(
 +	cmd, err := gitNoLFS(
++		"--no-literal-pathspecs",
  		"ls-files",
  		"--cached",
  		"--exclude-standard",
-@@ -336,6 +336,13 @@ func LsFilesLFS() (*subprocess.BufferedCmd, error) {
+@@ -336,6 +337,13 @@ func LsFilesLFS() (*subprocess.BufferedCmd, error) {
  		"--format=%(objectmode) %(objecttype) %(objectname) %(objectsize)\t%(path)",
  		":(top,attr:filter=lfs)",
  	)
 +	if err != nil {
 +		return nil, err
 +	}
-+	// Only checkout and pull use this scan. Let Git filter skip-worktree
-+	// entries in the same index snapshot, before any pointer is queued.
++	// Only checkout and pull use this scan. Select stage 0 and filter
++	// skip-worktree in one index snapshot, before any pointer is queued.
 +	cmd.Env = append(cmd.Environ(), "FASTGIT_LFS_SPARSE=1")
-+	return cmd.StartBuffered()
++	return cmd, nil
  }
  
  func ResolveRef(ref string) (*Ref, error) {
+@@ -641,8 +649,16 @@ func RewriteLocalPathAsURL(path string) string {
+ 	return fmt.Sprintf("file://%s%s", slash, filepath.ToSlash(path))
+ }
+ 
+-func UpdateIndexFromStdin() (*subprocess.Cmd, error) {
+-	return git("update-index", "-q", "--refresh", "--stdin")
++func UpdateIndexFromStdin(guard bool) (*subprocess.Cmd, error) {
++	if !guard {
++		return git("update-index", "-q", "--refresh", "--stdin")
++	}
++	cmd, err := git("update-index", "-q", "--unmerged", "--refresh", "-z", "--stdin")
++	if err != nil {
++		return nil, err
++	}
++	cmd.Env = append(cmd.Environ(), "FASTGIT_LFS_INDEX=1")
++	return cmd, nil
+ }
+ 
+ // RecentBranches returns branches with commit dates on or after the given date/time
+diff --git a/git/ls_tree_scanner.go b/git/ls_tree_scanner.go
+index 97d50127fa35..bcc452a8ae8b 100644
+--- a/git/ls_tree_scanner.go
++++ b/git/ls_tree_scanner.go
+@@ -10,21 +10,25 @@ import (
+ 
+ // An entry from ls-tree or rev-list including a blob sha and tree path
+ type TreeBlob struct {
+-	Oid      string
+-	Size     int64
+-	Mode     int32
+-	Filename string
++	Oid       string
++	Size      int64
++	Mode      int32
++	IndexMode int32
++	Filename  string
+ }
+ 
+ type LsTreeScanner struct {
+-	s    *bufio.Scanner
+-	tree *TreeBlob
++	s           *bufio.Scanner
++	tree        *TreeBlob
++	checkHeader bool
++	guardIndex  bool
+ }
+ 
+-func NewLsTreeScanner(r io.Reader) *LsTreeScanner {
++func NewLsTreeScanner(r io.Reader, index bool) *LsTreeScanner {
+ 	s := bufio.NewScanner(r)
++	s.Buffer(make([]byte, 16*1024), 256*1024)
+ 	s.Split(scanNullLines)
+-	return &LsTreeScanner{s: s}
++	return &LsTreeScanner{s: s, checkHeader: index}
+ }
+ 
+ func (s *LsTreeScanner) TreeBlob() *TreeBlob {
+@@ -32,7 +36,7 @@ func (s *LsTreeScanner) TreeBlob() *TreeBlob {
+ }
+ 
+ func (s *LsTreeScanner) Err() error {
+-	return nil
++	return s.s.Err()
+ }
+ 
+ func (s *LsTreeScanner) Scan() bool {
+@@ -43,6 +47,18 @@ func (s *LsTreeScanner) Scan() bool {
+ 
+ func (s *LsTreeScanner) next() (*TreeBlob, bool) {
+ 	hasNext := s.s.Scan()
++	// Only the first record of ls-files can opt into guarded updates.
++	// A stock Git starts with a normal record, which must not be lost.
++	if s.checkHeader {
++		s.checkHeader = false
++		if hasNext && string(s.s.Bytes()) == "fastgit-lfs-index-v1" {
++			s.guardIndex = true
++			hasNext = s.s.Scan()
++		}
++	}
++	if !hasNext {
++		return nil, false
++	}
+ 	line := s.s.Text()
+ 	parts := strings.SplitN(line, "\t", 2)
+ 	if len(parts) < 2 {
+@@ -70,7 +86,11 @@ func (s *LsTreeScanner) next() (*TreeBlob, bool) {
+ 
+ 	oid := attrs[2]
+ 	filename := parts[1]
+-	return &TreeBlob{Oid: oid, Size: sz, Mode: int32(mode), Filename: filename}, hasNext
++	t := &TreeBlob{Oid: oid, Size: sz, Mode: int32(mode), Filename: filename}
++	if s.guardIndex {
++		t.IndexMode = t.Mode
++	}
++	return t, true
+ }
+ 
+ func scanNullLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+@@ -83,9 +103,9 @@ func scanNullLines(data []byte, atEOF bool) (advance int, token []byte, err erro
+ 		return i + 1, data[0:i], nil
+ 	}
+ 
+-	// If we're at EOF, we have a final, non-terminated line. Return it.
++	// Both Git producers use -z. A partial path must never reach checkout.
+ 	if atEOF {
+-		return len(data), data, nil
++		return 0, nil, io.ErrUnexpectedEOF
+ 	}
+ 
+ 	// Request more data.
+diff --git a/git/ls_tree_scanner_test.go b/git/ls_tree_scanner_test.go
+index 4d569d1a886d..6bdf775da42b 100644
+--- a/git/ls_tree_scanner_test.go
++++ b/git/ls_tree_scanner_test.go
+@@ -1,6 +1,7 @@
+ package git
+ 
+ import (
++	"io"
+ 	"strings"
+ 	"testing"
+ 
+@@ -23,14 +24,47 @@ func assertScannerDone(t *testing.T, scanner genericScanner) {
+ }
+ 
+ func TestLsTreeParser(t *testing.T) {
+-	stdout := "100644 blob d899f6551a51cf19763c5955c7a06a2726f018e9      42	.gitattributes\000100644 blob 4d343e022e11a8618db494dc3c501e80c7e18197     126	PB SCN 16 Odhrán.wav"
+-	scanner := NewLsTreeScanner(strings.NewReader(stdout))
++	stdout := "100644 blob d899f6551a51cf19763c5955c7a06a2726f018e9      42	.gitattributes\000100644 blob 4d343e022e11a8618db494dc3c501e80c7e18197     126	PB SCN 16 Odhrán.wav\000"
++	scanner := NewLsTreeScanner(strings.NewReader(stdout), false)
+ 
+ 	assertNextTreeBlob(t, scanner, "d899f6551a51cf19763c5955c7a06a2726f018e9", ".gitattributes")
+ 	assertNextTreeBlob(t, scanner, "4d343e022e11a8618db494dc3c501e80c7e18197", "PB SCN 16 Odhrán.wav")
+ 	assertScannerDone(t, scanner)
+ }
+ 
++func TestFastGitLsTreeTruncated(t *testing.T) {
++	scanner := NewLsTreeScanner(strings.NewReader("100644 blob d899f6551a51cf19763c5955c7a06a2726f018e9 42\tpartial"), true)
++	assert.False(t, scanner.Scan())
++	assert.ErrorIs(t, scanner.Err(), io.ErrUnexpectedEOF)
++}
++
++func TestFastGitIndexHeader(t *testing.T) {
++	const header = "fastgit-lfs-index-v1\x00"
++	const row = "100755 blob d899f6551a51cf19763c5955c7a06a2726f018e9 42\tone,two\x00"
++	for _, tc := range []struct {
++		input string
++		index bool
++		modes []int32
++	}{
++		{header + row + row, true, []int32{0100755, 0100755}},
++		{row, true, []int32{0}},
++		{row + header + row, true, []int32{0, 0}},
++		{header + row, false, []int32{0}},
++		{header, true, nil},
++	} {
++		scanner := NewLsTreeScanner(strings.NewReader(tc.input), tc.index)
++		var modes []int32
++		for scanner.Scan() {
++			if blob := scanner.TreeBlob(); blob != nil {
++				assert.Equal(t, "one,two", blob.Filename)
++				modes = append(modes, blob.IndexMode)
++			}
++		}
++		assert.NoError(t, scanner.Err())
++		assert.Equal(t, tc.modes, modes)
++	}
++}
++
+ func assertNextTreeBlob(t *testing.T, scanner *LsTreeScanner, oid, filename string) {
+ 	assertNextScan(t, scanner)
+ 	b := scanner.TreeBlob()
+@@ -40,11 +74,11 @@ func assertNextTreeBlob(t *testing.T, scanner *LsTreeScanner, oid, filename stri
+ }
+ 
+ func BenchmarkLsTreeParser(b *testing.B) {
+-	stdout := "100644 blob d899f6551a51cf19763c5955c7a06a2726f018e9      42	.gitattributes\000100644 blob 4d343e022e11a8618db494dc3c501e80c7e18197     126	PB SCN 16 Odhrán.wav"
++	stdout := "100644 blob d899f6551a51cf19763c5955c7a06a2726f018e9      42	.gitattributes\000100644 blob 4d343e022e11a8618db494dc3c501e80c7e18197     126	PB SCN 16 Odhrán.wav\000"
+ 
+ 	// run the Fib function b.N times
+ 	for n := 0; n < b.N; n++ {
+-		scanner := NewLsTreeScanner(strings.NewReader(stdout))
++		scanner := NewLsTreeScanner(strings.NewReader(stdout), false)
+ 		for scanner.Scan() {
+ 		}
+ 	}
 diff --git a/lfs/gitscanner_tree.go b/lfs/gitscanner_tree.go
-index d7cd1df32084..811de17e7799 100644
+index d7cd1df32084..8e8259c84c35 100644
 --- a/lfs/gitscanner_tree.go
 +++ b/lfs/gitscanner_tree.go
-@@ -42,9 +42,13 @@ func runScanTree(cb GitScannerFoundPointer, ref string, filter *filepathfilter.F
+@@ -1,6 +1,7 @@
+ package lfs
+ 
+ import (
++	"bytes"
+ 	"io"
+ 	"path"
+ 	"path/filepath"
+@@ -42,9 +43,13 @@ func runScanTree(cb GitScannerFoundPointer, ref string, filter *filepathfilter.F
  
  func runScanLFSFiles(cb GitScannerFoundPointer, ref string, filter *filepathfilter.Filter, gitEnv, osEnv config.Environment) error {
  	var treeShas *TreeBlobChannelWrapper
@@ -45,19 +306,333 @@ index d7cd1df32084..811de17e7799 100644
  		reuse = tools.FastGitFilesEnabled()
  		treeShas, err = lsFilesBlobs(func(t *git.TreeBlob) bool {
  			return t != nil && t.Size < BlobSizeCutoff && filter.Allows(t.Filename)
-diff --git a/subprocess/subprocess.go b/subprocess/subprocess.go
-index 88808c70bb0f..c70f5a23d211 100644
---- a/subprocess/subprocess.go
-+++ b/subprocess/subprocess.go
-@@ -24,6 +24,11 @@ func BufferedExec(name string, args ...string) (*BufferedCmd, error) {
+@@ -69,10 +74,27 @@ func runScanLFSFiles(cb GitScannerFoundPointer, ref string, filter *filepathfilt
+ 		cb(p, nil)
+ 	}
+ 
+-	if err := pcw.Wait(); err != nil {
+-		cb(nil, err)
++	// Both checkout and pull handle a failed scan at the command boundary.
++	return pcw.Wait()
++}
++
++// If the object reader stops early, the producer may be blocked sending a
++// result. Stop Git, drain the channel, then wait for its pipes and process.
++func (w *TreeBlobChannelWrapper) finish(scanErr error) error {
++	if scanErr != nil {
++		_ = w.cancel()
++		for range w.Results {
++		}
+ 	}
+-	return nil
++	return errors.Join(scanErr, w.Wait())
++}
++
++func treeObjectError(oid string, err error) error {
++	if err == nil {
++		// EOF is only normal between records, never for a requested OID.
++		err = io.ErrUnexpectedEOF
++	}
++	return errors.Wrap(err, tr.Tr.Get("could not read Git object %s: %v", oid, err))
+ }
+ 
+ // catFileBatchTree() uses an ObjectDatabase from the
+@@ -85,45 +107,31 @@ func runScanLFSFiles(cb GitScannerFoundPointer, ref string, filter *filepathfilt
+ func catFileBatchTree(treeblobs *TreeBlobChannelWrapper, gitEnv, osEnv config.Environment, reuse bool) (*PointerChannelWrapper, error) {
+ 	scanner, err := NewPointerScanner(gitEnv, osEnv)
+ 	if err != nil {
+-		return nil, err
++		return nil, treeblobs.finish(err)
+ 	}
+ 	if reuse {
+ 		scanner.scanner.EnableFastGitPointerReuse()
+ 	}
+ 
+ 	pointers := make(chan *WrappedPointer, chanBufSize)
+-	errchan := make(chan error, 10) // Multiple errors possible
++	errchan := make(chan error, 1)
+ 
+ 	go func() {
+-		hasNext := true
++		var scanErr error
+ 		for t := range treeblobs.Results {
+-			hasNext = scanner.Scan(t.Oid)
++			if !scanner.Scan(t.Oid) {
++				scanErr = treeObjectError(t.Oid, scanner.Err())
++				break
++			}
+ 
+ 			if p := scanner.Pointer(); p != nil {
+ 				p.Name = t.Filename
++				p.IndexMode = t.IndexMode
+ 				pointers <- p
+ 			}
+-
+-			if err := scanner.Err(); err != nil {
+-				errchan <- err
+-			}
+-
+-			if !hasNext {
+-				break
+-			}
+-		}
+-
+-		// If the scanner quit early, we may still have treeblobs to
+-		// read, so waiting for it to close will cause a deadlock.
+-		if hasNext {
+-			// Deal with nested error from incoming treeblobs
+-			err := treeblobs.Wait()
+-			if err != nil {
+-				errchan <- err
+-			}
+ 		}
+ 
+-		if err = scanner.Close(); err != nil {
++		if err := errors.Join(treeblobs.finish(scanErr), scanner.Close()); err != nil {
+ 			errchan <- err
+ 		}
+ 
+@@ -138,70 +146,83 @@ func catFileBatchTree(treeblobs *TreeBlobChannelWrapper, gitEnv, osEnv config.En
+ // The returned channel will be sent these blobs which should be sent to catFileBatchTree
+ // for final check & conversion to Pointer
+ func lsTreeBlobs(ref string, predicate func(*git.TreeBlob) bool) (*TreeBlobChannelWrapper, error) {
+-	return lsBlobs(func() (*subprocess.BufferedCmd, error) {
++	return lsBlobs("ls-tree", func() (*subprocess.Cmd, error) {
+ 		return git.LsTree(ref)
+ 	}, predicate)
+ }
+ 
+-func lsBlobs(backend func() (*subprocess.BufferedCmd, error), predicate func(*git.TreeBlob) bool) (*TreeBlobChannelWrapper, error) {
++func lsBlobs(command string, backend func() (*subprocess.Cmd, error), predicate func(*git.TreeBlob) bool) (*TreeBlobChannelWrapper, error) {
+ 	cmd, err := backend()
  	if err != nil {
  		return nil, err
  	}
-+	return cmd.StartBuffered()
+ 
+-	cmd.Stdin.Close()
++	// Let os/exec drain stderr concurrently and join its copier in Wait.
++	// A subprocess.Cmd.Wait closes manually requested pipes before waiting.
++	var stderr bytes.Buffer
++	cmd.Stderr = &stderr
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		return nil, err
++	}
++	if err := cmd.Start(); err != nil {
++		stdout.Close()
++		return nil, err
++	}
+ 
+ 	blobs := make(chan git.TreeBlob, chanBufSize)
+ 	errchan := make(chan error, 1)
+ 
+ 	go func() {
+-		scanner := git.NewLsTreeScanner(cmd.Stdout)
++		scanner := git.NewLsTreeScanner(stdout, command == "ls-files")
+ 		for scanner.Scan() {
+ 			if t := scanner.TreeBlob(); predicate(t) {
+ 				blobs <- *t
+ 			}
+ 		}
+ 
+-		stderr, _ := io.ReadAll(cmd.Stderr)
+-		err := cmd.Wait()
+-		if err != nil {
+-			errchan <- errors.New(tr.Tr.Get("error in `git ls-tree`: %v %v", err, string(stderr)))
++		if scanner.Err() != nil {
++			_ = cmd.Process.Kill()
++		}
++		if err := errors.Join(scanner.Err(), cmd.Wait()); err != nil {
++			errchan <- errors.New(tr.Tr.Get("error in `git %s`: %v %v", command, err, stderr.String()))
+ 		}
+ 		close(blobs)
+ 		close(errchan)
+ 	}()
+ 
+-	return NewTreeBlobChannelWrapper(blobs, errchan), nil
++	return NewTreeBlobChannelWrapper(blobs, errchan, cmd.Process.Kill), nil
+ }
+ 
+ // Use ls-files at ref to find a list of candidate tree blobs which might be lfs files
+ // The returned channel will be sent these blobs which should be sent to catFileBatchTree
+ // for final check & conversion to Pointer
+ func lsFilesBlobs(predicate func(*git.TreeBlob) bool) (*TreeBlobChannelWrapper, error) {
+-	return lsBlobs(func() (*subprocess.BufferedCmd, error) {
+-		return git.LsFilesLFS()
+-	}, predicate)
++	return lsBlobs("ls-files", git.LsFilesLFS, predicate)
+ }
+ 
+-func catFileBatchTreeForPointers(treeblobs *TreeBlobChannelWrapper, gitEnv, osEnv config.Environment) (map[string]*WrappedPointer, *filepathfilter.Filter, error) {
++func catFileBatchTreeForPointers(treeblobs *TreeBlobChannelWrapper, gitEnv, osEnv config.Environment) (_ map[string]*WrappedPointer, _ *filepathfilter.Filter, err error) {
+ 	pscanner, err := NewPointerScanner(gitEnv, osEnv)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	defer func() { err = errors.Join(err, pscanner.Close()) }()
+ 	oscanner, err := git.NewObjectScanner(gitEnv, osEnv)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	defer func() { err = errors.Join(err, oscanner.Close()) }()
+ 
+ 	pointers := make(map[string]*WrappedPointer)
+ 
+ 	paths := make([]gitattr.AttributePath, 0)
+ 	processor := gitattr.NewMacroProcessor()
+ 
+-	hasNext := true
+ 	for t := range treeblobs.Results {
+ 		if path.Base(t.Filename) == ".gitattributes" {
+-			hasNext = oscanner.Scan(t.Oid)
++			if !oscanner.Scan(t.Oid) {
++				return nil, nil, treeObjectError(t.Oid, oscanner.Err())
++			}
+ 
+ 			if rdr := oscanner.Contents(); rdr != nil {
+ 				paths = append(paths, gitattr.AttrPathsFromReader(
+@@ -212,12 +233,10 @@ func catFileBatchTreeForPointers(treeblobs *TreeBlobChannelWrapper, gitEnv, osEn
+ 					t.Filename == ".gitattributes", // Read macros from the top-level attributes
+ 				)...)
+ 			}
+-
+-			if err := oscanner.Err(); err != nil {
+-				return nil, nil, err
+-			}
+ 		} else if t.Size < BlobSizeCutoff {
+-			hasNext = pscanner.Scan(t.Oid)
++			if !pscanner.Scan(t.Oid) {
++				return nil, nil, treeObjectError(t.Oid, pscanner.Err())
++			}
+ 
+ 			// It's intentional that we insert nil for
+ 			// non-pointers; we want to keep track of them
+@@ -227,34 +246,9 @@ func catFileBatchTreeForPointers(treeblobs *TreeBlobChannelWrapper, gitEnv, osEn
+ 				p.Name = t.Filename
+ 			}
+ 			pointers[t.Filename] = p
+-
+-			if err := pscanner.Err(); err != nil {
+-				return nil, nil, err
+-			}
+ 		} else {
+ 			pointers[t.Filename] = nil
+ 		}
+-
+-		if !hasNext {
+-			break
+-		}
+-	}
+-
+-	// If the scanner quit early, we may still have treeblobs to
+-	// read, so waiting for it to close will cause a deadlock.
+-	if hasNext {
+-		// Deal with nested error from incoming treeblobs
+-		err := treeblobs.Wait()
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-	}
+-
+-	if err = pscanner.Close(); err != nil {
+-		return nil, nil, err
+-	}
+-	if err = oscanner.Close(); err != nil {
+-		return nil, nil, err
+ 	}
+ 
+ 	includes := make([]filepathfilter.Pattern, 0, len(paths))
+@@ -282,7 +276,7 @@ func runScanTreeForPointers(cb GitScannerFoundPointer, tree string, gitEnv, osEn
+ 	}
+ 
+ 	pointers, filter, err := catFileBatchTreeForPointers(treeShas, gitEnv, osEnv)
+-	if err != nil {
++	if err := treeShas.finish(err); err != nil {
+ 		return err
+ 	}
+ 
+diff --git a/lfs/scanner_test.go b/lfs/scanner_test.go
+index 23c513bcb4a4..3d25a9d31a9c 100644
+--- a/lfs/scanner_test.go
++++ b/lfs/scanner_test.go
+@@ -1,13 +1,46 @@
+ package lfs
+ 
+ import (
++	"context"
++	"io"
++	"os"
++	"os/exec"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/git-lfs/git-lfs/v3/filepathfilter"
++	"github.com/git-lfs/git-lfs/v3/git"
++	"github.com/git-lfs/git-lfs/v3/subprocess"
+ 	"github.com/stretchr/testify/assert"
+ )
+ 
++func TestFastGitLsBlobsCleanup(t *testing.T) {
++	if os.Getenv("FASTGIT_TEST_LS_BLOBS") == "1" {
++		// Fill stderr before writing more records than the consumer accepts.
++		io.WriteString(os.Stderr, strings.Repeat("!", 256*1024))
++		io.WriteString(os.Stdout, strings.Repeat("100644 blob "+strings.Repeat("1", 40)+" 1\tfile\x00", chanBufSize+2))
++		os.Exit(0)
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFastGitLsBlobsCleanup$")
++	cmd.Env = append(os.Environ(), "FASTGIT_TEST_LS_BLOBS=1")
++	stream, err := lsBlobs("ls-files", func() (*subprocess.Cmd, error) {
++		return &subprocess.Cmd{Cmd: cmd}, nil
++	}, func(t *git.TreeBlob) bool { return t != nil })
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := <-stream.Results; !ok {
++		t.Fatalf("missing first record: %v", stream.Wait())
++	}
++	assert.ErrorIs(t, stream.finish(io.ErrUnexpectedEOF), io.ErrUnexpectedEOF)
++	assert.NotNil(t, cmd.ProcessState)
++	assert.NoError(t, ctx.Err())
 +}
 +
-+// StartBuffered starts a prepared command with the same pipes as BufferedExec.
-+func (cmd *Cmd) StartBuffered() (*BufferedCmd, error) {
- 	stdout, err := cmd.StdoutPipe()
- 	if err != nil {
- 		return nil, err
+ var (
+ 	pointerParseLogOutput = `lfs-commit-sha: 637908bf28b38ab238e1b5e6a5bfbfb2e513a0df 07d571b413957508679042e45508af5945b3f1e5
+ 
+diff --git a/lfs/scanner.go b/lfs/scanner.go
+index bd9a41595361..e5fe3d4ee549 100644
+--- a/lfs/scanner.go
++++ b/lfs/scanner.go
+@@ -23,10 +23,11 @@ const (
+ // and the file name associated with the object, taken from the
+ // rev-list output.
+ type WrappedPointer struct {
+-	Sha1    string
+-	Name    string
+-	SrcName string
+-	Status  string
++	Sha1      string
++	Name      string
++	SrcName   string
++	Status    string
++	IndexMode int32 // Nonzero only after the guarded ls-files header.
+ 	*Pointer
+ }
+ 
+@@ -95,10 +96,11 @@ func NewStringChannelWrapper(stringChan <-chan string, errorChan <-chan error) *
+ type TreeBlobChannelWrapper struct {
+ 	*tools.BaseChannelWrapper
+ 	Results <-chan git.TreeBlob
++	cancel  func() error
+ }
+ 
+ // Construct a new channel wrapper for TreeBlob
+ // Caller can use s.Results directly for normal processing then call Wait() to finish & check for errors
+-func NewTreeBlobChannelWrapper(treeBlobChan <-chan git.TreeBlob, errorChan <-chan error) *TreeBlobChannelWrapper {
+-	return &TreeBlobChannelWrapper{tools.NewBaseChannelWrapper(errorChan), treeBlobChan}
++func NewTreeBlobChannelWrapper(treeBlobChan <-chan git.TreeBlob, errorChan <-chan error, cancel func() error) *TreeBlobChannelWrapper {
++	return &TreeBlobChannelWrapper{tools.NewBaseChannelWrapper(errorChan), treeBlobChan, cancel}
+ }

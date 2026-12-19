@@ -51,8 +51,10 @@ change the stored bytes.
 Git LFS computes the SHA-256 of new content. A diff preview can reuse
 the resulting pointer in the same command. For ReFS files of at least
 1 MiB, a subsequent `git add` can reuse the digest for up to three
-minutes if the local object is still available. If FastGit cannot
-verify that the file stayed unchanged, Git LFS hashes it again.
+minutes if FastGit can verify that both the worktree file and the
+local object on the same volume stayed unchanged. Otherwise Git LFS
+hashes the file again. If an existing object fails verification,
+`git add` reports the error and leaves that object in place.
 
 In a GUI such as SourceGit, select this distribution's `git.exe`.
 The normal Git commands can then use the worktree cache and block
@@ -81,17 +83,28 @@ The usual skip behavior also applies across volumes, on other file
 systems, with custom filters or LFS extensions, and for temporary diff
 and merge inputs.
 
-`git lfs checkout` uses only local objects. `git lfs pull` downloads
-missing objects before checking them out. Both can expand matching
-pointers in place and leave modified files alone. FastGit trusts local
-objects of the expected size. Use `git lfs fsck` to detect corruption
-that leaves the object size unchanged.
+`git lfs checkout` skips objects missing from the local store.
+`git lfs pull` can download them. Both commands leave edited files
+and unresolved conflicts alone. To export the other side of a conflict,
+use `git lfs checkout --to <output> --theirs <path>`.
 
 On any file system, both LFS commands skip paths that Git marks
 `skip-worktree` (`S` in `git ls-files -t`), even with
 `FASTGIT_LFS_COW=0`. An explicit checkout path or `git lfs pull --include`
 cannot override that flag. A selected path can still require the same
 object. Use `git lfs fetch` to download objects without checking them out.
+
+Before expanding a pointer, `git lfs checkout` and `git lfs pull`
+verify the object's size and SHA-256. If verification fails, the
+pointer stays intact. If you stage a different blob or mode during
+a transfer, the index update stops and preserves your staged change.
+Scan, write and index errors return a nonzero exit status. Files
+already expanded can remain in the worktree.
+
+Ordinary Git checkout can use a local object of the expected size
+without hashing it. Use `git lfs fsck` to check for corruption.
+If a pointer gives the wrong size for a valid local object, Git LFS
+reports the error and keeps the object.
 
 ### Batch writes and volume flushes
 
@@ -212,9 +225,10 @@ metadata requires journal coverage and file IDs. Without the journal,
 FastGit also skips directory reuse on ReFS. A monitoring gap discards
 the cache. Git may need to scan again on the next request.
 
-The initial preload uses the same directory metadata as Git's FSCache.
-On NTFS, writing through another hard link can leave that metadata
-stale. To check a suspected discrepancy without either cache, use
+FastGit only reuses a tracked file's clean status across commands after
+confirming it has a single link. Git's own FSCache can still use stale
+directory metadata during a write through another hard link. To check
+a suspected discrepancy without either cache, use
 `git -c core.fscache=false -c core.untrackedCache=false -c core.fsmonitor=false --no-optional-locks status`
 with `FASTGIT_BYPASS=1` set for that command.
 

@@ -1,5 +1,5 @@
 diff --git a/commands/command_filter_process.go b/commands/command_filter_process.go
-index 0eeae0997861..4abf0120de0b 100644
+index 0eeae0997861..a4fac5ef4989 100644
 --- a/commands/command_filter_process.go
 +++ b/commands/command_filter_process.go
 @@ -5,6 +5,7 @@ import (
@@ -20,7 +20,7 @@ index 0eeae0997861..4abf0120de0b 100644
 +		return skip && fastGitCheckoutAllowed(cfg, filterSmudgeSkip)
 +	})
 +	caps, err := s.NegotiateCapabilities(func() bool {
-+		return fastGitLocalAllowed(cfg, skip && !checkout())
++		return fastGitLocalPolicy(cfg, skip && !checkout()) && fastGitDefaultStore(cfg)
 +	})
  	if err != nil {
  		ExitWithError(err)
@@ -107,15 +107,17 @@ index c47770ceeda8..e14033297653 100644
  	}
 diff --git a/commands/fastgit.go b/commands/fastgit.go
 new file mode 100644
-index 000000000000..4a7eef5c4596
+index 000000000000..6175da5a3f01 100644
 --- /dev/null
 +++ b/commands/fastgit.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,115 @@
 +package commands
 +
 +import (
 +	"io"
 +	"os"
++	"path/filepath"
++	"strings"
 +
 +	"github.com/git-lfs/git-lfs/v3/config"
 +	"github.com/git-lfs/git-lfs/v3/git"
@@ -125,12 +127,43 @@ index 000000000000..4a7eef5c4596
 +
 +// Local smudge skips per-path requests only for ordinary, untransformed
 +// objects in the default store. A miss still goes through the normal filter.
-+func fastGitLocalAllowed(c *config.Configuration, skip bool) bool {
++func fastGitLocalPolicy(c *config.Configuration, skip bool) bool {
 +	_, storage := c.Git.Get("lfs.storage")
 +	progress, _ := c.Os.Get("GIT_LFS_PROGRESS")
 +	return !skip && !storage && progress == "" && !c.AutoDetectRemoteEnabled() &&
 +		len(c.FetchIncludePaths()) == 0 && len(c.FetchExcludePaths()) == 0 &&
 +		len(c.Extensions()) == 0 && !c.Git.Bool("lfs.largefilewarning", !git.IsGitVersionAtLeast("2.34.0"))
++}
++
++// Git honors GIT_COMMON_DIR and always follows commondir. LFS ignores the
++// override and may keep a private worktree store if it has an objects dir.
++// Check once at negotiation. Ambiguous stores still use per-file offers.
++func fastGitDefaultStore(c *config.Configuration) bool {
++	if _, override := c.Os.Get("GIT_COMMON_DIR"); override {
++		return false
++	}
++	gitDir := c.LocalGitDir()
++	if !filepath.IsAbs(gitDir) {
++		return false
++	}
++	common := gitDir
++	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
++	if err == nil {
++		// Git strips only line endings, while LFS trims all whitespace.
++		common = strings.TrimRight(string(data), "\r\n")
++		if common == "" || strings.ContainsRune(common, 0) {
++			return false
++		}
++		if !filepath.IsAbs(common) {
++			if os.IsPathSeparator(common[0]) || filepath.VolumeName(common) != "" {
++				return false
++			}
++			common = filepath.Join(gitDir, common)
++		}
++	} else if !os.IsNotExist(err) {
++		return false
++	}
++	return filepath.Join(common, "lfs") == c.LFSStorageDir()
 +}
 +
 +func cleanFilterRequest(gf *lfs.GitFilter, s *git.FilterProcessScanner, to io.Writer, fastGitFiles bool) (*lfs.Pointer, error) {
@@ -271,10 +304,10 @@ index 000000000000..a5492223c19f
 +}
 diff --git a/commands/fastgit_windows_test.go b/commands/fastgit_windows_test.go
 new file mode 100644
-index 000000000000..7e3ffa4d129b
+index 000000000000..b76fbdc0ec9c 100644
 --- /dev/null
 +++ b/commands/fastgit_windows_test.go
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,147 @@
 +package commands
 +
 +import (
@@ -314,7 +347,40 @@ index 000000000000..7e3ffa4d129b
 +			if tc.progress {
 +				v.Os = map[string][]string{"GIT_LFS_PROGRESS": {"progress.log"}}
 +			}
-+			require.Equal(t, tc.allowed, fastGitLocalAllowed(config.NewFrom(v), tc.skip))
++			require.Equal(t, tc.allowed, fastGitLocalPolicy(config.NewFrom(v), tc.skip))
++		})
++	}
++}
++
++func TestFastGitDefaultStore(t *testing.T) {
++	for _, tc := range []struct {
++		name, redirect                    string
++		override, privateObjects, allowed bool
++	}{
++		{"ordinary", "", false, false, true},
++		{"override", "", true, false, false},
++		{"linked", "../..\r\n", false, false, true},
++		{"private objects", "../..\n", false, true, false},
++		{"leading space", " ../..\n", false, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			root := t.TempDir()
++			gitDir := filepath.Join(root, "worktrees", "linked")
++			require.NoError(t, os.MkdirAll(gitDir, 0755))
++			if tc.redirect != "" {
++				require.NoError(t, os.WriteFile(filepath.Join(gitDir, "commondir"), []byte(tc.redirect), 0644))
++			}
++			if tc.privateObjects {
++				require.NoError(t, os.Mkdir(filepath.Join(gitDir, "objects"), 0755))
++			}
++			v := config.Values{}
++			if tc.override {
++				v.Os = map[string][]string{"GIT_COMMON_DIR": {root}}
++			}
++			env := config.NewFrom(v)
++			c := config.NewIn(root, gitDir)
++			c.Os, c.Git = env.Os, env.Git
++			require.Equal(t, tc.allowed, fastGitDefaultStore(c))
 +		})
 +	}
 +}

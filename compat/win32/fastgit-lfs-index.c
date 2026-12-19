@@ -100,39 +100,34 @@ static int matches_pointer(const struct cache_entry *ce, const struct lfs_index_
 	return oideq(&blob, &ce->oid);
 }
 
-const struct cache_entry *fastgit_lfs_index_next(struct fastgit_lfs_index *index,
-						const char *path, struct stat *st)
+int fastgit_lfs_index_next(struct fastgit_lfs_index *index,
+			    const struct cache_entry *ce, struct stat *st)
 {
 	const struct lfs_index_slot *shared = &index->slots[index->line++ % LFS_INDEX_SLOTS];
 	struct index_state *istate = the_repository->index;
-	const struct cache_entry *ce;
+	const char *path = ce->name;
 	struct lfs_index_slot slot;
 	FILE_ID_INFO id;
 	wchar_t name[MAX_LONG_PATH];
 	HANDLE file;
-	int pos, ok, len;
+	int ok;
 
 	if (__atomic_load_n(&shared->seq, __ATOMIC_ACQUIRE) != index->line)
-		return NULL;
+		return 0;
 	memcpy(&slot, shared, sizeof(slot));
-	len = strlen(path);
-	pos = index_name_pos(istate, path, len);
-	if (pos < 0)
-		return NULL;
-	ce = istate->cache[pos];
 	if (ce_stage(ce) || !S_ISREG(ce->ce_mode) ||
 	    (ce->ce_flags & (CE_SKIP_WORKTREE | CE_VALID | CE_INTENT_TO_ADD)) ||
 	    slot.size <= 0 ||
-	    !verify_path(path, ce->ce_mode) || has_symlink_leading_path(path, len) ||
+	    !verify_path(path, ce->ce_mode) || has_symlink_leading_path(path, ce_namelen(ce)) ||
 	    !matches_pointer(ce, &slot) || !fastgit_lfs_plain_filter(istate, path) ||
 	    xutftowcs_long_path(name, path) < 0)
-		return NULL;
+		return 0;
 
 	file = CreateFileW(name, FILE_READ_ATTRIBUTES, FILE_SHARE_READ |
 			   FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
 			   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
 	if (file == INVALID_HANDLE_VALUE)
-		return NULL;
+		return 0;
 	ok = GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) &&
 		!memcmp(&id, &slot.id, sizeof(id)) &&
 		!mingw_get_file_info_by_handle(file, st) &&
@@ -143,10 +138,10 @@ const struct cache_entry *fastgit_lfs_index_next(struct fastgit_lfs_index *index
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
 	if (!ok || __atomic_load_n(&shared->seq, __ATOMIC_ACQUIRE) != index->line ||
 	    WaitForSingleObject(index->writer, 0) != WAIT_TIMEOUT)
-		return NULL;
+		return 0;
 	index->hits++;
 	index->bytes += slot.size;
-	return ce;
+	return 1;
 }
 
 void fastgit_lfs_index_end(struct fastgit_lfs_index *index)

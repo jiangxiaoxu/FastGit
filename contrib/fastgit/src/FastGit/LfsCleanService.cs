@@ -9,16 +9,20 @@ internal static partial class Service
     private static readonly Lazy<string[]> LfsBuild = new(() =>
     {
         string[] hashes = File.ReadAllLines(Git.BuildFile);
-        return hashes.Length == 4 && hashes.All(hash =>
-            hash.Length == 64 && hash.All(char.IsAsciiHexDigit)) ? hashes : [];
-    });
+        if (hashes.Length != 4 || hashes.Any(hash =>
+            hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)))
+            throw new IOException("Invalid FastGit build fingerprint.");
+        return hashes;
+    }, LazyThreadSafetyMode.PublicationOnly);
 
-    internal static int LfsClean(string root, string path, Span<byte> record, bool allowFill)
+    internal static int LfsClean(string root, string path, Span<byte> record, bool allowFill,
+        string? mediaPath)
     {
         Guid ticket = new(record[32..48]);
-        if (!allowFill && ticket != default || LfsBuild.Value.Length == 0) return 0;
+        if (!allowFill && ticket != default || (ticket == default) != (mediaPath == null)) return 0;
+        _ = LfsBuild.Value;
         var reply = Exchange(root, allowFill ? ServiceCommand.LfsClean : ServiceCommand.LfsLookup,
-            LfsCleanCache.Encode(path, record), default, out _, ticket);
+            LfsCleanCache.Encode(path, record, mediaPath), default, out _, ticket);
         if (reply == null) return 0;
         if (ticket != default) return 1;
         if (reply.Data.Length == 16)
@@ -27,7 +31,7 @@ internal static partial class Service
             reply.Data.CopyTo(record[32..48]);
             return 2;
         }
-        reply.Data.CopyTo(record[48..80]);
+        reply.Data.CopyTo(record[48..LfsCleanCache.RecordSize]);
         return 1;
     }
 
@@ -40,27 +44,41 @@ internal static partial class Service
 
     private static string LfsImage => Path.Combine(Git.InstallRoot!, @"ucrt64\bin\git-lfs.exe");
 
-    // Hash the installed filter once per daemon, never once per file.
-    private static readonly Lazy<bool> LfsVerified = new(() =>
+    private static bool VerifyLfsImage()
     {
-        if (LfsBuild.Value.Length == 0) return false;
         using var image = File.OpenRead(LfsImage);
         return Convert.ToHexString(SHA256.HashData(image)) == LfsBuild.Value[3];
-    });
+    }
 
-    private static bool LfsClient(int pid)
+    // The service has a single consumer. Keep a successful volume and image
+    // check for its lifetime, but allow transient failures to recover.
+    internal sealed class LfsVerification(Func<bool> verify)
     {
-        try
+        private bool verified;
+        private long retryAt;
+
+        internal bool Check(long now)
         {
-            return IsImage(pid, LfsImage) &&
-                !File.Exists(Path.Combine(Git.InstallRoot!, ".fastgit-update", "pending")) &&
-                LfsVerified.Value;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
+            if (verified) return true;
+            if (now < retryAt) return false;
+            try
+            {
+                if (verify()) return verified = true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            retryAt = now + HealthIntervalMs;
             return false;
         }
     }
+
+    private static bool LfsClient(int pid) => IsImage(pid, LfsImage) &&
+        !File.Exists(Path.Combine(Git.InstallRoot!, ".fastgit-update", "pending"));
+
+    // Image preparation and CreateProcess can block in the OS. Never let
+    // those synchronous calls extend the filter's wait for an observation.
+    internal static Task<bool> StartLfsAsync(string root, CancellationToken token,
+        Func<string, CancellationToken, bool> start) =>
+        Task.Run(() => start(root, token), token).WaitAsync(token);
 
     private static bool IsImage(int pid, string expected)
     {

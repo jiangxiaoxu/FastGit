@@ -48,6 +48,7 @@ struct thread_data {
 	int t2_nr_lstat;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan;
+	struct fastgit_lookup lookup;
 #endif
 };
 
@@ -108,7 +109,7 @@ static void *preload_thread(void *_data)
 		p->t2_nr_lstat++;
 #ifdef WITH_FASTGIT
 		if (p->scan) {
-			if (fscache_lstat_file(ce->name, &st, id))
+			if (fscache_lstat_file(ce->name, &st, id, &p->lookup.parent))
 				continue;
 		} else
 #endif
@@ -119,7 +120,7 @@ static void *preload_thread(void *_data)
 		ce_mark_uptodate(ce);
 #ifdef WITH_FASTGIT
 		if (p->scan)
-			fastgit_record_preload(p->scan, cep - index->cache - 1, id);
+			fastgit_record_preload(p->scan, cep - index->cache - 1, id, &p->lookup);
 #endif
 		mark_fsmonitor_valid(index, ce);
 	} while (--nr > 0);
@@ -147,6 +148,7 @@ void preload_index(struct index_state *index,
 	unsigned int entries = index->cache_nr;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan;
+	unsigned int by_parent = 0;
 #endif
 
 	repo_config_get_bool(index->repo, "core.preloadindex", &core_preload_index);
@@ -225,9 +227,14 @@ void preload_index(struct index_state *index,
 		if (pthread_join(p->pthread, NULL))
 			die("unable to join threaded lstat");
 		t2_sum_lstat += p->t2_nr_lstat;
+#ifdef WITH_FASTGIT
+		by_parent += p->lookup.by_name;
+#endif
 	}
 	stop_progress(&pd.progress);
 #ifdef WITH_FASTGIT
+	if (by_parent)
+		trace2_data_intmax("fastgit", index->repo, "tracked/by_parent", by_parent);
 	if (scan)
 		fastgit_end_preload(scan, t2_sum_lstat);
 #endif

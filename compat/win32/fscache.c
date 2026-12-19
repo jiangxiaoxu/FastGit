@@ -32,6 +32,8 @@ struct fscache {
 	volatile LONG prefetch_stop;
 	size_t prefetch_remaining;
 	int collect_file_ids;
+	HANDLE parent;
+	const struct fsentry *parent_list;
 #endif
 	struct mem_pool mem_pool;
 	unsigned int lstat_requests;
@@ -217,6 +219,15 @@ struct file_id_tail {
 	unsigned char id[16];
 	WCHAR name[FLEX_ARRAY];
 };
+
+static void release_parent(struct fscache *cache)
+{
+	if (cache->parent) {
+		CloseHandle(cache->parent);
+		cache->parent = NULL;
+		cache->parent_list = NULL;
+	}
+}
 #endif
 
 /* Allocate an entry from either directory information class. */
@@ -463,6 +474,16 @@ retry:
 		di = (PFILE_FULL_DIR_INFORMATION)(((PUCHAR)di) + di->NextEntryOffset);
 	}
 
+#ifdef WITH_FASTGIT
+	/* The next tracked entries usually share this exact parent. Borrow
+	 * its handle for leaf lookups only until the next enumeration. */
+	if (info == FILE_ID_EXTD_CLASS) {
+		release_parent(cache);
+		cache->parent = h;
+		cache->parent_list = list;
+		return list;
+	}
+#endif
 	CloseHandle(h);
 	return list;
 
@@ -616,6 +637,9 @@ static void fscache_add(struct fscache *cache, struct fsentry *fse)
  */
 static void fscache_clear(struct fscache *cache)
 {
+#ifdef WITH_FASTGIT
+	release_parent(cache);
+#endif
 	mem_pool_discard(&cache->mem_pool, 0);
 	mem_pool_init(&cache->mem_pool, 0);
 	hashmap_clear(&cache->map);
@@ -815,6 +839,9 @@ void fscache_disable(void)
 	cache->enabled--;
 	if (!cache->enabled) {
 		TlsSetValue(dwTlsIndex, NULL);
+#ifdef WITH_FASTGIT
+		release_parent(cache);
+#endif
 		trace_printf_key(&trace_fscache, "fscache_disable: lstat %u, opendir %u, "
 			"total requests/misses %u/%u\n",
 			cache->lstat_requests, cache->opendir_requests,
@@ -859,7 +886,8 @@ void fscache_flush(void)
  * mingw_lstat.
  */
 static int do_fscache_lstat(const char *filename, struct stat *st,
-			    int *coherent MAYBE_UNUSED, unsigned char *id MAYBE_UNUSED)
+			    int *coherent MAYBE_UNUSED, unsigned char *id MAYBE_UNUSED,
+			    HANDLE *parent MAYBE_UNUSED)
 {
 	int dirlen, base, len;
 #pragma GCC diagnostic push
@@ -925,8 +953,11 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 	    !strcmp(fse->dirent.d_name, key[1].u.ent.dirent.d_name)) {
 		if (coherent && fse->coherent_directory && S_ISDIR(st->st_mode))
 			*coherent = 1;
-		if (id && cache->collect_file_ids && fse->has_file_id && S_ISREG(st->st_mode))
+		if (id && cache->collect_file_ids && fse->has_file_id && S_ISREG(st->st_mode)) {
 			memcpy(id, fse->dirent.d_name + fse->len + 1, 16);
+			if (fse->list == cache->parent_list)
+				*parent = cache->parent;
+		}
 	}
 #endif
 	/* don't forget to release fsentry */
@@ -936,7 +967,7 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 
 int fscache_lstat(const char *filename, struct stat *st)
 {
-	return do_fscache_lstat(filename, st, NULL, NULL);
+	return do_fscache_lstat(filename, st, NULL, NULL, NULL);
 }
 
 #ifdef WITH_FASTGIT
@@ -948,12 +979,14 @@ void fscache_collect_file_ids(void)
 		cache->collect_file_ids = 1;
 }
 
-int fscache_lstat_file(const char *filename, struct stat *st, unsigned char id[16])
+int fscache_lstat_file(const char *filename, struct stat *st,
+		       unsigned char id[16], HANDLE *parent)
 {
 	memset(id, 0, 16);
+	*parent = NULL;
 	if (lstat != fscache_lstat)
 		return lstat(filename, st);
-	return do_fscache_lstat(filename, st, NULL, id);
+	return do_fscache_lstat(filename, st, NULL, id, parent);
 }
 
 int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent)
@@ -961,7 +994,7 @@ int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent
 	*coherent = 0;
 	if (lstat != fscache_lstat)
 		return lstat(filename, st);
-	return do_fscache_lstat(filename, st, coherent, NULL);
+	return do_fscache_lstat(filename, st, coherent, NULL, NULL);
 }
 #endif
 
@@ -1094,6 +1127,9 @@ void fscache_merge(struct fscache *dest)
 	if (!cache)
 		BUG("fscache_merge() called on a thread where fscache has not been initialized");
 
+#ifdef WITH_FASTGIT
+	release_parent(cache);
+#endif
 	TlsSetValue(dwTlsIndex, NULL);
 	trace_printf_key(&trace_fscache, "fscache_merge: lstat %u, opendir %u, "
 		"total requests/misses %u/%u\n",

@@ -2,7 +2,7 @@ diff --git a/commands/fastgit_checkout_file_other.go b/commands/fastgit_checkout
 new file mode 100644
 --- /dev/null
 +++ b/commands/fastgit_checkout_file_other.go
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +//go:build !windows
 +
 +package commands
@@ -13,14 +13,16 @@ new file mode 100644
 +	"github.com/git-lfs/git-lfs/v3/lfs"
 +)
 +
-+func fastGitCheckoutFile(string, *lfs.WrappedPointer, chan struct{}) (*os.File, bool, error) {
++type fastGitCheckoutMedia struct{}
++
++func fastGitCheckoutFile(string, *lfs.WrappedPointer, chan struct{}, *fastGitCheckoutMedia) (*os.File, bool, error) {
 +	return nil, false, nil
 +}
 diff --git a/commands/fastgit_checkout_file_windows.go b/commands/fastgit_checkout_file_windows.go
 new file mode 100644
 --- /dev/null
 +++ b/commands/fastgit_checkout_file_windows.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,141 @@
 +package commands
 +
 +import (
@@ -29,11 +31,55 @@ new file mode 100644
 +	"io"
 +	"os"
 +	"path/filepath"
++	"sync"
 +
 +	"github.com/git-lfs/git-lfs/v3/lfs"
 +	"github.com/git-lfs/git-lfs/v3/tools"
++	"github.com/rubyist/tracerx"
 +	"golang.org/x/sys/windows"
 +)
++
++type fastGitCheckoutMedia struct {
++	pending sync.Map
++}
++
++type checkoutMediaKey struct {
++	id   [24]byte
++	oid  string
++	size int64
++}
++
++type checkoutMediaCheck struct {
++	done chan struct{}
++	err  error
++}
++
++// Both callers already exclude writers. Sharing a result is safe only
++// while their handles to this exact object overlap. Drop it before the
++// first caller can release its handle, even on error.
++func (m *fastGitCheckoutMedia) verify(in *os.File, oid string, size int64) error {
++	if size < 1<<20 {
++		return tools.VerifyFastGitMedia(in, oid, size)
++	}
++	id, err := fastGitMediaID(in)
++	if err != nil {
++		return tools.VerifyFastGitMedia(in, oid, size)
++	}
++	key := checkoutMediaKey{id, oid, size}
++	check := &checkoutMediaCheck{done: make(chan struct{})}
++	if other, found := m.pending.LoadOrStore(key, check); found {
++		first := other.(*checkoutMediaCheck)
++		<-first.done
++		if first.err == nil {
++			tracerx.Printf("fastgit-lfs: media reused=%d", size)
++		}
++		return first.err
++	}
++	check.err = tools.VerifyFastGitMedia(in, oid, size)
++	m.pending.Delete(key)
++	close(check.done)
++	return check.err
++}
 +
 +func openFastGitCheckoutFile(name string, access, share uint32) (*os.File, windows.ByHandleFileInformation) {
 +	var info windows.ByHandleFileInformation
@@ -58,7 +104,7 @@ new file mode 100644
 +// Keep the same handle from pointer validation through index refresh.
 +// Readers may share it, but writes and deletion are denied until the
 +// caller closes it. Shared links need the normal remove-and-create path.
-+func fastGitCheckoutFile(src string, p *lfs.WrappedPointer, lanes chan struct{}) (held *os.File, handled bool, err error) {
++func fastGitCheckoutFile(src string, p *lfs.WrappedPointer, lanes chan struct{}, checks *fastGitCheckoutMedia) (held *os.File, handled bool, err error) {
 +	name, err := filepath.Localize(p.Name)
 +	if err != nil {
 +		return nil, false, nil
@@ -107,6 +153,11 @@ new file mode 100644
 +			return nil, false, nil
 +		}
 +	}
++	// A matching pointer only identifies the requested object. Verify
++	// the handle we will clone before touching the worktree or index.
++	if err := checks.verify(in, p.Oid, p.Size); err != nil {
++		return nil, true, err
++	}
 +	sparse := media.FileAttributes&windows.FILE_ATTRIBUTE_SPARSE_FILE != 0
 +	if err := tools.FastGitCheckoutContents(dst, in, p.Size, sparse, lanes, raw); err != nil {
 +		return nil, true, err
@@ -117,7 +168,7 @@ diff --git a/commands/fastgit_checkout_file_windows_test.go b/commands/fastgit_c
 new file mode 100644
 --- /dev/null
 +++ b/commands/fastgit_checkout_file_windows_test.go
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,173 @@
 +package commands
 +
 +import (
@@ -140,6 +191,7 @@ new file mode 100644
 +	p := &lfs.WrappedPointer{Name: dst, Pointer: lfs.NewPointer(fmt.Sprintf("%x", sha256.Sum256(data)), int64(len(data)), nil)}
 +	raw := []byte(p.Encoded())
 +	lanes := make(chan struct{}, 1)
++	var checks fastGitCheckoutMedia
 +	path, err := windows.UTF16PtrFromString(dst)
 +	require.NoError(t, err)
 +	probe := func(access uint32) error {
@@ -153,7 +205,7 @@ new file mode 100644
 +	}
 +	check := func(want bool, expected []byte) {
 +		t.Helper()
-+		held, ok, err := fastGitCheckoutFile(src, p, lanes)
++		held, ok, err := fastGitCheckoutFile(src, p, lanes, &checks)
 +		if held != nil {
 +			defer func() { require.NoError(t, held.Close()) }()
 +		}
@@ -187,6 +239,19 @@ new file mode 100644
 +		check(false, raw)
 +		return
 +	}
++
++	bad := bytes.Clone(data)
++	bad[len(bad)-1] ^= 1
++	require.NoError(t, os.WriteFile(src, bad, 0644))
++	held, handled, err := fastGitCheckoutFile(src, p, lanes, &checks)
++	require.Error(t, err)
++	require.True(t, handled)
++	require.Nil(t, held)
++	require.NoError(t, probe(windows.GENERIC_WRITE|windows.DELETE))
++	checkRaw, err := os.ReadFile(dst)
++	require.NoError(t, err)
++	require.Equal(t, raw, checkRaw)
++	require.NoError(t, os.WriteFile(src, data, 0644))
 +
 +	for _, other := range [][]byte{
 +		[]byte("local edits"),
@@ -247,6 +312,35 @@ new file mode 100644
 +			check(true, tc.content)
 +		}
 +	}
++}
++
++func TestFastGitCheckoutMedia(t *testing.T) {
++	// A failed check is shared only with readers of this file, never
++	// another file of equal size or a later open of the same name.
++	data := make([]byte, 1<<20)
++	oid := fmt.Sprintf("%x", sha256.Sum256(data))
++	size := int64(len(data))
++	open := func() *os.File {
++		f, err := os.CreateTemp(t.TempDir(), "media")
++		require.NoError(t, err)
++		require.NoError(t, f.Truncate(size))
++		t.Cleanup(func() { f.Close() })
++		return f
++	}
++	first, other := open(), open()
++	id, err := fastGitMediaID(first)
++	require.NoError(t, err)
++	key := checkoutMediaKey{id, oid, size}
++	var checks fastGitCheckoutMedia
++	failed := &checkoutMediaCheck{done: make(chan struct{}), err: os.ErrInvalid}
++	close(failed.done)
++	checks.pending.Store(key, failed)
++	require.ErrorIs(t, checks.verify(first, oid, size), os.ErrInvalid)
++	require.NoError(t, checks.verify(other, oid, size))
++	checks.pending.Delete(key)
++	require.NoError(t, checks.verify(first, oid, size))
++	_, found := checks.pending.Load(key)
++	require.False(t, found)
 +}
 diff --git a/tools/fastgit_checkout_windows.go b/tools/fastgit_checkout_windows.go
 new file mode 100644

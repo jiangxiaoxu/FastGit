@@ -13,9 +13,9 @@ internal static unsafe partial class NativeClient
 
     private static volatile bool lfsUnavailable;
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_lfs_clean_v1")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_lfs_clean_v2")]
     public static int LfsClean(char* dllPath, char* worktree, char* relativePath, byte* record,
-        int allowFill)
+        int allowFill, char* mediaPath)
     {
         try
         {
@@ -31,14 +31,17 @@ internal static unsafe partial class NativeClient
 
             string root = new(worktree);
             string path = new string(relativePath).Replace('\\', '/');
-            var bytes = new Span<byte>(record, 80);
+            var bytes = new Span<byte>(record, LfsCleanCache.RecordSize);
             if (!Path.IsPathFullyQualified(root) || root[1] != ':' ||
                 !LfsCleanCache.ValidPath(path) || ReadInt64LittleEndian(bytes[24..]) < 1024 * 1024)
                 return 0;
             root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
             if (JournalFence.GetVolumeFormat(root) != "ReFS") return 0;
+            string? media = mediaPath == null ? null : new string(mediaPath).Replace('/', '\\');
+            if (media != null && !LfsCleanCache.ValidMedia(media, bytes[48..],
+                ReadUInt64LittleEndian(bytes))) return 0;
             Git.InstallRoot = install;
-            return Service.LfsClean(root, path, bytes, allowFill == 1);
+            return Service.LfsClean(root, path, bytes, allowFill == 1, media);
         }
         catch (Exception error) when (error is TimeoutException or OperationCanceledException or
             IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)

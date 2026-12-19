@@ -1,50 +1,213 @@
 diff --git a/commands/command_checkout.go b/commands/command_checkout.go
-index e5ac08a0f13f..0fcbc73403f4 100644
+index e5ac08a0f13f..5ec04a70ead8 100644
 --- a/commands/command_checkout.go
 +++ b/commands/command_checkout.go
-@@ -92,17 +92,16 @@ func checkoutCommand(cmd *cobra.Command, args []string) {
- 	}
+@@ -70,39 +70,35 @@ func checkoutCommand(cmd *cobra.Command, args []string) {
+ 		tasklog.ForceProgress(cfg.ForceProgress()),
+ 	)
+ 	meter := tq.NewMeter(cfg)
++	meter.Pause()
+ 	meter.Direction = tq.Checkout
+ 	meter.Logger = meter.LoggerFromEnv(cfg.Os)
+ 	logger.Enqueue(meter)
+-	chgitscanner := lfs.NewGitScanner(cfg, func(p *lfs.WrappedPointer, err error) {
+-		if err != nil {
+-			LoggedError(err, tr.Tr.Get("Scanner error: %s", err))
+-			return
+-		}
+-
++	filter := filepathfilter.New(rootedPathPatterns, nil, filepathfilter.GitIgnore, cfg.Git)
++	err = scanCheckout(ref.Sha, filter, func(p *lfs.WrappedPointer) {
+ 		totalBytes += p.Size
+ 		meter.Add(p.Size)
+ 		meter.StartTransfer(p.Name)
+ 		pointers = append(pointers, p)
+ 	})
  
- 	meter.Start()
-+	singleCheckout.Start(func(p *lfs.WrappedPointer) {
-+		meter.TransferBytes("checkout", p.Name, p.Size, totalBytes, int(p.Size))
-+		meter.FinishTransfer(p.Name)
-+	})
- 	for _, p := range pointers {
- 		singleCheckout.Run(p)
+-	chgitscanner.Filter = filepathfilter.New(rootedPathPatterns, nil, filepathfilter.GitIgnore, cfg.Git)
+-
+-	if err := chgitscanner.ScanLFSFiles(ref.Sha, nil); err != nil {
+-		ExitWithError(err)
+-	}
+-
+-	meter.Start()
+-	for _, p := range pointers {
+-		singleCheckout.Run(p)
 -
 -		// not strictly correct (parallel) but we don't have a callback & it's just local
 -		// plus only 1 slot in channel so it'll block & be close
 -		meter.TransferBytes("checkout", p.Name, p.Size, totalBytes, int(p.Size))
 -		meter.FinishTransfer(p.Name)
--	}
--
-+	}
-+
-+	singleCheckout.Close()
++	if err == nil {
++		meter.Start()
++		singleCheckout.Start(func(p *lfs.WrappedPointer) {
++			meter.TransferBytes("checkout", p.Name, p.Size, totalBytes, int(p.Size))
++			meter.FinishTransfer(p.Name)
++		})
++		for _, p := range pointers {
++			singleCheckout.Run(p)
++		}
+ 	}
+ 
++	err = errors.Join(err, singleCheckout.Close())
  	meter.Finish()
 -	singleCheckout.Close()
++	logger.Close()
++	if err != nil {
++		ExitWithError(err)
++	}
  }
  
  func checkoutConflict(file string, stage git.IndexStage) {
+@@ -141,20 +137,22 @@ func checkoutConflict(file string, stage git.IndexStage) {
+ 	}
+ 
+ 	if !scanner.Scan(ref.Sha) {
++		scanner.Close()
+ 		Exit(tr.Tr.Get("Could not find object %q", ref.Sha))
+ 	}
+ 
+ 	ptr, err := lfs.DecodePointer(scanner.Contents())
++	err = errors.Join(err, scanner.Close())
+ 	if err != nil {
+ 		Exit(tr.Tr.Get("Could not find decoder pointer for object %q: %v", ref.Sha, err))
+ 	}
+ 
+ 	p := &lfs.WrappedPointer{Name: file, Pointer: ptr}
+ 
+-	if err := singleCheckout.RunToPath(p, checkoutTo); err != nil {
++	err = singleCheckout.RunToPath(p, checkoutTo)
++	if err = errors.Join(err, singleCheckout.Close()); err != nil {
+ 		Exit(tr.Tr.Get("Error checking out %v to %q: %v", ref.Sha, checkoutTo, err))
+ 	}
+-	singleCheckout.Close()
+ }
+ 
+ func whichCheckout() (stage git.IndexStage, err error) {
 diff --git a/commands/command_pull.go b/commands/command_pull.go
-index ea9c23c3d0f6..080a3b646156 100644
+index ea9c23c3d0f6..8f0cd15973e1 100644
 --- a/commands/command_pull.go
 +++ b/commands/command_pull.go
-@@ -49,6 +49,7 @@ func pull(filter *filepathfilter.Filter) {
+@@ -1,6 +1,7 @@
+ package commands
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"sync"
+@@ -12,6 +13,7 @@ import (
+ 	"github.com/git-lfs/git-lfs/v3/tasklog"
+ 	"github.com/git-lfs/git-lfs/v3/tq"
+ 	"github.com/git-lfs/git-lfs/v3/tr"
++	"github.com/mattn/go-isatty"
+ 	"github.com/rubyist/tracerx"
+ 	"github.com/spf13/cobra"
+ )
+@@ -38,24 +40,23 @@ func pull(filter *filepathfilter.Filter) {
+ 		Panic(err, tr.Tr.Get("Could not pull"))
+ 	}
+ 
+-	pointers := newPointerMap()
+-	logger := tasklog.NewLogger(os.Stdout,
+-		tasklog.ForceProgress(cfg.ForceProgress()),
+-	)
+-	meter := tq.NewMeter(cfg)
+-	meter.Logger = meter.LoggerFromEnv(cfg.Os)
+-	logger.Enqueue(meter)
+ 	remote := cfg.Remote()
  
  	// will chdir to root of working tree, if one exists
  	singleCheckout := newSingleCheckout(cfg.Git, remote)
 +	singleCheckout.Start(nil)
++	// Closing a tasklog logger emits a final line even on a non-terminal.
++	// Keep ordinary redirected pull output quiet.
++	var logger *tasklog.Logger
++	if force := cfg.ForceProgress(); force || isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd()) {
++		logger = tasklog.NewLogger(os.Stdout, tasklog.ForceProgress(force))
++	}
++	meter := tq.NewMeter(cfg)
++	meter.Logger = meter.LoggerFromEnv(cfg.Os)
++	logger.Enqueue(meter)
  	q := newDownloadQueue(singleCheckout.Manifest(), remote, tq.WithProgress(meter))
- 	gitscanner := lfs.NewGitScanner(cfg, func(p *lfs.WrappedPointer, err error) {
- 		if err != nil {
+-	gitscanner := lfs.NewGitScanner(cfg, func(p *lfs.WrappedPointer, err error) {
+-		if err != nil {
+-			LoggedError(err, tr.Tr.Get("Scanner error: %s", err))
+-			return
+-		}
+-
++	pointers := newPointerMap()
++	enqueue := func(p *lfs.WrappedPointer) {
+ 		if pointers.Seen(p) {
+ 			return
+ 		}
+@@ -67,13 +68,16 @@ func pull(filter *filepathfilter.Filter) {
+ 			return
+ 		}
+ 
+-		meter.Add(p.Size)
+-		tracerx.Printf("fetch %v [%v]", p.Name, p.Oid)
+-		pointers.Add(p)
+-		q.Add(downloadTransfer(p))
+-	})
+-
+-	gitscanner.Filter = filter
++		// A rejected transfer has no watcher event. Do not hide a later
++		// valid pointer for the same OID behind that failed request.
++		name, path, oid, size, missing, err := downloadTransfer(p)
++		if err == nil {
++			meter.Add(p.Size)
++			tracerx.Printf("fetch %v [%v]", p.Name, p.Oid)
++			pointers.Add(p)
++		}
++		q.Add(name, path, oid, size, missing, err)
++	}
+ 
+ 	dlwatch := q.Watch()
+ 	var wg sync.WaitGroup
+@@ -89,17 +93,21 @@ func pull(filter *filepathfilter.Filter) {
+ 	}()
+ 
+ 	processQueue := time.Now()
+-	if err := gitscanner.ScanLFSFiles(ref.Sha, nil); err != nil {
+-		singleCheckout.Close()
+-		ExitWithError(err)
+-	}
++	err = scanCheckout(ref.Sha, filter, enqueue)
+ 
++	// Even a failed scan may have queued transfers. Wait closes the
++	// watcher, which must finish submitting before checkout can drain.
+ 	meter.Start()
+ 	q.Wait()
+ 	wg.Wait()
+ 	tracerx.PerformanceSince("process queue", processQueue)
+ 
+-	singleCheckout.Close()
++	err = errors.Join(err, singleCheckout.Close())
++	meter.Finish()
++	logger.Close()
++	if err != nil {
++		FullError(err)
++	}
+ 
+ 	success := true
+ 	for _, err := range q.Errors() {
+@@ -112,6 +120,9 @@ func pull(filter *filepathfilter.Filter) {
+ 		e := c.Endpoints.Endpoint("download", remote)
+ 		Exit(tr.Tr.Get("Failed to fetch some objects from '%s'", e.Url))
+ 	}
++	if err != nil {
++		ExitWithCode(2)
++	}
+ 
+ 	if singleCheckout.Skip() {
+ 		fmt.Println(tr.Tr.Get("Skipping object checkout, Git LFS is not installed for this repository.\nConsider installing it with 'git lfs install'."))
 diff --git a/commands/fastgit_checkout.go b/commands/fastgit_checkout.go
 new file mode 100644
-index 000000000000..d46549d064e0
+index 000000000000..67d67adfc703
 --- /dev/null
 +++ b/commands/fastgit_checkout.go
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,223 @@
 +package commands
 +
 +import (
@@ -119,6 +282,7 @@ index 000000000000..d46549d064e0
 +		c.gitIndexer.largeFileWarning = cfg.Git.Bool("lfs.largefilewarning", !git.IsGitVersionAtLeast("2.34.0"))
 +	}
 +	store := cfg.Filesystem()
++	var media fastGitCheckoutMedia
 +	c.batch = newFastGitCheckout(func(p *lfs.WrappedPointer, lanes chan struct{}) (*os.File, bool, error) {
 +		if p.Size <= 0 || len(p.Extensions) != 0 || p.Oid == fs.EmptyObjectSHA256 {
 +			return nil, false, nil
@@ -126,7 +290,7 @@ index 000000000000..d46549d064e0
 +		if err := tools.NewDirWalkerForFile("", p.Name, cfg).Walk(); err != nil {
 +			return nil, false, nil
 +		}
-+		dst, handled, err := fastGitCheckoutFile(store.ObjectPathname(p.Oid), p, lanes)
++		dst, handled, err := fastGitCheckoutFile(store.ObjectPathname(p.Oid), p, lanes, &media)
 +		if dst != nil && !c.gitIndexer.canProve(p) {
 +			return nil, true, dst.Close()
 +		}
@@ -179,7 +343,6 @@ index 000000000000..d46549d064e0
 +	q.mu.Lock()
 +	defer q.mu.Unlock()
 +	if q.work == nil {
-+		// A scanner failure can close checkout before the watcher stops.
 +		return
 +	}
 +
@@ -232,20 +395,6 @@ index 000000000000..d46549d064e0
 +	}
 +}
 +
-+// Panic exits the process immediately. Finish all writes already submitted
-+// before a fatal indexer error leaves the current commit callback.
-+func (q *fastGitCheckout) discardPending() {
-+	for i := 1; i < q.pending; i++ {
-+		result := <-q.slots[(q.head+i)%len(q.slots)].done
-+		if result.dst != nil {
-+			result.dst.Close()
-+		}
-+	}
-+	if q.volume != nil {
-+		q.volume.Close()
-+	}
-+}
-+
 +func (q *fastGitCheckout) flush() {
 +	if q.volume == nil {
 +		return
@@ -284,10 +433,10 @@ index 000000000000..d46549d064e0
 +}
 diff --git a/commands/fastgit_checkout_test.go b/commands/fastgit_checkout_test.go
 new file mode 100644
-index 000000000000..5ec74a79eb03
+index 000000000000..f7d51524aadf
 --- /dev/null
 +++ b/commands/fastgit_checkout_test.go
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,299 @@
 +package commands
 +
 +import (
@@ -295,13 +444,54 @@ index 000000000000..5ec74a79eb03
 +	"io"
 +	"os"
 +	"strconv"
++	"strings"
 +	"testing"
 +	"testing/synctest"
 +
++	lfserrors "github.com/git-lfs/git-lfs/v3/errors"
 +	"github.com/git-lfs/git-lfs/v3/lfs"
 +	"github.com/stretchr/testify/assert"
 +	"github.com/stretchr/testify/require"
 +)
++
++func TestFastGitCheckoutErrors(t *testing.T) {
++	writeErr := errors.New("partial write")
++	indexErr := errors.New("indexer failed")
++	var retired []string
++	i := &gitIndexer{}
++	waits := 0
++	i.wait = func() error {
++		waits++
++		require.Equal(t, []string{"first", "second"}, retired)
++		i.output.WriteString("index diagnostic\n")
++		return indexErr
++	}
++	c := &singleCheckout{gitIndexer: i, hasWorkTree: true}
++	c.progress = func(p *lfs.WrappedPointer) { retired = append(retired, p.Name) }
++	c.batch = newFastGitCheckout(func(p *lfs.WrappedPointer, _ chan struct{}) (*os.File, bool, error) {
++		if p.Name == "first" {
++			return nil, true, writeErr
++		}
++		return nil, true, nil
++	}, c.commit, nil)
++	c.Run(&lfs.WrappedPointer{Name: "first"})
++	c.Run(&lfs.WrappedPointer{Name: "second"})
++	err := c.Close()
++	require.ErrorIs(t, err, writeErr)
++	require.ErrorIs(t, err, indexErr)
++	require.ErrorContains(t, err, "first")
++	require.Equal(t, 1, strings.Count(err.Error(), "index diagnostic"))
++	require.Equal(t, 1, waits)
++	require.Zero(t, c.batch.pending)
++	require.Equal(t, 1, c.batch.local)
++}
++
++func TestFastGitCheckoutSkipped(t *testing.T) {
++	c := &singleCheckout{gitIndexer: &gitIndexer{}}
++	c.finish(&lfs.WrappedPointer{Name: "missing"}, nil, lfserrors.NewDownloadDeclinedError(nil, "missing"))
++	require.NoError(t, c.Close())
++	require.NoError(t, (&noOpCheckout{}).Close())
++}
 +
 +func TestFastGitCheckoutPool(t *testing.T) {
 +	synctest.Test(t, func(t *testing.T) {
@@ -472,6 +662,37 @@ index 000000000000..5ec74a79eb03
 +	require.False(t, i.canProve(p))
 +}
 +
++type checkoutIndexBuffer struct{ strings.Builder }
++
++func (*checkoutIndexBuffer) Close() error { return nil }
++
++func TestFastGitIndexerProtocol(t *testing.T) {
++	sha1, sha256 := strings.Repeat("a", 40), strings.Repeat("b", 64)
++	for _, tc := range []struct {
++		mode            int32
++		oid, name, want string
++	}{
++		{0, sha1, "dir/a,b", "dir/a,b\n"},
++		{0o100644, sha1, "dir/a,b", "100644," + sha1 + ",dir/a,b\x00"},
++		{0o100755, sha256, "x\ty\nz", "100755," + sha256 + ",x\ty\nz\x00"},
++	} {
++		input := &checkoutIndexBuffer{}
++		i := &gitIndexer{guard: tc.mode != 0, input: input, wait: func() error { return nil }}
++		p := &lfs.WrappedPointer{IndexMode: tc.mode, Sha1: tc.oid, Name: tc.name}
++		require.NoError(t, i.Add(p, nil))
++		if tc.mode == 0 {
++			p.IndexMode = 0o100644
++		} else {
++			p.IndexMode = 0
++		}
++		require.ErrorContains(t, i.Add(p, nil), "protocol")
++		p.IndexMode = tc.mode
++		require.NoError(t, i.Add(p, nil))
++		require.NoError(t, i.Close())
++		require.Equal(t, tc.want+tc.want, input.String())
++	}
++}
++
 +type brokenIndexInput struct{ writes, closes int }
 +
 +func (w *brokenIndexInput) Write([]byte) (int, error) {
@@ -516,39 +737,86 @@ index 000000000000..5ec74a79eb03
 +	}
 +}
 diff --git a/commands/pull.go b/commands/pull.go
-index 923217afdcfb..e991035f37ac 100644
+index 923217afdcfb..5f385235f147 100644
 --- a/commands/pull.go
 +++ b/commands/pull.go
-@@ -11,7 +11,6 @@ import (
+@@ -2,21 +2,41 @@ package commands
+ 
+ import (
+ 	"bytes"
++	"fmt"
+ 	"io"
+ 	"os"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 
+ 	"github.com/git-lfs/git-lfs/v3/config"
  	"github.com/git-lfs/git-lfs/v3/errors"
++	"github.com/git-lfs/git-lfs/v3/filepathfilter"
  	"github.com/git-lfs/git-lfs/v3/git"
  	"github.com/git-lfs/git-lfs/v3/lfs"
 -	"github.com/git-lfs/git-lfs/v3/subprocess"
  	"github.com/git-lfs/git-lfs/v3/tools"
  	"github.com/git-lfs/git-lfs/v3/tq"
  	"github.com/git-lfs/git-lfs/v3/tr"
-@@ -48,6 +47,7 @@ func newSingleCheckout(gitEnv config.Environment, remote string) abstractCheckou
+ )
+ 
++// Scan callbacks run on the scanning goroutine. Defer diagnostics until
++// transfers, checkout workers and the indexer have finished.
++func scanCheckout(sha string, filter *filepathfilter.Filter, found func(*lfs.WrappedPointer)) error {
++	var callbackErr error
++	scanner := lfs.NewGitScanner(cfg, func(p *lfs.WrappedPointer, err error) {
++		if err != nil {
++			callbackErr = err
++		} else if callbackErr == nil {
++			found(p)
++		}
++	})
++	scanner.Filter = filter
++	if err := scanner.ScanLFSFiles(sha, nil); err != nil {
++		return err
++	}
++	return callbackErr
++}
++
+ // Handles the process of checking out a single file, and updating the git
+ // index.
+ // Note that the current working directory will be changed to the root
+@@ -32,8 +52,7 @@ func newSingleCheckout(gitEnv config.Environment, remote string) abstractCheckou
+ 	hasWorkTree := workingDir != ""
+ 	if hasWorkTree {
+ 		if err := os.Chdir(workingDir); err != nil {
+-			FullError(errors.Wrap(err, tr.Tr.Get("Checkout error trying to change directory: %s", workingDir)))
+-			hasWorkTree = false
++			ExitWithError(errors.Wrap(err, tr.Tr.Get("Checkout error trying to change directory: %s", workingDir)))
+ 		}
+ 	}
+ 
+@@ -48,13 +67,18 @@ func newSingleCheckout(gitEnv config.Environment, remote string) abstractCheckou
  type abstractCheckout interface {
  	Manifest() tq.Manifest
  	Skip() bool
 +	Start(progress func(*lfs.WrappedPointer))
  	Run(*lfs.WrappedPointer)
  	RunToPath(*lfs.WrappedPointer, string) error
- 	Close()
-@@ -55,6 +55,8 @@ type abstractCheckout interface {
+-	Close()
++	Close() error
+ }
  
  type singleCheckout struct {
  	gitIndexer  *gitIndexer
 +	batch       *fastGitCheckout
 +	progress    func(*lfs.WrappedPointer)
++	errMu       sync.Mutex
++	errs        []error
  	hasWorkTree bool
  	manifest    tq.Manifest
  	remote      string
-@@ -75,7 +77,26 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+@@ -75,14 +99,40 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
  	if !c.hasWorkTree {
  		return
  	}
--
 +	if c.batch != nil {
 +		c.batch.enqueue(p)
 +	} else {
@@ -567,12 +835,51 @@ index 923217afdcfb..e991035f37ac 100644
 +		c.progress(p)
 +	}
 +}
+ 
++// The pull scanner and download watcher can both run serial fallback.
++func (c *singleCheckout) fail(err error) {
++	c.errMu.Lock()
++	c.errs = append(c.errs, err)
++	c.errMu.Unlock()
++}
 +
 +func (c *singleCheckout) runSerial(p *lfs.WrappedPointer) {
  	dirWalker := tools.NewDirWalkerForFile("", p.Name, cfg)
  	err := dirWalker.Walk()
  
-@@ -126,7 +147,14 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 	var filepointer *lfs.Pointer
+ 	if err != nil {
+ 		if !os.IsNotExist(err) {
+-			LoggedError(err, tr.Tr.Get("Checkout error trying to check path for %q: %s", p.Name, err))
++			c.fail(errors.New(tr.Tr.Get("Checkout error trying to check path for %q: %s", p.Name, err)))
+ 			return
+ 		}
+ 	} else {
+@@ -94,7 +144,7 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 		if os.IsNotExist(err) {
+ 			output, err := git.DiffIndexWithPaths("HEAD", true, []string{p.Name})
+ 			if err != nil {
+-				LoggedError(err, tr.Tr.Get("Checkout error trying to run diff-index: %s", err))
++				c.fail(errors.New(tr.Tr.Get("Checkout error trying to run diff-index: %s", err)))
+ 				return
+ 			}
+ 			if strings.HasPrefix(output, ":100644 000000 ") || strings.HasPrefix(output, ":100755 000000 ") {
+@@ -108,7 +158,7 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 				return
+ 			}
+ 
+-			LoggedError(err, tr.Tr.Get("Checkout error for %q: %s", p.Name, err))
++			c.fail(errors.New(tr.Tr.Get("Checkout error for %q: %s", p.Name, err)))
+ 			return
+ 		}
+ 	}
+@@ -121,24 +171,32 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 
+ 	if err != nil && os.IsNotExist(err) {
+ 		if err := dirWalker.WalkAndCreate(); err != nil {
+-			LoggedError(err, tr.Tr.Get("Checkout error trying to create path for %q: %s", p.Name, err))
++			c.fail(errors.New(tr.Tr.Get("Checkout error trying to create path for %q: %s", p.Name, err)))
+ 			return
  		}
  	}
  
@@ -587,31 +894,50 @@ index 923217afdcfb..e991035f37ac 100644
 +		}
  		if errors.IsDownloadDeclinedError(err) {
  			// acceptable error, data not local (fetch not run or include/exclude)
++			c.errMu.Lock()
  			Error(tr.Tr.Get("Skipped checkout for %q, content not local. Use fetch to download.", p.Name))
-@@ -136,8 +164,10 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
++			c.errMu.Unlock()
+ 		} else {
+-			FullError(errors.Wrap(err, tr.Tr.Get("could not check out %q", p.Name)))
++			c.fail(fmt.Errorf("%s: %w", tr.Tr.Get("could not check out %q", p.Name), err))
+ 		}
  		return
  	}
  
 -	// errors are only returned when the gitIndexer is starting a new cmd
 -	if err := c.gitIndexer.Add(p.Name); err != nil {
+-		Panic(err, tr.Tr.Get("Could not update the index"))
 +	if err := c.gitIndexer.Add(p, dst); err != nil {
-+		if c.batch != nil {
-+			c.batch.discardPending()
-+		}
- 		Panic(err, tr.Tr.Get("Could not update the index"))
++		c.fail(fmt.Errorf("%s: %w", tr.Tr.Get("Could not update the index"), err))
  	}
  }
-@@ -150,6 +180,9 @@ func (c *singleCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
+ 
+@@ -146,13 +204,21 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ // not perform any sort of sanity checking or add the path to the index.
+ func (c *singleCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
+ 	gitfilter := lfs.NewGitFilter(cfg)
+-	return gitfilter.SmudgeToFile(path, p, false, c.manifest, nil)
++	return gitfilter.SmudgeToFile(path, p)
  }
  
- func (c *singleCheckout) Close() {
+-func (c *singleCheckout) Close() {
++func (c *singleCheckout) Close() error {
 +	if c.batch != nil {
 +		c.batch.close()
 +	}
  	if err := c.gitIndexer.Close(); err != nil {
- 		LoggedError(err, "%s\n%s", tr.Tr.Get("Error updating the Git index:"), c.gitIndexer.Output())
+-		LoggedError(err, "%s\n%s", tr.Tr.Get("Error updating the Git index:"), c.gitIndexer.Output())
++		message := tr.Tr.Get("Error updating the Git index:")
++		if output := strings.TrimSpace(c.gitIndexer.Output()); output != "" {
++			message += " " + output
++		}
++		c.fail(fmt.Errorf("%s %w", message, err))
  	}
-@@ -175,45 +208,87 @@ func (c *noOpCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
++	return errors.Join(c.errs...)
+ }
+ 
+ type noOpCheckout struct {
+@@ -175,45 +241,110 @@ func (c *noOpCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
  	return nil
  }
  
@@ -619,7 +945,7 @@ index 923217afdcfb..e991035f37ac 100644
 -func (c *noOpCheckout) Close()                    {}
 +func (c *noOpCheckout) Start(func(*lfs.WrappedPointer)) {}
 +func (c *noOpCheckout) Run(p *lfs.WrappedPointer)       {}
-+func (c *noOpCheckout) Close()                          {}
++func (c *noOpCheckout) Close() error                    { return nil }
  
  // Don't fire up the update-index command until we have at least one file to
  // give it. Otherwise git interprets the lack of arguments to mean param-less update-index
@@ -630,10 +956,9 @@ index 923217afdcfb..e991035f37ac 100644
 -	input  io.WriteCloser
 -	output bytes.Buffer
 -	mu     sync.Mutex
--}
--
--func (i *gitIndexer) Add(path string) error {
 +	fastGit          bool
++	guard            bool
++	record           []byte
 +	largeFileWarning bool
 +	proofs           fastGitIndex
 +	wait             func() error
@@ -644,8 +969,8 @@ index 923217afdcfb..e991035f37ac 100644
 +	mu               sync.Mutex
 +}
 +
-+func (i *gitIndexer) start() error {
-+	cmd, err := git.UpdateIndexFromStdin()
++func (i *gitIndexer) start(guard bool) error {
++	cmd, err := git.UpdateIndexFromStdin(guard)
 +	if err != nil {
 +		return err
 +	}
@@ -655,7 +980,7 @@ index 923217afdcfb..e991035f37ac 100644
 +	if err != nil {
 +		return err
 +	}
-+	if i.fastGit {
++	if guard && i.fastGit {
 +		if token := i.proofs.open(); token != "" {
 +			// ExecCommand caches its environment across children.
 +			cmd.Env = append(cmd.Environ(), token)
@@ -666,11 +991,12 @@ index 923217afdcfb..e991035f37ac 100644
 +		i.proofs.close()
 +		return err
 +	}
-+	i.wait, i.input = cmd.Wait, stdin
++	i.guard, i.wait, i.input = guard, cmd.Wait, stdin
 +	return nil
-+}
-+
-+// Add owns dst. Only startup errors are fatal. A child that stops reading
+ }
+ 
+-func (i *gitIndexer) Add(path string) error {
++// Add owns dst and reports startup errors once. A child that stops reading
 +// must not interrupt later checkouts or be restarted for the next path.
 +func (i *gitIndexer) Add(p *lfs.WrappedPointer, dst *os.File) error {
  	i.mu.Lock()
@@ -680,8 +1006,9 @@ index 923217afdcfb..e991035f37ac 100644
 -		// Fire up the update-index command
 -		cmd, err := git.UpdateIndexFromStdin()
 -		if err != nil {
++	guard := p.IndexMode != 0
 +	if i.wait == nil && !i.closed {
-+		if err := i.start(); err != nil {
++		if err := i.start(guard); err != nil {
 +			i.closed = true
 +			if dst != nil {
 +				dst.Close()
@@ -693,29 +1020,45 @@ index 923217afdcfb..e991035f37ac 100644
 -		stdin, err := cmd.StdinPipe()
 -		if err != nil {
 -			return err
--		}
--		err = cmd.Start()
--		if err != nil {
--			return err
--		}
--		i.cmd = cmd
--		i.input = stdin
--	}
--
--	i.input.Write([]byte(path + "\n"))
 +	}
 +	if i.input == nil {
 +		if dst != nil {
 +			dst.Close()
-+		}
+ 		}
+-		err = cmd.Start()
+-		if err != nil {
+-			return err
 +		return nil
 +	}
 +
-+	// Publish one slot per line, including paths without a handle.
++	if guard != i.guard {
++		if dst != nil {
++			dst.Close()
+ 		}
+-		i.cmd = cmd
+-		i.input = stdin
++		return fmt.Errorf("inconsistent Git LFS index protocol for %q", p.Name)
+ 	}
+ 
+-	i.input.Write([]byte(path + "\n"))
++	// Only a cooperating ls-files supplies IndexMode. Give update-index
++	// the scanned mode and Git blob ID to check under the index lock.
++	record := i.record[:0]
++	end := byte('\n')
++	if guard {
++		record = strconv.AppendInt(record, int64(p.IndexMode), 8)
++		record = append(record, ',')
++		record = append(record, p.Sha1...)
++		record = append(record, ',')
++		end = 0
++	}
++	record = append(record, p.Name...)
++	i.record = append(record, end)
++
++	// Publish one slot per record, including paths without a handle.
 +	i.proofs.publish(dst, p)
-+	line := []byte(p.Name + "\n")
-+	n, err := i.input.Write(line)
-+	if err == nil && n != len(line) {
++	n, err := i.input.Write(i.record)
++	if err == nil && n != len(i.record) {
 +		err = io.ErrShortWrite
 +	}
 +	if err != nil {
@@ -727,7 +1070,7 @@ index 923217afdcfb..e991035f37ac 100644
  	return nil
  }
  
-@@ -225,13 +300,20 @@ func (i *gitIndexer) Close() error {
+@@ -225,13 +356,20 @@ func (i *gitIndexer) Close() error {
  	i.mu.Lock()
  	defer i.mu.Unlock()
  
@@ -737,22 +1080,20 @@ index 923217afdcfb..e991035f37ac 100644
 +	i.closed = true
 +	defer i.proofs.close()
  	if i.input != nil {
- 		i.input.Close()
--	}
+-		i.input.Close()
++		i.writeErr = i.input.Close()
++		i.input = nil
+ 	}
 -
 -	if i.cmd != nil {
 -		return i.cmd.Wait()
--	}
--
--	return nil
--}
-+		i.input = nil
-+	}
 +	if i.wait != nil {
 +		// Prefer the child's exit status and captured diagnostics.
 +		if err := i.wait(); err != nil {
 +			return err
 +		}
-+	}
+ 	}
+-
+-	return nil
 +	return i.writeErr
-+}
+ }

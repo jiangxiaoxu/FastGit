@@ -75,7 +75,8 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length is > 0 and <= CacheProtocol.RequestLimit,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
-        ServiceCommand.LfsClean => Extra == 0 && Length > (Token == default ? 32 : 64) &&
+        ServiceCommand.LfsClean => Extra == 0 &&
+            Length > (Token == default ? 32 : LfsCleanCache.PublishPrefix + 2) &&
             Length <= CacheProtocol.RequestLimit,
         ServiceCommand.LfsLookup => Token == default && Extra == 0 &&
             Length is > 32 and <= CacheProtocol.RequestLimit,

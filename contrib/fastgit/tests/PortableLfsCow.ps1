@@ -121,8 +121,8 @@ function Assert-LfsPair($Sample, [string]$Action, [bool]$Clone, [switch]$BeforeA
 	}
 }
 
-function Assert-LfsBatch([string]$Trace, [int]$Local, [int]$Offered = 0, [int]$Retried = 0) {
-	$queued = $Local + $Offered + $Retried
+function Assert-LfsBatch([string]$Trace, [int]$Local, [int]$Offered = 0) {
+	$queued = $Local + $Offered
 	$log = [File]::ReadAllText($Trace)
 	$pattern = 'fastgit-lfs: worktree local=(\d+) queued=(\d+) [^\r\n]*offered=(\d+)\b'
 	$rows = [regex]::Matches($log, $pattern)
@@ -175,7 +175,7 @@ function Test-CrossVolumeSkip {
 function Assert-LfsIndexTrace([string]$Trace, [int]$Lines, [int]$Verified, [long]$Bytes) {
 	$events = Get-Content -LiteralPath $Trace | ConvertFrom-Json
 	$updates = @($events | Where-Object {
-		$_.event -eq 'start' -and ($_.argv -join ' ') -cmatch '(^| )update-index -q --refresh --stdin$'
+		$_.event -eq 'start' -and ($_.argv -join ' ') -cmatch '(^| )update-index -q --unmerged --refresh -z --stdin$'
 	})
 	if ($updates.Count -ne 1) { throw "Expected one LFS update-index, got $($updates.Count)" }
 	$data = @($events | Where-Object {
@@ -301,7 +301,7 @@ function Test-LfsWorktree {
 			if ($writer) { $writer.Dispose() }
 		}
 		$offered = if ($refs -and $case -eq 'exclude') { $samples.Count - 1 } else { 0 }
-		Assert-LfsBatch $trace $expected $offered ([int]($case -eq 'writer'))
+		Assert-LfsBatch $trace $expected $offered
 		if ($case -eq 'writer' -and
 			(Get-Digest "$dir/sample.check") -cne (Get-Digest "$repo/sample.bin")) {
 			throw 'Custom smudge did not see the completed LFS file'
@@ -409,6 +409,8 @@ function Test-RestoreFailure([string]$Label, [string]$Program) {
 		[File]::SetLastWriteTimeUtc($file, [DateTime]::UnixEpoch.AddYears(51))
 	}
 	$null = Invoke-LfsGit @('add', '--', '.gitattributes', 'stable.txt', 'a.bin', 'b.bin', 'b/x.bin') -Program $Program
+	$null = Invoke-LfsGit @('-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
+		'commit', '-qm', 'Required LFS fixtures') -Program $Program
 	$stage = 'ls-files', '--stage', '-z'
 	$before = Invoke-LfsGit $stage -Program $Program -PassThru
 	# An unchanged path must return before Git parses conversion attributes.
@@ -442,13 +444,28 @@ function Test-RestoreFailure([string]$Label, [string]$Program) {
 	[File]::Delete($b.Work)
 	$absent = Assert-FailedRestore 'b.bin' $b.Work -Absent
 
-	# A queued creation must fail before Git replaces a later obstructing file.
+	# A failed creation must not replace a later obstructing file.
 	[File]::Delete($a.Work)
 	[File]::Delete($x.Work)
 	[Directory]::Delete("$repo/b")
 	[File]::WriteAllText("$repo/b", 'local b edit')
 	$create = Assert-FailedRestore 'b/x.bin' "$repo/b"
-	"$overwrite/$absent/$create"
+
+	# With an unborn index, a bad first source must not let later writes start.
+	[File]::Delete("$repo/.git/info/attributes")
+	[File]::Delete("$repo/b")
+	[File]::Delete($a.Work)
+	[File]::WriteAllBytes($a.Media, [byte[]]@(1))
+	[File]::WriteAllText("$repo/stable.txt", 'keep this edit')
+	$index = "$repo/.git/initial-index"
+	$reset = Invoke-LfsGit @('reset', '--hard', 'HEAD') @{ GIT_INDEX_FILE = $index } $Program -PassThru -ExpectedExit -1
+	if (!$reset.ExitCode -or [Text.Encoding]::UTF8.GetString($reset.Stderr) -cnotmatch 'a\.bin' -or
+		[File]::Exists($b.Work) -or [File]::Exists($x.Work) -or
+		[File]::Exists($index) -or [File]::Exists("$index.lock") -or
+		[File]::ReadAllText("$repo/stable.txt") -cne 'keep this edit') {
+		throw "$Label initial reset passed a failed required LFS filter"
+	}
+	"$overwrite/$absent/$create/$($reset.ExitCode)"
 }
 
 function Test-LfsCaseAliases {

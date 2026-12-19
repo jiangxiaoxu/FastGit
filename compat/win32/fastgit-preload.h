@@ -5,6 +5,11 @@ struct index_state;
 struct pathspec;
 struct fastgit_listing;
 
+struct fastgit_lookup {
+	HANDLE parent;
+	int unsupported, by_name;
+};
+
 void fastgit_note_fsmonitor(struct index_state *istate, unsigned int pos);
 void fastgit_before_filter(void);
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
@@ -13,7 +18,7 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     unsigned int *pending);
 int fastgit_preload_uses_fscache(const struct fastgit_listing *scan);
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
-			    const unsigned char id[16]);
+			    const unsigned char id[16], struct fastgit_lookup *lookup);
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count);
 void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat);

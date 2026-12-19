@@ -20,9 +20,8 @@
 #include "compat/win32/fastgit-checkout.h"
 #endif
 
-/* Return 1 to restart path lookup if a filter retry reused the path buffer. */
-static int create_directories(const char *path, int path_len,
-			      const struct checkout *state)
+static void create_directories(const char *path, int path_len,
+			       const struct checkout *state)
 {
 	char *buf = xmallocz(path_len);
 	int len = 0;
@@ -55,13 +54,8 @@ static int create_directories(const char *path, int path_len,
 		if (mkdir(buf, 0777)) {
 #ifdef WITH_FASTGIT
 			if (errno == EEXIST && state->force && state->meta.fastgit_checkout) {
-				/* A blocking parent is an overwrite too. Resolve earlier
-				 * filter failures before unlinking it, not on normal mkdir. */
-				if (fastgit_checkout_overwrite(state)) {
-					free(buf);
-					return 1;
-				}
-				fastgit_checkout_wait(state->meta.fastgit_checkout);
+				/* Finish writes before replacing a blocking parent. */
+				fastgit_checkout_drain(state);
 				errno = EEXIST;
 			}
 #endif
@@ -85,7 +79,6 @@ static int create_directories(const char *path, int path_len,
 		flush_fscache();
 	}
 	free(buf);
-	return 0;
 }
 
 static void remove_subtree(struct strbuf *path)
@@ -608,17 +601,12 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
 		return write_entry(ce, topath, ca, state, 1, nr_checkouts);
 	}
 
-retry_path:
 	strbuf_reset(&path);
 	strbuf_add(&path, state->base_dir, state->base_dir_len);
 	strbuf_add(&path, ce->name, ce_namelen(ce));
 
 	/* The batch already drained aliases and parent/child collisions. */
 	exists = !check_path(path.buf, path.len, &st, state->base_dir_len, &parent_exists);
-#ifdef WITH_FASTGIT
-	if (exists && state->meta.fastgit_checkout && fastgit_checkout_overwrite(state))
-		goto retry_path;
-#endif
 	if (exists) {
 		const struct submodule *sub;
 		unsigned changed = ie_match_stat(state->istate, ce, &st,
@@ -692,19 +680,13 @@ retry_path:
 	/* A new leaf under an already checked directory needs no second walk. */
 	if (!state->meta.fastgit_checkout || !parent_exists || exists)
 #endif
-		if (create_directories(path.buf, path.len, state))
-			goto retry_path;
+		create_directories(path.buf, path.len, state);
 
 	if (S_ISREG(ce->ce_mode) && !ca) {
 		convert_attrs(state->istate, &ca_buf, ce->name);
 #ifdef WITH_FASTGIT
-		if (state->meta.fastgit_checkout && fastgit_checkout_filter(state, ca_buf.drv)) {
-			/* A missing object can re-enter checkout_entry_ca during
-			 * the drain, reusing both the path and attribute buffers. */
-			strbuf_reset(&path);
-			strbuf_addstr(&path, ce->name);
-			convert_attrs(state->istate, &ca_buf, ce->name);
-		}
+		if (state->meta.fastgit_checkout)
+			fastgit_checkout_filter(state, ca_buf.drv);
 #endif
 		ca = &ca_buf;
 	}

@@ -467,7 +467,7 @@ static int checkout_worktree(const struct checkout_opts *opts,
 #ifdef WITH_FASTGIT
 	/* Keep stage selection and merge results on the ordinary checkout path. */
 	batch = state;
-	batch.meta.fastgit_checkout = fastgit_checkout_begin(false);
+	batch.meta.fastgit_checkout = fastgit_checkout_begin();
 #endif
 
 	if (pc_workers > 1)

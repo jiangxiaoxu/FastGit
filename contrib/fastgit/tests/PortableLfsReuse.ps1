@@ -55,6 +55,9 @@ try {
 	[File]::WriteAllBytes("$repo/$($names[0])", [byte[]]::new($initialSize))
 	$initial = Invoke-Program $Exe (@('add', '--', '.gitattributes') + $names) $repo $traced
 	$log = [Encoding]::UTF8.GetString($initial.Stderr)
+	if ($log.Contains('trace git-lfs: exec: git rev-parse --is-bare-repository')) {
+		throw 'The LFS filter repeated worktree discovery'
+	}
 	Assert-CleanTrace $log 'cloned|copy' $initialSize 1
 	Assert-CleanTrace $log 'cached|reused' $initialSize 0
 	if ((Get-Stats $repo $Exe).running) { throw 'Direct add started the clean service' }
@@ -116,10 +119,32 @@ try {
 	}
 	$missing = Get-MediaPath $files[3].Oid
 	if (![File]::Exists($missing)) { throw 'Diff did not publish the LFS object' }
+	# Break only the media lease. The source, both IDs, lengths and times
+	# still match, but staging must not accept the damaged object.
+	$index = (Get-FileHash -LiteralPath "$repo/.git/index").Hash
+	$stamp = [File]::GetLastWriteTimeUtc($missing)
+	$handle = [File]::Open($missing, 'Open', 'ReadWrite', 'None')
+	try {
+		$byte = $handle.ReadByte()
+		$handle.Position = 0
+		$handle.WriteByte($byte -bxor 1)
+	} finally { $handle.Dispose() }
+	[File]::SetLastWriteTimeUtc($missing, $stamp)
+	$bad = Invoke-Program $Exe @('add', '--', $files[3].Name) $repo $traced -ExpectedExit 128
+	$log = [Encoding]::UTF8.GetString($bad.Stderr)
+	Assert-CleanTrace $log 'reused' $files[3].Size 0
+	if (!$log.Contains($files[3].Oid) -or !$log.Contains('has SHA-256') -or
+		(Get-FileHash -LiteralPath "$repo/.git/index").Hash -cne $index -or
+		(Get-FileHash -LiteralPath $files[3].Work).Hash -ine $files[3].Oid) {
+		throw 'Damaged LFS media was not rejected cleanly'
+	}
 	[File]::Delete($missing)
 
 	$add = Invoke-Program $Exe (@('add', '--') + $names) $repo $traced
 	$log = [Encoding]::UTF8.GetString($add.Stderr)
+	if (!$log.Contains("fastgit-lfs: media reused=$($files[0].Size)")) {
+		throw 'Unchanged source and media were not reused together'
+	}
 	$queries = ($names | ForEach-Object { ":$_`n" }) -join ''
 	$batch = Invoke-Program $Exe @('cat-file', '--batch') $repo $isolated ([Encoding]::UTF8.GetBytes($queries))
 	$blobs = [Encoding]::UTF8.GetString($batch.Stdout)

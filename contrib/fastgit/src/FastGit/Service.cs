@@ -161,24 +161,31 @@ internal static partial class Service
             using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             int timeout = probe ? ProbeTimeoutMs : ExchangeTimeoutMs;
-            // The filter still holds its input against writers. Do not
-            // spend a normal command's seven-second startup budget here,
-            // or let copying the daemon image cancel the first request.
-            using var deadline = new CancellationTokenSource(clean ? Timeout.Infinite : timeout);
+            using var deadline = new CancellationTokenSource(timeout);
             try { pipe.Connect(canStart ? 0 : timeout); }
             catch (TimeoutException) when (canStart)
             {
-                bool running = Running(name);
-                if (!running)
+                if (!Running(name))
                 {
-                    if (FileIdentity.At(Path.Combine(root, ".git")) == null || !Start(root))
-                        return null;
-                    timeout = clean ? LfsStartTimeoutMs : StartTimeoutMs;
-                    deadline.CancelAfter(timeout);
+                    if (clean)
+                    {
+                        // The source is held against writers. A cold preview
+                        // has one budget for preparation, connect and reply.
+                        long until = Environment.TickCount64 + LfsStartTimeoutMs;
+                        deadline.CancelAfter(LfsStartTimeoutMs);
+                        if (!StartLfsAsync(root, deadline.Token, Start).GetAwaiter().GetResult())
+                            return null;
+                        timeout = (int)Math.Max(0, until - Environment.TickCount64);
+                    }
+                    else
+                    {
+                        if (!Start(root)) return null;
+                        timeout = StartTimeoutMs;
+                        deadline.CancelAfter(timeout);
+                    }
                 }
                 pipe.Connect(timeout);
             }
-            if (clean && timeout == ProbeTimeoutMs) deadline.CancelAfter(timeout);
 
             // Stop and Retire close the server end before another Start
             // can run. LFS also verifies the server image before sending
@@ -215,9 +222,10 @@ internal static partial class Service
                 response.Code is < 0 or > 255 ||
                 (uint)response.Length > ReplyLimit || (uint)response.Extra > ReplyLimit ||
                 command == ServiceCommand.Publish && response != default ||
-                command == ServiceCommand.LfsLookup && response.Length != 32 ||
+                command == ServiceCommand.LfsLookup && response.Length != LfsCleanCache.HitSize ||
                 clean && (response.Code != 0 || response.Extra != 0 ||
-                    (ticket == default ? response.Length is not (16 or 32) : response.Length != 0)) ||
+                    (ticket == default ? response.Length is not (16 or LfsCleanCache.HitSize)
+                        : response.Length != 0)) ||
                 command == ServiceCommand.Writer &&
                 (response.Code != 0 || response.Length > hintLimit || response.Extra != 0))
                 throw new InvalidDataException("invalid service response.");
@@ -293,9 +301,10 @@ internal static partial class Service
 
     // A live Windows image cannot be overwritten. Start a content-addressed
     // private copy so unzipping an update never needs to stop idle sessions.
-    private static string ServiceImage()
+    private static string ServiceImage(CancellationToken token)
     {
         byte[] bytes = File.ReadAllBytes(Git.ServiceExecutable);
+        token.ThrowIfCancellationRequested();
         byte[] hash = SHA256.HashData(bytes);
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(local)) throw new IOException("Local application data is unavailable.");
@@ -309,6 +318,7 @@ internal static partial class Service
             try
             {
                 File.WriteAllBytes(temp, bytes);
+                token.ThrowIfCancellationRequested();
                 try { File.Move(temp, path); }
                 catch (IOException) when (File.Exists(path)) { }
             }
@@ -320,10 +330,12 @@ internal static partial class Service
         return path;
     }
 
-    private static bool Start(string root)
+    private static bool Start(string root, CancellationToken token = default)
     {
-        if (Git.InstallRoot is not { } install) return false;
-        var start = new ProcessStartInfo(ServiceImage())
+        if (Git.InstallRoot is not { } install ||
+            FileIdentity.At(Path.Combine(root, ".git")) == null) return false;
+        token.ThrowIfCancellationRequested();
+        var start = new ProcessStartInfo(ServiceImage(token))
         {
             WorkingDirectory = Environment.SystemDirectory
         };
@@ -334,6 +346,7 @@ internal static partial class Service
         Git.ApplyEnvironment(start);
         start.Environment.Remove("GIT_OPTIONAL_LOCKS");
         start.Environment.Remove("FASTGIT_LOCK_TIMEOUT_MS");
+        token.ThrowIfCancellationRequested();
         return DaemonProcess.Start(start);
     }
 
@@ -354,7 +367,8 @@ internal static partial class Service
         using var activity = new ActivityWriter(entry => entry.Save(root));
         using var repository = new Repository(root, activity.Enqueue);
         using var clean = new LfsCleanCache();
-        bool? cleanVolume = null;
+        var cleanVerification = new LfsVerification(() =>
+            JournalFence.GetVolumeFormat(root) == "ReFS" && VerifyLfsImage());
         byte[] build = Build.Value;
 
         // Directory notifications cover children, not a move of the root.
@@ -483,7 +497,7 @@ internal static partial class Service
                         byte[] data = Read(pipe, header.Length, deadline.Token);
                         bool allowFill = command == ServiceCommand.LfsClean;
                         var result = (allowFill || clean.HasEntries) && LfsClient(pid) &&
-                            (cleanVolume ??= JournalFence.GetVolumeFormat(root) == "ReFS")
+                            cleanVerification.Check(Environment.TickCount64)
                             ? clean.Exchange(root, rootId.Volume, pid, header.Token, data, allowFill) : null;
                         reply = result == null ? Packet.Empty(Declined) : Packet.From(Result.Ok(result));
                     }
