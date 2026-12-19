@@ -25,6 +25,10 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? ClientPid { get; init; }
     public string? Gap { get; init => field = SafeReason(value); }
     public string? GapDetail { get; init => field = SafeGapDetail(value); }
+    public string? GapPhase { get; init; }
+    public int? MixedParents { get; init; }
+    public long? UsnStart { get; init; }
+    public long? UsnEnd { get; init; }
     public double? QueueMs { get; init; }
     public int? IndexEntries { get; init; }
     public long? Gaps { get; init; }
@@ -82,6 +86,8 @@ internal sealed class ActivityEntry(string kind, string command,
     internal static string? SafeGapDetail(string? detail) => detail switch
     {
         "directory casing" or "root deletion" or "mixed deletion" or
+        "mixed parent count" or "mixed candidate" or "mixed origin" or "mixed capture" or
+        "mixed overlap" or "mixed staged" or "mixed sibling" or "mixed suffix" or
         "incomplete deletion" or "unmatched deletion" or "unverified ignored root" or
         "relist unavailable" or "NTFS unlink unavailable" or
         "transient unsupported ID" or "transient mixed edits" or

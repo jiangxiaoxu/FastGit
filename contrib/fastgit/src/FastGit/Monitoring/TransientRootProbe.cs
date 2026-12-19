@@ -72,6 +72,11 @@ internal static class TransientRootProbe
         if (trees is not [var tree] || tree != Tree || edits.UnsafeDirectory ||
             edits.StructuralParents != null || edits.LinkParents != null || edits.Rotation != null)
             return false;
+        return MatchPaths(paths);
+    }
+
+    internal static bool MatchPaths(List<PathChange> paths)
+    {
         int start = paths.FindIndex(item => item.Kind == ChangeKind.Added);
         if (start < 0) return false;
         string folder = paths[start].Path;

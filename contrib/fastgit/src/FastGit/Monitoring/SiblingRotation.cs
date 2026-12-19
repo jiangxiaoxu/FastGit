@@ -9,7 +9,7 @@ internal sealed partial record DirectoryRotation
 
     // Both sides stay under Root. Match the lock's file rename, both
     // halves of the exchange and the final release in journal order.
-    private bool MatchSiblings(List<PathChange> paths)
+    private bool MatchSiblings(List<PathChange> paths, bool guardOnly = false)
     {
         const StringComparison fold = StringComparison.OrdinalIgnoreCase;
         var changes = new List<PathChange>();
@@ -33,8 +33,13 @@ internal sealed partial record DirectoryRotation
 
         if (Take(Root, Added) is not { } guard ||
             Take(guard, Added) is not { } temp || Take(guard, RenamedFrom) != temp ||
-            Take(guard, RenamedTo) is not { } owner || owner.Equals(temp, fold) ||
-            Take(Root, Added) is not { } stage) return false;
+            Take(guard, RenamedTo) is not { } owner || owner.Equals(temp, fold)) return false;
+        if (guardOnly)
+            return Take(Root, RenamedFrom) == guard &&
+                Take(Root, RenamedTo) is { } released && !released.Equals(guard, fold) &&
+                Take(released, Removed) == released + owner[guard.Length..] &&
+                Take(Root, Removed) == released && position == changes.Count && !Budget.Expired;
+        if (Take(Root, Added) is not { } stage) return false;
 
         var installed = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < Files.Count; i++)
@@ -63,7 +68,8 @@ internal sealed partial class ImportedDirectories
     // A complete same-parent publication leaves one new directory alive.
     // The old one and the guard each leave through an in-place rename.
     internal DirectoryRotation? TrySiblingRotation(string root, UInt128 id, ReadBudget budget,
-        Func<FileWrite, bool, string?> resolveChild, Func<IReadOnlySet<UInt128>, bool> confirm)
+        Func<FileWrite, bool, string?> resolveChild, Func<IReadOnlySet<UInt128>, bool> confirm,
+        IReadOnlySet<UInt128>? nested = null)
     {
         const FileAttributes dir = FileAttributes.Directory, file = FileAttributes.Archive;
         const uint deleted = 0x80000200;
@@ -74,9 +80,16 @@ internal sealed partial class ImportedDirectories
         var members = new HashSet<UInt128> { id };
         if (!CollectMembers(members, budget)) return null;
         var local = new List<Entry>();
+        int first = -1, last = -1;
+        if (nested != null && members.Overlaps(nested)) return null;
         foreach (var entry in records)
         {
             if (budget.Expired) return null;
+            if (nested?.Contains(entry.Parent) == true)
+            {
+                if (first < 0) first = local.Count;
+                last = local.Count;
+            }
             if (members.Contains(entry.Parent)) local.Add(entry);
             else if (members.Contains(entry.Child)) return null;
         }
@@ -117,10 +130,28 @@ internal sealed partial class ImportedDirectories
             return open.Count == 0 && created.Count != 0;
         }
 
+        bool Lock(UInt128 child, List<UInt128> owner) =>
+            DirectoryCreated(child) && FilesCreated(child, owner) && owner.Count == 1 &&
+            Rename(child, owner[0], file);
+        bool Release(UInt128 child, UInt128 owner) =>
+            Rename(id, child, dir) && Take(child, owner, deleted, file) &&
+            Take(id, child, deleted, dir);
+
+        if (nested != null)
+        {
+            UInt128 outer = Next();
+            var owner = new List<UInt128>();
+            if (!Lock(outer, owner) || first != position || last != position ||
+                !Release(outer, owner[0])) return null;
+            if (position == local.Count)
+                return !budget.Expired && confirm(members)
+                    ? new(root, root, "", 0)
+                        { Steps = [], Budget = budget, Files = new HashSet<string>() }
+                    : null;
+        }
         UInt128 guard = Next();
         var owners = new List<UInt128>();
-        if (!DirectoryCreated(guard) || !FilesCreated(guard, owners) || owners.Count != 1 ||
-            !Rename(guard, owners[0], file)) return null;
+        if (!Lock(guard, owners)) return null;
         UInt128 current = Next();
         var installed = new List<UInt128>();
         if (!DirectoryCreated(current) || !FilesCreated(current, installed)) return null;
@@ -133,8 +164,7 @@ internal sealed partial class ImportedDirectories
             if (!seen.Add(child) || !Take(old, child, deleted, file)) return null;
             retired++;
         }
-        if (retired == 0 || !Take(id, old, deleted, dir) || !Rename(id, guard, dir) ||
-            !Take(guard, owners[0], deleted, file) || !Take(id, guard, deleted, dir) ||
+        if (retired == 0 || !Take(id, old, deleted, dir) || !Release(guard, owners[0]) ||
             position != local.Count || budget.Expired ||
             resolveChild(new(root, current, id, true), true) is not { } live ||
             !DirectoryRotation.Direct(root, live)) return null;

@@ -111,13 +111,15 @@ internal sealed partial class Repository
         });
 
     private void Invalidation(string source, string reason, int entries, int dropped,
-        int? paths = null, int? dirty = null, bool gap = false) =>
-        log?.Invoke(new ActivityEntry(gap ? "gap" : "invalidate", source, 0, reason)
+        int? paths = null, int? dirty = null, GapContext? gap = null) =>
+        log?.Invoke(new ActivityEntry(gap != null ? "gap" : "invalidate", source, 0, reason)
         {
             Journal = watch?.HasJournal, Generation = generation, ChangedPaths = paths,
             InvalidatedEntries = entries, DirtyViews = dirty, DroppedViews = dropped,
-            Gap = gap ? lastGap : null, GapDetail = gap ? lastGapDetail : null,
-            Gaps = gap ? 1 : null
+            Gap = gap != null ? lastGap : null, GapDetail = gap != null ? lastGapDetail : null,
+            GapPhase = gap != null ? lastGapPhase : null, ClientPid = gap?.ClientPid,
+            MixedParents = gap?.MixedParents, UsnStart = gap?.UsnStart, UsnEnd = gap?.UsnEnd,
+            Gaps = gap != null ? 1 : null
         });
 
     // Log the start of an unavailable period. A sustained fallback can

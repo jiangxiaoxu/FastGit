@@ -7,6 +7,10 @@ namespace FastGit;
 internal sealed partial record DirectoryRotation(string Root, string Staging,
     string Current, int Rounds)
 {
+    internal bool ExtraGuard { get; init; }
+    internal bool Probe { get; init; }
+    internal DirectoryRotation? Nested { get; init; }
+
     internal enum Step : byte
     {
         Begin, Add, Remove, RetireFile, From, To, TakeOld, PutOld, TakeNew, PutNew, End
@@ -36,6 +40,7 @@ internal sealed partial record DirectoryRotation(string Root, string Staging,
     internal bool Match(List<PathChange> paths, HashSet<string> unmatched,
         ref bool rules, FileEdits edits)
     {
+        if (ExtraGuard || Probe) return MatchCombined(paths, unmatched, ref rules, edits);
         if (Rounds < 1 || !Direct(Root, Current) ||
             unmatched.Count != 0 && !unmatched.SetEquals([Current]) ||
             !(Staging == Root ? MatchSiblings(paths) : MatchStaged(paths))) return false;
@@ -159,6 +164,66 @@ internal sealed partial record DirectoryRotation(string Root, string Staging,
 
 internal sealed partial class ImportedDirectories
 {
+    internal string RotationFailure { get; private set; } = "mixed deletion";
+
+    internal DirectoryRotation? TryCombinedRotation((string Path, UInt128 Id)? origin,
+        List<(string Path, UInt128 Id)> areas, bool probe, ReadBudget budget,
+        Func<FileWrite, bool, string?> resolveChild, Func<IReadOnlySet<UInt128>, bool> confirm)
+    {
+        RotationFailure = "mixed parent count";
+        if (areas.Count is < 1 or > 2 || areas.Count == 2 && origin == null) return null;
+
+        // Resolve all surviving names before checking one common journal suffix.
+        IReadOnlySet<UInt128>? members = null;
+        DirectoryRotation? staged = null;
+        var outer = areas[0];
+        if (origin is { } parent)
+        {
+            RotationFailure = "mixed origin";
+            var area = areas[^1];
+            if (!DirectoryRotation.Direct(parent.Path, area.Path))
+            {
+                area = areas[0];
+                outer = areas[^1];
+                if (!DirectoryRotation.Direct(parent.Path, area.Path)) return null;
+            }
+            RotationFailure = "mixed staged";
+            staged = TryRotation(new(parent.Path, area.Id, parent.Id, true),
+                budget, resolveChild, ids => { members = ids; return true; });
+            if (staged == null || staged.Staging != area.Path) return null;
+            if (areas.Count == 2)
+            {
+                RotationFailure = "mixed overlap";
+                if (members!.Contains(outer.Id) ||
+                    !parent.Path.StartsWith(outer.Path + "/", StringComparison.Ordinal))
+                    return null;
+            }
+        }
+
+        DirectoryRotation? result = staged;
+        if (origin == null || areas.Count == 2)
+        {
+            RotationFailure = "mixed sibling";
+            bool Collect(IReadOnlySet<UInt128> ids)
+            {
+                if (members == null) members = ids;
+                else
+                {
+                    var union = new HashSet<UInt128>(members);
+                    union.UnionWith(ids);
+                    members = union;
+                }
+                return true;
+            }
+            result = TrySiblingRotation(outer.Path, outer.Id, budget, resolveChild, Collect, members);
+            if (result == null) return null;
+            if (staged != null) result = result with { ExtraGuard = true, Nested = staged };
+        }
+        RotationFailure = "mixed suffix";
+        if (budget.Expired || !confirm(members!) || budget.Expired) return null;
+        return result! with { Probe = probe };
+    }
+
     private enum Phase { Creating, Live, Moved, Closing, Deleted }
     private sealed class Member(UInt128 parent, bool directory, Phase phase)
     {
@@ -349,11 +414,10 @@ internal sealed partial class ImportedDirectories
 
 internal sealed unsafe partial class JournalFence
 {
-    private DirectoryRotation? ConfirmRotation((string Path, UInt128 Id)? origin,
-        (string Path, UInt128 Id) area, Watermark start, Watermark end,
-        byte[] buffer, ReadBudget budget)
+    private DirectoryRotation? ConfirmRotation(ImportedDirectories imports,
+        (string Path, UInt128 Id)? origin, List<(string Path, UInt128 Id)> areas,
+        bool probe, Watermark start, Watermark end, byte[] buffer, ReadBudget budget)
     {
-        if (capture == null || deferred != null) return null;
         // A linked worktree may keep its index or exclude file in a
         // separate directory. A local relist cannot cover that change.
         bool Confirm(IReadOnlySet<UInt128> members) =>
@@ -364,13 +428,7 @@ internal sealed unsafe partial class JournalFence
                 position => ReadPage(_volume, start.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)
                     ? buffer.AsMemory(0, size) : default, () => Query(_volume));
-        if (origin is not { } parent)
-            return LinksChanged ? null : capture.TrySiblingRotation(area.Path, area.Id,
-                budget, ResolveChild, Confirm);
-        if (!DirectoryRotation.Direct(parent.Path, area.Path)) return null;
-        var result = capture.TryRotation(new(parent.Path, area.Id, parent.Id, true),
-            budget, ResolveChild, Confirm);
-        return result?.Staging == area.Path ? result : null;
+        return imports.TryCombinedRotation(origin, areas, probe, budget, ResolveChild, Confirm);
     }
 
     // A suffix can veto an ID or parent resolution, never complete a

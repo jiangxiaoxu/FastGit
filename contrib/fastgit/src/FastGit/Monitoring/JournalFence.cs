@@ -22,6 +22,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly RepositoryLayout? _layout;
     private string? volumeFormat;
     private Watermark? _cursor;
+    internal long? BatchEnd { get; private set; }
+    internal long? NextUsn => _cursor?.Next;
+    internal int? MixedParents { get; private set; }
     private ImportedDirectories? capture;
     private TrackedWrites? writes;
     private LfsSnapshots? snapshots;
@@ -493,6 +496,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         Batch++;
         using var preview = TakeJournalCache();
         LinksChanged = false;
+        MixedParents = null;
         GapDetail = null;
         imports?.Begin();
         ambiguous = false;
@@ -503,6 +507,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         pendingDeletes = null;
         var previous = _cursor;
         _cursor = Query(_volume);
+        BatchEnd = _cursor?.Next;
         if (previous is not { } start || _cursor is not { } end ||
             !end.Covers(start))
         {
@@ -594,6 +599,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return "USN parent open failed: 87";
                 }
 
+                BatchEnd = consumed.Next;
                 var error = Resolve(parents.Items, buffer, ref budget, changed,
                     start, consumed, out int outsideHits, out int matchedWrites, out int transient,
                     out var ntfs,
@@ -685,7 +691,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ntfs = default;
         List<ParentId>? missing = null;
         UInt128 unlinkTarget = 0;
-        (string Path, UInt128 Id)? mixed = null, moving = null;
+        List<(string Path, UInt128 Id)>? mixed = null;
+        (string Path, UInt128 Id)? moving = null;
+        MixedParents = null;
         int worktreeParents = 0;
         ambiguous = false;
         candidate = null;
@@ -767,7 +775,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     else GapDetail = "root deletion";
                 }
                 else if (!id.Edits.Unsafe) GapDetail = "incomplete deletion";
-                else if (mixed != null || !id.Extended || capture == null ||
+                else if (!id.Extended || capture == null ||
                     !id.DeletedSubtree || VolumeFormat != "ReFS")
                     GapDetail = "mixed deletion";
                 else
@@ -776,7 +784,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     // parent of both names. Resolve other parents first.
                     string area = path[(_root.Length + 1)..length]
                         .TrimEnd('\\').ToString().Replace('\\', '/');
-                    mixed = (area, id.Value);
+                    (mixed ??= []).Add((area, id.Value));
+                    MixedParents = mixed.Count;
                     changed.Add(area);
                 }
                 if (GapDetail != null) return DeletedDirectory;
@@ -817,18 +826,23 @@ internal sealed unsafe partial class JournalFence : IDisposable
             transient = missing.Count;
             capture = null;
         }
-        if (mixed is { } failedArea)
+        if (mixed != null)
         {
             budget.Extend(busy: true);
-            if (candidate != null || moving == null && files.UnsafeDirectory ||
-                ConfirmRotation(moving, failedArea, start, end, buffer, budget)
-                    is not { } rotation)
+            bool probe = candidate is [{ TransientProbe: true }];
+            if (candidate != null && !probe) GapDetail = "mixed candidate";
+            else if (moving == null && files.UnsafeDirectory) GapDetail = "mixed origin";
+            else if (capture == null || deferred != null || moving == null && LinksChanged)
+                GapDetail = "mixed capture";
+            else
             {
-                if (budget.Expired) return TimeLimit();
-                GapDetail = "mixed deletion";
-                return DeletedDirectory;
+                files.Rotation = ConfirmRotation(capture, moving, mixed, probe,
+                    start, end, buffer, budget);
+                if (files.Rotation == null) GapDetail = capture.RotationFailure;
             }
-            files.Rotation = rotation;
+            if (GapDetail != null)
+                return budget.Expired ? TimeLimit() : DeletedDirectory;
+            candidate = null;
             files.DataWrite = files.RuleWrite = null;
             ambiguous = true;
             capture = null;

@@ -15,12 +15,12 @@ public sealed class TransientRootProbeTests
     private static readonly DeletedTree Probe =
         new("", 3, Created: 3, DirectCreated: 1) { TransientProbe = true };
 
-    private readonly record struct Entry(ParentId Parent, UInt128 Child, uint Reason,
+    internal readonly record struct Entry(ParentId Parent, UInt128 Child, uint Reason,
         FileAttributes Attributes = Dir);
 
     // ReFS sets the reparse attribute only after the initial create and
     // clears it before the final delete. The two leaf IDs share their low bits.
-    private static Entry[] Journal =>
+    internal static Entry[] Journal =>
     [
         new(Root, Folder.Value, 0x100), new(Root, Folder.Value, 0x80000100),
         new(Folder, Target.Value, 0x100), new(Folder, Target.Value, 0x80000100),
@@ -99,7 +99,7 @@ public sealed class TransientRootProbeTests
         }
     }
 
-    private static PathChange[] Events(string folder = "Probe", string leaf = "link") =>
+    internal static PathChange[] Events(string folder = "Probe", string leaf = "link") =>
     [
         new(folder, ChangeKind.Added), new(folder + "/target", ChangeKind.Added),
         new(folder + "/" + leaf, ChangeKind.Added), new(folder + "/" + leaf, ChangeKind.Removed),

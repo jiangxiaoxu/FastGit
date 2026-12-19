@@ -2,9 +2,13 @@ namespace FastGit;
 
 internal sealed record ListingWrite(string Path, JournalFence.FileWrite File);
 
+internal sealed record GapContext(long? UsnStart = null, long? UsnEnd = null,
+    int? MixedParents = null, int? ClientPid = null);
+
 internal sealed record Changes(bool Lost, bool Index, bool Rules,
     List<PathChange> Paths, string? Reason, string? GapDetail)
 {
+    public GapContext? GapContext { get; init; }
     public bool Any => Lost || Index || Rules || Paths.Count != 0;
     public bool Deferred { get; init; }
     public ListingWrite? ListingWrite { get; init; }
@@ -138,6 +142,9 @@ internal sealed class Observation : IDisposable
         // ticket twice when a short probe leaves the batch for a reader.
         List<UInt128>? staged = null;
         void StageFile(UInt128 id) => (staged ??= []).Add(id);
+        long? usnStart = journal?.NextUsn;
+        GapContext? Context() => journal == null ? null :
+            new(usnStart, journal.BatchEnd, journal.MixedParents);
         string? gap = journal?.Drain(parents, out ambiguous, out deleted,
             out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes,
             clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0);
@@ -149,7 +156,7 @@ internal sealed class Observation : IDisposable
         if (snapshots != null) snapshots = snapshots.NextBatch();
         string? detail = journal?.GapDetail;
         if (!StillWatchingOriginalPaths()) gap ??= "directory identity changed";
-        if (gap != null) return new(true, index, false, [], gap, detail);
+        if (gap != null) return new(true, index, false, [], gap, detail) { GapContext = Context() };
         if (staged != null)
             foreach (var id in staged) ObserveFile(id);
 
@@ -246,7 +253,10 @@ internal sealed class Observation : IDisposable
         }
         if (gap == null && edits.LinkParents != null)
             rules |= RelistParents(paths, edits.LinkParents);
-        return new(gap != null, index, rules, paths, gap, detail) { ListingWrite = listingWrite };
+        return new(gap != null, index, rules, paths, gap, detail)
+        {
+            ListingWrite = listingWrite, GapContext = gap == null ? null : Context()
+        };
 
         Changes DeclineProbe()
         {

@@ -436,7 +436,13 @@ a drop in cache reuse, check `kind`, `command` and `reason` together.
   `reason` distinguishes a cold fill, a slow partial fill or a slow
   request. A fill can include time spent computing the data in Git.
 - For `gap`, `command=watch` indicates a loss of monitoring
-  coverage. Check `gap` and `gapDetail` for the cause.
+  coverage. Check `gap` and `gapDetail` for the cause and `gapPhase` for
+  the check that detected it. When available, `mixedParents` counts mixed
+  deletion parents. `usnStart` and `usnEnd` describe the journal range
+  requested (exclusive end), updated to the range read before parent
+  resolution. A journal reset can make these cursors incomparable.
+  `clientPid` identifies the requesting process, which may differ from
+  the process that changed the files.
 - For `lock`, `command` identifies the writer. `elapsedMs` covers
   the lock wait, including `queueMs` spent waiting for a turn.
 

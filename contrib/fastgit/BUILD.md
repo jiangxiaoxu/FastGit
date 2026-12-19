@@ -407,6 +407,13 @@ link. The service never follows the link and keeps the notifications for
 in-flight scans. Incomplete or conflicting evidence still requires a new
 baseline.
 
+One ReFS read can span a lock around a nested staged replacement, a
+root link probe and a second lock around a same-parent swap. Check
+each operation by directory ID and match its notifications separately.
+Keep independent file edits in the invalidation batch. A missing lock
+release, conflicting identity or incomplete rename invalidates the
+whole baseline.
+
 For a file rewritten and removed with its top-level directory, a
 matching notification sequence and journal history can preserve other
 tracked files. ReFS can report a link change instead of the final file

@@ -119,7 +119,7 @@ internal static class LogCommand
 			value.ValueKind != JsonValueKind.Number ||
 			!value.TryGetInt64(out long count) || count < 0)
 			return null;
-		return count <= int.MaxValue || name is "generation" or "queueDrops"
+		return count <= int.MaxValue || name is "generation" or "queueDrops" or "usnStart" or "usnEnd"
 			? count : null;
 	}
 
@@ -166,6 +166,15 @@ internal static class LogCommand
 			(detail == null ? "" : $" ({detail})") +
 			(renewal == null ? "" : $"  renewalBlocker=lfs ({renewal})") +
 			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
+		if (Field("kind") == "gap")
+		{
+			string phase = Field("gapPhase");
+			if (phase is "begin" or "lookup" or "publish" or "writer" or "prefetch" or "background")
+				line += $"  gapPhase={phase}";
+			foreach (string name in new[] { "clientPid", "mixedParents", "usnStart", "usnEnd" })
+				if (Counter(entry, name) is { } value)
+					line += $"  {name}={value}";
+		}
 		foreach (string name in Counters)
 			if (Counter(entry, name) is { } count)
 				line += $"  {name}={count}";

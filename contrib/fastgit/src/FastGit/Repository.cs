@@ -43,7 +43,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     target.IndexPath != IndexLock.DefaultIndex(root)) return null;
                 Reset("repository layout changed");
             }
-            if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin))
+            if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin, pid))
             {
                 if (probe) return null;
             }
@@ -164,7 +164,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 return false;
             // Do not allow a concurrent Begin or a writer probe to consume
             // changes needed to verify this fill, including outside aliases.
-            if (!Drain(WatchRead.Publish) ||
+            if (!Drain(WatchRead.Publish, pid) ||
                 fills.Take(pid, token, out var changed, out var delta) is not { } ticket)
                 return false;
             source = Source(ticket.Kind);
@@ -260,7 +260,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         fills.Drop(CacheKind.Directory);
     }
 
-    private void Reset(string reason, bool gap = false, int? cleanBefore = null)
+    private void Reset(string reason, GapContext? gap = null, int? cleanBefore = null)
     {
         if (watch != null)
         {

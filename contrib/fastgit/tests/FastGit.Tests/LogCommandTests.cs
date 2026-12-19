@@ -155,6 +155,36 @@ public sealed class LogCommandTests
 		Assert.Contains("No events", LogCommand.Format([], LogFormat.Text).Utf8);
 	}
 
+	[Theory]
+	[InlineData("mixed parent count")]
+	[InlineData("mixed candidate")]
+	[InlineData("mixed origin")]
+	[InlineData("mixed capture")]
+	[InlineData("mixed overlap")]
+	[InlineData("mixed staged")]
+	[InlineData("mixed sibling")]
+	[InlineData("mixed suffix")]
+	public void GapDiagnosticsPreserveKnownBranchesAndWideCursors(string detail)
+	{
+		var entry = new ActivityEntry("gap", "watch", 0, JournalFence.DeletedDirectory)
+		{
+			GapDetail = detail, GapPhase = "begin", ClientPid = 42, MixedParents = 2,
+			UsnStart = 4294967296, UsnEnd = 4294967396
+		};
+		string[] lines =
+		[
+			JsonSerializer.Serialize(entry, ActivityJson.Default.ActivityEntry),
+			"""{"kind":"gap","gapPhase":"private","mixedParents":-1,"usnStart":"private"}"""
+		];
+		var text = LogCommand.Format(lines, LogFormat.Text).Utf8;
+		Assert.Contains($"({detail})", text);
+		Assert.Contains("gapPhase=begin  clientPid=42  mixedParents=2", text);
+		Assert.Contains("usnStart=4294967296  usnEnd=4294967396", text);
+		Assert.DoesNotContain("private", text);
+		Assert.DoesNotContain("mixedParents=-", text);
+		Assert.Null(ActivityEntry.SafeGapDetail(detail + ": private"));
+	}
+
 	[Fact]
 	public void HumanLogsExposeVerifiedCountsAndOnlyKnownGapDetails()
 	{

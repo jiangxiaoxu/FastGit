@@ -34,7 +34,7 @@ internal sealed partial class Repository
     // directory queue. Every data kind sees the same invalidations.
     private enum WatchRead { Begin, Publish, Lookup, Writer, Prefetch, Background }
 
-    private bool Drain(WatchRead phase)
+    private bool Drain(WatchRead phase, int? pid = null)
     {
         if (watch == null) return false;
         if (!watch.HasJournal && Environment.TickCount64 - openedAt >= Observation.WatchOnlyLifetimeMs)
@@ -71,7 +71,8 @@ internal sealed partial class Repository
                     retryJournalAt = now + Observation.WatchOnlyLifetimeMs;
                 blockedAt = now;
             }
-            Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase, cleanBefore);
+            Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase, cleanBefore,
+                (changes.GapContext ?? new GapContext()) with { ClientPid = pid });
             return false;
         }
         bypassed &= ~Bypass.Probe;
@@ -108,13 +109,14 @@ internal sealed partial class Repository
                 removed, dropped, changes.Paths.Count, dirty);
     }
 
-    private void Lost(string reason, string? detail, WatchRead phase, int? cleanBefore = null)
+    private void Lost(string reason, string? detail, WatchRead phase, int? cleanBefore = null,
+        GapContext? context = null)
     {
         lastGap = ActivityEntry.SafeReason(reason);
         lastGapDetail = ActivityEntry.SafeGapDetail(detail);
         lastGapPhase = phase.ToString().ToLowerInvariant();
         overflows++;
-        Reset(lastGap ?? "watcher overflow", gap: true, cleanBefore);
+        Reset(lastGap ?? "watcher overflow", context ?? new(), cleanBefore);
     }
 
     // Rearm the watch while Git is doing the expensive part in its own
