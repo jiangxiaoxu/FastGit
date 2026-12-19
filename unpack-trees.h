@@ -87,7 +87,7 @@ struct unpack_trees_options {
 
 	struct checkout_metadata meta;
 #ifdef WITH_FASTGIT
-	bool fastgit_worktree_add;
+	bool fastgit_checkout;
 #endif
 
 	struct unpack_trees_options_internal {

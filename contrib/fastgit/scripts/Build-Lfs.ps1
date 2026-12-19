@@ -162,7 +162,7 @@ try {
 		$cases = 'TestFastGit|TestFilterProcessScanner|' +
 			'TestCopyWithCallback'
 		Invoke-Build $go test -mod=vendor -count=1 -run $cases `
-			./git ./commands ./lfs ./tools
+			./git ./commands ./lfs ./tools github.com/git-lfs/gitobj/v2/pack
 		return
 	}
 

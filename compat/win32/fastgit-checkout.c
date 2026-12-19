@@ -29,7 +29,8 @@ struct checkout_job {
 	wchar_t *source;
 	wchar_t *name;
 	int name_len;
-	int retry, err;
+	int *nr_checkouts;
+	int offered, speculative, retry, err;
 	int64_t cloned;
 	struct stat st;
 };
@@ -40,32 +41,56 @@ struct fastgit_checkout {
 	struct fastgit_flush *flush;
 	struct convert_driver *driver;
 	struct checkout_job jobs[QUEUE_SIZE];
-	unsigned head, pending, written, local, flushes, since_flush;
+	unsigned head, pending, written, local, offered, flushes, since_flush;
+	unsigned speculative;
+	bool initial;
+	int overwrite;
 	uint64_t cloned, copied;
 	int failed;
 	struct strbuf store;
 	size_t prefix;
 };
 
+/* A later filter can die while other files are being written. Only wait
+ * for submitted writes on exit, never start retries or touch the index. */
+static struct fastgit_checkout *active_batch;
+
+static void wait_at_exit(void)
+{
+	if (active_batch)
+		fastgit_checkout_wait(active_batch);
+}
+
+static int open_source(struct checkout_job *job)
+{
+	struct fastgit_lfs_file *file = &job->file;
+	LARGE_INTEGER actual;
+
+	file->handle = CreateFileW(job->source, GENERIC_READ, FILE_SHARE_READ |
+				   FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+	if (file->handle == INVALID_HANDLE_VALUE) {
+		file->handle = NULL;
+		return 0;
+	}
+	if (!GetFileSizeEx(file->handle, &actual) || actual.QuadPart != file->size) {
+		fastgit_lfs_release(file);
+		return 0;
+	}
+	return 1;
+}
+
 static void CALLBACK write_file_job(PTP_CALLBACK_INSTANCE instance UNUSED,
 				    void *context, PTP_WORK work UNUSED)
 {
 	struct checkout_job *job = context;
 	struct fastgit_lfs_file *file = &job->file;
-	LARGE_INTEGER actual;
 	int fd;
 
 	/* A miss is retried through the filter before any output was created. */
-	job->retry = 1;
-	file->handle = CreateFileW(job->source, GENERIC_READ, FILE_SHARE_READ |
-				   FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-	if (file->handle == INVALID_HANDLE_VALUE)
+	job->retry = job->speculative && !open_source(job);
+	if (job->retry)
 		return;
-	if (!GetFileSizeEx(file->handle, &actual) || actual.QuadPart != file->size) {
-		fastgit_lfs_release(file);
-		return;
-	}
-	job->retry = job->err = 0;
+	job->err = 0;
 	fd = open(job->ce->name, O_WRONLY | O_CREAT | O_EXCL | O_NOINHERIT,
 		  (job->ce->ce_mode & 0100) ? 0777 : 0666);
 	if (fd < 0 || fastgit_lfs_write_bounded(file, fd, job->lanes, &job->cloned))
@@ -114,27 +139,37 @@ static int refs_volume(const char *path, DWORD *serial)
 	return ok;
 }
 
-struct fastgit_checkout *fastgit_checkout_begin(void)
+struct fastgit_checkout *fastgit_checkout_begin(bool initial)
 {
+	static int registered;
 	const char *root = repo_get_work_tree(the_repository);
-	const char *storage;
 	struct fastgit_checkout *batch;
 	DWORD src, dst;
 
-	if (!root || !fastgit_lfs_capability("git-lfs filter-process") ||
-	    !repo_config_get_value(the_repository, "lfs.storage", &storage) ||
+	/* Without NTFS name checks, Win32 may alias distinct index paths
+	 * (literal backslashes, trailing dots and spaces). Keep Git's order. */
+	if (active_batch || !root || !repo_protect_ntfs(the_repository) ||
+	    !fastgit_lfs_capability("git-lfs filter-process") ||
 	    !refs_volume(root, &dst))
 		return NULL;
 	CALLOC_ARRAY(batch, 1);
-	strbuf_addf(&batch->store, "%s/lfs/objects/", repo_get_common_dir(the_repository));
-	batch->prefix = batch->store.len;
-	if (!refs_volume(batch->store.buf, &src) || src != dst) {
+	if (!fastgit_lfs_store(&batch->store) ||
+	    !refs_volume(batch->store.buf, &src) || src != dst) {
 		release_batch(batch);
 		return NULL;
 	}
+	batch->initial = initial;
+	batch->prefix = batch->store.len;
+	if (!registered) {
+		if (atexit(wait_at_exit)) {
+			release_batch(batch);
+			return NULL;
+		}
+		registered = 1;
+	}
+	active_batch = batch;
 	/* Initialize lazy Windows path and mode settings on Git's main thread. */
 	are_wsl_compatible_mode_bits_enabled();
-	repo_protect_ntfs(the_repository);
 	return batch;
 }
 
@@ -177,34 +212,56 @@ static void complete_one(const struct checkout *state)
 	if (job->retry) {
 		struct checkout retry = *state;
 
+		/* Git already cleared the path. Do not overwrite a new file
+		 * that appeared during the lookup. */
 		retry.meta.fastgit_checkout = NULL;
-		batch->failed |= checkout_entry(job->ce, &retry, NULL, NULL);
+		retry.force = 0;
+		flush_fscache();
+		batch->failed |= checkout_entry(job->ce, &retry, NULL, job->nr_checkouts);
 	} else if (job->err) {
 		errno = job->err;
 		batch->failed = error_errno("unable to check out '%s'", job->ce->name);
 	} else {
 		update_ce_after_write(state, job->ce, &job->st);
-		batch->local++;
+		if (job->nr_checkouts)
+			(*job->nr_checkouts)++;
+		if (job->offered)
+			batch->offered++;
+		else
+			batch->local++;
 		batch->since_flush++;
 		batch->cloned += job->cloned;
 		batch->copied += job->file.size - job->cloned;
 	}
 	batch->head = (batch->head + 1) % QUEUE_SIZE;
+	batch->speculative -= job->speculative;
 	batch->pending--;
 }
 
-void fastgit_checkout_wait(const struct checkout *state)
+void fastgit_checkout_wait(struct fastgit_checkout *batch)
 {
-	struct fastgit_checkout *batch = state->meta.fastgit_checkout;
-
 	for (unsigned i = 0; i < batch->pending; i++)
 		WaitForThreadpoolWorkCallbacks(batch->jobs[(batch->head + i) % QUEUE_SIZE].work, FALSE);
 }
 
-static void drain(const struct checkout *state)
+int fastgit_checkout_overwrite(const struct checkout *state)
+{
+	struct fastgit_checkout *batch = state->meta.fastgit_checkout;
+
+	batch->overwrite = 1;
+	/* Resolve earlier lookups before touching a pre-existing path. An
+	 * immediate required-filter failure must leave later edits intact. */
+	if (!batch->speculative)
+		return 0;
+	fastgit_checkout_drain(state);
+	return 1;
+}
+
+void fastgit_checkout_drain(const struct checkout *state)
 {
 	while (state->meta.fastgit_checkout->pending)
 		complete_one(state);
+	flush_fscache();
 }
 
 static void flush_batch(struct fastgit_checkout *batch)
@@ -220,28 +277,25 @@ static void flush_batch(struct fastgit_checkout *batch)
 	}
 }
 
-int fastgit_checkout_local(struct fastgit_checkout *batch,
-			   struct fastgit_lfs_file *file, const char *src, size_t len)
+static struct checkout_job *prepare_job(struct fastgit_checkout *batch)
 {
-	int64_t size;
-	const char *oid = local_pointer(src, len, &size);
 	struct checkout_job *job;
 
-	if (!file->candidate || !oid || batch->failed)
-		return 0;
+	if (batch->failed)
+		return NULL;
 	assert(batch->pending < QUEUE_SIZE);
 	job = &batch->jobs[(batch->head + batch->pending) % QUEUE_SIZE];
 	if (job->name_len < 0)
-		return 0;
+		return NULL;
 	if (!batch->pool) {
 		batch->pool = CreateThreadpool(NULL);
 		if (!batch->pool)
-			return 0;
+			return NULL;
 		SetThreadpoolThreadMaximum(batch->pool, FILE_WORKERS);
 		batch->lanes = CreateSemaphoreW(NULL, CLONE_LANES, CLONE_LANES, NULL);
 	}
 	if (!batch->lanes)
-		return 0;
+		return NULL;
 	if (!job->work) {
 		TP_CALLBACK_ENVIRON env;
 
@@ -250,20 +304,66 @@ int fastgit_checkout_local(struct fastgit_checkout *batch,
 		job->work = CreateThreadpoolWork(write_file_job, job, &env);
 		DestroyThreadpoolEnvironment(&env);
 		if (!job->work)
-			return 0;
-		ALLOC_ARRAY(job->source, MAX_LONG_PATH);
+			return NULL;
 	}
+	return job;
+}
+
+static void submit_job(struct fastgit_checkout *batch, struct checkout_job *job)
+{
+	job->lanes = batch->lanes;
+	batch->speculative += job->speculative;
+	SubmitThreadpoolWork(job->work);
+	batch->pending++;
+	batch->written++;
+}
+
+/* Use the handle authenticated by the filter after path selection and any
+ * storage override. Never reopen it from a path supplied by the filter. */
+int fastgit_checkout_offer(struct fastgit_checkout *batch, struct cache_entry *ce,
+			   struct fastgit_lfs_file *file)
+{
+	struct checkout_job *job = prepare_job(batch);
+
+	if (!job)
+		return 0;
+	job->ce = ce;
+	job->offered = 1;
+	job->speculative = 0;
+	job->file = *file;
+	file->handle = NULL;
+	submit_job(batch, job);
+	return 1;
+}
+
+int fastgit_checkout_local(struct fastgit_checkout *batch,
+			   struct fastgit_lfs_file *file, const char *src, size_t len)
+{
+	int64_t size;
+	const char *oid = local_pointer(src, len, &size);
+	struct checkout_job *job;
+
+	if (!file->candidate || !oid)
+		return 0;
+	job = prepare_job(batch);
+	if (!job)
+		return 0;
+	if (!job->source)
+		ALLOC_ARRAY(job->source, MAX_LONG_PATH);
 	strbuf_setlen(&batch->store, batch->prefix);
 	strbuf_addf(&batch->store, "%.2s/%.2s/%.64s", oid, oid + 2, oid);
 	if (xutftowcs_long_path(job->source, batch->store.buf) < 0)
 		return 0;
 	job->ce = file->candidate;
+	job->offered = 0;
 	job->file.size = size;
-	job->lanes = batch->lanes;
+	/* Only a new leaf during initial checkout can defer the lookup.
+	 * Otherwise resolve filter failures before touching the next path. */
+	job->speculative = batch->initial && !batch->overwrite;
+	if (!job->speculative && !open_source(job))
+		return 0;
 	file->queued = 1;
-	SubmitThreadpoolWork(job->work);
-	batch->pending++;
-	batch->written++;
+	submit_job(batch, job);
 	return 1;
 }
 
@@ -274,9 +374,9 @@ static void checkpoint(const struct checkout *state)
 	struct fastgit_checkout *batch = state->meta.fastgit_checkout;
 
 	if (batch->since_flush + batch->pending == FLUSH_INTERVAL)
-		drain(state);
+		fastgit_checkout_drain(state);
 	if (batch->since_flush == FLUSH_INTERVAL) {
-		if (batch->local == FLUSH_INTERVAL && !batch->failed)
+		if (batch->local + batch->offered == FLUSH_INTERVAL && !batch->failed)
 			batch->flush = fastgit_flush_begin(repo_get_work_tree(the_repository));
 		flush_batch(batch);
 		batch->since_flush = 0;
@@ -305,33 +405,45 @@ static int pending_collision(struct fastgit_checkout *batch, struct checkout_job
 	return 0;
 }
 
-int fastgit_checkout_entry(const struct checkout *state, struct cache_entry *ce)
+int fastgit_checkout_entry(const struct checkout *state, struct cache_entry *ce,
+			   int *nr_checkouts)
 {
 	struct fastgit_checkout *batch = state->meta.fastgit_checkout;
 	struct checkout_job *next;
-	struct conv_attrs ca;
 
 	checkpoint(state);
-	if (!S_ISREG(ce->ce_mode)) {
-		drain(state);
-		return checkout_entry(ce, state, NULL, NULL);
+	batch->overwrite = 0;
+	if (!S_ISREG(ce->ce_mode) || ce_stage(ce) || (ce->ce_flags & CE_WT_REMOVE)) {
+		struct checkout plain = *state;
+
+		fastgit_checkout_drain(state);
+		plain.meta.fastgit_checkout = NULL;
+		return checkout_entry(ce, &plain, NULL, nr_checkouts);
 	}
 	if (batch->pending == QUEUE_SIZE)
 		complete_one(state);
 	next = &batch->jobs[(batch->head + batch->pending) % QUEUE_SIZE];
+	next->nr_checkouts = nr_checkouts;
 	if (!next->name)
 		ALLOC_ARRAY(next->name, MAX_LONG_PATH);
 	next->name_len = xutftowcs(next->name, ce->name, MAX_LONG_PATH);
-	if (pending_collision(batch, next))
-		drain(state);
-	convert_attrs(state->istate, &ca, ce->name);
-	if (batch->pending && ca.drv != batch->driver) {
-		/* An unrelated smudge program may read the preceding files. */
-		drain(state);
-		convert_attrs(state->istate, &ca, ce->name);
-	}
-	batch->driver = ca.drv;
-	return checkout_entry_ca(ce, &ca, state, NULL, NULL);
+	/* ie_match_stat can invoke a clean filter for a racy entry. */
+	if (batch->pending && (pending_collision(batch, next) ||
+			       is_racy_timestamp(state->istate, ce)))
+		fastgit_checkout_drain(state);
+	return checkout_entry(ce, state, NULL, nr_checkouts);
+}
+
+int fastgit_checkout_filter(const struct checkout *state, struct convert_driver *driver)
+{
+	struct fastgit_checkout *batch = state->meta.fastgit_checkout;
+	int changed = batch->pending && driver != batch->driver;
+
+	/* An unrelated smudge program may read the preceding files. */
+	if (changed)
+		fastgit_checkout_drain(state);
+	batch->driver = driver;
+	return changed;
 }
 
 int fastgit_checkout_finish(struct checkout *state)
@@ -339,19 +451,23 @@ int fastgit_checkout_finish(struct checkout *state)
 	struct fastgit_checkout *batch = state->meta.fastgit_checkout;
 	int failed;
 
-	drain(state);
+	fastgit_checkout_drain(state);
 	checkpoint(state);
 	if (batch->since_flush)
 		flush_batch(batch);
 	failed = batch->failed;
 	if (batch->written) {
 		trace_printf("fastgit-lfs: worktree local=%u queued=%u cloned=%" PRIu64
-			     " copied=%" PRIu64 " flushes=%u\n", batch->local,
-			     batch->written, batch->cloned, batch->copied, batch->flushes);
+			     " copied=%" PRIu64 " flushes=%u offered=%u\n", batch->local,
+			     batch->written, batch->cloned, batch->copied, batch->flushes,
+			     batch->offered);
 		trace2_data_intmax("fastgit", the_repository, "worktree/local", batch->local);
+		trace2_data_intmax("fastgit", the_repository, "worktree/queued", batch->written);
+		trace2_data_intmax("fastgit", the_repository, "worktree/offered", batch->offered);
 		trace2_data_intmax("fastgit", the_repository, "worktree/flushes", batch->flushes);
 	}
 	state->meta.fastgit_checkout = NULL;
+	active_batch = NULL;
 	release_batch(batch);
 	return failed;
 }

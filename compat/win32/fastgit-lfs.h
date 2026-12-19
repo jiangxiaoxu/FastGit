@@ -2,6 +2,8 @@
 #define COMPAT_WIN32_FASTGIT_LFS_H
 
 struct child_process;
+struct fastgit_clean_watch;
+struct fastgit_lfs_index;
 struct index_state;
 struct strbuf;
 
@@ -11,13 +13,22 @@ struct fastgit_lfs_file {
 	int64_t size;
 	struct cache_entry *candidate;
 	int queued;
+	bool checkout;
 };
 
 const char *fastgit_lfs_capability(const char *cmd);
-/* Convert a whole-file mapping and close its descriptor. */
+int fastgit_lfs_store(struct strbuf *path);
+int fastgit_lfs_plain_filter(struct index_state *istate, const char *path);
+struct fastgit_lfs_index *fastgit_lfs_index_begin(void);
+const struct cache_entry *fastgit_lfs_index_next(struct fastgit_lfs_index *index,
+						const char *path, struct stat *st);
+void fastgit_lfs_index_end(struct fastgit_lfs_index *index);
+/* Convert a whole-file mapping and close its descriptor. A returned
+ * watch belongs to the converted buffer until that buffer is freed. */
 int fastgit_convert_mapped(struct index_state *istate, const char *path,
 			   const char *src, size_t len, int fd,
-			   struct strbuf *dst, int conv_flags);
+			   struct strbuf *dst, int conv_flags,
+			   struct fastgit_clean_watch **watch);
 /* Return 1 for a file request, 0 for ordinary framing, -1 on error. */
 int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
 			      size_t *mapped_len,

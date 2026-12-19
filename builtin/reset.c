@@ -64,7 +64,7 @@ static inline int is_merge(void)
 }
 
 static int reset_index(const char *ref, const struct object_id *oid, int reset_type,
-		       int quiet, int worktree_add MAYBE_UNUSED)
+		       int quiet)
 {
 	int i, nr = 0;
 	struct tree_desc desc[2];
@@ -89,7 +89,7 @@ static int reset_index(const char *ref, const struct object_id *oid, int reset_t
 		break;
 	case HARD:
 #ifdef WITH_FASTGIT
-		opts.fastgit_worktree_add = worktree_add && !opts.src_index->cache_nr;
+		opts.fastgit_checkout = true;
 #endif
 		opts.update = 1;
 		opts.reset = UNPACK_RESET_OVERWRITE_UNTRACKED;
@@ -378,7 +378,6 @@ static int do_reset(int argc, const char **argv, const char *prefix,
 {
 	int reset_type = NONE, update_ref_status = 0, quiet = 0;
 	int no_refresh = 0;
-	int worktree_add = 0;
 	int patch_mode = 0, pathspec_file_nul = 0, unborn;
 	const char *rev;
 	char *pathspec_from_file = NULL;
@@ -426,12 +425,6 @@ static int do_reset(int argc, const char **argv, const char *prefix,
 		OPT_END()
 	};
 
-#ifdef WITH_FASTGIT
-	if (getenv("FASTGIT_WORKTREE_ADD")) {
-		worktree_add = !strcmp(getenv("FASTGIT_WORKTREE_ADD"), "1");
-		unsetenv("FASTGIT_WORKTREE_ADD");
-	}
-#endif
 	repo_config(the_repository, git_reset_config, NULL);
 
 	argc = parse_options(argc, argv, prefix, options, git_reset_usage,
@@ -579,9 +572,9 @@ static int do_reset(int argc, const char **argv, const char *prefix,
 			if (ref && !starts_with(ref, "refs/"))
 				FREE_AND_NULL(ref);
 
-			err = reset_index(ref, &oid, reset_type, quiet, worktree_add);
+			err = reset_index(ref, &oid, reset_type, quiet);
 			if (reset_type == KEEP && !err)
-				err = reset_index(ref, &oid, MIXED, quiet, 0);
+				err = reset_index(ref, &oid, MIXED, quiet);
 			if (err)
 				die(_("Could not reset index file to revision '%s'."), rev);
 			free(ref);

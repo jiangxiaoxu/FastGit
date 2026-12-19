@@ -21,6 +21,7 @@
 #include "merge-ll.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit-lfs.h"
+#include "compat/win32/fastgit-clean.h"
 #include "compat/win32/fastgit-checkout.h"
 #include "compat/win32/fastgit-preload.h"
 #endif
@@ -758,9 +759,6 @@ static int apply_single_file_filter(const char *path, const char *src, size_t le
 struct cmd2process {
 	struct subprocess_entry subprocess; /* must be the first member! */
 	unsigned int supported_capabilities;
-#ifdef WITH_FASTGIT
-	bool worktree_add;
-#endif
 };
 
 static int subprocess_map_initialized;
@@ -776,7 +774,8 @@ static int start_multi_file_filter_fn(struct subprocess_entry *subprocess)
 		{ "delay",  CAP_DELAY  },
 #ifdef WITH_FASTGIT
 		{ fastgit_lfs_capability(subprocess->cmd), CAP_FASTGIT_FILE },
-		{ entry->worktree_add ? "fastgit-local-v1" : NULL, CAP_FASTGIT_LOCAL },
+		/* A clean request can start the process before a branch switch. */
+		{ "fastgit-local-v1", CAP_FASTGIT_LOCAL },
 #endif
 		{ NULL, 0 }
 	};
@@ -813,7 +812,8 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 				   int fd, struct strbuf *dst, const char *cmd,
 				   const unsigned int wanted_capability,
 				   const struct checkout_metadata *meta,
-				   struct delayed_checkout *dco)
+				   struct delayed_checkout *dco,
+				   int *lfs_clean MAYBE_UNUSED)
 {
 	int err;
 	int can_delay = 0;
@@ -840,9 +840,6 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 	if (!entry) {
 		entry = xmalloc(sizeof(*entry));
 		entry->supported_capabilities = 0;
-#ifdef WITH_FASTGIT
-		entry->worktree_add = meta && meta->fastgit_checkout;
-#endif
 
 		if (subprocess_start(&subprocess_map, &entry->subprocess, cmd, start_multi_file_filter_fn)) {
 			free(entry);
@@ -960,6 +957,9 @@ static int apply_multi_file_filter(const char *path, const char *src, size_t len
 		if (lfs_request) {
 			err = fastgit_lfs_receive(process, lfs_file, &nbuf,
 						  &filter_status);
+			/* A stream refusal also uses the extended status protocol. */
+			if (!err && lfs_clean && fd == -1)
+				*lfs_clean = 1;
 			goto done;
 		}
 #endif
@@ -1051,7 +1051,7 @@ static int apply_filter(const char *path, const char *src, size_t len,
 			int fd, struct strbuf *dst, struct convert_driver *drv,
 			const unsigned int wanted_capability,
 			const struct checkout_metadata *meta,
-			struct delayed_checkout *dco)
+			struct delayed_checkout *dco, int *lfs_clean)
 {
 	const char *cmd = NULL;
 
@@ -1074,7 +1074,7 @@ static int apply_filter(const char *path, const char *src, size_t len,
 		return apply_single_file_filter(path, src, len, fd, dst, cmd);
 	else if (drv->process && *drv->process)
 		return apply_multi_file_filter(path, src, len, fd, dst,
-			drv->process, wanted_capability, meta, dco);
+			drv->process, wanted_capability, meta, dco, lfs_clean);
 
 	return 0;
 }
@@ -1457,7 +1457,7 @@ int would_convert_to_git_filter_fd(struct index_state *istate, const char *path)
 	if (!ca.drv->required)
 		return 0;
 
-	return apply_filter(path, NULL, 0, -1, NULL, ca.drv, CAP_CLEAN, NULL, NULL);
+	return apply_filter(path, NULL, 0, -1, NULL, ca.drv, CAP_CLEAN, NULL, NULL, NULL);
 }
 
 const char *get_convert_attr_ascii(struct index_state *istate, const char *path)
@@ -1488,11 +1488,13 @@ const char *get_convert_attr_ascii(struct index_state *istate, const char *path)
 
 static int convert_to_git_ca(struct index_state *istate, const struct conv_attrs *ca,
 			     const char *path, const char *src, size_t len,
-			     int fd, struct strbuf *dst, int conv_flags)
+			     int fd, struct strbuf *dst, int conv_flags,
+			     int *lfs_clean)
 {
 	int ret = 0;
 
-	ret |= apply_filter(path, src, len, fd, dst, ca->drv, CAP_CLEAN, NULL, NULL);
+	ret |= apply_filter(path, src, len, fd, dst, ca->drv, CAP_CLEAN,
+			    NULL, NULL, lfs_clean);
 	if (!ret && ca->drv && ca->drv->required)
 		die(_("%s: clean filter '%s' failed"), path, ca->drv->name);
 
@@ -1524,26 +1526,66 @@ int convert_to_git(struct index_state *istate,
 	struct conv_attrs ca;
 
 	convert_attrs(istate, &ca, path);
-	return convert_to_git_ca(istate, &ca, path, src, len, -1, dst, conv_flags);
+	return convert_to_git_ca(istate, &ca, path, src, len, -1, dst, conv_flags, NULL);
 }
 
 #ifdef WITH_FASTGIT
-int fastgit_convert_mapped(struct index_state *istate, const char *path,
-			   const char *src, size_t len, int fd,
-			   struct strbuf *dst, int conv_flags)
+static int plain_lfs_attrs(const struct conv_attrs *ca)
+{
+	return ca->drv && ca->drv->required && !strcmp(ca->drv->name, "lfs") &&
+		ca->drv->process && fastgit_lfs_capability(ca->drv->process) &&
+		ca->attr_action == CRLF_BINARY && !ca->ident && !ca->working_tree_encoding;
+}
+
+int fastgit_lfs_plain_filter(struct index_state *istate, const char *path)
 {
 	struct conv_attrs ca;
-	int ret;
 
+	convert_attrs(istate, &ca, path);
+	return plain_lfs_attrs(&ca);
+}
+
+static int can_reuse_lfs_clean(void)
+{
+	const char *progress = getenv("GIT_LFS_PROGRESS");
+	int warning = 0;
+
+	return (!progress || !*progress) &&
+		repo_config_get_maybe_bool(the_repository, "lfs.largefilewarning",
+					   &warning) >= 0 && !warning;
+}
+
+int fastgit_convert_mapped(struct index_state *istate, const char *path,
+			   const char *src, size_t len, int fd,
+			   struct strbuf *dst, int conv_flags,
+			   struct fastgit_clean_watch **watch)
+{
+	struct conv_attrs ca;
+	int ret, lfs_clean = 0;
+
+	if (watch)
+		*watch = NULL;
 	convert_attrs(istate, &ca, path);
 	if (!ca.drv || !ca.drv->required ||
 	    !ca.drv->process || !fastgit_lfs_capability(ca.drv->process)) {
 		close(fd);
 		fd = -1;
+	} else if (watch && fd >= 0 && plain_lfs_attrs(&ca) && can_reuse_lfs_clean()) {
+		*watch = fastgit_clean_begin(fd);
 	}
-	ret = convert_to_git_ca(istate, &ca, path, src, len, fd, dst, conv_flags);
+	ret = convert_to_git_ca(istate, &ca, path, src, len, fd, dst, conv_flags,
+				watch && *watch ? &lfs_clean : NULL);
+	if (watch && *watch && !lfs_clean) {
+		fastgit_clean_release(*watch);
+		*watch = NULL;
+	}
 	if (fd >= 0)
 		close(fd);
+	/* A diff queue can retain thousands of short pointers. Drop the
+	 * spare packet space reserved to read the final flush. */
+	if (ret && dst->len < 1024 && dst->alloc >= LARGE_PACKET_DATA_MAX)
+		strbuf_attach(dst, xmemdupz(dst->buf, dst->len), dst->len,
+			      dst->len + 1);
 	return ret;
 }
 #endif
@@ -1557,7 +1599,7 @@ void convert_to_git_filter_fd(struct index_state *istate,
 
 	assert(ca.drv);
 
-	if (!apply_filter(path, NULL, 0, fd, dst, ca.drv, CAP_CLEAN, NULL, NULL))
+	if (!apply_filter(path, NULL, 0, fd, dst, ca.drv, CAP_CLEAN, NULL, NULL, NULL))
 		die(_("%s: clean filter '%s' failed"), path, ca.drv->name);
 
 	encode_to_git(path, dst->buf, dst->len, dst, ca.working_tree_encoding, conv_flags);
@@ -1599,7 +1641,7 @@ static int convert_to_working_tree_ca_internal(const struct conv_attrs *ca,
 	}
 
 	ret_filter = apply_filter(
-		path, src, len, -1, dst, ca->drv, CAP_SMUDGE, meta, dco);
+		path, src, len, -1, dst, ca->drv, CAP_SMUDGE, meta, dco, NULL);
 	if (!ret_filter && ca->drv && ca->drv->required)
 		die(_("%s: smudge filter %s failed"), path, ca->drv->name);
 

@@ -58,6 +58,7 @@ static struct index_state *bound;
 static struct index_version version;
 static HANDLE index_read = INVALID_HANDLE_VALUE;
 int fastgit_active;
+int fastgit_lfs_preview;
 int fastgit_writer_hints_enabled;
 /* Reserve the hint buffer only for writers. Leave a final NUL even
  * when the client uses the entire capacity. See WriterHints.cs. */
@@ -341,6 +342,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	reader = index_query || !strcmp(cmd, "status") || !strcmp(cmd, "ls-files") ||
 		!strcmp(cmd, "diff") || !strcmp(cmd, "diff-files") ||
 		!strcmp(cmd, "diff-index");
+	fastgit_lfs_preview = reader && !index_query;
 	if (!strcmp(cmd, "checkout-index")) {
 		int i;
 

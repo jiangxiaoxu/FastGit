@@ -2130,6 +2130,8 @@ endif
 	LIB_OBJS += compat/win32/fastgit-dir.o
 	LIB_OBJS += compat/win32/fastgit-preload.o
 	LIB_OBJS += compat/win32/fastgit-lfs.o
+	LIB_OBJS += compat/win32/fastgit-lfs-index.o
+	LIB_OBJS += compat/win32/fastgit-clean.o
 	LIB_OBJS += compat/win32/fastgit-checkout.o
 	LIB_OBJS += compat/win32/fastgit-flush.o
 	EXTLIBS += -lshell32

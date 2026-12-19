@@ -1,0 +1,183 @@
+diff --git a/commands/fastgit.go b/commands/fastgit.go
+--- a/commands/fastgit.go
++++ b/commands/fastgit.go
+@@ -41,6 +41,14 @@
+ 	if err := s.WriteStatus(git.StatusSuccess); err != nil {
+ 		ExitWithError(err)
+ 	}
++	// Only a whole file reopened without writers can carry its identity
++	// into another Git process. Reserve the IPC and handle budget for
++	// larger inputs, well above the size of an LFS pointer.
++	if src, ok := from.(*lfs.FastGitSource); ok && size >= 1<<20 {
++		if progress, _ := cfg.Os.Get("GIT_LFS_PROGRESS"); progress == "" {
++			return cleanFastGitFile(gf, to, src, name, size, req.Header["fastgit-source"], req.Header["fastgit-preview"] == "1")
++		}
++	}
+ 	return clean(gf, to, from, name, size)
+ }
+ 
+diff --git a/commands/fastgit_clean_other.go b/commands/fastgit_clean_other.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_clean_other.go
+@@ -0,0 +1,13 @@
++//go:build !windows
++
++package commands
++
++import (
++	"io"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++)
++
++func cleanFastGitFile(gf *lfs.GitFilter, to io.Writer, src *lfs.FastGitSource, name string, size int64, _ string, _ bool) (*lfs.Pointer, error) {
++	return clean(gf, to, src, name, size)
++}
+diff --git a/commands/fastgit_clean_windows.go b/commands/fastgit_clean_windows.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_clean_windows.go
+@@ -0,0 +1,116 @@
++package commands
++
++import (
++	"encoding/hex"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"syscall"
++	"unsafe"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/rubyist/tracerx"
++	"golang.org/x/sys/windows"
++)
++
++// fastgit_lfs_clean_v1. Identity is the FILE_ID_INFO from the already
++// verified input. A nonzero ticket commits a previously observed miss.
++type fastGitCleanRecord struct {
++	id     [24]byte
++	size   int64
++	ticket [16]byte
++	oid    [32]byte
++}
++
++type fastGitCleanClient struct {
++	path *uint16
++	call uintptr
++}
++
++func fastGitCleanLibrary(exe string) string {
++	const suffix = `\ucrt64\bin\git-lfs.exe`
++	if !filepath.IsAbs(exe) || len(exe) <= len(suffix) || !strings.EqualFold(exe[len(exe)-len(suffix):], suffix) {
++		return ""
++	}
++	return filepath.Join(filepath.Dir(exe), "fastgit-client.dll")
++}
++
++var fastGitCleanService = sync.OnceValue(func() *fastGitCleanClient {
++	// A client-only bypass still allows block cloning in the filter.
++	if os.Getenv("FASTGIT_BYPASS") != "" {
++		return nil
++	}
++	exe, err := os.Executable()
++	if err != nil {
++		return nil
++	}
++	path := fastGitCleanLibrary(exe)
++	if path == "" {
++		return nil
++	}
++	// The client lives beside this executable, never in the worktree
++	// or on PATH. A NativeAOT DLL stays loaded for the process lifetime.
++	module, err := windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
++	if err != nil {
++		return nil
++	}
++	call, err := windows.GetProcAddress(module, "fastgit_lfs_clean_v1")
++	if err != nil {
++		return nil
++	}
++	return &fastGitCleanClient{windows.StringToUTF16Ptr(path), call}
++})
++
++func (c *fastGitCleanClient) exchange(root, path *uint16, r *fastGitCleanRecord, preview bool) uint32 {
++	var allowFill uintptr
++	if preview {
++		allowFill = 1
++	}
++	result, _, _ := syscall.SyscallN(c.call, uintptr(unsafe.Pointer(c.path)),
++		uintptr(unsafe.Pointer(root)), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(r)), allowFill)
++	return uint32(result)
++}
++
++func cleanFastGitFile(gf *lfs.GitFilter, to io.Writer, src *lfs.FastGitSource, name string, size int64, token string, preview bool) (*lfs.Pointer, error) {
++	client := fastGitCleanService()
++	if client == nil {
++		return clean(gf, to, src, name, size)
++	}
++	root, rootErr := windows.UTF16PtrFromString(cfg.LocalWorkingDir())
++	path, pathErr := windows.UTF16PtrFromString(name)
++	record := fastGitCleanRecord{size: size}
++	id, _, _ := strings.Cut(token, ":")
++	if rootErr != nil || pathErr != nil || len(id) != 2*len(record.id) {
++		return clean(gf, to, src, name, size)
++	}
++	if _, err := hex.Decode(record.id[:], []byte(id)); err != nil {
++		return clean(gf, to, src, name, size)
++	}
++
++	// A preview can start observing the file before taking a snapshot.
++	// Writers only query a running daemon. A broken oplock disqualifies
++	// the ticket even if an edit preserves both length and mtime.
++	state := client.exchange(root, path, &record, preview)
++	if state == 1 {
++		oid := hex.EncodeToString(record.oid[:])
++		// If the object is gone or no longer has the correct size, let
++		// the normal clean publish it or report the original error.
++		if cfg.LFSObjectExists(oid, size) {
++			p := lfs.NewPointer(oid, size, nil)
++			_, err := p.Encode(to)
++			tracerx.Printf("fastgit-lfs: clean reused=%d", size)
++			return p, err
++		}
++	}
++	p, err := clean(gf, to, src, name, size)
++	if preview && state == 2 && err == nil && p != nil && p.Size == size && len(p.Extensions) == 0 &&
++		len(p.Oid) == 2*len(record.oid) && record.ticket != [16]byte{} {
++		if _, decodeErr := hex.Decode(record.oid[:], []byte(p.Oid)); decodeErr == nil &&
++			client.exchange(root, path, &record, true) == 1 {
++			tracerx.Printf("fastgit-lfs: clean cached=%d", size)
++		}
++	}
++	return p, err
++}
+diff --git a/commands/fastgit_clean_windows_test.go b/commands/fastgit_clean_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_clean_windows_test.go
+@@ -0,0 +1,21 @@
++package commands
++
++import (
++	"testing"
++	"unsafe"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitCleanClient(t *testing.T) {
++	var r fastGitCleanRecord
++	require.Equal(t, uintptr(80), unsafe.Sizeof(r))
++	require.Equal(t, uintptr(24), unsafe.Offsetof(r.size))
++	require.Equal(t, uintptr(32), unsafe.Offsetof(r.ticket))
++	require.Equal(t, uintptr(48), unsafe.Offsetof(r.oid))
++	require.Equal(t, `C:\Fast Git\ucrt64\bin\fastgit-client.dll`,
++		fastGitCleanLibrary(`C:\Fast Git\ucrt64\bin\git-lfs.exe`))
++	for _, exe := range []string{`git-lfs.exe`, `.\ucrt64\bin\git-lfs.exe`, `C:\work\git-lfs.exe`, `C:\ucrt64\bin\git.exe`} {
++		require.Empty(t, fastGitCleanLibrary(exe))
++	}
++}

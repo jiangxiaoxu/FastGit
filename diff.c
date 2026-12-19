@@ -44,8 +44,10 @@
 #include "object-file.h"
 #include "object-name.h"
 #ifdef WITH_FASTGIT
+#include "compat/win32/fastgit-clean.h"
 #include "compat/win32/fastgit-lfs.h"
 #include "preload-index.h"
+#include "trace.h"
 #endif
 #include "read-cache-ll.h"
 #include "setup.h"
@@ -4147,6 +4149,46 @@ static const char *get_compact_summary(const struct diff_filepair *p, int is_ren
 	return NULL;
 }
 
+#ifdef WITH_FASTGIT
+static void release_lfs_clean(struct diff_filespec *s)
+{
+	if (s->lfs_clean) {
+		fastgit_clean_release(s->lfs_clean);
+		s->lfs_clean = NULL;
+	}
+}
+
+static int valid_lfs_clean(struct index_state *istate, struct diff_filespec *s)
+{
+	if ((s->data ? s->size : fastgit_clean_buffer(s->lfs_clean)->len) &&
+	    fastgit_lfs_plain_filter(istate, s->path) &&
+	    fastgit_clean_matches(s->lfs_clean, s->path))
+		return 1;
+	release_lfs_clean(s);
+	return 0;
+}
+#endif
+
+static void free_diffstat_data(struct diff_filespec *s,
+			       struct diff_options *o MAYBE_UNUSED)
+{
+#ifdef WITH_FASTGIT
+	/* --stat -p consumes the same file twice. Leave data unset as usual
+	 * so binary and external diffs can skip loading the body altogether. */
+	if (s->lfs_clean && (o->output_format & DIFF_FORMAT_PATCH)) {
+		if (s->should_free) {
+			strbuf_attach(fastgit_clean_buffer(s->lfs_clean), s->data,
+				      s->size, s->size + 1);
+			s->data = NULL;
+			s->should_free = 0;
+		}
+		FREE_AND_NULL(s->cnt_data);
+		return;
+	}
+#endif
+	diff_free_filespec_data(s);
+}
+
 static void builtin_diffstat(const char *name_a, const char *name_b,
 			     struct diff_filespec *one,
 			     struct diff_filespec *two,
@@ -4242,8 +4284,8 @@ static void builtin_diffstat(const char *name_a, const char *name_b,
 		}
 	}
 
-	diff_free_filespec_data(one);
-	diff_free_filespec_data(two);
+	free_diffstat_data(one, o);
+	free_diffstat_data(two, o);
 }
 
 static void builtin_checkdiff(const char *name_a, const char *name_b,
@@ -4551,6 +4593,15 @@ int diff_populate_filespec(struct repository *r,
 			s->is_binary = 1;
 			return 0;
 		}
+#ifdef WITH_FASTGIT
+		if (s->lfs_clean && valid_lfs_clean(r->index, s)) {
+			s->data = strbuf_detach(fastgit_clean_buffer(s->lfs_clean),
+						&s->size);
+			s->should_free = 1;
+			trace_printf("fastgit-lfs: diff reused\n");
+			return 0;
+		}
+#endif
 		fd = git_open(s->path);
 		if (fd < 0)
 			goto err_empty;
@@ -4562,7 +4613,10 @@ int diff_populate_filespec(struct repository *r,
 		 */
 #ifdef WITH_FASTGIT
 		converted = fastgit_convert_mapped(r->index, s->path, s->data,
-						   s->size, fd, &buf, conv_flags);
+						   s->size, fd, &buf, conv_flags,
+						   options && options->watch_lfs &&
+						   !s->oid_valid && S_ISREG(s->mode) ?
+						   &s->lfs_clean : NULL);
 #else
 		close(fd);
 		converted = convert_to_git(r->index, s->path, s->data, s->size, &buf, conv_flags);
@@ -4622,6 +4676,9 @@ object_read:
 
 void diff_free_filespec_blob(struct diff_filespec *s)
 {
+#ifdef WITH_FASTGIT
+	release_lfs_clean(s);
+#endif
 	if (s->should_free)
 		free(s->data);
 	else if (s->should_munmap)
@@ -4940,6 +4997,13 @@ static void run_diff_cmd(const struct external_diff *pgm,
 	}
 
 	if (pgm) {
+#ifdef WITH_FASTGIT
+		/* An external diff can stay open in an editor indefinitely. */
+		if (one)
+			release_lfs_clean(one);
+		if (two)
+			release_lfs_clean(two);
+#endif
 		run_external_diff(pgm, name, other, one, two, xfrm_msg, o);
 		return;
 	}
@@ -4960,8 +5024,54 @@ static void run_diff_cmd(const struct external_diff *pgm,
 	}
 }
 
-static void diff_fill_oid_info(struct diff_filespec *one, struct index_state *istate)
+#ifdef WITH_FASTGIT
+static int fill_lfs_oid(struct diff_filespec *s, struct diff_options *o)
 {
+	struct index_state *istate = o->repo->index;
+	struct strbuf buf = STRBUF_INIT;
+	int fd;
+
+	/* The stat comparison may already have cleaned this file. Hash its
+	 * actual pointer, leaving oid_valid clear for a worktree filespec. */
+	if (s->lfs_clean) {
+		struct strbuf *saved;
+
+		if (!valid_lfs_clean(istate, s))
+			return 0;
+		saved = fastgit_clean_buffer(s->lfs_clean);
+		hash_object_file(o->repo->hash_algo, s->data ? s->data : saved->buf,
+				 s->data ? s->size : saved->len, OBJ_BLOB, &s->oid);
+		trace_printf("fastgit-lfs: diff reused\n");
+		return 1;
+	}
+
+	/* Without auto-refresh, the header is the first consumer. Retain the
+	 * normal fd clean result privately until Git actually needs a body.
+	 * A declined file offer still supplied a valid header via the stream. */
+	if (diff_auto_refresh_index || !(o->output_format & DIFF_FORMAT_PATCH) ||
+	    o->flags.no_index || s->data || !S_ISREG(s->mode) ||
+	    !fastgit_lfs_plain_filter(istate, s->path))
+		return 0;
+	fd = open(s->path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	if (!fastgit_convert_mapped(istate, s->path, NULL, 0, fd, &buf, 0,
+				    &s->lfs_clean)) {
+		strbuf_release(&buf);
+		return 0;
+	}
+	hash_object_file(o->repo->hash_algo, buf.buf, buf.len, OBJ_BLOB, &s->oid);
+	if (s->lfs_clean)
+		strbuf_swap(&buf, fastgit_clean_buffer(s->lfs_clean));
+	strbuf_release(&buf);
+	return 1;
+}
+#endif
+
+static void diff_fill_oid_info(struct diff_filespec *one, struct diff_options *o)
+{
+	struct index_state *istate = o->repo->index;
+
 	if (DIFF_FILE_VALID(one)) {
 		if (!one->oid_valid) {
 			struct stat st;
@@ -4971,6 +5081,10 @@ static void diff_fill_oid_info(struct diff_filespec *one, struct index_state *is
 			}
 			if (lstat(one->path, &st) < 0)
 				die_errno("stat '%s'", one->path);
+#ifdef WITH_FASTGIT
+			if (S_ISREG(st.st_mode) && fill_lfs_oid(one, o))
+				return;
+#endif
 			if (index_path(istate, &one->oid, one->path, &st, 0))
 				die("cannot hash %s", one->path);
 		}
@@ -5019,8 +5133,15 @@ static void run_diff(struct diff_filepair *p, struct diff_options *o)
 		return;
 	}
 
-	diff_fill_oid_info(one, o->repo->index);
-	diff_fill_oid_info(two, o->repo->index);
+	diff_fill_oid_info(one, o);
+	diff_fill_oid_info(two, o);
+#ifdef WITH_FASTGIT
+	/* A populated body needs no further worktree read in this patch. */
+	if (one->data)
+		release_lfs_clean(one);
+	if (two->data)
+		release_lfs_clean(two);
+#endif
 
 	if (!pgm &&
 	    DIFF_FILE_VALID(one) && DIFF_FILE_VALID(two) &&
@@ -5075,8 +5196,8 @@ static void run_diffstat(struct diff_filepair *p, struct diff_options *o,
 	if (o->prefix_length)
 		strip_prefix(o->prefix_length, &name, &other);
 
-	diff_fill_oid_info(p->one, o->repo->index);
-	diff_fill_oid_info(p->two, o->repo->index);
+	diff_fill_oid_info(p->one, o);
+	diff_fill_oid_info(p->two, o);
 
 	builtin_diffstat(name, other, p->one, p->two,
 			 diffstat, o, p);
@@ -5100,8 +5221,8 @@ static void run_checkdiff(struct diff_filepair *p, struct diff_options *o)
 	if (o->prefix_length)
 		strip_prefix(o->prefix_length, &name, &other);
 
-	diff_fill_oid_info(p->one, o->repo->index);
-	diff_fill_oid_info(p->two, o->repo->index);
+	diff_fill_oid_info(p->one, o);
+	diff_fill_oid_info(p->two, o);
 
 	builtin_checkdiff(name, other, attr_path, p->one, p->two, o);
 }
@@ -6898,8 +7019,8 @@ static int diff_get_patch_id(struct diff_options *options, struct object_id *oid
 		if (DIFF_PAIR_UNMERGED(p))
 			continue;
 
-		diff_fill_oid_info(p->one, options->repo->index);
-		diff_fill_oid_info(p->two, options->repo->index);
+		diff_fill_oid_info(p->one, options);
+		diff_fill_oid_info(p->two, options);
 
 		len1 = remove_space(p->one->path, strlen(p->one->path));
 		len2 = remove_space(p->two->path, strlen(p->two->path));
@@ -7328,11 +7449,18 @@ static int diff_filespec_is_identical(struct repository *r,
 	return !memcmp(one->data, two->data, one->size);
 }
 
-static int diff_filespec_check_stat_unmatch(struct repository *r,
+static int diff_filespec_check_stat_unmatch(struct diff_options *o,
 					    struct diff_filepair *p)
 {
+	struct repository *r = o->repo;
 	struct diff_populate_filespec_options dpf_options = {
 		.check_size_only = 1,
+#ifdef WITH_FASTGIT
+		.watch_lfs = !o->flags.quick &&
+			(o->output_format & (DIFF_FORMAT_PATCH | DIFF_FORMAT_CHECKDIFF |
+					     DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SHORTSTAT |
+					     DIFF_FORMAT_NUMSTAT)),
+#endif
 		.missing_object_cb = diff_queued_diff_prefetch,
 		.missing_object_data = r,
 	};
@@ -7376,7 +7504,7 @@ static void diffcore_skip_stat_unmatch(struct diff_options *diffopt)
 	for (i = 0; i < q->nr; i++) {
 		struct diff_filepair *p = q->queue[i];
 
-		if (diff_filespec_check_stat_unmatch(diffopt->repo, p))
+		if (diff_filespec_check_stat_unmatch(diffopt, p))
 			diff_q(&outq, p);
 		else {
 			/*
@@ -7661,7 +7789,7 @@ struct diff_filepair *diff_queue_change(struct diff_queue_struct *queue,
 		return p;
 
 	if (options->flags.quick && options->skip_stat_unmatch &&
-	    !diff_filespec_check_stat_unmatch(options->repo, p)) {
+	    !diff_filespec_check_stat_unmatch(options, p)) {
 		diff_free_filespec_data(p->one);
 		diff_free_filespec_data(p->two);
 		return p;

@@ -11,6 +11,46 @@ internal static unsafe partial class NativeClient
     private static string CacheRoot(byte* root) =>
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(Argument(root)));
 
+    private static volatile bool lfsUnavailable;
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_lfs_clean_v1")]
+    public static int LfsClean(char* dllPath, char* worktree, char* relativePath, byte* record,
+        int allowFill)
+    {
+        try
+        {
+            if (lfsUnavailable || (uint)allowFill > 1 || dllPath == null || worktree == null ||
+                relativePath == null || record == null ||
+                !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("FASTGIT_BYPASS")) ||
+                Environment.ProcessPath is not { } image ||
+                !image.EndsWith(@"\ucrt64\bin\git-lfs.exe", StringComparison.OrdinalIgnoreCase) ||
+                Git.BundleRoot(image) is not { } install ||
+                !Path.Combine(install, @"ucrt64\bin\fastgit-client.dll")
+                    .Equals(new string(dllPath), StringComparison.OrdinalIgnoreCase) ||
+                File.Exists(Path.Combine(install, ".fastgit-update", "pending"))) return 0;
+
+            string root = new(worktree);
+            string path = new string(relativePath).Replace('\\', '/');
+            var bytes = new Span<byte>(record, 80);
+            if (!Path.IsPathFullyQualified(root) || root[1] != ':' ||
+                !LfsCleanCache.ValidPath(path) || ReadInt64LittleEndian(bytes[24..]) < 1024 * 1024)
+                return 0;
+            root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            if (JournalFence.GetVolumeFormat(root) != "ReFS") return 0;
+            Git.InstallRoot = install;
+            return Service.LfsClean(root, path, bytes, allowFill == 1);
+        }
+        catch (Exception error) when (error is TimeoutException or OperationCanceledException or
+            IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            // A busy or unavailable daemon should cost at most one probe
+            // for the entire filter process.
+            lfsUnavailable = true;
+            return 0;
+        }
+        catch (Exception) { return 0; }
+    }
+
     // Hash Git's existing mapping once, without copying the index over
     // the pipe. On Windows this uses the system SHA-256 implementation.
     [UnmanagedCallersOnly(EntryPoint = "fastgit_index_digest_v1")]

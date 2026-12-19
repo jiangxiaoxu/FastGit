@@ -1674,7 +1674,7 @@ int mingw_lstat(const char *file_name, struct stat *buf)
 
 int (*lstat)(const char *file_name, struct stat *buf) = mingw_lstat;
 
-static int get_file_info_by_handle(HANDLE hnd, struct stat *buf)
+int mingw_get_file_info_by_handle(HANDLE hnd, struct stat *buf)
 {
 	BY_HANDLE_FILE_INFORMATION fdata;
 
@@ -1727,7 +1727,7 @@ int mingw_stat(const char *file_name, struct stat *buf)
 		errno = err_win_to_posix(err);
 		return -1;
 	}
-	result = get_file_info_by_handle(hnd, buf);
+	result = mingw_get_file_info_by_handle(hnd, buf);
 	CloseHandle(hnd);
 	return result;
 }
@@ -1739,7 +1739,7 @@ int mingw_fstat(int fd, struct stat *buf)
 
 	switch (type) {
 	case FILE_TYPE_DISK:
-		return get_file_info_by_handle(fh, buf);
+		return mingw_get_file_info_by_handle(fh, buf);
 
 	case FILE_TYPE_CHAR:
 	case FILE_TYPE_PIPE:

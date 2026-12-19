@@ -1,5 +1,5 @@
 diff --git a/commands/command_filter_process.go b/commands/command_filter_process.go
-index 0eeae0997861..6b9fbd00b0ca 100644
+index 0eeae0997861..4abf0120de0b 100644
 --- a/commands/command_filter_process.go
 +++ b/commands/command_filter_process.go
 @@ -5,6 +5,7 @@ import (
@@ -10,14 +10,17 @@ index 0eeae0997861..6b9fbd00b0ca 100644
  	"strings"
  	"sync"
  
-@@ -47,20 +48,17 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -47,20 +48,20 @@ func filterCommand(cmd *cobra.Command, args []string) {
  		ExitWithError(err)
  	}
  
 -	caps, err := s.NegotiateCapabilities()
 +	skip := filterSmudgeSkip || cfg.Os.Bool("GIT_LFS_SKIP_SMUDGE", false)
++	checkout := sync.OnceValue(func() bool {
++		return skip && fastGitCheckoutAllowed(cfg, filterSmudgeSkip)
++	})
 +	caps, err := s.NegotiateCapabilities(func() bool {
-+		return fastGitLocalAllowed(cfg, skip)
++		return fastGitLocalAllowed(cfg, skip && !checkout())
 +	})
  	if err != nil {
  		ExitWithError(err)
@@ -38,7 +41,7 @@ index 0eeae0997861..6b9fbd00b0ca 100644
  	filter := filepathfilter.New(cfg.FetchIncludePaths(), cfg.FetchExcludePaths(), filepathfilter.GitIgnore, cfg.Git)
  
  	ptrs := make(map[string]*lfs.Pointer)
-@@ -81,11 +79,10 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -81,11 +82,10 @@ func filterCommand(cmd *cobra.Command, args []string) {
  
  		switch req.Header["command"] {
  		case "clean":
@@ -51,13 +54,17 @@ index 0eeae0997861..6b9fbd00b0ca 100644
  
  			if ptr != nil {
  				n = ptr.Size
-@@ -114,10 +111,14 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -114,10 +114,18 @@ func filterCommand(cmd *cobra.Command, args []string) {
  			}
  
  			w = pktline.NewPktlineWriter(os.Stdout, smudgeFilterBufferCapacity)
 +			var to io.Writer = w
 +			if fastGitFiles && req.Header["fastgit-destination"] == "1" {
-+				to = &fastGitSmudgeWriter{Writer: w, scanner: s}
++				to = &fastGitSmudgeWriter{
++					Writer:   w,
++					scanner:  s,
++					checkout: req.Header["fastgit-checkout"] == "1" && checkout(),
++				}
 +			}
  			if req.Header["can-delay"] == "1" {
  				var ptr *lfs.Pointer
@@ -67,7 +74,7 @@ index 0eeae0997861..6b9fbd00b0ca 100644
  
  				if delayed {
  					ptrs[req.Header["pathname"]] = ptr
-@@ -129,7 +130,7 @@ func filterCommand(cmd *cobra.Command, args []string) {
+@@ -129,7 +137,7 @@ func filterCommand(cmd *cobra.Command, args []string) {
  					break
  				}
  
@@ -76,12 +83,34 @@ index 0eeae0997861..6b9fbd00b0ca 100644
  				if err == nil {
  					delete(ptrs, req.Header["pathname"])
  				}
+diff --git a/commands/command_smudge.go b/commands/command_smudge.go
+index c47770ceeda8..e14033297653 100644
+--- a/commands/command_smudge.go
++++ b/commands/command_smudge.go
+@@ -58,7 +58,7 @@ func delayedSmudge(gf *lfs.GitFilter, s *git.FilterProcessScanner, to io.Writer,
+ 		return 0, false, nil, err
+ 	}
+ 
+-	if !skip && filter.Allows(filename) {
++	if !skipSmudgeRequest(skip, to, ptr) && filter.Allows(filename) {
+ 		if _, statErr := os.Stat(path); statErr != nil && ptr.Size != 0 {
+ 			q.Add(filename, path, ptr.Oid, ptr.Size, false, nil)
+ 			return 0, true, ptr, nil
+@@ -120,7 +120,7 @@ func smudge(gf *lfs.GitFilter, to io.Writer, from io.Reader, filename string, sk
+ 		return 0, err
+ 	}
+ 
+-	if skip || !filter.Allows(filename) {
++	if skipSmudgeRequest(skip, to, ptr) || !filter.Allows(filename) {
+ 		n, err := ptr.Encode(to)
+ 		return int64(n), err
+ 	}
 diff --git a/commands/fastgit.go b/commands/fastgit.go
 new file mode 100644
-index 000000000000..62b6ee1c5a74
+index 000000000000..4a7eef5c4596
 --- /dev/null
 +++ b/commands/fastgit.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,82 @@
 +package commands
 +
 +import (
@@ -91,6 +120,7 @@ index 000000000000..62b6ee1c5a74
 +	"github.com/git-lfs/git-lfs/v3/config"
 +	"github.com/git-lfs/git-lfs/v3/git"
 +	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/tools"
 +)
 +
 +// Local smudge skips per-path requests only for ordinary, untransformed
@@ -129,7 +159,20 @@ index 000000000000..62b6ee1c5a74
 +
 +type fastGitSmudgeWriter struct {
 +	io.Writer
-+	scanner *git.FilterProcessScanner
++	scanner  *git.FilterProcessScanner
++	checkout bool
++}
++
++// Only the environment skip can be overridden. Leave filtering, delay,
++// downloads and errors to the ordinary smudge paths, including retries.
++func fastGitCheckoutAllowed(c *config.Configuration, explicitSkip bool) bool {
++	return !explicitSkip && len(c.Extensions()) == 0 &&
++		tools.FastGitCheckoutVolume(c.LocalWorkingDir(), c.LFSStorageDir())
++}
++
++func skipSmudgeRequest(skip bool, to io.Writer, p *lfs.Pointer) bool {
++	dst, ok := to.(*fastGitSmudgeWriter)
++	return skip && (!ok || !dst.checkout || len(p.Extensions) != 0)
 +}
 +
 +func (w *fastGitSmudgeWriter) OfferFastGitFile(f *os.File, p *lfs.Pointer) bool {
@@ -228,19 +271,22 @@ index 000000000000..a5492223c19f
 +}
 diff --git a/commands/fastgit_windows_test.go b/commands/fastgit_windows_test.go
 new file mode 100644
-index 000000000000..d0e6d24a64d5
+index 000000000000..7e3ffa4d129b
 --- /dev/null
 +++ b/commands/fastgit_windows_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,114 @@
 +package commands
 +
 +import (
++	"io"
 +	"os"
 +	"path/filepath"
 +	"strings"
 +	"testing"
 +
 +	"github.com/git-lfs/git-lfs/v3/config"
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/tools"
 +	"github.com/stretchr/testify/require"
 +	"golang.org/x/sys/windows"
 +)
@@ -271,6 +317,31 @@ index 000000000000..d0e6d24a64d5
 +			require.Equal(t, tc.allowed, fastGitLocalAllowed(config.NewFrom(v), tc.skip))
 +		})
 +	}
++}
++
++func TestFastGitSkipSmudge(t *testing.T) {
++	root := t.TempDir()
++	c := config.NewIn(root, filepath.Join(root, ".git"))
++	c.Git = config.NewFrom(config.Values{}).Git
++	f, err := os.Open(root)
++	require.NoError(t, err)
++	refs := tools.IsReFS(f)
++	require.NoError(t, f.Close())
++	require.Equal(t, refs, fastGitCheckoutAllowed(c, false))
++	require.False(t, fastGitCheckoutAllowed(c, true))
++	_, err = os.Stat(c.LFSStorageDir())
++	require.ErrorIs(t, err, os.ErrNotExist)
++	ext := config.NewFrom(config.Values{Git: map[string][]string{"lfs.extension.test.smudge": {"convert"}}})
++	require.False(t, fastGitCheckoutAllowed(ext, false))
++
++	p := &lfs.Pointer{Size: 1}
++	dst := &fastGitSmudgeWriter{checkout: true}
++	require.False(t, skipSmudgeRequest(true, dst, p))
++	require.True(t, skipSmudgeRequest(true, &fastGitSmudgeWriter{}, p))
++	require.True(t, skipSmudgeRequest(true, io.Discard, p))
++	p.Extensions = []*lfs.PointerExtension{{Name: "test"}}
++	require.True(t, skipSmudgeRequest(true, dst, p))
++	require.False(t, skipSmudgeRequest(false, dst, p))
 +}
 +
 +func TestFastGitFileIdentity(t *testing.T) {
@@ -773,10 +844,10 @@ index 2dcc366b9227..dc468674a971 100644
  	n, err := tools.CopyWithCallback(writer, reader, ptr.Size, cb)
 diff --git a/tools/fastgit_other.go b/tools/fastgit_other.go
 new file mode 100644
-index 000000000000..26080abc2705
+index 000000000000..952a8c032d05
 --- /dev/null
 +++ b/tools/fastgit_other.go
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,16 @@
 +//go:build !windows
 +
 +package tools
@@ -791,16 +862,19 @@ index 000000000000..26080abc2705
 +func IsReFS(*os.File) bool { return false }
 +
 +func FastGitFilesEnabled() bool { return false }
++
++func FastGitCheckoutVolume(string, string) bool { return false }
 diff --git a/tools/fastgit_windows.go b/tools/fastgit_windows.go
 new file mode 100644
-index 000000000000..dcdfecce300f
+index 000000000000..fd931ee1941f
 --- /dev/null
 +++ b/tools/fastgit_windows.go
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,60 @@
 +package tools
 +
 +import (
 +	"os"
++	"path/filepath"
 +	"runtime"
 +	"strings"
 +
@@ -835,4 +909,24 @@ index 000000000000..dcdfecce300f
 +	err := windows.GetVolumeInformationByHandle(windows.Handle(f.Fd()),
 +		nil, 0, nil, nil, nil, &fs[0], uint32(len(fs)))
 +	return err == nil && strings.EqualFold(windows.UTF16ToString(fs[:]), "ReFS")
++}
++
++// FastGitCheckoutVolume compares the effective object store and worktree.
++// For a first download the object directory may not exist yet.
++func FastGitCheckoutVolume(root, storage string) bool {
++	volume := fastGitVolume(root)
++	if volume == "" || storage == "" {
++		return false
++	}
++	for path := filepath.Join(storage, "objects"); ; {
++		info, err := os.Stat(path)
++		if err == nil {
++			return info.IsDir() && strings.EqualFold(volume, fastGitVolume(path))
++		}
++		parent := filepath.Dir(path)
++		if !os.IsNotExist(err) || parent == path {
++			return false
++		}
++		path = parent
++	}
 +}

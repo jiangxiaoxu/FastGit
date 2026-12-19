@@ -73,6 +73,9 @@ struct diff_filespec {
 	/* data should be considered "binary"; -1 means "don't know yet" */
 	signed int is_binary : 2;
 	struct userdiff_driver *driver;
+#ifdef WITH_FASTGIT
+	struct fastgit_clean_watch *lfs_clean;
+#endif
 };
 
 struct diff_filespec *alloc_filespec(const char *);
@@ -89,6 +92,9 @@ void diff_queued_diff_prefetch(void *repository);
 struct diff_populate_filespec_options {
 	unsigned check_size_only : 1;
 	unsigned check_binary : 1;
+#ifdef WITH_FASTGIT
+	unsigned watch_lfs : 1;
+#endif
 
 	/*
 	 * If an object is missing, diff_populate_filespec() will invoke this

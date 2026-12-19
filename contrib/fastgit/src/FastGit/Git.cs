@@ -29,13 +29,13 @@ internal sealed class Git(string root)
     public static string BuildFile =>
         Path.ChangeExtension(ServiceExecutable, ".build");
 
-    // Recognize the distribution's two launchers and its native Git.
+    // Recognize the distribution's launchers, Git, LFS and daemon.
     // Ordinary commands never probe for a service or change executables.
     internal static string? BundleRoot(string path)
     {
         path = path.Replace('/', '\\');
         foreach (string suffix in new[] { @"\ucrt64\libexec\git-core\git.exe",
-            @"\ucrt64\bin\git.exe", @"\cmd\git.exe", @"\bin\git.exe",
+            @"\ucrt64\bin\git.exe", @"\ucrt64\bin\git-lfs.exe", @"\cmd\git.exe", @"\bin\git.exe",
             @"\ucrt64\libexec\fastgit\fastgit-daemon.exe" })
         {
             if (!path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;

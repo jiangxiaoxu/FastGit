@@ -34,6 +34,7 @@
 #include "write-or-die.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
+#include "compat/win32/fastgit-lfs.h"
 #include "preload-index.h"
 #endif
 
@@ -284,13 +285,14 @@ static int process_lstat_error(const char *path, int err)
 	return error("lstat(\"%s\"): %s", path, strerror(err));
 }
 
-static int add_one_path(const struct cache_entry *old, const char *path, int len, struct stat *st)
+static int add_one_path(const struct cache_entry *old, const char *path, int len,
+			struct stat *st, const struct object_id *verified)
 {
 	int option;
 	struct cache_entry *ce;
 
 	/* Was the old index entry already up-to-date? */
-	if (old && !ce_stage(old) && !ie_match_stat(the_repository->index, old, st, 0))
+	if (!verified && old && !ce_stage(old) && !ie_match_stat(the_repository->index, old, st, 0))
 		return 0;
 
 	ce = make_empty_cache_entry(the_repository->index, len);
@@ -300,8 +302,10 @@ static int add_one_path(const struct cache_entry *old, const char *path, int len
 	fill_stat_cache_info(the_repository->index, ce, st);
 	ce->ce_mode = ce_mode_from_stat(the_repository, old, st->st_mode);
 
-	if (index_path(the_repository->index, &ce->oid, path, st,
-		       info_only ? 0 : INDEX_WRITE_OBJECT)) {
+	if (verified)
+		oidcpy(&ce->oid, verified);
+	else if (index_path(the_repository->index, &ce->oid, path, st,
+			    info_only ? 0 : INDEX_WRITE_OBJECT)) {
 		discard_cache_entry(ce);
 		return -1;
 	}
@@ -352,7 +356,7 @@ static int process_directory(const char *path, int len, struct stat *st)
 						     "HEAD", &oid) < 0)
 				return 0;
 
-			return add_one_path(ce, path, len, st);
+			return add_one_path(ce, path, len, st, NULL);
 		}
 		/* Should this be an unconditional error? */
 		return remove_one_path(path);
@@ -376,7 +380,7 @@ static int process_directory(const char *path, int len, struct stat *st)
 
 	/* No match - should we add it as a gitlink? */
 	if (!repo_resolve_gitlink_ref(the_repository, path, "HEAD", &oid))
-		return add_one_path(NULL, path, len, st);
+		return add_one_path(NULL, path, len, st, NULL);
 
 	/* Error out. */
 	return error("%s: is a directory - add files inside instead", path);
@@ -415,7 +419,7 @@ static int process_path(const char *path, struct stat *st, int stat_errno)
 	if (S_ISDIR(st->st_mode))
 		return process_directory(path, len, st);
 
-	return add_one_path(ce, path, len, st);
+	return add_one_path(ce, path, len, st, NULL);
 }
 
 static int add_cacheinfo(unsigned int mode, const struct object_id *oid,
@@ -733,6 +737,9 @@ static int do_reupdate(const char **paths,
 struct refresh_params {
 	unsigned int flags;
 	int *has_errors;
+#ifdef WITH_FASTGIT
+	struct fastgit_lfs_index *lfs;
+#endif
 };
 
 static int refresh(struct refresh_params *o, unsigned int flag)
@@ -770,6 +777,12 @@ static int refresh_callback(const struct option *opt,
 {
 	BUG_ON_OPT_NEG(unset);
 	BUG_ON_OPT_ARG(arg);
+#ifdef WITH_FASTGIT
+	/* LFS is still replacing pointers while it feeds stdin. Refresh
+	 * the rest of the index once those entries are up to date. */
+	if (((struct refresh_params *)opt->value)->lfs)
+		return 0;
+#endif
 	return refresh(opt->value, 0);
 }
 
@@ -937,7 +950,7 @@ int cmd_update_index(int argc,
 	int prefix_length = prefix ? strlen(prefix) : 0;
 	int preferred_index_format = 0;
 	char set_executable_bit = 0;
-	struct refresh_params refresh_args = {0, &has_errors};
+	struct refresh_params refresh_args = { .has_errors = &has_errors };
 	int lock_error = 0;
 	int split_index = -1;
 	int force_write = 0;
@@ -1126,6 +1139,15 @@ int cmd_update_index(int argc,
 		die("cache corrupted");
 
 	the_repository->index->updated_skipworktree = 1;
+#ifdef WITH_FASTGIT
+	/* Conflicts must be reported before an update can resolve them.
+	 * With core.ignoreStat, refresh preserves a cleared CE_VALID bit. */
+	if (argc == 4 && !prefix_length && !strcmp(argv[1], "-q") &&
+	    !strcmp(argv[2], "--refresh") && !strcmp(argv[3], "--stdin") &&
+	    newfd >= 0 && !assume_unchanged && getenv("FASTGIT_LFS_REFRESH") &&
+	    !unmerged_index(r->index))
+		refresh_args.lfs = fastgit_lfs_index_begin();
+#endif
 
 	/*
 	 * Custom copy of parse_options() because we want to handle
@@ -1226,11 +1248,31 @@ int cmd_update_index(int argc,
 				strbuf_swap(&buf, &unquoted);
 			}
 			p = prefix_path(the_repository, prefix, prefix_length, buf.buf);
+#ifdef WITH_FASTGIT
+			if (refresh_args.lfs) {
+				struct stat st;
+				const struct cache_entry *ce =
+					fastgit_lfs_index_next(refresh_args.lfs, p, &st);
+
+				if (ce) {
+					if (add_one_path(ce, p, ce_namelen(ce), &st, &ce->oid))
+						die("Unable to process path %s", p);
+					free(p);
+					continue;
+				}
+			}
+#endif
 			update_one(p);
 			if (set_executable_bit)
 				chmod_path(set_executable_bit, p);
 			free(p);
 		}
+#ifdef WITH_FASTGIT
+		if (refresh_args.lfs) {
+			fastgit_lfs_index_end(refresh_args.lfs);
+			refresh(&refresh_args, 0);
+		}
+#endif
 		strbuf_release(&unquoted);
 		strbuf_release(&buf);
 	}

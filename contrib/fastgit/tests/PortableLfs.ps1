@@ -39,6 +39,121 @@ function Assert-CloneStatus([string]$Expected) {
 	}
 }
 
+function Test-ExplicitLfsPull {
+	$skip = $isolated + @{ GIT_LFS_SKIP_SMUDGE = '1' }
+	$object = "$clone/.git/$path"
+	$stage = 'ls-files', '--stage', '-z'
+	$before = Invoke-Program $git $stage $clone $isolated
+	[IO.File]::Delete($file)
+	[IO.File]::Move($object, "$sandbox/held-clone-object")
+	$null = Invoke-Program $git @('checkout', '--', 'sample.bin') $clone (
+		$skip + @{ FASTGIT_LFS_COW = '0' })
+	if ([IO.File]::Exists($object) -or [IO.File]::ReadAllText($file) -cne $pointer) {
+		throw 'Disabled CoW did not honor skip-smudge'
+	}
+	# Checkout is local only. An excluded pull must not download either.
+	$miss = Invoke-Program $git @('lfs', 'checkout') $clone $skip
+	if ([Text.Encoding]::UTF8.GetString($miss.Stderr) -cnotmatch
+		'Skipped checkout for "sample\.bin", content not local') {
+		throw 'Missing diagnostic for unavailable local LFS object'
+	}
+	$null = Invoke-Program $git @('lfs', 'pull', '--exclude=sample.bin', 'origin') $clone $skip
+	if ([IO.File]::Exists($object) -or [IO.File]::ReadAllText($file) -cne $pointer) {
+		throw 'Local checkout or excluded pull unexpectedly fetched sample.bin'
+	}
+	$pull = Invoke-Program $git @('lfs', 'pull', 'origin') $clone ($skip + @{ GIT_TRACE = '1' })
+	$after = Invoke-Program $git $stage $clone $isolated
+	Assert-ProgramEqual $after $before 'LFS pull index'
+	$debug = Invoke-PortableGit @('ls-files', '--debug', '--', 'sample.bin') $clone
+	if ($debug -cnotmatch "size: $($bytes.Length)\tflags:") {
+		throw 'LFS pull left the pointer size in the index'
+	}
+	if ((Get-FileHash -LiteralPath $object).Hash -cne $hash.Hash -or
+		(Get-FileHash -LiteralPath $file).Hash -cne $hash.Hash) {
+		throw 'Explicit LFS pull did not download and expand sample.bin'
+	}
+	if ($drive.DriveFormat -eq 'ReFS') {
+		if ([Text.Encoding]::UTF8.GetString($pull.Stderr) -cnotmatch
+			'fastgit-lfs: checkout local=1 fallback=0 flushes=0\b') {
+			throw 'Expected local expansion of the fetched LFS object'
+		}
+		if ([FastGit.Tests.LfsCowBlocks]::SharedBytes($object, $file, $cluster) -ne 64KB) {
+			throw 'Explicit LFS pull did not share the complete data clusters'
+		}
+	}
+}
+
+function Test-SparseLfs {
+	# The first path for the shared OID sorts outside the selection.
+	[void][IO.Directory]::CreateDirectory("$clone/away")
+	[void][IO.Directory]::CreateDirectory("$clone/inside")
+	[IO.File]::Copy($file, "$clone/away/shared.bin")
+	[IO.File]::WriteAllText("$clone/away/unique.bin", 'outside only')
+	[IO.File]::Copy($file, "$clone/inside/edit.bin")
+	$id = (Get-FileHash -LiteralPath "$clone/away/unique.bin").Hash.ToLowerInvariant()
+	$unique = "lfs/objects/$($id.Substring(0, 2))/$($id.Substring(2, 2))/$id"
+	$null = Invoke-PortableGit @('add', '--', 'away', 'inside') $clone
+	$commit = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid', 'commit', '-qm', 'Sparse LFS'
+	$null = Invoke-PortableGit $commit $clone
+	$null = Invoke-PortableGit @('push', '-q', 'origin', 'main') $clone
+	if ((Get-FileHash -LiteralPath "$bare/$unique").Hash -ine $id) {
+		throw 'Missing excluded object in file remote'
+	}
+
+	$stage = 'ls-files', '-t', '--stage'
+	function Assert-SparseLfs([string]$Command) {
+		if ([IO.File]::Exists("$clone/away/shared.bin") -or
+			[IO.File]::Exists("$clone/away/unique.bin") -or
+			[IO.File]::ReadAllText("$clone/inside/edit.bin") -cne 'local edit' -or
+			(Get-FileHash -LiteralPath $file).Hash -cne $hash.Hash -or
+			(Get-FileHash -LiteralPath "$clone/.git/$path").Hash -cne $hash.Hash -or
+			(Invoke-PortableGit $stage $clone) -cne $before) {
+			throw "Sparse LFS $Command changed the selection, index or working data"
+		}
+	}
+
+	$sparse = 'sparse-checkout', 'set', '--no-cone', '--no-sparse-index',
+		'/.gitattributes', '/sample.bin', '/inside/'
+	$null = Invoke-PortableGit $sparse $clone
+	$before = Invoke-PortableGit $stage $clone
+	if ($before -cnotmatch '(?m)^S .*\taway/shared\.bin$' -or
+		$before -cnotmatch '(?m)^S .*\taway/unique\.bin$' -or
+		[IO.File]::Exists("$clone/away/shared.bin") -or
+		[IO.File]::Exists("$clone/away/unique.bin")) {
+		throw "Unexpected sparse LFS baseline: $before"
+	}
+	[IO.File]::WriteAllText("$clone/inside/edit.bin", 'local edit')
+	[IO.File]::WriteAllText($file, $pointer)
+	[IO.File]::Delete("$clone/.git/$path")
+	[IO.File]::Delete("$clone/.git/$unique")
+	$null = Invoke-PortableGit @('lfs', 'pull') $clone
+	if ([IO.File]::Exists("$clone/.git/$unique")) {
+		throw 'Sparse LFS pull downloaded an excluded object'
+	}
+	Assert-SparseLfs 'pull'
+
+	$null = Invoke-PortableGit @('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside') $clone
+	$null = Invoke-PortableGit @('lfs', 'pull', '--include=away/**') $clone
+	if ([IO.File]::Exists("$clone/.git/$unique")) {
+		throw 'Explicit LFS include overrode skip-worktree'
+	}
+	Assert-SparseLfs 'pull --include'
+
+	# Prefetch is independent of checkout scope. Both objects are now local.
+	$null = Invoke-PortableGit @('lfs', 'fetch', '--all', 'origin') $clone
+	$null = Invoke-PortableGit @('lfs', 'checkout', 'away/unique.bin') $clone
+	Assert-SparseLfs 'checkout path'
+	$null = Invoke-PortableGit @('sparse-checkout', 'reapply', '--sparse-index') $clone
+	$entries = Invoke-PortableGit @('ls-files', '--sparse', '-t') $clone
+	if ($entries -cnotmatch '(?m)^S away/$' -or
+		(Get-FileHash -LiteralPath "$clone/.git/$unique").Hash -ine $id) {
+		throw "Expected a collapsed directory with prefetched media: $entries"
+	}
+	[IO.File]::WriteAllText($file, $pointer)
+	$null = Invoke-PortableGit @('lfs', 'checkout') $clone
+	Assert-SparseLfs 'checkout'
+}
+
 function Get-PortableStats([string]$Directory) {
 	$query = @('fastgit', 'stats', '--full', '--json')
 	$stats = Invoke-PortableGit $query $Directory | ConvertFrom-Json
@@ -267,14 +382,39 @@ try {
 	$argsClone = @('clone', '-q', '--no-checkout', $remote, $clone)
 	$null = Invoke-PortableGit $argsClone $sandbox
 	$null = Invoke-PortableGit @('lfs', 'install', '--local') $clone
-	$null = Invoke-PortableGit @('checkout', '-q', '-f', 'main') $clone
 	$file = "$clone/sample.bin"
-	if ((Get-FileHash -LiteralPath $file).Hash -cne $hash.Hash) {
-		throw 'LFS smudge did not restore the original bytes'
-	}
 	$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($repo))
 	$path = "lfs/objects/$prefix/$oid"
 	$media = "$repo/.git/$path"
+	$checkoutEnv = $isolated
+	if ($drive.DriveFormat -eq 'ReFS') {
+		$checkoutEnv = $isolated + @{ GIT_LFS_SKIP_SMUDGE = '1' }
+		$exclude = '-c', 'lfs.fetchexclude=sample.bin', 'checkout', '-q', '-f', 'main'
+		$null = Invoke-Program $git $exclude $clone $checkoutEnv
+		if ([IO.File]::Exists("$clone/.git/$path") -or [IO.File]::ReadAllText($file) -cne $pointer) {
+			throw 'Excluded LFS object was downloaded or expanded'
+		}
+		# Keep the attributes but remove sample.bin from the sparse selection.
+		$sparse = 'sparse-checkout', 'set', '--no-cone', '/.gitattributes'
+		$null = Invoke-Program $git $sparse $clone $checkoutEnv
+	}
+	$null = Invoke-Program $git @('checkout', '-q', '-f', 'main') $clone $checkoutEnv
+	if ($drive.DriveFormat -eq 'ReFS') {
+		$tag = 'ls-files', '-t', '--', 'sample.bin'
+		if ((Invoke-PortableGit $tag $clone).TrimEnd() -cne 'S sample.bin' -or
+			[IO.File]::Exists($file) -or [IO.File]::Exists("$clone/.git/$path")) {
+			throw 'Sparse checkout materialized or downloaded the excluded LFS file'
+		}
+		# Re-inclusion allows the normal file:// download despite env skip.
+		$null = Invoke-Program $git @('sparse-checkout', 'add', '/sample.bin') $clone $checkoutEnv
+		if ((Invoke-PortableGit $tag $clone).TrimEnd() -cne 'H sample.bin' -or
+			(Get-FileHash -LiteralPath "$clone/.git/$path").Hash -cne $hash.Hash) {
+			throw 'Sparse checkout did not restore the selected LFS object'
+		}
+	}
+	if ((Get-FileHash -LiteralPath $file).Hash -cne $hash.Hash) {
+		throw 'LFS smudge did not restore the original bytes'
+	}
 	if ($drive.DriveFormat -eq 'ReFS') {
 		Add-Type -Path "$PSScriptRoot/LfsCowBlocks.cs"
 		$cluster = [FastGit.Tests.LfsCowBlocks]::ClusterSize($repo)
@@ -288,6 +428,7 @@ try {
 			}
 			$from = $to
 		}
+		$null = Invoke-Program $git @('sparse-checkout', 'disable') $clone $checkoutEnv
 	}
 
 	Assert-CloneStatus ''
@@ -314,6 +455,7 @@ try {
 	if ((Get-FileHash -LiteralPath $file).Hash -cne $hash.Hash) {
 		throw 'Checkout did not restore the original bytes'
 	}
+	Test-ExplicitLfsPull
 
 	# One ordinary file suffices to test reuse alongside an LFS clean.
 	$null = Invoke-PortableGit @('config', 'core.trustctime', 'false')
@@ -325,7 +467,7 @@ try {
 	[IO.File]::Move($media, "$sandbox/held-object")
 	$trace = "$sandbox/worktree-miss.log"
 	$add = 'worktree', 'add', '-q', '--detach', $linked
-	$null = Invoke-Program $git $add $repo ($isolated + @{ GIT_TRACE = $trace })
+	$null = Invoke-Program $git $add $repo ($checkoutEnv + @{ GIT_TRACE = $trace })
 	if ($drive.DriveFormat -eq 'ReFS' -and
 		[IO.File]::ReadAllText($trace) -cnotmatch 'fastgit-lfs: worktree local=0 queued=1\b') {
 		throw 'Expected a queued LFS miss during worktree add'
@@ -335,6 +477,7 @@ try {
 		throw 'Worktree add failed to restore the LFS object or preserve its staged pointer'
 	}
 	Test-LfsStatus
+	Test-SparseLfs
 	if ([IO.FileInfo]::new("$sandbox/empty.config").Length) {
 		throw 'Local LFS installation changed the global config'
 	}

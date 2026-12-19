@@ -1,0 +1,259 @@
+diff --git a/commands/fastgit_index_other.go b/commands/fastgit_index_other.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_index_other.go
+@@ -0,0 +1,21 @@
++//go:build !windows
++
++package commands
++
++import (
++	"os"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++)
++
++type fastGitIndex struct{}
++
++func (*fastGitIndex) open() string   { return "" }
++func (*fastGitIndex) release(string) {}
++func (*fastGitIndex) close()         {}
++
++func (*fastGitIndex) publish(dst *os.File, _ *lfs.WrappedPointer) {
++	if dst != nil {
++		dst.Close()
++	}
++}
+diff --git a/commands/fastgit_index_windows.go b/commands/fastgit_index_windows.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_index_windows.go
+@@ -0,0 +1,149 @@
++package commands
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"os"
++	"sync"
++	"sync/atomic"
++	"unsafe"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"golang.org/x/sys/windows"
++)
++
++const fastGitProofCount = 4096
++
++// Shared with update-index. Only seq is valid until the publisher stores
++// the matching stdin line number. The mapping must contain no Go pointers.
++type fastGitProof struct {
++	seq  atomic.Uint64
++	id   [3]uint64 // native FILE_ID_INFO
++	size int64
++	oid  [32]byte
++}
++
++type fastGitProofOwner struct {
++	key string
++	dst *os.File
++}
++
++type fastGitIndex struct {
++	mu      sync.Mutex
++	mapping windows.Handle
++	view    uintptr
++	line    uint64
++	slots   []fastGitProof
++	owners  []fastGitProofOwner
++	active  map[string]int
++}
++
++func (i *fastGitIndex) open() string {
++	i.mu.Lock()
++	defer i.mu.Unlock()
++	if i.mapping != 0 {
++		return ""
++	}
++	var nonce [16]byte
++	if _, err := rand.Read(nonce[:]); err != nil {
++		return ""
++	}
++	token := hex.EncodeToString(nonce[:])
++	name := windows.StringToUTF16Ptr(`Local\FastGit-LFS-v1-` + token)
++	const size = fastGitProofCount * unsafe.Sizeof(fastGitProof{})
++	h, err := windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, 0, uint32(size), name)
++	if err != nil {
++		if h != 0 { // ERROR_ALREADY_EXISTS
++			windows.CloseHandle(h)
++		}
++		return ""
++	}
++	view, err := windows.MapViewOfFile(h, windows.FILE_MAP_WRITE, 0, 0, size)
++	if err != nil {
++		windows.CloseHandle(h)
++		return ""
++	}
++	i.mapping, i.view, i.line = h, view, 0
++	i.slots = unsafe.Slice((*fastGitProof)(unsafe.Pointer(view)), fastGitProofCount)
++	i.owners = make([]fastGitProofOwner, fastGitProofCount)
++	i.active = make(map[string]int, fastGitProofCount)
++	return fmt.Sprintf("FASTGIT_LFS_REFRESH=%d:%s", os.Getpid(), token)
++}
++
++// Invalidate the proof before permitting any new writer or replacement.
++func (i *fastGitIndex) drop(n int) {
++	i.slots[n].seq.Store(0)
++	if owner := i.owners[n]; owner.dst != nil {
++		delete(i.active, owner.key)
++		owner.dst.Close()
++		i.owners[n] = fastGitProofOwner{}
++	}
++}
++
++func (i *fastGitIndex) release(path string) {
++	i.mu.Lock()
++	defer i.mu.Unlock()
++	if i.active != nil {
++		if n, ok := i.active[fastGitCheckoutKey(path)]; ok {
++			i.drop(n)
++		}
++	}
++}
++
++// The indexer serializes publish and the corresponding stdin write.
++// Fallback lines still advance the ring, but never carry a proof.
++func (i *fastGitIndex) publish(dst *os.File, p *lfs.WrappedPointer) {
++	i.mu.Lock()
++	defer i.mu.Unlock()
++	if i.mapping == 0 {
++		if dst != nil {
++			dst.Close()
++		}
++		return
++	}
++	n := int(i.line % fastGitProofCount)
++	i.line++
++	i.drop(n)
++	if dst == nil {
++		return
++	}
++	slot := &i.slots[n]
++	if p == nil || p.Pointer == nil || p.Size < 0 || len(p.Oid) != 64 || len(p.Extensions) != 0 {
++		dst.Close()
++		return
++	}
++	h := windows.Handle(dst.Fd())
++	var info windows.ByHandleFileInformation
++	raw := unsafe.Slice((*byte)(unsafe.Pointer(&slot.id)), unsafe.Sizeof(slot.id))
++	if _, err := hex.Decode(slot.oid[:], []byte(p.Oid)); err != nil ||
++		windows.GetFileInformationByHandle(h, &info) != nil ||
++		int64(info.FileSizeHigh)<<32|int64(info.FileSizeLow) != p.Size ||
++		windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, &raw[0], uint32(len(raw))) != nil {
++		dst.Close()
++		return
++	}
++	key := fastGitCheckoutKey(p.Name)
++	if old, ok := i.active[key]; ok {
++		i.drop(old)
++	}
++	i.owners[n] = fastGitProofOwner{key: key, dst: dst}
++	i.active[key] = n
++	slot.size = p.Size
++	slot.seq.Store(i.line)
++}
++
++func (i *fastGitIndex) close() {
++	i.mu.Lock()
++	defer i.mu.Unlock()
++	if i.mapping == 0 {
++		return
++	}
++	for n := range i.slots {
++		i.drop(n)
++	}
++	i.slots, i.owners, i.active = nil, nil, nil
++	windows.UnmapViewOfFile(i.view)
++	windows.CloseHandle(i.mapping)
++	i.mapping, i.view = 0, 0
++}
+diff --git a/commands/fastgit_index_windows_test.go b/commands/fastgit_index_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_index_windows_test.go
+@@ -0,0 +1,74 @@
++package commands
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"strings"
++	"testing"
++	"unsafe"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitIndexProof(t *testing.T) {
++	var i fastGitIndex
++	var layout fastGitProof
++	require.Equal(t, uintptr(72), unsafe.Sizeof(layout))
++	require.Equal(t, uintptr(8), unsafe.Offsetof(layout.id))
++	require.Equal(t, uintptr(32), unsafe.Offsetof(layout.size))
++	require.Equal(t, uintptr(40), unsafe.Offsetof(layout.oid))
++	dir := t.TempDir()
++	oid := sha256.Sum256([]byte("x"))
++	publish := func(size int64) *os.File {
++		t.Helper()
++		f, err := os.CreateTemp(dir, "proof-*")
++		require.NoError(t, err)
++		_, err = f.WriteString("x")
++		require.NoError(t, err)
++		i.publish(f, &lfs.WrappedPointer{
++			Name:    f.Name(),
++			Pointer: lfs.NewPointer(fmt.Sprintf("%x", oid), size, nil),
++		})
++		return f
++	}
++	closed := func(f *os.File) {
++		t.Helper()
++		require.ErrorIs(t, f.Close(), os.ErrClosed)
++	}
++
++	closed(publish(1)) // No mapping: release the ordinary fallback immediately.
++	env := i.open()
++	defer i.close()
++	require.Regexp(t, fmt.Sprintf("^FASTGIT_LFS_REFRESH=%d:[0-9a-f]{32}$", os.Getpid()), env)
++	require.Len(t, i.slots, 4096)
++	first := publish(1)
++	slot := &i.slots[0]
++	require.Equal(t, uint64(1), slot.seq.Load())
++	require.NotZero(t, slot.id)
++	require.Equal(t, int64(1), slot.size)
++	require.Equal(t, oid, slot.oid)
++	i.release(strings.ToUpper(first.Name()))
++	require.Zero(t, slot.seq.Load())
++	closed(first)
++
++	second := publish(1)
++	miss := &lfs.WrappedPointer{Name: "miss"}
++	for n := 1; n < len(i.slots); n++ {
++		i.publish(nil, miss)
++	}
++	require.Equal(t, uint64(2), i.slots[1].seq.Load())
++	i.publish(nil, miss)
++	require.Zero(t, i.slots[1].seq.Load())
++	closed(second)
++	closed(publish(2)) // The pointer size no longer matches the file.
++	require.Zero(t, i.slots[2].seq.Load())
++	last := publish(1)
++	require.Equal(t, uint64(4100), i.slots[3].seq.Load())
++	i.close()
++	closed(last)
++	require.Zero(t, i.mapping)
++	require.Zero(t, i.view)
++	require.Nil(t, i.slots)
++}

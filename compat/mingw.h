@@ -2,6 +2,7 @@
 
 extern int core_fscache;
 int are_long_paths_enabled(void);
+int mingw_get_file_info_by_handle(HANDLE hnd, struct stat *buf);
 
 struct config_context;
 int mingw_core_config(const char *var, const char *value,

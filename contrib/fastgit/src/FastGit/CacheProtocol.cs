@@ -37,11 +37,12 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
 internal sealed record CacheReply(Guid Token, bool Hit, bool Refs, byte[] Data,
     byte[] Dirty);
 
-// No user command line crosses this pipe. Only Begin has a variable
-// control block. Publish has two independently bounded binary sections.
+// No user command line crosses this pipe. Publish has two independently
+// bounded binary sections. LfsClean uses the token to distinguish fills.
 internal enum ServiceCommand
 {
-    Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate
+    Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
+    LfsClean, LfsLookup
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
@@ -74,6 +75,10 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length is > 0 and <= CacheProtocol.RequestLimit,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
+        ServiceCommand.LfsClean => Extra == 0 && Length > (Token == default ? 32 : 64) &&
+            Length <= CacheProtocol.RequestLimit,
+        ServiceCommand.LfsLookup => Token == default && Extra == 0 &&
+            Length is > 32 and <= CacheProtocol.RequestLimit,
         ServiceCommand.Writer or ServiceCommand.Start or ServiceCommand.Stop or
             ServiceCommand.Stats or ServiceCommand.Doctor or ServiceCommand.DoctorJson or
             ServiceCommand.Invalidate => Length == 0 && Extra == 0 && Token == default,

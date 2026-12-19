@@ -46,8 +46,13 @@ working-tree diff previews and ordinary checkouts can share data
 blocks with the local LFS object on the same ReFS volume. Nonempty
 files of any size qualify, though small files may have no blocks to
 share. Each file has its own identity. Editing the worktree does not
-change the stored bytes. Git LFS still computes the SHA-256 when
-adding content.
+change the stored bytes.
+
+Git LFS computes the SHA-256 of new content. A diff preview can reuse
+the resulting pointer in the same command. For ReFS files of at least
+1 MiB, a subsequent `git add` can reuse the digest for up to three
+minutes if the local object is still available. If FastGit cannot
+verify that the file stayed unchanged, Git LFS hashes it again.
 
 In a GUI such as SourceGit, select this distribution's `git.exe`.
 The normal Git commands can then use the worktree cache and block
@@ -60,25 +65,48 @@ Adding the same content under a second name can reuse an existing
 LFS object without making the second file share its blocks.
 
 Local remotes and reference stores can also use block cloning.
-Custom filters, skipped downloads and transformed data keep their
-usual behavior. Cross-volume copies and NTFS cannot use this ReFS
-optimization. Existing objects and worktrees are not rewritten on
-upgrade. Use `FASTGIT_LFS_COW=0` to disable the extra FastGit paths
-for comparison. Git LFS's own `git lfs checkout` support is unchanged.
+Existing objects and worktrees are not rewritten on upgrade.
 
-### Adding a linked worktree
+### Checking out LFS files
 
-Run `git worktree add` as usual. With the default LFS store on the same
-ReFS volume, FastGit can read local objects directly and write up to
-eight files at once, with up to six concurrent block clones. Git LFS
-handles missing or busy objects and honors settings such as
-`GIT_LFS_SKIP_SMUDGE`, `lfs.fetchinclude` and `lfs.fetchexclude`.
+With block cloning enabled and the worktree and LFS store on the same
+fixed ReFS volume, ordinary Git checkouts, including `git worktree add`,
+**ignore `GIT_LFS_SKIP_SMUDGE=1`**. Git LFS downloads missing objects
+as usual. Sparse checkout, `lfs.fetchinclude`, `lfs.fetchexclude` and
+an explicit `--skip` on the filter still apply.
 
-After writing 4,800 files directly from the local store, FastGit tries
+To keep pointers, set `FASTGIT_LFS_COW=0` along with
+`GIT_LFS_SKIP_SMUDGE=1`. This disables FastGit block cloning.
+The usual skip behavior also applies across volumes, on other file
+systems, with custom filters or LFS extensions, and for temporary diff
+and merge inputs.
+
+`git lfs checkout` uses only local objects. `git lfs pull` downloads
+missing objects before checking them out. Both can expand matching
+pointers in place and leave modified files alone. FastGit trusts local
+objects of the expected size. Use `git lfs fsck` to detect corruption
+that leaves the object size unchanged.
+
+On any file system, both LFS commands skip paths that Git marks
+`skip-worktree` (`S` in `git ls-files -t`), even with
+`FASTGIT_LFS_COW=0`. An explicit checkout path or `git lfs pull --include`
+cannot override that flag. A selected path can still require the same
+object. Use `git lfs fetch` to download objects without checking them out.
+
+### Batch writes and volume flushes
+
+With local LFS objects on the same ReFS volume, `git checkout`,
+`git switch`, `git restore`, `git reset --hard`, `git worktree add` and
+the checkout step of `git clone` can write up to eight files at once
+with up to six concurrent block clones. Files selected by LFS include
+and exclude rules can also use the queue. `git lfs checkout` and
+`git lfs pull` use the same limits.
+
+After 4,800 successful batch writes in one checkout, FastGit tries
 to flush pending writes on the **entire volume**, including writes by
-other applications. It repeats the flush every 4,800 such files and
-after a final partial batch. Set `FASTGIT_LFS_FLUSH=0` to skip these
-flushes and keep block cloning.
+other applications. It waits for each flush before continuing and
+repeats it every 4,800 such files and after a final partial batch.
+Set `FASTGIT_LFS_FLUSH=0` to skip these flushes and keep block cloning.
 
 FastGit first uses the caller's permissions on a fixed local ReFS
 volume. If access is denied, an interactive session can show one UAC

@@ -403,10 +403,6 @@ static int checkout_worktree(const struct add_opts *opts,
 	if (opts->quiet)
 		strvec_push(&cp.args, "--quiet");
 	strvec_pushv(&cp.env, child_env->v);
-#ifdef WITH_FASTGIT
-	if (!opts->orphan)
-		strvec_push(&cp.env, "FASTGIT_WORKTREE_ADD=1");
-#endif
 	return run_command(&cp);
 }
 

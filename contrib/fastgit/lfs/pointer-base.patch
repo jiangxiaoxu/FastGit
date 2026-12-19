@@ -1,0 +1,290 @@
+diff --git a/git/object_scanner.go b/git/object_scanner.go
+--- a/git/object_scanner.go
++++ b/git/object_scanner.go
+@@ -189,3 +189,7 @@
+ 		object:   obj,
+ 	}, nil
+ }
++
++func (s *ObjectScanner) EnableFastGitPointerReuse() {
++	s.gitobj.EnableFastGitPointerReuse()
++}
+diff --git a/lfs/gitscanner_tree.go b/lfs/gitscanner_tree.go
+--- a/lfs/gitscanner_tree.go
++++ b/lfs/gitscanner_tree.go
+@@ -11,6 +11,7 @@
+ 	"github.com/git-lfs/git-lfs/v3/git"
+ 	"github.com/git-lfs/git-lfs/v3/git/gitattr"
+ 	"github.com/git-lfs/git-lfs/v3/subprocess"
++	"github.com/git-lfs/git-lfs/v3/tools"
+ 	"github.com/git-lfs/git-lfs/v3/tr"
+ )
+ 
+@@ -24,7 +25,7 @@
+ 		return err
+ 	}
+ 
+-	pcw, err := catFileBatchTree(treeShas, gitEnv, osEnv)
++	pcw, err := catFileBatchTree(treeShas, gitEnv, osEnv, false)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -42,7 +43,9 @@
+ func runScanLFSFiles(cb GitScannerFoundPointer, ref string, filter *filepathfilter.Filter, gitEnv, osEnv config.Environment) error {
+ 	var treeShas *TreeBlobChannelWrapper
+ 	var err error
++	reuse := false
+ 	if git.IsGitVersionAtLeast("2.42.0") {
++		reuse = tools.FastGitFilesEnabled()
+ 		treeShas, err = lsFilesBlobs(func(t *git.TreeBlob) bool {
+ 			return t != nil && t.Size < BlobSizeCutoff && filter.Allows(t.Filename)
+ 		})
+@@ -57,7 +60,7 @@
+ 		return err
+ 	}
+ 
+-	pcw, err := catFileBatchTree(treeShas, gitEnv, osEnv)
++	pcw, err := catFileBatchTree(treeShas, gitEnv, osEnv, reuse)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -79,10 +82,13 @@
+ // Input git.TreeBlob structs should be sent over the treeblobs channel.
+ // The blob contents will be decoded as Git LFS pointers and any valid
+ // pointers will be returned as pointer.Pointer structs in a new channel.
+-func catFileBatchTree(treeblobs *TreeBlobChannelWrapper, gitEnv, osEnv config.Environment) (*PointerChannelWrapper, error) {
++func catFileBatchTree(treeblobs *TreeBlobChannelWrapper, gitEnv, osEnv config.Environment, reuse bool) (*PointerChannelWrapper, error) {
+ 	scanner, err := NewPointerScanner(gitEnv, osEnv)
+ 	if err != nil {
+ 		return nil, err
++	}
++	if reuse {
++		scanner.scanner.EnableFastGitPointerReuse()
+ 	}
+ 
+ 	pointers := make(chan *WrappedPointer, chanBufSize)
+diff --git a/vendor/github.com/git-lfs/gitobj/v2/object_db.go b/vendor/github.com/git-lfs/gitobj/v2/object_db.go
+--- a/vendor/github.com/git-lfs/gitobj/v2/object_db.go
++++ b/vendor/github.com/git-lfs/gitobj/v2/object_db.go
+@@ -395,3 +395,8 @@
+ 		return nil
+ 	}
+ }
++
++// EnableFastGitPointerReuse is for a private, serial scanner before its first read.
++func (o *ObjectDatabase) EnableFastGitPointerReuse() {
++	storage.EnableFastGitPointerReuse(o.ro)
++}
+diff --git a/vendor/github.com/git-lfs/gitobj/v2/storage/multi_storage.go b/vendor/github.com/git-lfs/gitobj/v2/storage/multi_storage.go
+--- a/vendor/github.com/git-lfs/gitobj/v2/storage/multi_storage.go
++++ b/vendor/github.com/git-lfs/gitobj/v2/storage/multi_storage.go
+@@ -53,3 +53,16 @@
+ 	// decompress items if they need it.
+ 	return false
+ }
++
++// Select only the primary pack backend. Do not enable alternate databases.
++func EnableFastGitPointerReuse(s Storage) {
++	type reusable interface{ EnableFastGitPointerReuse() }
++	if m, ok := s.(*multiStorage); ok {
++		for _, source := range m.impls {
++			if p, ok := source.(reusable); ok {
++				p.EnableFastGitPointerReuse()
++				return
++			}
++		}
++	}
++}
+diff --git a/vendor/github.com/git-lfs/gitobj/v2/pack/packfile.go b/vendor/github.com/git-lfs/gitobj/v2/pack/packfile.go
+--- a/vendor/github.com/git-lfs/gitobj/v2/pack/packfile.go
++++ b/vendor/github.com/git-lfs/gitobj/v2/pack/packfile.go
+@@ -24,6 +24,8 @@
+ 
+ 	// r is an io.ReaderAt that allows read access to the packfile itself.
+ 	r io.ReaderAt
++
++	fastGit *fastGitSlot
+ }
+ 
+ // Close closes the packfile if the underlying data stream is closeable. If so,
+@@ -67,6 +69,12 @@
+ 
+ 	// If all goes well, then unpack the object at that given offset.
+ 	r, err := p.find(int64(entry.PackOffset))
++	if p.fastGit != nil {
++		p.fastGit.last = nil
++		if err == nil && r.Type() == TypeBlob {
++			r = &fastGitCandidate{r, p, int64(entry.PackOffset), append([]byte(nil), name...)}
++		}
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -235,6 +243,11 @@
+ 
+ 	// Once we have determined the base offset of the object's chain base,
+ 	// read the delta-base chain beginning at that offset.
++	if p.fastGit != nil && typ == TypeObjectOffsetDelta {
++		if b := p.fastGit.last; b != nil && b.pack == p && b.offset == baseOffset {
++			return b, offset, nil
++		}
++	}
+ 	r, err := p.find(baseOffset)
+ 	return r, offset, err
+ }
+diff --git a/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base.go b/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base.go
+@@ -0,0 +1,67 @@
++package pack
++
++import (
++	"bytes"
++	"crypto/sha1"
++	"crypto/sha256"
++	"fmt"
++	"hash"
++)
++
++// The database is private to one serial pointer scanner. All packs in
++// its primary storage share a single slot. No bytes survive the scan.
++type fastGitSlot struct {
++	last *fastGitBase
++}
++
++func (s *Storage) EnableFastGitPointerReuse() {
++	slot := new(fastGitSlot)
++	for _, group := range s.packs.m {
++		for _, p := range group {
++			p.fastGit = slot
++		}
++	}
++}
++
++// A resolved base contains no reference to the preceding delta chain.
++type fastGitBase struct {
++	pack   *Packfile
++	offset int64
++	data   []byte
++}
++
++func (b *fastGitBase) Type() PackedObjectType  { return TypeBlob }
++func (b *fastGitBase) Unpack() ([]byte, error) { return b.data, nil }
++
++type fastGitCandidate struct {
++	Chain
++	pack   *Packfile
++	offset int64
++	oid    []byte
++}
++
++func (c *fastGitCandidate) Unpack() ([]byte, error) {
++	data, err := c.Chain.Unpack()
++	if err != nil || c.Type() != TypeBlob || len(data) >= 1024 ||
++		!bytes.HasPrefix(data, []byte("version https://git-lfs.github.com/spec/v1\n")) {
++		return data, err
++	}
++
++	// Verify the Git blob name before using its bytes as a future delta
++	// base. Pointer parsing and all errors remain with the original scanner.
++	var h hash.Hash
++	switch len(c.oid) {
++	case sha1.Size:
++		h = sha1.New()
++	case sha256.Size:
++		h = sha256.New()
++	default:
++		return data, nil
++	}
++	fmt.Fprintf(h, "blob %d\x00", len(data))
++	h.Write(data)
++	if bytes.Equal(h.Sum(nil), c.oid) {
++		c.pack.fastGit.last = &fastGitBase{c.pack, c.offset, append([]byte(nil), data...)}
++	}
++	return data, nil
++}
+diff --git a/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base_test.go b/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base_test.go
+new file mode 100644
+--- /dev/null
++++ b/vendor/github.com/git-lfs/gitobj/v2/pack/fastgit_pointer_base_test.go
+@@ -0,0 +1,79 @@
++package pack
++
++import (
++	"bytes"
++	"crypto/sha1"
++	"crypto/sha256"
++	"fmt"
++	"hash"
++	"io"
++	"strings"
++	"testing"
++)
++
++type fastGitTestChain struct {
++	typ  PackedObjectType
++	data []byte
++	err  error
++}
++
++func (c fastGitTestChain) Type() PackedObjectType  { return c.typ }
++func (c fastGitTestChain) Unpack() ([]byte, error) { return c.data, c.err }
++
++func TestFastGitPointerBase(t *testing.T) {
++	ptr := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 1\n"
++	large := ptr + strings.Repeat("x", 1024-len(ptr))
++	for _, newHash := range []func() hash.Hash{sha1.New, sha256.New} {
++		for _, tc := range []struct {
++			name     string
++			typ      PackedObjectType
++			data     string
++			err      error
++			wrongOID bool
++			publish  bool
++		}{
++			{"pointer", TypeBlob, ptr, nil, false, true},
++			{"wrong-oid", TypeBlob, ptr, nil, true, false},
++			{"error", TypeBlob, ptr, io.ErrUnexpectedEOF, false, false},
++			{"tree", TypeTree, ptr, nil, false, false},
++			{"version", TypeBlob, strings.Replace(ptr, "v1", "v2", 1), nil, false, false},
++			{"1023", TypeBlob, large[:1023], nil, false, true},
++			{"1024", TypeBlob, large, nil, false, false},
++		} {
++			h := newHash()
++			fmt.Fprintf(h, "blob %d\x00%s", len(tc.data), tc.data)
++			oid := h.Sum(nil)
++			if tc.wrongOID {
++				oid[0] ^= 1
++			}
++			p := &Packfile{hash: newHash(), fastGit: &fastGitSlot{}}
++			src := fastGitTestChain{tc.typ, []byte(tc.data), tc.err}
++			got, err := (&fastGitCandidate{Chain: src, pack: p, offset: 2, oid: oid}).Unpack()
++			base := p.fastGit.last
++			if err != tc.err || string(got) != tc.data || (base != nil) != tc.publish {
++				t.Fatalf("%s (%d-byte OID): got %q, %v, published=%t", tc.name, len(oid), got, err, base != nil)
++			}
++			if base == nil {
++				continue
++			}
++			got[0], src.data[1] = 'X', 'Y'
++			raw := make([]byte, 8+h.Size())
++			raw[8] = 5 // OFS_DELTA at 7 points to an invalid object header at 2.
++			p.r = bytes.NewReader(raw)
++			chain, next, err := p.findBase(TypeObjectOffsetDelta, 8, 7)
++			if err != nil || chain != base || next != 9 || chain.Type() != TypeBlob {
++				t.Fatalf("cached base: got %T, next=%d, err=%v", chain, next, err)
++			}
++			if data, err := chain.Unpack(); err != nil || string(data) != tc.data {
++				t.Fatalf("cached bytes changed: %q, %v", data, err)
++			}
++			other := *p
++			if _, _, err := other.findBase(TypeObjectOffsetDelta, 8, 7); err != errUnrecognizedObjectType {
++				t.Fatalf("different pack: got %v", err)
++			}
++			if _, _, err := p.findBase(TypeObjectOffsetDelta, 8, 6); err != errUnrecognizedObjectType {
++				t.Fatalf("different offset: got %v", err)
++			}
++		}
++	}
++}

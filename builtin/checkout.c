@@ -42,6 +42,9 @@
 #include "wt-status.h"
 #include "xdiff-interface.h"
 #include "entry.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit-checkout.h"
+#endif
 #include "parallel-checkout.h"
 #include "add-interactive.h"
 
@@ -441,6 +444,9 @@ static int checkout_worktree(const struct checkout_opts *opts,
 			     const struct branch_info *info)
 {
 	struct checkout state = CHECKOUT_INIT;
+#ifdef WITH_FASTGIT
+	struct checkout batch;
+#endif
 	int nr_checkouts = 0, nr_unmerged = 0;
 	int errs = 0;
 	int pos;
@@ -458,6 +464,11 @@ static int checkout_worktree(const struct checkout_opts *opts,
 			       NULL);
 
 	enable_delayed_checkout(&state);
+#ifdef WITH_FASTGIT
+	/* Keep stage selection and merge results on the ordinary checkout path. */
+	batch = state;
+	batch.meta.fastgit_checkout = fastgit_checkout_begin(false);
+#endif
 
 	if (pc_workers > 1)
 		init_parallel_checkout();
@@ -467,10 +478,18 @@ static int checkout_worktree(const struct checkout_opts *opts,
 		struct cache_entry *ce = the_repository->index->cache[pos];
 		if (ce->ce_flags & CE_MATCHED) {
 			if (!ce_stage(ce)) {
-				errs |= checkout_entry(ce, &state,
-						       NULL, &nr_checkouts);
+#ifdef WITH_FASTGIT
+				if (batch.meta.fastgit_checkout)
+					errs |= fastgit_checkout_entry(&batch, ce, &nr_checkouts);
+				else
+#endif
+					errs |= checkout_entry(ce, &state, NULL, &nr_checkouts);
 				continue;
 			}
+#ifdef WITH_FASTGIT
+			if (batch.meta.fastgit_checkout)
+				fastgit_checkout_drain(&batch);
+#endif
 			if (opts->writeout_stage)
 				errs |= checkout_stage(opts->writeout_stage,
 						       ce, pos,
@@ -484,6 +503,10 @@ static int checkout_worktree(const struct checkout_opts *opts,
 			pos = skip_same_name(ce, pos) - 1;
 		}
 	}
+#ifdef WITH_FASTGIT
+	if (batch.meta.fastgit_checkout)
+		errs |= fastgit_checkout_finish(&batch);
+#endif
 	if (pc_workers > 1)
 		errs |= run_parallel_checkout(&state, pc_workers, pc_threshold,
 					      NULL, NULL);
@@ -763,6 +786,9 @@ static int reset_tree(struct tree *tree, const struct checkout_opts *o,
 	memset(&opts, 0, sizeof(opts));
 	opts.head_idx = -1;
 	opts.update = worktree;
+#ifdef WITH_FASTGIT
+	opts.fastgit_checkout = worktree;
+#endif
 	opts.skip_unmerged = !worktree;
 	opts.reset = o->force ? UNPACK_RESET_OVERWRITE_UNTRACKED :
 				UNPACK_RESET_PROTECT_UNTRACKED;
@@ -829,6 +855,9 @@ static void init_topts(struct unpack_trees_options *topts,
 	setup_unpack_trees_porcelain(topts, "checkout");
 
 	topts->initial_checkout = is_index_unborn(the_repository->index);
+#ifdef WITH_FASTGIT
+	topts->fastgit_checkout = true;
+#endif
 	topts->update = 1;
 	topts->merge = 1;
 	topts->quiet = quiet;

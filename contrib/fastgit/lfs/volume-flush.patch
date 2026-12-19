@@ -1,0 +1,341 @@
+diff --git a/tools/fastgit_flush_other.go b/tools/fastgit_flush_other.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_flush_other.go
+@@ -0,0 +1,9 @@
++//go:build !windows
++
++package tools
++
++type FastGitVolumeFlush struct{}
++
++func OpenFastGitVolumeFlush(string) *FastGitVolumeFlush { return nil }
++func (*FastGitVolumeFlush) Flush() bool                 { return false }
++func (*FastGitVolumeFlush) Close()                      {}
+diff --git a/tools/fastgit_flush_windows.go b/tools/fastgit_flush_windows.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_flush_windows.go
+@@ -0,0 +1,249 @@
++package tools
++
++import (
++	"crypto/rand"
++	"fmt"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strconv"
++	"strings"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// FastGitVolumeFlush belongs to the checkout coordinator, never to a worker.
++// It holds either a direct volume handle or one synchronous daemon session.
++type FastGitVolumeFlush struct {
++	volume, process, request, ack, stop windows.Handle
++}
++
++func fastGitFlushEnabled(key string) bool {
++	v, set := os.LookupEnv(key)
++	if !set {
++		return true
++	}
++	v = strings.ToLower(v)
++	switch v {
++	case "on", "true", "yes":
++		return true
++	}
++	// Git also accepts signed, base-0 integers with optional size units.
++	v = strings.TrimLeft(v, " \t\r\n\v\f")
++	digits := strings.TrimLeft(v, "+-")
++	if strings.Contains(v, "_") || strings.HasPrefix(digits, "0b") || strings.HasPrefix(digits, "0o") {
++		return false
++	}
++	bits := 32
++	if len(v) > 0 {
++		if n := strings.IndexByte("kmg", v[len(v)-1]); n >= 0 {
++			bits -= 10 * (n + 1)
++			v = v[:len(v)-1]
++		}
++	}
++	i, err := strconv.ParseInt(v, 0, bits)
++	return err == nil && i != 0
++}
++
++const fastGitVolumeShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
++
++func fastGitVolume(root string) string {
++	name, err := windows.UTF16PtrFromString(root)
++	if err != nil {
++		return ""
++	}
++	dir, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES, fastGitVolumeShare,
++		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
++	if err != nil {
++		return ""
++	}
++	defer windows.CloseHandle(dir)
++	const volumeNameGUID = 1
++	var buf [4096]uint16
++	n, err := windows.GetFinalPathNameByHandle(dir, &buf[0], uint32(len(buf)), volumeNameGUID)
++	if err != nil || n >= uint32(len(buf)) {
++		return ""
++	}
++	path := windows.UTF16ToString(buf[:n])
++	const prefix = `\\?\Volume`
++	const end = len(prefix) + 38
++	if len(path) <= end || !strings.EqualFold(path[:len(prefix)], prefix) || path[end] != '\\' {
++		return ""
++	}
++	guid, err := windows.GUIDFromString(path[len(prefix):end])
++	if err != nil || !strings.EqualFold(guid.String(), path[len(prefix):end]) {
++		return ""
++	}
++	buf[end+1] = 0
++	var fs [16]uint16
++	if windows.GetDriveType(&buf[0]) != windows.DRIVE_FIXED ||
++		windows.GetVolumeInformation(&buf[0], nil, 0, nil, nil, nil, &fs[0], uint32(len(fs))) != nil ||
++		!strings.EqualFold(windows.UTF16ToString(fs[:]), "ReFS") {
++		return ""
++	}
++	return path[:end]
++}
++
++func OpenFastGitVolumeFlush(root string) *FastGitVolumeFlush {
++	if !FastGitFilesEnabled() || !fastGitFlushEnabled("FASTGIT_LFS_FLUSH") {
++		return nil
++	}
++	volume := fastGitVolume(root)
++	if volume == "" {
++		return nil
++	}
++	h, err := windows.CreateFile(windows.StringToUTF16Ptr(volume), windows.GENERIC_WRITE,
++		fastGitVolumeShare, nil, windows.OPEN_EXISTING, 0, 0)
++	if err == nil {
++		return &FastGitVolumeFlush{volume: h}
++	}
++	if err != windows.ERROR_ACCESS_DENIED || !fastGitMayPrompt() {
++		return nil
++	}
++	f := new(FastGitVolumeFlush)
++	if !f.startHelper(volume[len(`\\?\Volume{`) : len(volume)-1]) {
++		f.Close()
++		return nil
++	}
++	return f
++}
++
++func fastGitMayPrompt() bool {
++	_, ci := os.LookupEnv("CI")
++	_, ssh := os.LookupEnv("SSH_CONNECTION")
++	if ci || ssh || !fastGitFlushEnabled("GIT_TERMINAL_PROMPT") {
++		return false
++	}
++	user := windows.NewLazySystemDLL("user32.dll")
++	station, _, _ := user.NewProc("GetProcessWindowStation").Call()
++	var flags struct{ inherit, reserved, flags uint32 }
++	var size uint32
++	ok, _, _ := user.NewProc("GetUserObjectInformationW").Call(station, 1, // UOI_FLAGS
++		uintptr(unsafe.Pointer(&flags)), unsafe.Sizeof(flags), uintptr(unsafe.Pointer(&size)))
++	return ok != 0 && flags.flags&1 != 0 // WSF_VISIBLE
++}
++
++// Resolve only the installed sibling. Repository config, PATH, GIT_EXEC_PATH
++// and the working directory must not select the executable passed to runas.
++func fastGitFlushHelper(exe string) string {
++	const suffix = `\ucrt64\bin\git-lfs.exe`
++	if !filepath.IsAbs(exe) || len(exe) <= len(suffix) || !strings.EqualFold(exe[len(exe)-len(suffix):], suffix) {
++		return ""
++	}
++	return exe[:len(exe)-len(suffix)] + `\ucrt64\libexec\fastgit\fastgit-daemon.exe`
++}
++
++func (f *FastGitVolumeFlush) startHelper(id string) bool {
++	exe, err := os.Executable()
++	if err != nil {
++		return false
++	}
++	helper := fastGitFlushHelper(exe)
++	if helper == "" {
++		return false
++	}
++	if info, err := os.Stat(helper); err != nil || !info.Mode().IsRegular() {
++		return false
++	}
++	var random [16]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		return false
++	}
++	nonce := fmt.Sprintf("%x", random)
++	prefix := `Local\FastGit.Flush.` + nonce + "."
++	// A collision returns both a handle and ERROR_ALREADY_EXISTS. Close owns
++	// every handle, including those from a partially initialized session.
++	f.request, err = windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(prefix+"request"))
++	if err != nil {
++		return false
++	}
++	f.ack, err = windows.CreateEvent(nil, 0, 0, windows.StringToUTF16Ptr(prefix+"ack"))
++	if err != nil {
++		return false
++	}
++	f.stop, err = windows.CreateEvent(nil, 1, 0, windows.StringToUTF16Ptr(prefix+"stop"))
++	if err != nil {
++		return false
++	}
++	args := fmt.Sprintf("--flush-volume %s %d %s", id, os.Getpid(), nonce)
++	f.process = fastGitRunAs(helper, args)
++	return f.process != 0 && f.waitAck()
++}
++
++// SHELLEXECUTEINFOW is not exposed by the pinned x/sys/windows.
++type fastGitShellInfo struct {
++	size, mask                        uint32
++	window                            windows.Handle
++	verb, file, parameters, directory *uint16
++	show                              int32
++	instance, list, class, key        uintptr
++	hotkey                            uint32
++	icon, process                     windows.Handle
++}
++
++func fastGitRunAs(helper, args string) windows.Handle {
++	dir, err := windows.GetSystemDirectory()
++	if err != nil {
++		return 0
++	}
++	// COM initialization and teardown must run on the same OS thread.
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	err = windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED|windows.COINIT_DISABLE_OLE1DDE)
++	if err != nil && err != syscall.Errno(windows.S_FALSE) {
++		return 0
++	}
++	defer windows.CoUninitialize()
++	info := fastGitShellInfo{
++		mask:       0x40 | 0x100 | 0x400, // NOCLOSEPROCESS | NOASYNC | FLAG_NO_UI
++		verb:       windows.StringToUTF16Ptr("runas"),
++		file:       windows.StringToUTF16Ptr(helper),
++		parameters: windows.StringToUTF16Ptr(args),
++		directory:  windows.StringToUTF16Ptr(dir),
++		show:       windows.SW_HIDE,
++	}
++	info.size = uint32(unsafe.Sizeof(info))
++	ok, _, _ := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
++	if ok == 0 {
++		return 0
++	}
++	return info.process
++}
++
++func (f *FastGitVolumeFlush) waitAck() bool {
++	event, err := windows.WaitForMultipleObjects([]windows.Handle{f.process, f.ack}, false, 30000)
++	return err == nil && event == windows.WAIT_OBJECT_0+1
++}
++
++// Flush is a barrier. Never reuse a session after a missed acknowledgement.
++func (f *FastGitVolumeFlush) Flush() bool {
++	if f == nil {
++		return false
++	}
++	if f.volume != 0 {
++		if windows.FlushFileBuffers(f.volume) == nil {
++			return true
++		}
++	} else if f.process != 0 && windows.SetEvent(f.request) == nil && f.waitAck() {
++		return true
++	}
++	f.Close()
++	return false
++}
++
++func (f *FastGitVolumeFlush) Close() {
++	if f == nil {
++		return
++	}
++	if f.process != 0 {
++		windows.SetEvent(f.stop)
++	}
++	for _, h := range []windows.Handle{f.volume, f.process, f.request, f.ack, f.stop} {
++		if h != 0 {
++			windows.CloseHandle(h)
++		}
++	}
++	*f = FastGitVolumeFlush{}
++}
+diff --git a/tools/fastgit_flush_windows_test.go b/tools/fastgit_flush_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_flush_windows_test.go
+@@ -0,0 +1,68 @@
++package tools
++
++import (
++	"testing"
++	"unsafe"
++
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/windows"
++)
++
++func TestFastGitVolumeFlush(t *testing.T) {
++	event := func(manual uint32) windows.Handle {
++		t.Helper()
++		h, err := windows.CreateEvent(nil, manual, 0, nil)
++		require.NoError(t, err)
++		return h
++	}
++	f := new(FastGitVolumeFlush)
++	defer f.Close()
++	f.process = event(1)
++	f.request = event(0)
++	f.ack = event(0)
++	f.stop = event(1)
++
++	// A successful flush must signal request and consume one reply.
++	require.NoError(t, windows.SetEvent(f.ack))
++	require.True(t, f.Flush())
++	state, err := windows.WaitForSingleObject(f.request, 0)
++	require.NoError(t, err)
++	require.Equal(t, uint32(windows.WAIT_OBJECT_0), state)
++	state, err = windows.WaitForSingleObject(f.ack, 0)
++	require.NoError(t, err)
++	require.Equal(t, uint32(windows.WAIT_TIMEOUT), state)
++
++	// Helper exit takes precedence even when a reply is ready.
++	require.NoError(t, windows.SetEvent(f.process))
++	require.NoError(t, windows.SetEvent(f.ack))
++	require.False(t, f.Flush())
++	require.Zero(t, *f)
++	require.False(t, f.Flush())
++}
++
++func TestFastGitVolumePolicy(t *testing.T) {
++	want := uintptr(112)
++	if unsafe.Sizeof(uintptr(0)) == 4 {
++		want = 60
++	}
++	require.Equal(t, want, unsafe.Sizeof(fastGitShellInfo{}))
++	require.Equal(t, `C:\Fast Git\ucrt64\libexec\fastgit\fastgit-daemon.exe`,
++		fastGitFlushHelper(`C:\Fast Git\ucrt64\bin\git-lfs.exe`))
++	for _, exe := range []string{`C:\repo\git-lfs.exe`, `.\ucrt64\bin\git-lfs.exe`, `C:\ucrt64\bin\git.exe`} {
++		require.Empty(t, fastGitFlushHelper(exe))
++	}
++	for _, v := range []string{"0", "off", "NO", "", "invalid"} {
++		t.Setenv("FASTGIT_LFS_FLUSH", v)
++		require.False(t, fastGitFlushEnabled("FASTGIT_LFS_FLUSH"))
++		require.Nil(t, OpenFastGitVolumeFlush(""))
++	}
++	for _, v := range []string{"1", "On", "TRUE", "-1", "yes"} {
++		t.Setenv("FASTGIT_LFS_FLUSH", v)
++		require.True(t, fastGitFlushEnabled("FASTGIT_LFS_FLUSH"))
++	}
++	t.Setenv("GIT_TERMINAL_PROMPT", "0")
++	require.False(t, fastGitMayPrompt())
++	t.Setenv("GIT_TERMINAL_PROMPT", "1")
++	t.Setenv("CI", "")
++	require.False(t, fastGitMayPrompt())
++}

@@ -51,6 +51,7 @@ $cases = [ordered]@{
 	PortablePriority    = 'service', $bundle
 	PortableLfs         = 'lfs',     $bundle
 	PortableLfsCow      = 'lfs',     $pair
+	PortableLfsReuse    = 'lfs',     $bundle
 }
 $groups = [ordered]@{}
 foreach ($name in $cases.Keys) {

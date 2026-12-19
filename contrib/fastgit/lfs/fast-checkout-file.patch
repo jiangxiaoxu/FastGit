@@ -1,0 +1,431 @@
+diff --git a/commands/fastgit_checkout_file_other.go b/commands/fastgit_checkout_file_other.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_checkout_file_other.go
+@@ -0,0 +1,13 @@
++//go:build !windows
++
++package commands
++
++import (
++	"os"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++)
++
++func fastGitCheckoutFile(string, *lfs.WrappedPointer, chan struct{}) (*os.File, bool, error) {
++	return nil, false, nil
++}
+diff --git a/commands/fastgit_checkout_file_windows.go b/commands/fastgit_checkout_file_windows.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_checkout_file_windows.go
+@@ -0,0 +1,92 @@
++package commands
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/tools"
++	"golang.org/x/sys/windows"
++)
++
++func openFastGitCheckoutFile(name string, access, share uint32) (*os.File, windows.ByHandleFileInformation) {
++	var info windows.ByHandleFileInformation
++	path, err := windows.UTF16PtrFromString(name)
++	if err != nil {
++		return nil, info
++	}
++	h, err := windows.CreateFile(path, access, share, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
++	if err != nil {
++		return nil, info
++	}
++	f := os.NewFile(uintptr(h), name)
++	if windows.GetFileInformationByHandle(h, &info) != nil ||
++		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
++		!tools.IsReFS(f) {
++		f.Close()
++		return nil, info
++	}
++	return f, info
++}
++
++// Keep the same handle from pointer validation through index refresh.
++// Readers may share it, but writes and deletion are denied until the
++// caller closes it. Shared links need the normal remove-and-create path.
++func fastGitCheckoutFile(src string, p *lfs.WrappedPointer, lanes chan struct{}) (held *os.File, handled bool, err error) {
++	name, err := filepath.Localize(p.Name)
++	if err != nil {
++		return nil, false, nil
++	}
++	dst, work := openFastGitCheckoutFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ)
++	if dst == nil {
++		return nil, false, nil
++	}
++	defer func() {
++		if held == nil {
++			if closeErr := dst.Close(); handled && closeErr != nil {
++				err = errors.Join(err, closeErr)
++			}
++		}
++	}()
++	if work.NumberOfLinks != 1 || work.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 ||
++		work.FileSizeHigh != 0 || work.FileSizeLow >= lfs.BlobSizeCutoff {
++		return nil, false, nil
++	}
++	raw := make([]byte, work.FileSizeLow)
++	if _, err := io.ReadFull(dst, raw); err != nil {
++		return nil, false, nil
++	}
++	ptr, err := lfs.DecodePointer(bytes.NewReader(raw))
++	if err != nil || ptr.Oid != p.Oid || ptr.Size != p.Size || len(ptr.Extensions) != 0 {
++		return nil, false, nil
++	}
++
++	in, media := openFastGitCheckoutFile(src, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE)
++	if in == nil {
++		return nil, false, nil
++	}
++	defer in.Close()
++	if work.VolumeSerialNumber != media.VolumeSerialNumber ||
++		int64(media.FileSizeHigh)<<32|int64(media.FileSizeLow) != p.Size {
++		return nil, false, nil
++	}
++	// Clean preserves a nested pointer verbatim instead of generating
++	// the outer pointer. Let Git LFS handle that case before any write.
++	if p.Size > 0 && p.Size < lfs.BlobSizeCutoff {
++		data := make([]byte, p.Size)
++		if _, err := in.ReadAt(data, 0); err != nil {
++			return nil, false, nil
++		}
++		if _, err := lfs.DecodePointer(bytes.NewReader(data)); err == nil {
++			return nil, false, nil
++		}
++	}
++	sparse := media.FileAttributes&windows.FILE_ATTRIBUTE_SPARSE_FILE != 0
++	if err := tools.FastGitCheckoutContents(dst, in, p.Size, sparse, lanes, raw); err != nil {
++		return nil, true, err
++	}
++	return dst, true, nil
++}
+diff --git a/commands/fastgit_checkout_file_windows_test.go b/commands/fastgit_checkout_file_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/commands/fastgit_checkout_file_windows_test.go
+@@ -0,0 +1,130 @@
++package commands
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"fmt"
++	"os"
++	"testing"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/tools"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/sys/windows"
++)
++
++func TestFastGitCheckoutFile(t *testing.T) {
++	t.Chdir(t.TempDir())
++	const src, dst = "media", "asset.bin"
++	data := bytes.Repeat([]byte("media"), 14001)
++	p := &lfs.WrappedPointer{Name: dst, Pointer: lfs.NewPointer(fmt.Sprintf("%x", sha256.Sum256(data)), int64(len(data)), nil)}
++	raw := []byte(p.Encoded())
++	lanes := make(chan struct{}, 1)
++	path, err := windows.UTF16PtrFromString(dst)
++	require.NoError(t, err)
++	probe := func(access uint32) error {
++		h, err := windows.CreateFile(path, access,
++			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
++			nil, windows.OPEN_EXISTING, 0, 0)
++		if err != nil {
++			return err
++		}
++		return windows.CloseHandle(h)
++	}
++	check := func(want bool, expected []byte) {
++		t.Helper()
++		held, ok, err := fastGitCheckoutFile(src, p, lanes)
++		if held != nil {
++			defer func() { require.NoError(t, held.Close()) }()
++		}
++		require.NoError(t, err)
++		require.Equal(t, want, ok)
++		if want {
++			require.NotNil(t, held)
++			require.ErrorIs(t, probe(windows.GENERIC_WRITE), windows.ERROR_SHARING_VIOLATION)
++			require.ErrorIs(t, probe(windows.DELETE), windows.ERROR_SHARING_VIOLATION)
++		} else {
++			require.Nil(t, held)
++		}
++		require.Empty(t, lanes)
++		got, err := os.ReadFile(dst)
++		require.NoError(t, err)
++		require.Equal(t, expected, got)
++	}
++
++	require.NoError(t, os.WriteFile(dst, raw, 0644))
++	check(false, raw) // Missing object.
++	require.NoError(t, probe(windows.GENERIC_WRITE|windows.DELETE))
++	require.NoError(t, os.WriteFile(src, data[1:], 0644))
++	check(false, raw)
++	require.NoError(t, probe(windows.GENERIC_WRITE|windows.DELETE))
++	require.NoError(t, os.WriteFile(src, data, 0644))
++	f, err := os.Open(src)
++	require.NoError(t, err)
++	refs := tools.IsReFS(f)
++	require.NoError(t, f.Close())
++	if !refs {
++		check(false, raw)
++		return
++	}
++
++	for _, other := range [][]byte{
++		[]byte("local edits"),
++		[]byte(lfs.NewPointer(fmt.Sprintf("%064x", 1), p.Size, nil).Encoded()),
++		[]byte(lfs.NewPointer(p.Oid, p.Size+1, nil).Encoded()),
++	} {
++		require.NoError(t, os.WriteFile(dst, other, 0644))
++		check(false, other)
++	}
++	require.NoError(t, os.WriteFile(dst, raw, 0644))
++	for _, name := range []string{src, dst} {
++		writer, err := os.OpenFile(name, os.O_WRONLY, 0)
++		require.NoError(t, err)
++		check(false, raw)
++		require.NoError(t, writer.Close())
++	}
++	require.NoError(t, os.Chmod(dst, 0444))
++	check(false, raw)
++	require.NoError(t, os.Chmod(dst, 0644))
++	if err := os.Link(dst, "alias.bin"); err == nil {
++		check(false, raw)
++		require.NoError(t, os.Remove("alias.bin"))
++	}
++
++	f, err = os.OpenFile(src, os.O_RDWR, 0)
++	require.NoError(t, err)
++	var n uint32
++	require.NoError(t, windows.DeviceIoControl(windows.Handle(f.Fd()), windows.FSCTL_SET_SPARSE,
++		nil, 0, nil, 0, &n, nil))
++	require.NoError(t, f.Close())
++	check(true, data)
++	require.NoError(t, probe(windows.GENERIC_WRITE|windows.DELETE))
++	check(false, data) // Already materialized.
++	attrs, err := windows.GetFileAttributes(path)
++	require.NoError(t, err)
++	require.NotZero(t, attrs&windows.FILE_ATTRIBUTE_SPARSE_FILE)
++	require.NoError(t, os.WriteFile(dst, []byte("edit"), 0644))
++	got, err := os.ReadFile(src)
++	require.NoError(t, err)
++	require.Equal(t, data, got)
++
++	for _, tc := range []struct {
++		content []byte
++		nested  bool
++	}{
++		{[]byte{0}, false},
++		{bytes.Repeat([]byte("a"), 1001), false},
++		{raw, true},
++		{bytes.ReplaceAll(raw, []byte("\n"), []byte("\r\n")), true},
++	} {
++		p.Pointer = lfs.NewPointer(fmt.Sprintf("%x", sha256.Sum256(tc.content)), int64(len(tc.content)), nil)
++		outer := []byte(p.Encoded())
++		require.NoError(t, os.WriteFile(src, tc.content, 0644))
++		require.NoError(t, os.WriteFile(dst, outer, 0644))
++		if tc.nested {
++			check(false, outer)
++		} else {
++			check(true, tc.content)
++		}
++	}
++}
+diff --git a/tools/fastgit_checkout_windows.go b/tools/fastgit_checkout_windows.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_checkout_windows.go
+@@ -0,0 +1,84 @@
++package tools
++
++import (
++	"errors"
++	"io"
++	"math"
++	"os"
++	"slices"
++
++	"golang.org/x/sys/windows"
++)
++
++// Match Git's 64 MiB requests. Only the final request can cross EOF. Try
++// both ReFS cluster sizes, then rescue the aligned prefix of the tail.
++func fastGitCloneRanges(size int64, clone func(offset, count int64) error) int64 {
++	const chunk = 64 << 20
++	var offset int64
++	for size-offset >= chunk {
++		if clone(offset, chunk) != nil {
++			return offset
++		}
++		offset += chunk
++	}
++	tail := size - offset
++	if tail == 0 {
++		return size
++	}
++	counts := [...]int64{roundUp(tail, 4096), roundUp(tail, 65536), tail &^ 4095, tail &^ 65535}
++	for i, count := range counts {
++		if count == 0 || count > math.MaxInt64-offset || slices.Contains(counts[:i], count) {
++			continue
++		}
++		if clone(offset, count) == nil {
++			return min(size, offset+count)
++		}
++	}
++	return offset
++}
++
++// FastGitCheckoutContents expands a locked pointer from a stable object.
++// No bytes precede the clone, and ordinary writes start at the first
++// unshared byte. Keep the original pointer for a failed bounded copy.
++func FastGitCheckoutContents(dst, src *os.File, size int64, sparse bool, lanes chan struct{}, pointer []byte) error {
++	// Keep the pointer intact while queued. Release the lane on every
++	// resize or clone outcome, before any buffered copy or rollback.
++	lanes <- struct{}{}
++	canClone := true
++	if sparse {
++		var n uint32
++		canClone = windows.DeviceIoControl(windows.Handle(dst.Fd()), windows.FSCTL_SET_SPARSE,
++			nil, 0, nil, 0, &n, nil) == nil
++	}
++	err := dst.Truncate(size)
++	var cloned int64
++	if err == nil && canClone {
++		cloned = fastGitCloneRanges(size, func(offset, count int64) error {
++			return callDuplicateExtentsToFile(dst, src, offset, count)
++		})
++	}
++	<-lanes
++	if err != nil {
++		return err
++	}
++	if cloned == size {
++		return nil
++	}
++	return fastGitCopyTail(dst, src, cloned, size, pointer)
++}
++
++func fastGitCopyTail(dst, src *os.File, offset, size int64, pointer []byte) error {
++	_, err := dst.Seek(offset, io.SeekStart)
++	if err == nil {
++		_, err = src.Seek(offset, io.SeekStart)
++	}
++	if err == nil {
++		_, err = io.CopyN(dst, src, size-offset)
++	}
++	if err != nil {
++		resizeErr := dst.Truncate(int64(len(pointer)))
++		_, writeErr := dst.WriteAt(pointer, 0)
++		return errors.Join(err, resizeErr, writeErr)
++	}
++	return nil
++}
+diff --git a/tools/fastgit_checkout_windows_test.go b/tools/fastgit_checkout_windows_test.go
+new file mode 100644
+--- /dev/null
++++ b/tools/fastgit_checkout_windows_test.go
+@@ -0,0 +1,87 @@
++package tools
++
++import (
++	"io"
++	"os"
++	"testing"
++	"testing/synctest"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitCheckoutRanges(t *testing.T) {
++	const chunk = 64 << 20
++	for _, tc := range []struct {
++		size, cloned int64
++		attempts     [][2]int64
++	}{
++		{1001, 1001, [][2]int64{{0, 4096}}},
++		{4097, 4097, [][2]int64{{0, 8192}, {0, 65536}}},
++		{65537, 65536, [][2]int64{{0, 69632}, {0, 131072}, {0, 65536}}},
++		{chunk + 1, chunk, [][2]int64{{0, chunk}, {chunk, 4096}, {chunk, 65536}}},
++		{3 * chunk, chunk, [][2]int64{{0, chunk}, {chunk, chunk}}},
++	} {
++		var attempts [][2]int64
++		got := fastGitCloneRanges(tc.size, func(offset, count int64) error {
++			attempts = append(attempts, [2]int64{offset, count})
++			if offset+count <= tc.cloned || (tc.cloned == tc.size && len(attempts) == len(tc.attempts)) {
++				return nil
++			}
++			return io.ErrUnexpectedEOF
++		})
++		require.Equal(t, tc.attempts, attempts)
++		require.Equal(t, tc.cloned, got)
++	}
++}
++
++func TestFastGitCheckoutLane(t *testing.T) {
++	dir := t.TempDir()
++	src, err := os.CreateTemp(dir, "src")
++	require.NoError(t, err)
++	defer src.Close()
++	dst, err := os.CreateTemp(dir, "dst")
++	require.NoError(t, err)
++	raw := []byte("ptr")
++	_, err = dst.Write(raw)
++	require.NoError(t, err)
++
++	synctest.Test(t, func(t *testing.T) {
++		lanes := make(chan struct{}, 1)
++		lanes <- struct{}{}
++		done := make(chan error, 1)
++		go func() { done <- FastGitCheckoutContents(dst, src, 4096, false, lanes, raw) }()
++		synctest.Wait()
++		pending, readErr := os.ReadFile(dst.Name())
++		// Force resize to fail as soon as the waiting worker gets the lane.
++		closeErr := dst.Close()
++		<-lanes
++		require.ErrorIs(t, <-done, os.ErrClosed)
++		require.Empty(t, lanes)
++		require.NoError(t, closeErr)
++		require.NoError(t, readErr)
++		require.Equal(t, raw, pending)
++	})
++}
++
++func TestFastGitCheckoutCopyTail(t *testing.T) {
++	dir := t.TempDir()
++	src, err := os.CreateTemp(dir, "src")
++	require.NoError(t, err)
++	defer src.Close()
++	dst, err := os.CreateTemp(dir, "dst")
++	require.NoError(t, err)
++	defer dst.Close()
++	_, err = src.WriteString("1234tail")
++	require.NoError(t, err)
++	_, err = dst.WriteString("keep----")
++	require.NoError(t, err)
++	raw := []byte("ptr\r\n")
++	require.NoError(t, fastGitCopyTail(dst, src, 4, 8, raw))
++	got, err := os.ReadFile(dst.Name())
++	require.NoError(t, err)
++	require.Equal(t, "keeptail", string(got))
++	require.ErrorIs(t, fastGitCopyTail(dst, src, 4, 9, raw), io.EOF)
++	got, err = os.ReadFile(dst.Name())
++	require.NoError(t, err)
++	require.Equal(t, raw, got)
++}

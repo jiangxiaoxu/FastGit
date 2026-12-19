@@ -1,0 +1,758 @@
+diff --git a/commands/command_checkout.go b/commands/command_checkout.go
+index e5ac08a0f13f..0fcbc73403f4 100644
+--- a/commands/command_checkout.go
++++ b/commands/command_checkout.go
+@@ -92,17 +92,16 @@ func checkoutCommand(cmd *cobra.Command, args []string) {
+ 	}
+ 
+ 	meter.Start()
++	singleCheckout.Start(func(p *lfs.WrappedPointer) {
++		meter.TransferBytes("checkout", p.Name, p.Size, totalBytes, int(p.Size))
++		meter.FinishTransfer(p.Name)
++	})
+ 	for _, p := range pointers {
+ 		singleCheckout.Run(p)
+-
+-		// not strictly correct (parallel) but we don't have a callback & it's just local
+-		// plus only 1 slot in channel so it'll block & be close
+-		meter.TransferBytes("checkout", p.Name, p.Size, totalBytes, int(p.Size))
+-		meter.FinishTransfer(p.Name)
+-	}
+-
++	}
++
++	singleCheckout.Close()
+ 	meter.Finish()
+-	singleCheckout.Close()
+ }
+ 
+ func checkoutConflict(file string, stage git.IndexStage) {
+diff --git a/commands/command_pull.go b/commands/command_pull.go
+index ea9c23c3d0f6..080a3b646156 100644
+--- a/commands/command_pull.go
++++ b/commands/command_pull.go
+@@ -49,6 +49,7 @@ func pull(filter *filepathfilter.Filter) {
+ 
+ 	// will chdir to root of working tree, if one exists
+ 	singleCheckout := newSingleCheckout(cfg.Git, remote)
++	singleCheckout.Start(nil)
+ 	q := newDownloadQueue(singleCheckout.Manifest(), remote, tq.WithProgress(meter))
+ 	gitscanner := lfs.NewGitScanner(cfg, func(p *lfs.WrappedPointer, err error) {
+ 		if err != nil {
+diff --git a/commands/fastgit_checkout.go b/commands/fastgit_checkout.go
+new file mode 100644
+index 000000000000..d46549d064e0
+--- /dev/null
++++ b/commands/fastgit_checkout.go
+@@ -0,0 +1,237 @@
++package commands
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/git-lfs/git-lfs/v3/fs"
++	"github.com/git-lfs/git-lfs/v3/git"
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/git-lfs/git-lfs/v3/tools"
++	"github.com/rubyist/tracerx"
++)
++
++const (
++	checkoutWorkers       = 8
++	checkoutLanes         = 6
++	checkoutFlushInterval = 4800
++)
++
++type checkoutFlusher interface {
++	Flush() bool
++	Close()
++}
++
++type checkoutResult struct {
++	dst     *os.File
++	handled bool
++	err     error
++}
++
++type checkoutSlot struct {
++	key  string
++	p    *lfs.WrappedPointer
++	done chan checkoutResult
++}
++
++// Both the scanner and the download watcher submit to this queue. Workers
++// touch only their file. The submitting goroutine retires slots in order,
++// including fallback, diagnostics, index updates and checkout progress.
++type fastGitCheckout struct {
++	mu                       sync.Mutex
++	workers                  sync.WaitGroup
++	work                     chan *checkoutSlot
++	slots                    [checkoutWorkers * 8]checkoutSlot
++	active                   map[string]bool
++	head, pending            int
++	commit                   func(*lfs.WrappedPointer, checkoutResult)
++	release                  func(string)
++	open                     func() checkoutFlusher
++	volume                   checkoutFlusher
++	local, fallback, flushes int
++	setupTime, flushTime     time.Duration
++}
++
++func (c *singleCheckout) Start(progress func(*lfs.WrappedPointer)) {
++	c.progress = progress
++	if !c.hasWorkTree || !tools.FastGitFilesEnabled() || len(cfg.Extensions()) != 0 {
++		return
++	}
++	root := cfg.LocalWorkingDir()
++	if !tools.FastGitCheckoutVolume(root, cfg.LFSStorageDir()) {
++		return
++	}
++
++	progressLog, _ := cfg.Os.Get("GIT_LFS_PROGRESS")
++	process, _ := cfg.Git.Get("filter.lfs.process")
++	c.gitIndexer.fastGit = progressLog == "" && process == "git-lfs filter-process"
++	if c.gitIndexer.fastGit {
++		c.gitIndexer.largeFileWarning = cfg.Git.Bool("lfs.largefilewarning", !git.IsGitVersionAtLeast("2.34.0"))
++	}
++	store := cfg.Filesystem()
++	c.batch = newFastGitCheckout(func(p *lfs.WrappedPointer, lanes chan struct{}) (*os.File, bool, error) {
++		if p.Size <= 0 || len(p.Extensions) != 0 || p.Oid == fs.EmptyObjectSHA256 {
++			return nil, false, nil
++		}
++		if err := tools.NewDirWalkerForFile("", p.Name, cfg).Walk(); err != nil {
++			return nil, false, nil
++		}
++		dst, handled, err := fastGitCheckoutFile(store.ObjectPathname(p.Oid), p, lanes)
++		if dst != nil && !c.gitIndexer.canProve(p) {
++			return nil, true, dst.Close()
++		}
++		return dst, handled, err
++	}, c.commit, func() checkoutFlusher {
++		if f := tools.OpenFastGitVolumeFlush(root); f != nil {
++			return f
++		}
++		return nil
++	})
++	if c.gitIndexer.fastGit {
++		c.batch.release = c.gitIndexer.proofs.release
++	}
++}
++
++func (i *gitIndexer) canProve(p *lfs.WrappedPointer) bool {
++	// fastGitCheckoutFile has already ruled out nested pointers.
++	return i.fastGit && p.Canonical && len(p.Extensions) == 0 && p.Size > 0 &&
++		!(i.largeFileWarning && possiblyMalformedObjectSize(p.Size))
++}
++
++func fastGitCheckoutKey(path string) string {
++	return strings.ToUpper(filepath.Clean(path))
++}
++
++func newFastGitCheckout(run func(*lfs.WrappedPointer, chan struct{}) (*os.File, bool, error),
++	commit func(*lfs.WrappedPointer, checkoutResult), open func() checkoutFlusher) *fastGitCheckout {
++	q := &fastGitCheckout{
++		active: make(map[string]bool),
++		commit: commit,
++		open:   open,
++	}
++	q.work = make(chan *checkoutSlot, len(q.slots))
++	for i := range q.slots {
++		q.slots[i].done = make(chan checkoutResult, 1)
++	}
++	lanes := make(chan struct{}, checkoutLanes)
++	for range checkoutWorkers {
++		q.workers.Go(func() {
++			for slot := range q.work {
++				dst, handled, err := run(slot.p, lanes)
++				slot.done <- checkoutResult{dst, handled, err}
++			}
++		})
++	}
++	return q
++}
++
++func (q *fastGitCheckout) enqueue(p *lfs.WrappedPointer) {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	if q.work == nil {
++		// A scanner failure can close checkout before the watcher stops.
++		return
++	}
++
++	// A conflicted index can report multiple stages of one path. Recheck
++	// the pointer only after any previous write to that name has retired.
++	key := fastGitCheckoutKey(p.Name)
++	for q.pending == len(q.slots) || q.active[key] {
++		q.retire()
++	}
++	if q.release != nil {
++		q.release(p.Name)
++	}
++	slot := &q.slots[(q.head+q.pending)%len(q.slots)]
++	slot.key, slot.p = key, p
++	q.active[key] = true
++	q.pending++
++	q.work <- slot
++
++	// Reserve at most the number of successes still needed. A skipped
++	// entry frees its slot. At the exact boundary no writes remain in flight.
++	for q.pending+q.local%checkoutFlushInterval == checkoutFlushInterval {
++		q.retire()
++	}
++}
++
++func (q *fastGitCheckout) retire() {
++	slot := &q.slots[q.head]
++	result := <-slot.done
++	q.commit(slot.p, result)
++	delete(q.active, slot.key)
++	slot.key, slot.p = "", nil
++	q.head = (q.head + 1) % len(q.slots)
++	q.pending--
++
++	if result.err != nil {
++		return
++	}
++	if !result.handled {
++		q.fallback++
++		return
++	}
++	q.local++
++	if q.local == checkoutFlushInterval {
++		start := time.Now()
++		q.volume = q.open()
++		q.setupTime = time.Since(start)
++	}
++	if q.local%checkoutFlushInterval == 0 {
++		q.flush()
++	}
++}
++
++// Panic exits the process immediately. Finish all writes already submitted
++// before a fatal indexer error leaves the current commit callback.
++func (q *fastGitCheckout) discardPending() {
++	for i := 1; i < q.pending; i++ {
++		result := <-q.slots[(q.head+i)%len(q.slots)].done
++		if result.dst != nil {
++			result.dst.Close()
++		}
++	}
++	if q.volume != nil {
++		q.volume.Close()
++	}
++}
++
++func (q *fastGitCheckout) flush() {
++	if q.volume == nil {
++		return
++	}
++	start := time.Now()
++	ok := q.volume.Flush()
++	q.flushTime += time.Since(start)
++	if !ok {
++		q.volume.Close()
++		q.volume = nil
++		return
++	}
++	q.flushes++
++}
++
++func (q *fastGitCheckout) close() {
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	if q.work == nil {
++		return
++	}
++	close(q.work)
++	for q.pending > 0 {
++		q.retire()
++	}
++	q.workers.Wait()
++	q.work = nil
++	if q.local%checkoutFlushInterval != 0 {
++		q.flush()
++	}
++	if q.volume != nil {
++		q.volume.Close()
++	}
++	tracerx.Printf("fastgit-lfs: checkout local=%d fallback=%d flushes=%d setup_us=%d flush_us=%d",
++		q.local, q.fallback, q.flushes, q.setupTime.Microseconds(), q.flushTime.Microseconds())
++}
+diff --git a/commands/fastgit_checkout_test.go b/commands/fastgit_checkout_test.go
+new file mode 100644
+index 000000000000..5ec74a79eb03
+--- /dev/null
++++ b/commands/fastgit_checkout_test.go
+@@ -0,0 +1,227 @@
++package commands
++
++import (
++	"errors"
++	"io"
++	"os"
++	"strconv"
++	"testing"
++	"testing/synctest"
++
++	"github.com/git-lfs/git-lfs/v3/lfs"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestFastGitCheckoutPool(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		names := []string{"0", "1", "2", "3", "4", "5", "6", "7", "8"}
++		started, writing := make(chan struct{}, len(names)), make(chan struct{}, len(names))
++		first, rest := make(chan struct{}), make(chan struct{})
++		var order []string
++		q := newFastGitCheckout(func(p *lfs.WrappedPointer, lanes chan struct{}) (*os.File, bool, error) {
++			started <- struct{}{}
++			lanes <- struct{}{}
++			writing <- struct{}{}
++			if p.Name == names[0] {
++				<-first
++			} else {
++				<-rest
++			}
++			<-lanes
++			return nil, true, nil
++		}, func(p *lfs.WrappedPointer, _ checkoutResult) {
++			order = append(order, p.Name)
++		}, nil)
++		go func() {
++			for _, name := range names {
++				q.enqueue(&lfs.WrappedPointer{Name: name})
++			}
++			q.close()
++		}()
++		synctest.Wait()
++		assert.Len(t, started, 8)
++		assert.Len(t, writing, 6)
++		close(rest)
++		synctest.Wait()
++		assert.Len(t, writing, len(names))
++		assert.Empty(t, order)
++		close(first)
++		synctest.Wait()
++		require.Equal(t, names, order)
++	})
++}
++
++func TestFastGitCheckoutAlias(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		const a, b = "Dir/asset.bin", "dir/ASSET.bin"
++		writeErr := errors.New("partial write")
++		var results []checkoutResult
++		started, release := make(chan string, 2), make(chan struct{})
++		q := newFastGitCheckout(func(p *lfs.WrappedPointer, _ chan struct{}) (*os.File, bool, error) {
++			started <- p.Name
++			if p.Name == a {
++				<-release
++				return nil, true, writeErr
++			}
++			return nil, false, nil
++		}, func(_ *lfs.WrappedPointer, result checkoutResult) {
++			results = append(results, result)
++		}, nil)
++		var releases []string
++		q.release = func(path string) {
++			if path == b {
++				assert.Len(t, results, 1)
++			}
++			releases = append(releases, path)
++		}
++		go func() {
++			q.enqueue(&lfs.WrappedPointer{Name: a})
++			q.enqueue(&lfs.WrappedPointer{Name: b})
++			q.close()
++			q.enqueue(&lfs.WrappedPointer{Name: "late"})
++		}()
++		synctest.Wait()
++		assert.Len(t, started, 1)
++		close(release)
++		synctest.Wait()
++		require.Equal(t, []checkoutResult{{handled: true, err: writeErr}, {}}, results)
++		require.Equal(t, []string{a, b}, releases)
++		require.Zero(t, q.local)
++		require.Equal(t, 1, q.fallback)
++	})
++}
++
++type checkoutTestFlusher struct {
++	flush  func() bool
++	closes int
++}
++
++func (f *checkoutTestFlusher) Flush() bool { return f.flush() }
++func (f *checkoutTestFlusher) Close()      { f.closes++ }
++
++func TestFastGitCheckoutFlush(t *testing.T) {
++	for _, tc := range []struct {
++		name                         string
++		hits, opens, closes, flushes int
++		at                           []int
++	}{
++		{"short", 4799, 0, 0, 0, nil},
++		{"exact", 4800, 1, 1, 1, []int{4800}},
++		{"tail", 4801, 1, 1, 2, []int{4800, 4801}},
++		{"declined", 9601, 1, 0, 0, nil},
++		{"failed", 9601, 1, 1, 0, []int{4800}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				var at []int
++				var opens int
++				written, resume := make(chan struct{}, tc.hits), make(chan struct{})
++				f := &checkoutTestFlusher{flush: func() bool {
++					at = append(at, len(written))
++					<-resume
++					return tc.name != "failed"
++				}}
++				q := newFastGitCheckout(func(p *lfs.WrappedPointer, _ chan struct{}) (*os.File, bool, error) {
++					if p.Name == "miss" {
++						return nil, false, nil
++					}
++					written <- struct{}{}
++					return nil, true, nil
++				}, func(*lfs.WrappedPointer, checkoutResult) {}, func() checkoutFlusher {
++					opens++
++					if tc.name == "declined" {
++						return nil
++					}
++					return f
++				})
++				go func() {
++					q.enqueue(&lfs.WrappedPointer{Name: "miss"})
++					for i := range tc.hits {
++						q.enqueue(&lfs.WrappedPointer{Name: strconv.Itoa(i)})
++					}
++					q.close()
++				}()
++				synctest.Wait()
++				if len(tc.at) != 0 {
++					assert.Equal(t, []int{4800}, at)
++					assert.Len(t, written, 4800)
++				}
++				close(resume)
++				synctest.Wait()
++				require.Equal(t, tc.at, at)
++				require.Equal(t, tc.opens, opens)
++				require.Equal(t, tc.closes, f.closes)
++				require.Equal(t, tc.flushes, q.flushes)
++				require.Equal(t, tc.hits, q.local)
++			})
++		})
++	}
++}
++
++func TestFastGitCheckoutProofPolicy(t *testing.T) {
++	i := &gitIndexer{fastGit: true}
++	p := &lfs.WrappedPointer{Pointer: &lfs.Pointer{Canonical: true}}
++	const large = 4 << 30
++	for _, warning := range []bool{false, true} {
++		i.largeFileWarning = warning
++		for _, size := range []int64{-1, 0, 1, lfs.BlobSizeCutoff - 1, lfs.BlobSizeCutoff, large - 1, large, large + 1} {
++			p.Size = size
++			want := size > 0 && (size < large || !warning)
++			require.Equal(t, want, i.canProve(p), "size=%d warning=%t", size, warning)
++		}
++	}
++	p.Size = 1
++	p.Canonical = false
++	require.False(t, i.canProve(p))
++	p.Canonical = true
++	p.Extensions = []*lfs.PointerExtension{{Name: "test"}}
++	require.False(t, i.canProve(p))
++	p.Extensions = nil
++	i.fastGit = false
++	require.False(t, i.canProve(p))
++}
++
++type brokenIndexInput struct{ writes, closes int }
++
++func (w *brokenIndexInput) Write([]byte) (int, error) {
++	w.writes++
++	return 0, io.ErrClosedPipe
++}
++
++func (w *brokenIndexInput) Close() error { w.closes++; return nil }
++
++func TestFastGitIndexerBrokenPipe(t *testing.T) {
++	dir := t.TempDir()
++	for _, exitErr := range []error{nil, errors.New("update-index failed")} {
++		input := &brokenIndexInput{}
++		i := &gitIndexer{input: input}
++		waits := 0
++		i.wait = func() error {
++			waits++
++			i.output.WriteString("index diagnostic")
++			return exitErr
++		}
++		i.proofs.open()
++		t.Cleanup(i.proofs.close)
++		for range 2 {
++			f, err := os.CreateTemp(dir, "dst-*")
++			require.NoError(t, err)
++			p := &lfs.WrappedPointer{Name: f.Name(), Pointer: lfs.EmptyPointer()}
++			require.NoError(t, i.Add(p, f))
++			require.ErrorIs(t, f.Close(), os.ErrClosed)
++			require.Zero(t, waits)
++			require.Equal(t, brokenIndexInput{1, 1}, *input)
++		}
++		want := exitErr
++		if want == nil {
++			want = io.ErrClosedPipe
++		}
++		require.ErrorIs(t, i.Close(), want)
++		require.Equal(t, "index diagnostic", i.Output())
++		require.NoError(t, i.Add(&lfs.WrappedPointer{Name: "late"}, nil))
++		require.NoError(t, i.Close())
++		require.Equal(t, 1, waits)
++		require.Equal(t, brokenIndexInput{1, 1}, *input)
++	}
++}
+diff --git a/commands/pull.go b/commands/pull.go
+index 923217afdcfb..e991035f37ac 100644
+--- a/commands/pull.go
++++ b/commands/pull.go
+@@ -11,7 +11,6 @@ import (
+ 	"github.com/git-lfs/git-lfs/v3/errors"
+ 	"github.com/git-lfs/git-lfs/v3/git"
+ 	"github.com/git-lfs/git-lfs/v3/lfs"
+-	"github.com/git-lfs/git-lfs/v3/subprocess"
+ 	"github.com/git-lfs/git-lfs/v3/tools"
+ 	"github.com/git-lfs/git-lfs/v3/tq"
+ 	"github.com/git-lfs/git-lfs/v3/tr"
+@@ -48,6 +47,7 @@ func newSingleCheckout(gitEnv config.Environment, remote string) abstractCheckou
+ type abstractCheckout interface {
+ 	Manifest() tq.Manifest
+ 	Skip() bool
++	Start(progress func(*lfs.WrappedPointer))
+ 	Run(*lfs.WrappedPointer)
+ 	RunToPath(*lfs.WrappedPointer, string) error
+ 	Close()
+@@ -55,6 +55,8 @@ type abstractCheckout interface {
+ 
+ type singleCheckout struct {
+ 	gitIndexer  *gitIndexer
++	batch       *fastGitCheckout
++	progress    func(*lfs.WrappedPointer)
+ 	hasWorkTree bool
+ 	manifest    tq.Manifest
+ 	remote      string
+@@ -75,7 +77,26 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 	if !c.hasWorkTree {
+ 		return
+ 	}
+-
++	if c.batch != nil {
++		c.batch.enqueue(p)
++	} else {
++		c.commit(p, checkoutResult{})
++	}
++}
++
++func (c *singleCheckout) commit(p *lfs.WrappedPointer, result checkoutResult) {
++	if result.err != nil || result.handled {
++		// Never replay a checkout after a worker has started writing.
++		c.finish(p, result.dst, result.err)
++	} else {
++		c.runSerial(p)
++	}
++	if c.progress != nil {
++		c.progress(p)
++	}
++}
++
++func (c *singleCheckout) runSerial(p *lfs.WrappedPointer) {
+ 	dirWalker := tools.NewDirWalkerForFile("", p.Name, cfg)
+ 	err := dirWalker.Walk()
+ 
+@@ -126,7 +147,14 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 		}
+ 	}
+ 
+-	if err := c.RunToPath(p, p.Name); err != nil {
++	c.finish(p, nil, c.RunToPath(p, p.Name))
++}
++
++func (c *singleCheckout) finish(p *lfs.WrappedPointer, dst *os.File, err error) {
++	if err != nil {
++		if dst != nil {
++			dst.Close()
++		}
+ 		if errors.IsDownloadDeclinedError(err) {
+ 			// acceptable error, data not local (fetch not run or include/exclude)
+ 			Error(tr.Tr.Get("Skipped checkout for %q, content not local. Use fetch to download.", p.Name))
+@@ -136,8 +164,10 @@ func (c *singleCheckout) Run(p *lfs.WrappedPointer) {
+ 		return
+ 	}
+ 
+-	// errors are only returned when the gitIndexer is starting a new cmd
+-	if err := c.gitIndexer.Add(p.Name); err != nil {
++	if err := c.gitIndexer.Add(p, dst); err != nil {
++		if c.batch != nil {
++			c.batch.discardPending()
++		}
+ 		Panic(err, tr.Tr.Get("Could not update the index"))
+ 	}
+ }
+@@ -150,6 +180,9 @@ func (c *singleCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
+ }
+ 
+ func (c *singleCheckout) Close() {
++	if c.batch != nil {
++		c.batch.close()
++	}
+ 	if err := c.gitIndexer.Close(); err != nil {
+ 		LoggedError(err, "%s\n%s", tr.Tr.Get("Error updating the Git index:"), c.gitIndexer.Output())
+ 	}
+@@ -175,45 +208,87 @@ func (c *noOpCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
+ 	return nil
+ }
+ 
+-func (c *noOpCheckout) Run(p *lfs.WrappedPointer) {}
+-func (c *noOpCheckout) Close()                    {}
++func (c *noOpCheckout) Start(func(*lfs.WrappedPointer)) {}
++func (c *noOpCheckout) Run(p *lfs.WrappedPointer)       {}
++func (c *noOpCheckout) Close()                          {}
+ 
+ // Don't fire up the update-index command until we have at least one file to
+ // give it. Otherwise git interprets the lack of arguments to mean param-less update-index
+ // which can trigger entire working copy to be re-examined, which triggers clean filters
+ // and which has unexpected side effects (e.g. downloading filtered-out files)
+ type gitIndexer struct {
+-	cmd    *subprocess.Cmd
+-	input  io.WriteCloser
+-	output bytes.Buffer
+-	mu     sync.Mutex
+-}
+-
+-func (i *gitIndexer) Add(path string) error {
++	fastGit          bool
++	largeFileWarning bool
++	proofs           fastGitIndex
++	wait             func() error
++	writeErr         error
++	closed           bool
++	input            io.WriteCloser
++	output           bytes.Buffer
++	mu               sync.Mutex
++}
++
++func (i *gitIndexer) start() error {
++	cmd, err := git.UpdateIndexFromStdin()
++	if err != nil {
++		return err
++	}
++	cmd.Stdout = &i.output
++	cmd.Stderr = &i.output
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		return err
++	}
++	if i.fastGit {
++		if token := i.proofs.open(); token != "" {
++			// ExecCommand caches its environment across children.
++			cmd.Env = append(cmd.Environ(), token)
++		}
++	}
++	if err := cmd.Start(); err != nil {
++		stdin.Close()
++		i.proofs.close()
++		return err
++	}
++	i.wait, i.input = cmd.Wait, stdin
++	return nil
++}
++
++// Add owns dst. Only startup errors are fatal. A child that stops reading
++// must not interrupt later checkouts or be restarted for the next path.
++func (i *gitIndexer) Add(p *lfs.WrappedPointer, dst *os.File) error {
+ 	i.mu.Lock()
+ 	defer i.mu.Unlock()
+ 
+-	if i.cmd == nil {
+-		// Fire up the update-index command
+-		cmd, err := git.UpdateIndexFromStdin()
+-		if err != nil {
++	if i.wait == nil && !i.closed {
++		if err := i.start(); err != nil {
++			i.closed = true
++			if dst != nil {
++				dst.Close()
++			}
+ 			return err
+ 		}
+-		cmd.Stdout = &i.output
+-		cmd.Stderr = &i.output
+-		stdin, err := cmd.StdinPipe()
+-		if err != nil {
+-			return err
+-		}
+-		err = cmd.Start()
+-		if err != nil {
+-			return err
+-		}
+-		i.cmd = cmd
+-		i.input = stdin
+-	}
+-
+-	i.input.Write([]byte(path + "\n"))
++	}
++	if i.input == nil {
++		if dst != nil {
++			dst.Close()
++		}
++		return nil
++	}
++
++	// Publish one slot per line, including paths without a handle.
++	i.proofs.publish(dst, p)
++	line := []byte(p.Name + "\n")
++	n, err := i.input.Write(line)
++	if err == nil && n != len(line) {
++		err = io.ErrShortWrite
++	}
++	if err != nil {
++		i.writeErr = err
++		i.input.Close()
++		i.input = nil
++		i.proofs.close()
++	}
+ 	return nil
+ }
+ 
+@@ -225,13 +300,20 @@ func (i *gitIndexer) Close() error {
+ 	i.mu.Lock()
+ 	defer i.mu.Unlock()
+ 
++	if i.closed {
++		return nil
++	}
++	i.closed = true
++	defer i.proofs.close()
+ 	if i.input != nil {
+ 		i.input.Close()
+-	}
+-
+-	if i.cmd != nil {
+-		return i.cmd.Wait()
+-	}
+-
+-	return nil
+-}
++		i.input = nil
++	}
++	if i.wait != nil {
++		// Prefer the child's exit status and captured diagnostics.
++		if err := i.wait(); err != nil {
++			return err
++		}
++	}
++	return i.writeErr
++}

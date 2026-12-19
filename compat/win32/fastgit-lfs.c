@@ -7,6 +7,7 @@
 #include "../../repository.h"
 #include "../../run-command.h"
 #include "../../trace.h"
+#include "fastgit.h"
 #include "fastgit-lfs.h"
 #include <winioctl.h>
 
@@ -113,8 +114,11 @@ int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
 	int err;
 
 	if (dest) {
+		/* Diff and merge inputs also accept handles, but must honor skip. */
 		if (packet_write_fmt_gently(process->in,
 					    "fastgit-destination=1\n") ||
+		    (dest->checkout && packet_write_fmt_gently(process->in,
+							       "fastgit-checkout=1\n")) ||
 		    packet_flush_gently(process->in))
 			return -1;
 		return 1;
@@ -133,6 +137,8 @@ int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
 	/* Decide before sending any data. Never replay a filter request. */
 	if (packet_write_fmt_gently(process->in, "fastgit-source=%s\n",
 				    token) ||
+	    (fastgit_lfs_preview && size >= 1024 * 1024 &&
+	     packet_write_fmt_gently(process->in, "fastgit-preview=1\n")) ||
 	    packet_flush_gently(process->in))
 		return -1;
 	err = fastgit_lfs_read_status(process->out, &status);
@@ -151,13 +157,9 @@ int fastgit_lfs_flush_headers(struct child_process *process, int *fd,
 	return err ? -1 : 1;
 }
 
-static HANDLE open_object(const char *oid)
+int fastgit_lfs_store(struct strbuf *path)
 {
-	struct strbuf path = STRBUF_INIT;
 	const char *storage;
-	wchar_t name[MAX_LONG_PATH];
-	DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
-	HANDLE src = INVALID_HANDLE_VALUE;
 	int drive;
 
 	/*
@@ -167,16 +169,28 @@ static HANDLE open_object(const char *oid)
 	if (repo_config_get_value(the_repository, "lfs.storage", &storage))
 		storage = "lfs";
 	if (!storage || !*storage || *storage == '~' || is_dir_sep(*storage))
-		return INVALID_HANDLE_VALUE;
+		return 0;
 	drive = has_dos_drive_prefix(storage);
 	if ((drive && (drive != 2 || !isalpha(*storage) ||
 		       !is_dir_sep(storage[drive]))) ||
 	    strchr(storage + drive, ':'))
-		return INVALID_HANDLE_VALUE;
+		return 0;
 	if (!drive)
-		strbuf_addf(&path, "%s/", repo_get_common_dir(the_repository));
-	strbuf_addf(&path, "%s/objects/%.2s/%.2s/%.64s",
-		    storage, oid, oid + 2, oid);
+		strbuf_addf(path, "%s/", repo_get_common_dir(the_repository));
+	strbuf_addf(path, "%s/objects/", storage);
+	return 1;
+}
+
+static HANDLE open_object(const char *oid)
+{
+	struct strbuf path = STRBUF_INIT;
+	wchar_t name[MAX_LONG_PATH];
+	DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+	HANDLE src = INVALID_HANDLE_VALUE;
+
+	if (!fastgit_lfs_store(&path))
+		return INVALID_HANDLE_VALUE;
+	strbuf_addf(&path, "%.2s/%.2s/%.64s", oid, oid + 2, oid);
 	if (xutftowcs_long_path(name, path.buf) >= 0)
 		src = CreateFileW(name, GENERIC_READ, share, NULL,
 				  OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,

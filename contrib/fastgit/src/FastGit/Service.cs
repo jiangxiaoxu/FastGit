@@ -14,6 +14,7 @@ internal static partial class Service
     internal const int ReplyLimit = 256 * 1024 * 1024;
     private const int Declined = -1, Retire = -3;
     private const int HealthIntervalMs = 2000, ProbeTimeoutMs = 50;
+    private const int LfsStartTimeoutMs = 250;
     private const int ExchangeTimeoutMs = 5000, StartTimeoutMs = 7000;
     private const int RequestHeader = CacheHeader.Size + CacheHeader.BuildSize;
     private const string PipePrefix = "fastgit-v3-";
@@ -142,13 +143,14 @@ internal static partial class Service
             FileIdentity.At(root) is not { } rootId) return null;
         name = Id(root, rootId);
         if (command == ServiceCommand.Stop) StopPreviousService(name, wait: true);
-        bool probe = command == ServiceCommand.Writer || query?.Kind == CacheKind.Lookup;
-        bool canStart = !probe && command is not
+        bool clean = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
+        bool probe = clean || command == ServiceCommand.Writer || query?.Kind == CacheKind.Lookup;
+        bool canStart = command == ServiceCommand.LfsClean ? ticket == default : !probe && command is not
             (ServiceCommand.Publish or ServiceCommand.Stop or ServiceCommand.Stats);
         if (!canStart && !Running(name)) return null;
         // One small write on the hot path. Publish sends the supplied
         // buffers directly, without concatenating the large binary fields.
-        bool begin = command == ServiceCommand.Begin;
+        bool begin = clean || command == ServiceCommand.Begin;
         byte[] request = new byte[RequestHeader + (begin ? data.Length : 0)];
         header.Write(request);
         Build.Value.CopyTo(request, CacheHeader.Size);
@@ -159,7 +161,10 @@ internal static partial class Service
             using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             int timeout = probe ? ProbeTimeoutMs : ExchangeTimeoutMs;
-            using var deadline = new CancellationTokenSource(timeout);
+            // The filter still holds its input against writers. Do not
+            // spend a normal command's seven-second startup budget here,
+            // or let copying the daemon image cancel the first request.
+            using var deadline = new CancellationTokenSource(clean ? Timeout.Infinite : timeout);
             try { pipe.Connect(canStart ? 0 : timeout); }
             catch (TimeoutException) when (canStart)
             {
@@ -168,16 +173,19 @@ internal static partial class Service
                 {
                     if (FileIdentity.At(Path.Combine(root, ".git")) == null || !Start(root))
                         return null;
-                    deadline.CancelAfter(StartTimeoutMs);
+                    timeout = clean ? LfsStartTimeoutMs : StartTimeoutMs;
+                    deadline.CancelAfter(timeout);
                 }
-                pipe.Connect(running ? timeout : StartTimeoutMs);
+                pipe.Connect(timeout);
             }
+            if (clean && timeout == ProbeTimeoutMs) deadline.CancelAfter(timeout);
 
             // Stop and Retire close the server end before another Start
-            // can run. Capture the PID now, opening a process handle only
-            // for management requests or a confirmed retirement.
-            int serverPid = canStart || command is ServiceCommand.Stats or ServiceCommand.Stop
+            // can run. LFS also verifies the server image before sending
+            // any information about the file.
+            int serverPid = clean || canStart || command is ServiceCommand.Stats or ServiceCommand.Stop
                 ? ServerPid(pipe) : 0;
+            if (clean && !LfsServer(serverPid)) return null;
             using var server = command is ServiceCommand.Stats or ServiceCommand.Stop
                 ? ServerProcess(serverPid) : null;
             var token = deadline.Token;
@@ -193,7 +201,7 @@ internal static partial class Service
             {
                 // The old instance declined before executing anything.
                 // Never retry a probe or a publication.
-                if (!canStart || attempt != 0) return null;
+                if (probe || !canStart || attempt != 0) return null;
                 using var retiring = ServerProcess(serverPid);
                 if (retiring != null && !retiring.WaitForExit(ExchangeTimeoutMs)) return null;
                 continue;
@@ -207,6 +215,9 @@ internal static partial class Service
                 response.Code is < 0 or > 255 ||
                 (uint)response.Length > ReplyLimit || (uint)response.Extra > ReplyLimit ||
                 command == ServiceCommand.Publish && response != default ||
+                command == ServiceCommand.LfsLookup && response.Length != 32 ||
+                clean && (response.Code != 0 || response.Extra != 0 ||
+                    (ticket == default ? response.Length is not (16 or 32) : response.Length != 0)) ||
                 command == ServiceCommand.Writer &&
                 (response.Code != 0 || response.Length > hintLimit || response.Extra != 0))
                 throw new InvalidDataException("invalid service response.");
@@ -342,6 +353,8 @@ internal static partial class Service
             EventResetMode.AutoReset, name + ".published");
         using var activity = new ActivityWriter(entry => entry.Save(root));
         using var repository = new Repository(root, activity.Enqueue);
+        using var clean = new LfsCleanCache();
+        bool? cleanVolume = null;
         byte[] build = Build.Value;
 
         // Directory notifications cover children, not a move of the root.
@@ -384,6 +397,7 @@ internal static partial class Service
                 long checkAt = Environment.TickCount64 + HealthIntervalMs;
                 while (true)
                 {
+                    clean.Sweep();
                     // No request is executing here. Check before accepting
                     // the next one, even when stats are polled continuously.
                     if (Environment.TickCount64 >= idleAt && !stop.WaitOne(0) &&
@@ -391,6 +405,7 @@ internal static partial class Service
                     {
                         transfers.Clear();
                         idleAt = long.MaxValue;
+                        clean.Clear();
                         repository.ReleaseIdleCache();
                     }
                     var signals = repository.WatchSignals;
@@ -434,7 +449,8 @@ internal static partial class Service
                 bool sameBuild = request.AsSpan(CacheHeader.Size).SequenceEqual(build);
                 var query = command == ServiceCommand.Begin
                     ? CacheProtocol.Decode(Read(pipe, header.Length, deadline.Token)) : null;
-                bool probe = command is ServiceCommand.Writer or ServiceCommand.Publish ||
+                bool lfs = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
+                bool probe = lfs || command is ServiceCommand.Writer or ServiceCommand.Publish ||
                     query?.Kind == CacheKind.Lookup;
                 if (command == ServiceCommand.Stop || !Attached() ||
                     !sameBuild && !probe && command != ServiceCommand.Stats)
@@ -456,13 +472,22 @@ internal static partial class Service
                 }
                 if (probe && !sameBuild)
                     reply = Packet.Empty(Declined);
-                else if (query != null || command == ServiceCommand.Publish)
+                else if (query != null || command == ServiceCommand.Publish || lfs)
                 {
                     // A client cannot claim another process's outstanding
                     // token. Both connections obtain their PID from Windows.
                     if (GetNamedPipeClientProcessId(pipe.SafePipeHandle, out int pid) == 0 ||
                         pid <= 0) continue;
-                    if (query != null)
+                    if (lfs)
+                    {
+                        byte[] data = Read(pipe, header.Length, deadline.Token);
+                        bool allowFill = command == ServiceCommand.LfsClean;
+                        var result = (allowFill || clean.HasEntries) && LfsClient(pid) &&
+                            (cleanVolume ??= JournalFence.GetVolumeFormat(root) == "ReFS")
+                            ? clean.Exchange(root, rootId.Volume, pid, header.Token, data, allowFill) : null;
+                        reply = result == null ? Packet.Empty(Declined) : Packet.From(Result.Ok(result));
+                    }
+                    else if (query != null)
                         reply = Packet.From(query, query.Root == root
                             ? repository.Begin(pid, query) : null);
                     else
@@ -477,6 +502,7 @@ internal static partial class Service
                     reply = Packet.From(repository.WriterHints());
                 else
                 {
+                    if (command == ServiceCommand.Invalidate) clean.Clear();
                     string[] args = command switch
                     {
                         ServiceCommand.Start => ["start"],

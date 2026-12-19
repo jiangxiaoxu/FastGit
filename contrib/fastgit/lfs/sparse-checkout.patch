@@ -1,0 +1,63 @@
+diff --git a/git/git.go b/git/git.go
+index 9c799bd69e6c..1b35312ac987 100644
+--- a/git/git.go
++++ b/git/git.go
+@@ -326,7 +326,7 @@ func LsTree(ref string) (*subprocess.BufferedCmd, error) {
+ 
+ func LsFilesLFS() (*subprocess.BufferedCmd, error) {
+ 	// This requires Git 2.42.0 for `--format` with `objecttype`.
+-	return gitNoLFSBuffered(
++	cmd, err := gitNoLFS(
+ 		"ls-files",
+ 		"--cached",
+ 		"--exclude-standard",
+@@ -336,6 +336,13 @@ func LsFilesLFS() (*subprocess.BufferedCmd, error) {
+ 		"--format=%(objectmode) %(objecttype) %(objectname) %(objectsize)\t%(path)",
+ 		":(top,attr:filter=lfs)",
+ 	)
++	if err != nil {
++		return nil, err
++	}
++	// Only checkout and pull use this scan. Let Git filter skip-worktree
++	// entries in the same index snapshot, before any pointer is queued.
++	cmd.Env = append(cmd.Environ(), "FASTGIT_LFS_SPARSE=1")
++	return cmd.StartBuffered()
+ }
+ 
+ func ResolveRef(ref string) (*Ref, error) {
+diff --git a/lfs/gitscanner_tree.go b/lfs/gitscanner_tree.go
+index d7cd1df32084..811de17e7799 100644
+--- a/lfs/gitscanner_tree.go
++++ b/lfs/gitscanner_tree.go
+@@ -42,9 +42,13 @@ func runScanTree(cb GitScannerFoundPointer, ref string, filter *filepathfilter.F
+ 
+ func runScanLFSFiles(cb GitScannerFoundPointer, ref string, filter *filepathfilter.Filter, gitEnv, osEnv config.Environment) error {
+ 	var treeShas *TreeBlobChannelWrapper
+-	var err error
++	version, err := git.Version()
++	if err != nil {
++		// A failed probe must not select ls-tree, which ignores skip-worktree.
++		return err
++	}
+ 	reuse := false
+-	if git.IsGitVersionAtLeast("2.42.0") {
++	if git.IsVersionAtLeast(version, "2.42.0") {
+ 		reuse = tools.FastGitFilesEnabled()
+ 		treeShas, err = lsFilesBlobs(func(t *git.TreeBlob) bool {
+ 			return t != nil && t.Size < BlobSizeCutoff && filter.Allows(t.Filename)
+diff --git a/subprocess/subprocess.go b/subprocess/subprocess.go
+index 88808c70bb0f..c70f5a23d211 100644
+--- a/subprocess/subprocess.go
++++ b/subprocess/subprocess.go
+@@ -24,6 +24,11 @@ func BufferedExec(name string, args ...string) (*BufferedCmd, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return cmd.StartBuffered()
++}
++
++// StartBuffered starts a prepared command with the same pipes as BufferedExec.
++func (cmd *Cmd) StartBuffered() (*BufferedCmd, error) {
+ 	stdout, err := cmd.StdoutPipe()
+ 	if err != nil {
+ 		return nil, err

@@ -413,6 +413,11 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 	struct strbuf fullname = STRBUF_INIT;
 #ifdef WITH_FASTGIT
 	struct bitmap *matches = NULL;
+	const char *request = getenv("FASTGIT_LFS_SPARSE");
+	int lfs_checkout = request && !strcmp(request, "1") &&
+		show_cached && show_sparse_dirs && format && !line_terminator &&
+		pathspec.nr == 1 &&
+		!strcmp(pathspec.items[0].original, ":(top,attr:filter=lfs)");
 #endif
 
 	/* For cached/deleted files we don't need to even do the readdir */
@@ -457,6 +462,11 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 		int stat_err;
 
 #ifdef WITH_FASTGIT
+		/* --sparse leaves directories collapsed, but a full index also
+		 * has individual skip-worktree entries. Omit both before LFS
+		 * looks up a pointer or schedules a download. */
+		if (lfs_checkout && ce_skip_worktree(ce))
+			continue;
 		if (matches && !bitmap_get(matches, i))
 			continue;
 #endif
