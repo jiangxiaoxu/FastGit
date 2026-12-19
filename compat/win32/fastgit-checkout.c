@@ -42,6 +42,7 @@ struct fastgit_checkout {
 	struct checkout_job jobs[QUEUE_SIZE];
 	unsigned head, pending, written, local, flushes, since_flush;
 	uint64_t cloned, copied;
+	uint64_t flush_ns;
 	int failed;
 	struct strbuf store;
 	size_t prefix;
@@ -209,9 +210,15 @@ static void drain(const struct checkout *state)
 
 static void flush_batch(struct fastgit_checkout *batch)
 {
+	uint64_t start;
+	int ret;
+
 	if (!batch->flush)
 		return;
-	if (fastgit_flush_run(batch->flush)) {
+	start = getnanotime();
+	ret = fastgit_flush_run(batch->flush);
+	batch->flush_ns += getnanotime() - start;
+	if (ret) {
 		trace_printf("fastgit-lfs: volume flush failed, disabling\n");
 		fastgit_flush_end(batch->flush);
 		batch->flush = NULL;
@@ -350,6 +357,7 @@ int fastgit_checkout_finish(struct checkout *state)
 			     batch->written, batch->cloned, batch->copied, batch->flushes);
 		trace2_data_intmax("fastgit", the_repository, "worktree/local", batch->local);
 		trace2_data_intmax("fastgit", the_repository, "worktree/flushes", batch->flushes);
+		trace2_data_intmax("fastgit", the_repository, "worktree/flush_us", batch->flush_ns / 1000);
 	}
 	state->meta.fastgit_checkout = NULL;
 	release_batch(batch);
