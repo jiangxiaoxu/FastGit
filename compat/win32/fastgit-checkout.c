@@ -38,13 +38,10 @@ struct fastgit_checkout {
 	PTP_POOL pool;
 	HANDLE lanes;
 	struct fastgit_flush *flush;
-	PTP_WORK flush_work;
-	int flush_pending, flush_error;
 	struct convert_driver *driver;
 	struct checkout_job jobs[QUEUE_SIZE];
 	unsigned head, pending, written, local, flushes, since_flush;
 	uint64_t cloned, copied;
-	uint64_t flush_ns, flush_wait_ns, flush_setup_ns;
 	int failed;
 	struct strbuf store;
 	size_t prefix;
@@ -83,9 +80,6 @@ static void CALLBACK write_file_job(PTP_CALLBACK_INSTANCE instance UNUSED,
 
 static void release_batch(struct fastgit_checkout *batch)
 {
-	assert(!batch->flush_pending);
-	if (batch->flush_work)
-		CloseThreadpoolWork(batch->flush_work);
 	fastgit_flush_end(batch->flush);
 	for (size_t i = 0; i < QUEUE_SIZE; i++) {
 		if (batch->jobs[i].work)
@@ -213,63 +207,17 @@ static void drain(const struct checkout *state)
 		complete_one(state);
 }
 
-static void CALLBACK run_flush(PTP_CALLBACK_INSTANCE instance UNUSED,
-			       void *context, PTP_WORK work UNUSED)
+static void flush_batch(struct fastgit_checkout *batch)
 {
-	struct fastgit_checkout *batch = context;
-	uint64_t start = getnanotime();
-
-	batch->flush_error = fastgit_flush_run(batch->flush);
-	batch->flush_ns += getnanotime() - start;
-}
-
-/* Keep elevation and all Git state on the checkout thread. The separate
- * work item cannot consume one of the eight file workers. */
-static void start_flushing(struct fastgit_checkout *batch)
-{
-	uint64_t start = getnanotime();
-	const char *mode;
-
-	batch->flush = fastgit_flush_begin(repo_get_work_tree(the_repository));
-	mode = getenv("FASTGIT_LFS_FLUSH");
-	if (batch->flush && (!mode || strcmp(mode, "sync")))
-		batch->flush_work = CreateThreadpoolWork(run_flush, batch, NULL);
-	batch->flush_setup_ns = getnanotime() - start;
-}
-
-static void finish_flush(struct fastgit_checkout *batch)
-{
-	uint64_t start;
-
-	if (!batch->flush_pending)
+	if (!batch->flush)
 		return;
-	start = getnanotime();
-	if (batch->flush_work)
-		WaitForThreadpoolWorkCallbacks(batch->flush_work, FALSE);
-	else
-		run_flush(NULL, batch, NULL);
-	batch->flush_wait_ns += getnanotime() - start;
-	batch->flush_pending = 0;
-	if (batch->flush_error) {
+	if (fastgit_flush_run(batch->flush)) {
 		trace_printf("fastgit-lfs: volume flush failed, disabling\n");
 		fastgit_flush_end(batch->flush);
 		batch->flush = NULL;
 	} else {
 		batch->flushes++;
 	}
-}
-
-static void flush_batch(struct fastgit_checkout *batch)
-{
-	/* At most one further batch can be written before this barrier. */
-	finish_flush(batch);
-	if (!batch->flush)
-		return;
-	batch->flush_pending = 1;
-	if (batch->flush_work)
-		SubmitThreadpoolWork(batch->flush_work);
-	else
-		finish_flush(batch);
 }
 
 int fastgit_checkout_local(struct fastgit_checkout *batch,
@@ -329,11 +277,11 @@ static void checkpoint(const struct checkout *state)
 		drain(state);
 	if (batch->since_flush == FLUSH_INTERVAL) {
 		if (batch->local == FLUSH_INTERVAL && !batch->failed)
-			start_flushing(batch);
+			batch->flush = fastgit_flush_begin(repo_get_work_tree(the_repository));
 		flush_batch(batch);
 		batch->since_flush = 0;
-		trace_printf("fastgit-lfs: batch written=%u local=%u flushes=%u pending=%d\n",
-			     batch->written, batch->local, batch->flushes, batch->flush_pending);
+		trace_printf("fastgit-lfs: batch written=%u local=%u flushes=%u\n",
+			     batch->written, batch->local, batch->flushes);
 	}
 }
 
@@ -395,8 +343,6 @@ int fastgit_checkout_finish(struct checkout *state)
 	checkpoint(state);
 	if (batch->since_flush)
 		flush_batch(batch);
-	/* The last full batch may still be in flight even without a tail. */
-	finish_flush(batch);
 	failed = batch->failed;
 	if (batch->written) {
 		trace_printf("fastgit-lfs: worktree local=%u queued=%u cloned=%" PRIu64
@@ -404,10 +350,6 @@ int fastgit_checkout_finish(struct checkout *state)
 			     batch->written, batch->cloned, batch->copied, batch->flushes);
 		trace2_data_intmax("fastgit", the_repository, "worktree/local", batch->local);
 		trace2_data_intmax("fastgit", the_repository, "worktree/flushes", batch->flushes);
-		trace2_data_intmax("fastgit", the_repository, "worktree/flush_us", batch->flush_ns / 1000);
-		trace2_data_intmax("fastgit", the_repository, "worktree/flush_wait_us", batch->flush_wait_ns / 1000);
-		trace2_data_intmax("fastgit", the_repository, "worktree/flush_setup_us", batch->flush_setup_ns / 1000);
-		trace2_data_intmax("fastgit", the_repository, "worktree/flush_async", !!batch->flush_work);
 	}
 	state->meta.fastgit_checkout = NULL;
 	release_batch(batch);
