@@ -248,6 +248,17 @@ and exits on stop, parent exit or idle timeout. See
 [Adding a linked worktree](PORTABLE.md#adding-a-linked-worktree) for
 the flush schedule and controls.
 
+The checkout thread opens the session. A separate Windows thread pool
+work item runs one blocking flush while the file workers process the
+next batch. If the work item is unavailable, checkout waits for each
+flush. Both paths collect the last result before closing the session.
+In the reset child's Trace2 data, `worktree/flush_async` indicates
+whether Git created the work item. `worktree/flushes` counts successful
+requests. `worktree/flush_us` measures the requests including helper
+communication, `worktree/flush_wait_us` measures time the checkout
+thread spent waiting, and `worktree/flush_setup_us` includes opening
+the volume and any elevation prompt. These intervals can overlap.
+
 ## Integration points
 
 ### Process startup

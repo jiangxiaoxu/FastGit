@@ -77,8 +77,11 @@ handles missing or busy objects and honors settings such as
 After writing 4,800 files directly from the local store, FastGit tries
 to flush pending writes on the **entire volume**, including writes by
 other applications. It repeats the flush every 4,800 such files and
-after a final partial batch. Set `FASTGIT_LFS_FLUSH=0` to skip these
-flushes and keep block cloning.
+after a final partial batch. The next batch can proceed during a
+flush. Git waits for the previous request before sending another and
+for the final request before finishing checkout. Set
+`FASTGIT_LFS_FLUSH=sync` to wait at every batch boundary or
+`FASTGIT_LFS_FLUSH=0` to skip these flushes and keep block cloning.
 
 FastGit first uses the caller's permissions on a fixed local ReFS
 volume. If access is denied, an interactive session can show one UAC
