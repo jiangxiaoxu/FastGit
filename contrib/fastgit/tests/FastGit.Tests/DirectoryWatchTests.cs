@@ -20,6 +20,7 @@ public sealed class DirectoryWatchTests : IDisposable
             worktree: worktree);
         bool local = new DriveInfo(_root).DriveType == DriveType.Fixed;
         Assert.Equal((local ? kb : 64) * 1024, watch.BufferBytes);
+        Assert.Equal(watch.BufferBytes, watch.ReadBytes);
         Assert.Equal(local ? target : 8192, watch.QueueTarget);
         int budgetMiB = local && kb == 16384 ? 32 : 2;
         Assert.Equal(budgetMiB * 1024 * 1024, watch.ByteLimit);
@@ -41,6 +42,24 @@ public sealed class DirectoryWatchTests : IDisposable
         Assert.Equal("watcher batch limit", watch.BatchLoss(16, 16, 32, limit));
         Assert.Equal("watcher batch limit",
             watch.BatchLoss(16, 16, 512, TimeSpan.FromSeconds(1)));
+    }
+
+    [Fact]
+    public void OnlyFullReadsCanExtendTheBudgetForSmallBursts()
+    {
+        using var watch = new DirectoryWatch(_root, recursive: true, worktree: true);
+        if (watch.BufferBytes != 16 * 1024 * 1024) return;
+        int remaining = watch.ByteLimit - 64 * 1024 + 16;
+        var normal = TimeSpan.FromMilliseconds(12);
+        var extended = TimeSpan.FromMilliseconds(24);
+        Assert.Equal("watcher batch limit", watch.BatchLoss(16, remaining, 32, normal));
+        Assert.Equal("watcher batch limit",
+            watch.BatchLoss(16, remaining - 1, 32, normal, largeRead: true));
+        Assert.Null(watch.BatchLoss(16, remaining, 32, normal, largeRead: true));
+        Assert.Null(watch.BatchLoss(16, remaining, 128,
+            extended - TimeSpan.FromTicks(1), largeRead: true));
+        Assert.Equal("watcher batch limit",
+            watch.BatchLoss(16, remaining, 128, extended, largeRead: true));
     }
 
     [Fact]
@@ -267,6 +286,41 @@ public sealed class DirectoryWatchTests : IDisposable
     }
 
     [Fact]
+    public void ShortForegroundTransfersEndAtTheNextDrainOrBackgroundRead()
+    {
+        using var watch = new DirectoryWatch(_root, recursive: true,
+            filter: NotifyFilters.FileName, worktree: true);
+        if (watch.BufferBytes != 16 * 1024 * 1024) return;
+
+        PrimeSmallTransfer(watch);
+        Assert.Equal("invalid notification", watch.BatchLoss(
+            watch.ReadBytes + 1, watch.ByteLimit, 0, TimeSpan.Zero));
+        File.Create(Path.Combine(_root, "next")).Dispose();
+        Expect(watch, new PathChange("next", ChangeKind.Added));
+        Assert.Equal(watch.BufferBytes, watch.ReadBytes);
+
+        File.Create(Path.Combine(_root, "one")).Dispose();
+        Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        File.Create(Path.Combine(_root, "two")).Dispose();
+        watch.CollectWorktree();
+        Assert.Equal(watch.BufferBytes, watch.ReadBytes);
+        Expect(watch, new PathChange("one", ChangeKind.Added),
+            new PathChange("two", ChangeKind.Added));
+    }
+
+    private void PrimeSmallTransfer(DirectoryWatch watch)
+    {
+        File.Create(Path.Combine(_root, "first")).Dispose();
+        Assert.True(watch.Signal.WaitOne(TimeSpan.FromSeconds(3)));
+        File.Create(Path.Combine(_root, "second")).Dispose();
+        List<PathChange> changes = [];
+        Assert.True(watch.Drain(changes, largeRead: true));
+        Assert.Equal([new("first", ChangeKind.Added), new("second", ChangeKind.Added)],
+            changes);
+        Assert.Equal(1024 * 1024, watch.ReadBytes);
+    }
+
+    [Fact]
     [Trait("Category", "Slow")]
     public void SixteenMiBWatchKeepsElevenMiBThenReportsRealOverflow()
     {
@@ -281,7 +335,8 @@ public sealed class DirectoryWatchTests : IDisposable
             filter: NotifyFilters.FileName);
         using var large = new DirectoryWatch(_root, recursive: true,
             filter: NotifyFilters.FileName, worktree: true);
-        if (large.BufferBytes == 64 * 1024) return;
+        if (large.BufferBytes != 16 * 1024 * 1024) return;
+        PrimeSmallTransfer(large);
 
         // Four names of over 1,620 UTF-16 characters per round trip.
         void Burst(int rounds)
@@ -296,6 +351,7 @@ public sealed class DirectoryWatchTests : IDisposable
         Assert.False(regular.Drain([]));
         Assert.Equal("watcher overflow", regular.LastLoss);
         large.CollectWorktree();
+        Assert.Equal(large.BufferBytes, large.ReadBytes);
         Assert.InRange(large.PeakBatchBytes, 11 * 1024 * 1024,
             large.BufferBytes);
         Assert.InRange(large.PeakQueueBytes, large.PeakBatchBytes,

@@ -27,6 +27,8 @@ public sealed class DeferredDeletesTests
         new(Child, 0, 0x80000200)
     ];
 
+    private static readonly Entry[] Direct = [.. History[..3], .. History[^2..]];
+
     private static readonly Entry[] Reopened =
     [
         History[0],
@@ -54,6 +56,17 @@ public sealed class DeferredDeletesTests
         new(Child, Parent, 0x8102, Attributes: 0x220),
         new(Child, Parent, 0x8103, Attributes: 0x220),
         .. Copied[4..]
+    ];
+
+    private static readonly Entry[] ResetToNormal =
+    [
+        .. History[..2],
+        new(Child, Parent, 0x902),
+        new(Child, Parent, 0x80000902),
+        new(Child, Parent, 0x8000, Attributes: 0x80),
+        new(Child, Parent, 0x80008000, Attributes: 0x80),
+        History[^2] with { Attributes = 0x80 },
+        History[^1] with { Attributes = 0x80 }
     ];
 
     private static long Usn(int index) => (1L << 36) + index * Size;
@@ -451,8 +464,8 @@ public sealed class DeferredDeletesTests
     [InlineData(true)]
     public void RememberedUnlinkCanOutliveTheLargestReadWindow(bool renamed)
     {
-        Entry[] birth = renamed ? History[..^1] : [.. History[..3], History[^2]];
-        CheckLateClose(Remember(birth), birth.Length);
+        var birth = (renamed ? History : Direct)[..^1];
+        CheckLateClose(Remember(birth), birth.Length, direct: !renamed);
     }
 
     [Theory]
@@ -465,11 +478,12 @@ public sealed class DeferredDeletesTests
         Assert.Null(RememberPrefix(records[..^1], [records[^2]]));
         var pending = Assert.IsType<DeferredDeletes>(RememberPrefix(
             records[..2], records[2..4], records[4..^2], records[^2..^1]));
-        CheckLateClose(pending, records.Length - 1);
+        CheckLateClose(pending, records.Length - 1, direct: false);
     }
 
-    private static void CheckLateClose(DeferredDeletes pending, int start)
+    private static void CheckLateClose(DeferredDeletes pending, int start, bool direct)
     {
+        Assert.False(pending.DirectOnly);
         const int far = 1 << 18; // 20 MiB of logical journal progress.
         var observed = new IndexUnlinks(GitDir);
         var current = new FileIdentity(GitDir.Volume, Child + 2);
@@ -491,6 +505,7 @@ public sealed class DeferredDeletesTests
             Assert.False(close.Restore(reader, Usn(far), end with { First = Usn(1) }, MaxHistory));
             Assert.False(close.Restore(reader, Usn(far), end with { Next = end.Next + 1 }, MaxHistory));
             Assert.True(close.Restore(reader, Usn(far), end, MaxHistory));
+            Assert.Equal(direct, close.DirectOnly);
             Assert.True(close.KnownMetadata(GitDir, null, end, observed, current));
             Assert.False(close.Confirm(_ => false));
             Assert.True(close.Confirm(id => id == Parent));
@@ -761,17 +776,69 @@ public sealed class DeferredDeletesTests
     [InlineData(true)]
     public void OneFileCanSpanPagesWithOrWithoutARename(bool rename)
     {
-        Entry[] records = rename ? History : [.. History[..3], .. History[^2..]];
+        var records = rename ? History : Direct;
         var deletes = new DeferredDeletes();
+        Assert.False(deletes.DirectOnly);
         Assert.True(deletes.Add(Child, Usn(records.Length - 1)));
         long position = Usn(0);
         for (int i = 0; i < records.Length; i++)
         {
+            Assert.False(deletes.DirectOnly);
             Assert.True(deletes.Replay(Page(i, records[i]), ref position,
                 Usn(records.Length)));
             Assert.Equal(Usn(i + 1), position);
         }
         Assert.True(deletes.Confirm(parent => parent == Parent));
+        Assert.Equal(!rename, deletes.DirectOnly);
+
+        deletes.Rewind();
+        position = Usn(0);
+        var missingLink = Page(0, [.. records[..^2], new(7, 8, 1), records[^1]]);
+        Assert.False(deletes.Replay(missingLink, ref position, Usn(records.Length)));
+        Assert.False(deletes.DirectOnly);
+    }
+
+    [Fact]
+    public void DirectOnlyRequiresEveryHistoryToBeDirectAfterEachRewind()
+    {
+        var other = Direct.Select(e => e with { Child = Child + 2 }).ToArray();
+        var deletes = new DeferredDeletes();
+        Assert.True(deletes.Add(Child, Usn(7)));
+        Assert.True(deletes.Add(Child + 2, Usn(12)));
+        foreach (var records in new[] { Direct, History, Reopened, Copied, SparseCopy, ResetToNormal })
+        {
+            deletes.Rewind();
+            Assert.False(deletes.DirectOnly);
+            int start = 8 - records.Length;
+            long position = Usn(start);
+            Assert.True(deletes.Replay(Page(start, records), ref position, Usn(13)));
+            Assert.False(deletes.DirectOnly);
+            Assert.True(deletes.Replay(Page(8, other), ref position, Usn(13)));
+            Assert.True(deletes.Confirm(id => id == Parent));
+            Assert.Equal(records == Direct, deletes.DirectOnly);
+            Assert.Equal(records == Direct, deletes.TryScope(@"E:\Repo", @"E:\Repo\Code", 1));
+        }
+    }
+
+    [Fact]
+    public void ADirectCloseNeedsAnExactOrdinarySubdirectoryAndEveryParent()
+    {
+        var deletes = new DeferredDeletes();
+        Assert.True(deletes.Add(Child, Usn(4)));
+        long position = Usn(0);
+        Assert.True(deletes.Replay(Page(0, Direct), ref position, Usn(5)));
+        const string root = @"\\?\E:\Repo";
+        foreach (string suffix in new[] { "", @"\", @"2\Code", @"\.git", @"\a\.Git\b",
+            @"\a\git~1", @"\a\.gitignore", @"\a\.gitattributes", @"\a\.gitmodules", @"\a." })
+            Assert.False(deletes.TryScope(root, root + suffix, 1));
+        Assert.False(deletes.TryScope(root, @"\\?\E:\repo\Code", 1));
+        Assert.False(deletes.TryScope(root, root + @"\Code", 0));
+        Assert.Null(deletes.ScopedParents);
+        Assert.True(deletes.TryScope(root, root + @"\Code\Nested", 1));
+        Assert.False(deletes.TryScope(root, root + @"\code\nested", 1));
+        Assert.Equal("Code/Nested", Assert.Single(deletes.ScopedParents!));
+        deletes.Rewind();
+        Assert.Null(deletes.ScopedParents);
     }
 
     [Fact]
@@ -815,7 +882,7 @@ public sealed class DeferredDeletesTests
         {
             UInt128 id = Child + ((UInt128)(uint)i << 64);
             UInt128 parent = Parent + ((UInt128)(uint)(i % directories) << 64);
-            Entry[] birth = i == 1 ? Reopened[..^1] : [.. History[..3], History[^2]];
+            var birth = (i == 1 ? Reopened : Direct)[..^1];
             births.AddRange(birth.Select(e => e with { Child = id, Parent = parent }));
             terminals.Add(History[^1] with { Child = id });
         }
@@ -849,6 +916,7 @@ public sealed class DeferredDeletesTests
 
         void CheckParents(DeferredDeletes close)
         {
+            Assert.False(close.DirectOnly);
             HashSet<UInt128> expected = [.. births.Select(e => e.Parent)];
             Assert.False(close.Confirm(id => id != births[^1].Parent));
             Assert.True(close.Confirm(expected.Remove));
@@ -909,6 +977,40 @@ public sealed class DeferredDeletesTests
     public void MissingOrAlteredFileCopyRecordsCannotCertifyADelete() => RejectChanges(Copied);
 
     [Fact]
+    public void ResetToNormalRequiresAnOutsideParentEvenWithMatchingMetadataEvidence()
+    {
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(7)));
+        long position = Usn(0);
+        var end = Mark(8);
+        Assert.True(close.Replay(Page(0, ResetToNormal[..4]), ref position, end.Next));
+        Assert.True(close.Replay(Page(4, ResetToNormal[4..]), ref position, end.Next));
+        Assert.False(close.Confirm(_ => false));
+        Assert.True(close.Confirm(id => id == Parent));
+
+        var observed = new IndexUnlinks(GitDir);
+        observed.Remember(new(GitDir.Volume, Child), Mark(6));
+        var replacement = new FileIdentity(GitDir.Volume, Child + 2);
+        Assert.False(close.KnownMetadata(GitDir, null, end, observed, replacement));
+        var initial = Assert.IsType<InitialUnlinks>(Capture(History[..^1]));
+        Assert.False(close.KnownMetadata(GitDir, initial, end));
+    }
+
+    [Fact]
+    public void ResetToNormalRequiresTheExactAttributeTransitionAndSingleUnlink()
+    {
+        var records = ResetToNormal;
+        RejectChanges(records);
+        Assert.False(Accepts([.. records[..3], records[3] with { Attributes = 0x80 },
+            records[4] with { Attributes = 0x20 }, .. records[5..]]));
+        Assert.False(Accepts([.. records[..^1], .. records[^2..]]));
+        var move = new Entry(7, 8, 0x1000, Attributes: (uint)FileAttributes.Directory);
+        Assert.False(Accepts([.. records[..4], move, .. records[4..]]));
+        Assert.False(Accepts(records, terminal: 8));
+        Assert.False(Accepts(records, end: 7));
+    }
+
+    [Fact]
     public void ATemporarySparseAttributeRequiresTheEntireCopySequence()
     {
         RejectChanges(SparseCopy);
@@ -941,6 +1043,8 @@ public sealed class DeferredDeletesTests
             copy[i] = entry with { Source = 1 };
             Assert.False(Accepts(copy));
             copy[i] = entry with { Attributes = 0x420 };
+            Assert.False(Accepts(copy));
+            copy[i] = entry with { Attributes = entry.Attributes == 0x80 ? 0x20u : 0x80u };
             Assert.False(Accepts(copy));
         }
     }

@@ -41,7 +41,11 @@ internal sealed partial record DirectoryRotation(string Root, string Staging,
         ref bool rules, FileEdits edits)
     {
         if (ExtraGuard || Probe) return MatchCombined(paths, unmatched, ref rules, edits);
-        if (Rounds < 1 || !Direct(Root, Current) ||
+        if (Temporary != null)
+        {
+            if (unmatched.Count != 0 || !MatchTemporary(paths)) return false;
+        }
+        else if (Rounds < 1 || !Direct(Root, Current) ||
             unmatched.Count != 0 && !unmatched.SetEquals([Current]) ||
             !(Staging == Root ? MatchSiblings(paths) : MatchStaged(paths))) return false;
 
@@ -216,6 +220,8 @@ internal sealed partial class ImportedDirectories
                 return true;
             }
             result = TrySiblingRotation(outer.Path, outer.Id, budget, resolveChild, Collect, members);
+            if (result == null && origin == null && !probe)
+                result = TryTemporaryDirectory(outer.Path, outer.Id, budget, Collect);
             if (result == null) return null;
             if (staged != null) result = result with { ExtraGuard = true, Nested = staged };
         }

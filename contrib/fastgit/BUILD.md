@@ -440,11 +440,13 @@ before serving data again. Split and sparse indexes bypass this cache.
 
 Keep the x64 layouts in `compat/win32/fastgit.c`, `NativeCache.cs` and
 `CacheProtocol.cs` in sync. The index version occupies 88 bytes and the
-DLL reply occupies 40 bytes. Pipe requests start with a 32-byte header
+DLL reply occupies 48 bytes. Pipe requests start with a 32-byte header
 and a 32-byte build digest.
 
-1. `fastgit_cache_begin_v1` requests data by repository layout, index
-   version, kind and key. A hit can include dirty paths. Even a miss
+1. `fastgit_cache_begin_v2` requests data by repository layout, index
+   version, kind and key. The reply includes the worktree volume serial
+   from the identity used to select the pipe. Git checks tracked file
+   IDs against that volume. A hit can include dirty paths. Even a miss
    can return a ticket for publishing new evidence.
 2. Git does the remaining work locally. `fastgit_cache_publish_v1`
    borrows Git's buffers for one synchronous call. `CacheFills.cs`
@@ -548,14 +550,37 @@ the new fill. Conflicting versions invalidate all directory views.
   Git. Batch and range expressions keep Git's own index snapshot.
 
 `WorktreeEvents.cs` drains Windows directory notifications and the
-USN journal. Tracked reuse requires journal coverage on the same volume
-as the index. ReFS also requires a journal for directory reuse. With
+USN journal. Tracked reuse requires journal coverage on the worktree
+volume. For an index on another volume, the service separately watches
+its directory. It checks Git's full index version on reads. Before
+answering a writer or object lookup probe or accepting a fill without
+a fresh digest, it compares the external index bytes and rechecks the
+identity of the open handle and the path.
+
+ReFS also requires a journal for directory reuse. With
 notifications alone, eligible snapshots expire after 30 seconds. A
 monitoring gap discards outstanding tickets and cached data. For a batch
 of tracked edits, an exact directory notification and a previously
 verified single-link file ID can account for a child's USN writes without
 opening its parent. The file itself still loses its clean bit. Mixed
 edits and ambiguous names keep the normal parent checks.
+
+On ReFS, directory notifications can arrive a read before the USN
+records for the same file. `Monitoring/LateWrites.cs` checks the full
+batch for each unmatched parent. It resolves ordinary children by ID,
+checks their exact paths and physical parents and requires a single
+link for files. Only a complete match adds the corresponding paths
+to the invalidation batch. A simultaneous exterior link change needs
+independent evidence and invalidates all directory views. A short
+probe can defer a large group of file closes to the next full read
+without advancing the journal.
+
+`Monitoring/DirectoryWatch.cs` keeps the initial 16 MiB buffer on fixed
+local worktrees. During a full read, two consecutive completions of
+at most 64 KiB let it request 1 MiB on the next read. After 32 batches,
+the time limit is 24 ms while the new notifications total at most
+64 KiB, otherwise 12 ms. Short probes keep the original deadline.
+An overflow or an incomplete drain still requires a fresh baseline.
 
 On ReFS a single batch can remove a directory and create siblings.
 The journal counts direct and nested changes separately. The service
@@ -575,6 +600,11 @@ also cover an ignore file removed with the original directory.
 `Monitoring/SiblingRotation.cs` checks a same-parent swap with a short-lived
 lock directory. It verifies both renames, the retired files, the surviving
 file IDs and the lock's removal before invalidating the common parent.
+`Monitoring/MixedDirectory.cs` also recognizes a temporary directory
+whose ordinary files are created concurrently or renamed in place
+before cleanup. It matches the full sequence of names against the
+ordered journal IDs, verifies the stable parent and invalidates its
+subtree, including pending fills.
 
 For a directory link probe at the worktree root,
 `Monitoring/TransientRootProbe.cs` requires a complete create/remove
@@ -618,6 +648,13 @@ a full read before consuming the notifications.
 ReFS. A late close after replacement needs a complete USN history, a
 matching directory and a different current index. Every other metadata
 file in the same batch still needs independent evidence.
+`Monitoring/DeferredDeletes.cs` checks two more ReFS histories. A
+security change on the creating handle followed by a separate reset
+to normal attributes needs a complete history outside the worktree.
+It cannot stand in for an index replacement. Inside the worktree a
+direct write, unlink and final close with no rename can be traced to
+one stable, non-root parent. The service invalidates its whole subtree
+and all directory views. It still checks every other notification.
 `Monitoring/InitialUnlinks.cs` can use a filtered journal read at
 startup to locate an earlier unlink. It must replay the unfiltered
 range and verify the file identity and deletion state before reuse.
@@ -638,7 +675,10 @@ for coverage and limits.
   their options. `apply` waits only when a parsed patch needs the
   default index lock. `WriterHints.cs` supplies extra
   paths for `fsmonitor.c` to invalidate. The hint probe contacts only
-  an existing service. It sends exact paths while the NUL-delimited
+  an existing service. Its request includes the absolute index path
+  the writer resolved before waiting for a lock or reading stdin,
+  encoded in UTF-8. If the service is watching a different index, Git
+  rechecks the worktree. The reply uses exact paths while the NUL-delimited
   UTF-8 list fits in 4 MiB. Larger lists use parent directories, then
   top-level directories if needed. A trailing slash tells Git to recheck
   the entire subtree. Root files keep their names. If complete coverage

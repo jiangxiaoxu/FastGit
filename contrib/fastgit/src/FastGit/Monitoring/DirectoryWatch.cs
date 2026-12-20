@@ -44,6 +44,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     public ReadOnlySpan<PathChange> CollectedPaths =>
         CollectionsMarshal.AsSpan(_queued);
     internal int BufferBytes => _buffer.Length;
+    internal int ReadBytes { get; private set; }
     internal int ByteLimit => 2 * Math.Max(LowMemoryBufferSize, BufferBytes);
     internal int QueueTarget { get; init; }
     internal int PeakBatchBytes { get; private set; }
@@ -117,7 +118,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         }
     }
 
-    private bool Arm()
+    private bool Arm(bool small = false)
     {
         fixed (NativeOverlapped* op = _operation)
         fixed (byte* buffer = _buffer)
@@ -127,9 +128,12 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
                 _ready.Reset();
                 *op = new NativeOverlapped { EventHandle = _ready.SafeWaitHandle.DangerousGetHandle() };
                 int recurse = _recursive ? 1 : 0;
-                if (ReadDirectoryChangesW(_directory, buffer, _buffer.Length,
+                int bytes = small && attempt == 0
+                    ? Math.Min(LowMemoryBufferSize, BufferBytes) : BufferBytes;
+                if (ReadDirectoryChangesW(_directory, buffer, bytes,
                     recurse, _filter, 0, op, 0) != 0)
                 {
+                    ReadBytes = bytes;
                     _pending = true;
                     return attempt == 0;
                 }
@@ -181,7 +185,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     }
 
     // 不等待未来的通知. 返回 false 时, 调用方须全量核验, 监听仍然有效.
-    public bool Drain(List<PathChange> changes)
+    public bool Drain(List<PathChange> changes, bool largeRead = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         int start = changes.Count;
@@ -195,32 +199,37 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
             changes.AddRange(_queued);
             _queued.Clear();
         }
-        if (ReadAvailable(changes, collecting: false) && !lost) return true;
+        if (ReadAvailable(changes, collecting: false, largeRead && !lost) && !lost) return true;
         changes.RemoveRange(start, changes.Count - start);
         return false;
     }
 
     // The background collector yields after one turn. A foreground
-    // drain must finish or invalidate. Give it at least the same turn
-    // and let short completions share a 12 ms budget under steady writes.
+    // drain must finish or invalidate. Only a full worktree read may
+    // spend an extra 12 ms on many completions totaling at most 64 KiB.
     internal string? BatchLoss(int size, int remaining, int completed,
-        TimeSpan elapsed)
+        TimeSpan elapsed, bool largeRead = false)
     {
         if (size == 0) return "watcher overflow";
-        if (size < 0 || size > BufferBytes) return "invalid notification";
+        if (size < 0 || size > ReadBytes) return "invalid notification";
         if (size > remaining) return "watcher byte limit";
-        if (completed >= BatchesPerTurn &&
-            elapsed >= TimeSpan.FromMilliseconds(12))
-            return "watcher batch limit";
+        if (completed >= BatchesPerTurn)
+        {
+            bool shortBurst = largeRead && BufferBytes == WorktreeBufferSize &&
+                ByteLimit - remaining + size <= DefaultBufferSize;
+            if (elapsed >= TimeSpan.FromMilliseconds(shortBurst ? 24 : 12))
+                return "watcher batch limit";
+        }
         return null;
     }
 
-    private bool ReadAvailable(List<PathChange> changes, bool collecting)
+    private bool ReadAvailable(List<PathChange> changes, bool collecting, bool largeRead = false)
     {
         if (!_pending)
             throw new IOException("Directory watch is no longer active.");
 
         int remaining = ByteLimit;
+        bool previousSmall = false;
         long started = Stopwatch.GetTimestamp();
         try
         {
@@ -239,9 +248,17 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
 
                     PeakBatchBytes = Math.Max(PeakBatchBytes, size);
                     string? loss = BatchLoss(size, remaining, batch,
-                        Stopwatch.GetElapsedTime(started));
+                        Stopwatch.GetElapsedTime(started), largeRead);
                     if (loss == null)
-                        loss = AppendBatch(size, changes);
+                    {
+                        // The first completion can be tiny with a whole
+                        // buffer already waiting behind it. Always rearm
+                        // at full capacity then. Only consecutive small
+                        // foreground batches merit a cheaper transfer.
+                        bool small = largeRead && size <= DefaultBufferSize;
+                        loss = AppendBatch(size, changes, small && previousSmall);
+                        previousSmall = small;
+                    }
                     else
                         Arm();
                     if (loss != null)
@@ -269,7 +286,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     // A large completion can take thousands of string allocations to
     // decode. Give the kernel the pinned buffer back before that work.
     // A small completion needs neither a copy nor a second buffer.
-    private string? AppendBatch(int size, List<PathChange> changes)
+    private string? AppendBatch(int size, List<PathChange> changes, bool small)
     {
         var data = _buffer.AsSpan(0, size);
         byte[]? copy = null;
@@ -281,7 +298,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         if (copy == null)
         {
             bool valid = AppendChanges(data, changes);
-            if (!Arm()) return "watcher overflow";
+            if (!Arm(valid && small)) return "watcher overflow";
             return valid ? null : "invalid notification";
         }
 

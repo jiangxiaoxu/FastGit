@@ -215,9 +215,12 @@ in the same invocation.
 
 The first eligible request starts the service on demand. Processes
 using the same Windows account, installation and worktree share it.
-Linked worktrees have independent daemons. Explicit `GIT_DIR`,
-`GIT_WORK_TREE`, `GIT_COMMON_DIR` or `GIT_INDEX_FILE` settings disable
-these read requests. Split and sparse indexes can also limit reuse.
+Linked worktrees have independent daemons. A linked worktree can reuse
+tracked file checks even when its index is on another volume. FastGit
+watches the index directory separately and checks the index before
+reusing data. Explicit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`
+or `GIT_INDEX_FILE` settings disable these read requests. Split and
+sparse indexes can also limit reuse.
 
 The daemon collects Windows directory notifications and checks the
 volume's USN change journal where available. Reusing tracked file
@@ -231,6 +234,12 @@ directory metadata during a write through another hard link. To check
 a suspected discrepancy without either cache, use
 `git -c core.fscache=false -c core.untrackedCache=false -c core.fsmonitor=false --no-optional-locks status`
 with `FASTGIT_BYPASS=1` set for that command.
+
+On ReFS, FastGit can identify files whose close records arrive after
+their directory notifications. It can also recognize the creation,
+renaming and cleanup of files inside a temporary directory. When the
+journal and file identities establish which paths changed, Git can
+keep verified data for the rest of the worktree.
 
 After a large checkout, FastGit can match deleted directories and newly
 created siblings in the same batch. When a list of changed paths grows
@@ -538,9 +547,10 @@ recovery can be logged sooner. Normal fast hits are omitted. Use the
 the first event. Under `%LOCALAPPDATA%\FastGit\Logs`, each worktree
 has a `fastgit-<hash>.jsonl` file and at most one previous segment
 ending in `.1.jsonl`. FastGit skips logging if this directory is inside
-the worktree itself. The hash identifies the worktree. Events omit
-paths, file IDs, arguments, environment values, Git output and
-exception text.
+the worktree itself. The hash identifies the worktree. The daemon keeps
+the original identity for queued events if the worktree moves or is
+removed. Events omit paths, file IDs, arguments, environment values,
+Git output and exception text.
 
 On append, the log rotates at 4 MiB or seven days. Reads and writes
 prune segments created or last written at least 14 days ago. A shared

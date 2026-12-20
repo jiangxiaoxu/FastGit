@@ -23,7 +23,7 @@ internal sealed class DeferredDeletes
         "delete parent unavailable";
 
     private const uint Overwrite = 1, Extend = 2, Truncate = 4, Basic = 0x8000;
-    private const uint Create = 0x100, Delete = 0x200;
+    private const uint Create = 0x100, Delete = 0x200, Security = 0x800;
     private const uint OldName = 0x1000, NewName = 0x2000, Reparse = 0x100000;
     private const uint Link = 0x10000, Close = 0x80000000;
     private static ReadOnlySpan<uint> Sequence =>
@@ -56,7 +56,16 @@ internal sealed class DeferredDeletes
         Link | Close, Delete | Close
     ];
 
-    private enum WriteKind { Original, Reopened, Copied, SparseCopy }
+    // ReFS can report a security change on the creating handle, then
+    // a separate attribute reset. Only this sequence ends with Normal.
+    private static ReadOnlySpan<uint> SecurityChangeSequence =>
+    [
+        Create, Create | Extend, Create | Extend | Security,
+        Create | Extend | Security | Close, Basic, Basic | Close,
+        Link | Close, Delete | Close
+    ];
+
+    private enum WriteKind { Original, Direct, Reopened, Copied, SparseCopy, SecurityChange }
 
     private sealed class History(long terminal, long from = 0)
     {
@@ -71,6 +80,7 @@ internal sealed class DeferredDeletes
             WriteKind.Reopened => ReopenedSequence,
             WriteKind.Copied => CopiedSequence,
             WriteKind.SparseCopy => SparseCopySequence,
+            WriteKind.SecurityChange => SecurityChangeSequence,
             _ => Sequence
         };
         internal bool Complete => Step == Pattern.Length;
@@ -85,12 +95,20 @@ internal sealed class DeferredDeletes
             if (Step == 1 && reason == (Create | Basic)) Kind = WriteKind.SparseCopy;
             if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Overwrite))
                 Kind = WriteKind.Copied;
+            if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Security))
+                Kind = WriteKind.SecurityChange;
             // Only the original sequence has an optional rename.
-            if (Kind == WriteKind.Original && Step == 3 && reason == (Link | Close)) Step = 6;
+            if (Kind == WriteKind.Original && Step == 3 && reason == (Link | Close))
+            {
+                Kind = WriteKind.Direct;
+                Step = 6;
+            }
             var sequence = Pattern;
             var expected = FileAttributes.Archive;
             if (Kind == WriteKind.SparseCopy && Step is >= 1 and <= 3)
                 expected |= FileAttributes.SparseFile;
+            if (Kind == WriteKind.SecurityChange && Step >= 4)
+                expected = FileAttributes.Normal;
             if (Step >= sequence.Length || reason != sequence[Step] || attributes != expected)
                 return false;
             if (reason == (Link | Close)) Unlink = usn;
@@ -109,6 +127,21 @@ internal sealed class DeferredDeletes
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
     internal string? RejectDetail { get; private set; }
+    internal HashSet<string>? ScopedParents { get; private set; }
+    internal bool DirectOnly => files.Count != 0 &&
+        files.Values.All(file => file.Complete && file.Kind == WriteKind.Direct);
+
+    // The final close has no name. Only a direct write with no rename
+    // can be confined to its original, still reachable directory.
+    internal bool TryScope(string root, string path, int resolved)
+    {
+        if (resolved != parents.Count || ScopedParents == null && !DirectOnly ||
+            path.Length <= root.Length + 1 || path[root.Length] != '\\' ||
+            !path.StartsWith(root, StringComparison.Ordinal)) return false;
+        string relative = path[(root.Length + 1)..].Replace('\\', '/');
+        return RepositoryLayout.OrdinaryPath(relative) &&
+            (ScopedParents ??= new(StringComparer.OrdinalIgnoreCase)).Add(relative);
+    }
 
     internal bool Add(UInt128 child, long usn)
     {
@@ -121,6 +154,7 @@ internal sealed class DeferredDeletes
     internal void Rewind()
     {
         parents.Clear();
+        ScopedParents = null;
         MissingStart = false;
         RejectDetail = null;
         foreach (var file in files.Values)
@@ -353,7 +387,7 @@ internal sealed class DeferredDeletes
         foreach (var (id, file) in files)
         {
             if (file.Parent != parent.Id) continue;
-            if (!file.Complete) return false;
+            if (!file.Complete || file.Kind == WriteKind.SecurityChange) return false;
             if (initial?.Matches(parent, id, file.Unlink, file.Terminal, end) != true &&
                 (observed?.Directory != parent || current == null ||
                  !observed.Matches(current.Value, id, file.Placed, file.Unlink, file.Terminal, end)))
@@ -370,11 +404,12 @@ internal sealed unsafe partial class JournalFence
     // cursor can be newer than both creation and unlink. Reuse complete
     // history if available, otherwise widen a bounded journal read.
     private bool ConfirmDeletes(DeferredDeletes deletes, long start,
-        Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending)
+        Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending, bool allowScoped)
     {
         GapDetail = "delete history incomplete";
         if (VolumeFormat != "ReFS") return false;
         int maxHistory = budget.BeginHistory();
+        var local = allowScoped ? deletes : null;
         List<(string Location, FileIdentity Id)>? batch = deletes.Count > 1 ? [] : null;
         if (pending != null && deletes.Restore(pending, start, end, maxHistory))
         {
@@ -409,7 +444,7 @@ internal sealed unsafe partial class JournalFence
             // Resolve every parent by ID first, then compare the entire
             // batch with one reading of the Git and input directories.
             if (batch is { Count: > 0 } && (!InBudget() ||
-                !OutsideDeleteScope(CollectionsMarshal.AsSpan(batch)))) return false;
+                !CheckDeleteScope(CollectionsMarshal.AsSpan(batch), local))) return false;
 
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
@@ -449,7 +484,7 @@ internal sealed unsafe partial class JournalFence
                      FileIdentity.At(_layout.CommonDir) == parent))
                     return true;
             }
-            return ResolveDeleteParent(id, batch);
+            return ResolveDeleteParent(id, batch, local);
         }
 
         bool InBudget()
@@ -485,7 +520,7 @@ internal sealed unsafe partial class JournalFence
     private bool OutsideWatch(UInt128 parent) => ResolveDeleteParent(parent, null);
 
     private bool ResolveDeleteParent(UInt128 parent,
-        List<(string Location, FileIdentity Id)>? batch)
+        List<(string Location, FileIdentity Id)>? batch, DeferredDeletes? deletes = null)
     {
         using var directory = OpenById(parent, true);
         Span<char> buffer = stackalloc char[4096];
@@ -503,19 +538,23 @@ internal sealed unsafe partial class JournalFence
             GapDetail = "delete parent unavailable";
             return false;
         }
-        if (batch == null) return OutsideDeleteScope([(location, identity)]);
+        if (batch == null) return CheckDeleteScope([(location, identity)], deletes);
         batch.Add((location, identity));
         return true;
     }
 
-    private bool OutsideDeleteScope(Span<(string Location, FileIdentity Id)> parents)
+    private bool CheckDeleteScope(Span<(string Location, FileIdentity Id)> parents,
+        DeferredDeletes? deletes)
     {
         if (!OutsideMetadata(_layout!.GitDir, parents) ||
             _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir, parents))
             return false;
         foreach (ref var parent in parents)
         {
-            if (Inside(parent.Location, _root))
+            if (Inside(parent.Location, _root) &&
+                (deletes == null || !deletes.TryScope(_root, parent.Location, parents.Length) ||
+                 FileIdentity.At(_layout.Root)?.Volume != parent.Id.Volume ||
+                 !Directory.Exists(parent.Location)))
             {
                 GapDetail = "delete parent in scope";
                 return false;

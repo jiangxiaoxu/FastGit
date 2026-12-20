@@ -70,6 +70,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public FileWrite? DataWrite;
         public FileWrite? RuleWrite;
         public HashSet<string>? LinkParents;
+        public HashSet<string>? ScopedDeletes;
         public List<string>? StructuralParents;
         public bool UnsafeDirectory;
         public DirectoryRotation? Rotation;
@@ -609,15 +610,26 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 {
                     if (deferred != null)
                     {
-                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending))
+                        bool allowScoped = candidate == null && !files.UnsafeDirectory &&
+                            files.Rotation == null && transient == 0;
+                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
+                            allowScoped))
                             return "USN missing parent";
+                        if (deferred.ScopedParents is { } scopes)
+                        {
+                            files.DataWrite = files.RuleWrite = null;
+                            files.ScopedDeletes = scopes;
+                        }
                         RecoveredDeletes += deferred.Count;
                         pending = pending?.CopyExcept(deferred);
                     }
-                    // Leave a costly import for a foreground reader before
-                    // either the journal cursor or the watch is consumed.
-                    else if (!largeRead && files.UnsafeDirectory && capture != null &&
-                        CanCheckImport(capture) && capture.NeedsFullRead(budget))
+                    // Defer costly identity lookups before either the
+                    // journal cursor or the watch is consumed.
+                    else if (!largeRead && capture != null && (files.UnsafeDirectory
+                        ? CanCheckImport(capture) && capture.NeedsFullRead(budget)
+                        : candidate == null && changed.Count != 0 &&
+                            capture.NeedsFullCloseRead(budget) && VolumeFormat == "ReFS" &&
+                            CanCheckImport(capture)))
                     {
                         Deferred = true;
                         return null;
@@ -1041,7 +1053,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 // Keep all earlier writes and link changes. Only the
                 // final close can be explained by a separate history read.
                 if (source == null || !extended || reason != 0x80000200 ||
-                    attrs != FileAttributes.Archive ||
+                    attrs != FileAttributes.Archive &&
+                    (attrs != FileAttributes.Normal || source.VolumeFormat != "ReFS") ||
                     ReadUInt32LittleEndian(data[60..]) != 0 ||
                     !(source.deferred ??= new()).Add(child.Value, usn))
                 {

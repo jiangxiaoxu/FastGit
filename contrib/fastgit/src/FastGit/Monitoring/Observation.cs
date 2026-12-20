@@ -164,7 +164,7 @@ internal sealed class Observation : IDisposable
         // and directory rules need invalidation under the metadata tree.
         parents.RemoveWhere(IsMetadata);
         List<PathChange> events = [];
-        if (!worktree.Drain(events)) gap ??= worktree.LastLoss ?? "watcher overflow";
+        if (!worktree.Drain(events, largeRead)) gap ??= worktree.LastLoss ?? "watcher overflow";
         List<PathChange> paths = [];
         foreach (var item in events)
         {
@@ -207,6 +207,18 @@ internal sealed class Observation : IDisposable
             gap = JournalFence.DeletedDirectory;
             detail = "unmatched deletion";
         }
+        // A watch event can precede its USN record by one drain. Keep
+        // the single data-write shortcut below for an unchanged listing.
+        if (gap == null && parents.Count != 0 && VolumeFormat == "ReFS" &&
+            deleted == null && !edits.UnsafeDirectory && edits.Rotation == null &&
+            (edits.DataWrite == null || paths.Count != 0 || index || rules) &&
+            imports?.RecoverWrites(journal!, layout.Root, paths, parents, ObserveFile) == true)
+        {
+            parents.Clear();
+            // As for an import, an exterior alias can hide a former name.
+            rules |= journal!.LinksChanged;
+        }
+
         rules |= ignoreInputs.Changed(layout.Root, HasJournal ? RootIdentity.Volume : null, paths);
         if (rules && parents.Count == 1 && edits.RuleWrite is { } rule &&
             parents.Contains(rule.Parent) && ignoreInputs.Matches(layout.Root, RootIdentity.Volume, rule))
@@ -253,6 +265,13 @@ internal sealed class Observation : IDisposable
         }
         if (gap == null && edits.LinkParents != null)
             rules |= RelistParents(paths, edits.LinkParents);
+        // A scoped close cannot stand in for a missing watch event.
+        // Revoke descendants in both the live bitmap and pending fills.
+        if (gap == null && edits.ScopedDeletes is { } scopes)
+        {
+            foreach (var parent in scopes) paths.Add(new(parent, ChangeKind.Removed));
+            rules = true;
+        }
         return new(gap != null, index, rules, paths, gap, detail)
         {
             ListingWrite = listingWrite, GapContext = gap == null ? null : Context()

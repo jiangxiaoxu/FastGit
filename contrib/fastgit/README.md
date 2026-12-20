@@ -38,7 +38,9 @@ git fastgit stats --full --json
 
 无锁 `status` 还可借用可写查询留下的完整有效记录, 切换到 `-uall` 时按需展开折叠目录.
 
-同一用户在同一安装目录下为每个工作树单独运行服务, 包括 linked worktree. Git 根据实际打开的索引核对版本, 服务用 Windows 目录通知和可用的 USN 日志跟踪变化. 复用已跟踪文件的 stat 信息需要连续的 USN 记录和文件 ID. 缺少 USN 时, NTFS 目录记录最多复用 30 秒, ReFS 只复用索引数据. 监控有缺口, 使用替代索引, 数据不匹配或服务不可用时, Git 在本次调用中自行检查所需数据. 详见[工作树缓存](PORTABLE.md#worktree-cache).
+每个工作树有独立的服务. 即使 linked worktree 和主仓位于不同卷, FastGit 也能用工作树所在卷的 USN 日志和文件 ID 复用已跟踪文件的 stat 信息. 服务单独监控外置索引目录, 按 Git 实际打开的索引核对版本.
+
+缺少 USN 时, NTFS 目录记录最多复用 30 秒, ReFS 只复用索引数据. 监控有缺口, 使用替代索引, 数据不匹配或服务不可用时, Git 在本次调用中自行检查所需数据. 详见[工作树缓存](PORTABLE.md#worktree-cache).
 
 ## 怎样确认缓存命中
 

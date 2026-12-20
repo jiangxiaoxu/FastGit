@@ -22,11 +22,13 @@ internal sealed partial class ImportedDirectories
     private JournalFence? source;
     private ReadBudget readBudget;
     private long batch;
+    private int bareCloses;
     private bool rejected, incompleteJournal;
 
     internal void Begin()
     {
         source = null;
+        bareCloses = 0;
         rejected = incompleteJournal = false;
         records.Clear();
         locations.Clear();
@@ -49,6 +51,7 @@ internal sealed partial class ImportedDirectories
             rejected = incompleteJournal = true;
             return;
         }
+        if (reason == Close && (attributes & FileAttributes.Directory) == 0) bareCloses++;
         records.Add(new(parent.Value, child, parent.Extended,
             reason, attributes));
     }
@@ -70,14 +73,14 @@ internal sealed partial class ImportedDirectories
         readBudget = budget;
     }
 
-    // Only a regular file with a resolved exterior parent can be
-    // independent of the import. TryCollect still vetoes that same ID
-    // anywhere in the local evidence, even before the link change.
+    // Neither endpoint of a closed exterior link change may appear in
+    // local evidence, including already matched names and Git metadata.
     internal bool OnlyExternalLinks()
     {
         const uint link = 0x10000;
-        if (rejected || incompleteJournal) return false;
-        bool found = false;
+        if (rejected || incompleteJournal ||
+            !ReadBudget.CanGrow((long)records.Count * 128)) return false;
+        var outside = new HashSet<UInt128>();
         foreach (var entry in records)
         {
             if ((entry.Reason & link) == 0) continue;
@@ -85,9 +88,15 @@ internal sealed partial class ImportedDirectories
                 entry.Attributes != FileAttributes.Archive ||
                 !locations.TryGetValue((entry.Parent, true), out var parent) ||
                 parent != null || locations.ContainsKey((entry.Child, true))) return false;
-            found = true;
+            outside.Add(entry.Parent);
+            outside.Add(entry.Child);
         }
-        return found;
+        if (outside.Count == 0) return false;
+        foreach (var entry in records)
+            if (outside.Contains(entry.Child) &&
+                (!locations.TryGetValue((entry.Parent, true), out var parent) || parent != null))
+                return false;
+        return true;
     }
 
     // ReFS can report a link change after a closed append, then delete
