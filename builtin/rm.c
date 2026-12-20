@@ -288,6 +288,12 @@ int cmd_rm(int argc,
 		if (pathspec.nr)
 			die(_("'%s' and pathspec arguments cannot be used together"), "--pathspec-from-file");
 
+#ifdef WITH_FASTGIT
+		/* Bind the original index before stdin can block. Do not join
+		 * the writer queue until Git has consumed the pathspec. */
+		if (!show_only)
+			fastgit_before_write(the_repository);
+#endif
 		parse_pathspec_file(&pathspec, 0,
 				    PATHSPEC_PREFER_CWD,
 				    prefix, pathspec_from_file, pathspec_file_nul);

@@ -70,7 +70,8 @@ internal static unsafe partial class NativeClient
 
             // These builtins call BeforeWrite only when Git needs the
             // index lock. Leave their options and input entirely to Git.
-            if (name is "apply" or "checkout-index" or "am" or "rebase")
+            if (IndexLock.NativeIndex.EarlyLock(name) ||
+                name is "commit" or "restore" or "checkout" or "apply" or "am" or "rebase")
             {
                 prepared = (name, true);
                 return 2;

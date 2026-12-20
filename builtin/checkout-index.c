@@ -293,7 +293,6 @@ int cmd_checkout_index(int argc,
 		state.refresh_cache = 1;
 #ifdef WITH_FASTGIT
 		if (defer_read) {
-			fastgit_before_write(repo);
 			fastgit_lock_index_before_read(repo, &lock_file, 0);
 			fastgit_recheck();
 		} else

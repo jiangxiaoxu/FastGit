@@ -43,6 +43,7 @@
 #include "xdiff-interface.h"
 #include "entry.h"
 #ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
 #include "compat/win32/fastgit-checkout.h"
 #endif
 #include "parallel-checkout.h"
@@ -653,6 +654,10 @@ static int checkout_paths(const struct checkout_opts *opts,
 	}
 
 	repo_hold_locked_index(the_repository, &lock_file, LOCK_DIE_ON_ERROR);
+#ifdef WITH_FASTGIT
+	if (opts->pathspec_from_file)
+		fastgit_recheck();
+#endif
 	if (repo_read_index_preload(the_repository, &opts->pathspec, 0) < 0)
 		return error(_("index file corrupt"));
 
@@ -1944,6 +1949,12 @@ static int checkout_main(int argc, const char **argv, const char *prefix,
 
 	argc = parse_options(argc, argv, prefix, options,
 			     usagestr, parseopt_flags);
+
+#ifdef WITH_FASTGIT
+	/* Bind the writer before a potentially blocking pathspec read. */
+	if (opts->accept_pathspec)
+		fastgit_before_write(the_repository);
+#endif
 
 	if (opts->patch_context < -1)
 		die(_("'%s' cannot be negative"), "--unified");

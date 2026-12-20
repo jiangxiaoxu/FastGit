@@ -30,6 +30,7 @@
 #include "path.h"
 #include "preload-index.h"
 #include "read-cache.h"
+#include "refs.h"
 #include "repository.h"
 #include "string-list.h"
 #include "rerere.h"
@@ -43,6 +44,9 @@
 #include "commit-graph.h"
 #include "pretty.h"
 #include "trailer.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 static const char * const builtin_commit_usage[] = {
 	N_("git commit [-a | --interactive | --patch] [-s] [-v] [-u[<mode>]] [--amend]\n"
@@ -205,12 +209,21 @@ static void determine_whence(struct wt_status *s)
 		s->whence = whence;
 }
 
-static void status_init_config(struct wt_status *s, config_fn_t fn)
+static void read_status_branch(struct wt_status *s)
+{
+	s->branch = refs_resolve_refdup(get_main_ref_store(s->repo),
+					"HEAD", 0, NULL, NULL);
+}
+
+static void status_init_config(struct wt_status *s, config_fn_t fn, int defer_head)
 {
 	wt_status_prepare(the_repository, s);
+	if (!defer_head)
+		read_status_branch(s);
 	init_diff_ui_defaults();
 	repo_config(the_repository, fn, s);
-	determine_whence(s);
+	if (!defer_head)
+		determine_whence(s);
 	s->hints = advice_enabled(ADVICE_STATUS_HINTS); /* must come after repo_config() */
 }
 
@@ -381,6 +394,10 @@ static const char *prepare_index(const char **argv, const char *prefix,
 		parse_pathspec_file(&pathspec, 0,
 				    PATHSPEC_PREFER_FULL,
 				    prefix, pathspec_from_file, pathspec_file_nul);
+#ifdef WITH_FASTGIT
+		/* Pathspec input can block while the worktree changes. */
+		fastgit_recheck();
+#endif
 	} else if (pathspec_file_nul) {
 		die(_("the option '%s' requires '%s'"), "--pathspec-file-nul", "--pathspec-from-file");
 	}
@@ -1306,14 +1323,10 @@ static void check_fixup_reword_options(int argc, const char *argv[]) {
 			"--fixup", "--patch/--interactive/--all/--include/--only");
 }
 
-static int parse_and_validate_options(int argc, const char *argv[],
-				      const struct option *options,
-				      const char * const usage[],
-				      const char *prefix,
-				      struct commit *current_head,
-				      struct wt_status *s)
+static void validate_commit_options(int argc, const char *argv[],
+				    struct commit *current_head,
+				    struct wt_status *s)
 {
-	argc = parse_options(argc, argv, prefix, options, usage, 0);
 	finalize_deferred_config(s);
 
 	if (force_author && !strchr(force_author, '>'))
@@ -1421,8 +1434,6 @@ static int parse_and_validate_options(int argc, const char *argv[],
 
 	if (status_format != STATUS_FORMAT_NONE)
 		dry_run = 1;
-
-	return argc;
 }
 
 static int dry_run_commit(const char **argv, const char *prefix,
@@ -1605,7 +1616,7 @@ struct repository *repo UNUSED)
 	prepare_repo_settings(the_repository);
 	the_repository->settings.command_requires_full_index = 0;
 
-	status_init_config(&s, git_status_config);
+	status_init_config(&s, git_status_config, 0);
 	argc = parse_options(argc, argv, prefix,
 			     builtin_status_options,
 			     builtin_status_usage, 0);
@@ -1704,6 +1715,19 @@ static int git_commit_config(const char *k, const char *v,
 	}
 
 	return git_status_config(k, v, ctx, s);
+}
+
+static struct commit *read_current_head(void)
+{
+	struct object_id oid;
+	struct commit *head;
+
+	if (repo_get_oid(the_repository, "HEAD", &oid))
+		return NULL;
+	head = lookup_commit_or_die(&oid, "HEAD");
+	if (repo_parse_commit(the_repository, head))
+		die(_("could not parse HEAD commit"));
+	return head;
 }
 
 int cmd_commit(int argc,
@@ -1806,6 +1830,7 @@ int cmd_commit(int argc,
 	struct commit_extra_header *extra = NULL;
 	struct strbuf err = STRBUF_INIT;
 	int ret = 0;
+	int defer_head = 0;
 
 	show_usage_with_options_if_asked(argc, argv,
 					 builtin_commit_usage, builtin_commit_options);
@@ -1816,22 +1841,31 @@ int cmd_commit(int argc,
 	prepare_repo_settings(the_repository);
 	the_repository->settings.command_requires_full_index = 0;
 
-	status_init_config(&s, git_commit_config);
+#ifdef WITH_FASTGIT
+	defer_head = fastgit_writer_pending();
+#endif
+	status_init_config(&s, git_commit_config, defer_head);
 	s.commit_template = 1;
 	status_format = STATUS_FORMAT_NONE; /* Ignore status.short */
 	s.colopts = 0;
 
-	if (repo_get_oid(the_repository, "HEAD", &oid))
-		current_head = NULL;
-	else {
-		current_head = lookup_commit_or_die(&oid, "HEAD");
-		if (repo_parse_commit(the_repository, current_head))
-			die(_("could not parse HEAD commit"));
-	}
+	if (!defer_head)
+		current_head = read_current_head();
 	verbose = -1; /* unspecified */
-	argc = parse_and_validate_options(argc, argv, builtin_commit_options,
-					  builtin_commit_usage,
-					  prefix, current_head, &s);
+	argc = parse_options(argc, argv, prefix, builtin_commit_options,
+			     builtin_commit_usage, 0);
+#ifdef WITH_FASTGIT
+	if (defer_head) {
+		/* A previous writer can publish a different HEAD while we wait.
+		 * Check explicit --dry-run before --porcelain implies it. */
+		if (!dry_run)
+			fastgit_before_write(the_repository);
+		read_status_branch(&s);
+		determine_whence(&s);
+		current_head = read_current_head();
+	}
+#endif
+	validate_commit_options(argc, argv, current_head, &s);
 	if (trailer_args.nr)
 		trailer_config_init();
 

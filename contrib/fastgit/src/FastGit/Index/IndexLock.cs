@@ -113,7 +113,6 @@ internal static partial class IndexLock
         if (options.Any(x => x is "-h" or "--help" or "--dry-run")) return false;
         return command switch
         {
-            "add" or "stage" or "rm" or "mv" => !options.Contains("-n"),
             // With options and no subcommand Git assumes "stash push".
             "stash" => args is [] or
                 ["push" or "pop" or "apply" or "save" or "branch" or "create", ..] ||
@@ -124,7 +123,7 @@ internal static partial class IndexLock
                 ["init" or "set" or "add" or "reapply" or "disable", ..],
             "merge-recursive" or "merge-recursive-ours" or "merge-recursive-theirs"
                 or "merge-subtree" => MergeStrategyWrites(args),
-            "restore" or "reset" or "commit" or "checkout" or "switch" or "read-tree" or "write-tree"
+            "reset" or "switch" or "read-tree" or "write-tree"
                 or "merge" or "cherry-pick" or "revert" or "pull" => true,
             _ => false
         };

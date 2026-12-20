@@ -511,10 +511,8 @@ static int run_builtin(struct cmd_struct *p, int argc, const char **argv, struct
 
 	validate_cache_entries(repo->index);
 #ifdef WITH_FASTGIT
-	/* Some builtins decide whether to lock after parsing their input. */
-	if (!help && !no_repo && p->fn != cmd_checkout_index &&
-	    p->fn != cmd_apply && p->fn != cmd_am && p->fn != cmd_rebase)
-		fastgit_before_write(repo);
+	if (!help && !no_repo)
+		fastgit_before_builtin(repo);
 #endif
 	status = p->fn(argc, argv, prefix, no_repo ? NULL : repo);
 	validate_cache_entries(repo->index);

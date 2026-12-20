@@ -57,7 +57,6 @@ static int fill_commit_message(struct repository *repo,
 	struct wt_status s;
 
 	wt_status_prepare(repo, &s);
-	FREE_AND_NULL(s.branch);
 	s.ahead_behind_flags = AHEAD_BEHIND_QUICK;
 	s.commit_template = 1;
 	s.colopts = 0;

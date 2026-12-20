@@ -61,6 +61,7 @@ HANDLE fastgit_index_owner(const char *path);
 int fastgit_prepare(int global_argc, const char **global_argv,
 		    int argc, const char **argv, int allow_client);
 int fastgit_writer_pending(void);
+void fastgit_before_builtin(struct repository *repo);
 void fastgit_before_write(struct repository *repo);
 
 #endif

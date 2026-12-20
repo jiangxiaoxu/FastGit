@@ -52,7 +52,7 @@ static const char *lookup_name;
 static lock_index_fn lock_index;
 static published_fn published;
 static recheck_fn recheck;
-static int writer;
+static enum { WRITER_NONE, WRITER_AT_SETUP, WRITER_IN_BUILTIN } writer;
 static int bypassed;
 static HANDLE index_protocol;
 static struct index_state *bound;
@@ -356,7 +356,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		    int argc, const char **argv, int allow_client)
 {
 	static wchar_t path[MAX_LONG_PATH];
-	int management, kind, index_query, reader;
+	int management, kind, index_query, reader, native_options;
 	const char *original = argv[0], *cmd;
 	HMODULE module;
 	prepare_fn prepare;
@@ -394,6 +394,14 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		       getenv("GIT_WORK_TREE") || getenv("GIT_COMMON_DIR")))
 		return -1;
 	management = !strcmp(cmd, "fastgit");
+	/* A filename or commit message can look like a help or dry-run
+	 * option. Prepare only the name and let the builtin start the writer. */
+	native_options = !strcmp(cmd, "add") || !strcmp(cmd, "stage") ||
+		!strcmp(cmd, "rm") || !strcmp(cmd, "mv") ||
+		!strcmp(cmd, "commit") || !strcmp(cmd, "checkout") ||
+		!strcmp(cmd, "restore");
+	if (native_options)
+		argc = 1;
 	if (!management) {
 		for (int i = 1; i < argc && strcmp(argv[i], "--"); i++)
 			if (!strcmp(argv[i], "-h") ||
@@ -448,7 +456,10 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		GetProcAddress(module, "fastgit_recheck_v1");
 	published = (published_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_published_v1");
-	writer = before_write && lock_index && published && recheck;
+	if (before_write && lock_index && published && recheck)
+		writer = native_options || !strcmp(cmd, "checkout-index") ||
+			!strcmp(cmd, "apply") || !strcmp(cmd, "am") ||
+			!strcmp(cmd, "rebase") ? WRITER_IN_BUILTIN : WRITER_AT_SETUP;
 	return -1;
 }
 
@@ -677,6 +688,12 @@ int fastgit_writer_pending(void)
 	return writer && before_write && !getenv("GIT_PAGER_IN_USE");
 }
 
+void fastgit_before_builtin(struct repository *repo)
+{
+	if (writer == WRITER_AT_SETUP)
+		fastgit_before_write(repo);
+}
+
 void fastgit_before_write(struct repository *repo)
 {
 	before_write_fn run = before_write;
@@ -726,6 +743,7 @@ static int __cdecl try_index(void *data)
 /* Interactive add has no single early lock. Never queue its editor. */
 void fastgit_wait_interactive(struct repository *repo)
 {
+	fastgit_before_write(repo);
 	if (writer && lock_index) {
 		const char *path = repo_get_index_file(repo);
 		int status = lock_index(path, NULL, NULL);
@@ -740,6 +758,8 @@ void fastgit_wait_interactive(struct repository *repo)
 void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run)
 {
+	if (!dry_run)
+		fastgit_before_write(repo);
 	if (!dry_run && writer && lock_index &&
 	    (!repo->index || !repo->index->initialized)) {
 		struct index_attempt attempt = { repo, lock, 0 };

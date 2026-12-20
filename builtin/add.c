@@ -546,15 +546,14 @@ int cmd_add(int argc,
 
 	if (patch_interactive)
 		add_interactive = 1;
-#ifdef WITH_FASTGIT
-	if (!show_only && (add_interactive || edit_interactive))
-		fastgit_wait_interactive(repo);
-#endif
 	if (add_interactive) {
 		if (show_only)
 			die(_("options '%s' and '%s' cannot be used together"), "--dry-run", "--interactive/--patch");
 		if (pathspec_from_file)
 			die(_("options '%s' and '%s' cannot be used together"), "--pathspec-from-file", "--interactive/--patch");
+#ifdef WITH_FASTGIT
+		fastgit_wait_interactive(repo);
+#endif
 		exit(interactive_add(repo, argv + 1, prefix, patch_interactive, &interactive_opts));
 	} else {
 		if (interactive_opts.context != -1)
@@ -568,6 +567,10 @@ int cmd_add(int argc,
 	if (edit_interactive) {
 		if (pathspec_from_file)
 			die(_("options '%s' and '%s' cannot be used together"), "--pathspec-from-file", "--edit");
+#ifdef WITH_FASTGIT
+		if (!show_only)
+			fastgit_wait_interactive(repo);
+#endif
 		return(edit_patch(repo, argc, argv, prefix));
 	}
 	argc--;
