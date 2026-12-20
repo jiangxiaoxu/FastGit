@@ -58,13 +58,13 @@ internal sealed class ActivityEntry(string kind, string command,
         }.Save(root);
     }
 
-    internal void Save(string root)
+    internal void Save(string root, FileIdentity? rootId = null)
     {
         try
         {
             byte[] line = JsonSerializer.SerializeToUtf8Bytes(this,
                 ActivityJson.Default.ActivityEntry);
-            ActivityLog.Append(root, line);
+            ActivityLog.Append(root, line, rootId);
         }
         catch (Exception) { } // Do not disturb the original request.
     }

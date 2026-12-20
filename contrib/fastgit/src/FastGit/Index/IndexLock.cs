@@ -16,6 +16,7 @@ internal static partial class IndexLock
     // pathspec input, hooks, or a request to the worktree service.
     internal sealed class NativeIndex(string path)
     {
+        internal string IndexPath => path;
         internal readonly Stopwatch Elapsed = new();
         internal bool Observed;
         internal bool TimedOut, Recovered;

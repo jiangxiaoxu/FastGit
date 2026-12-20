@@ -134,6 +134,21 @@ public sealed class CacheProtocolTests
     }
 
     [Fact]
+    public void WriterRequiresTheOriginalIndexPathInTheFirstFrame()
+    {
+        string path = Path.Combine(Root, "Index");
+        byte[] bytes = CacheProtocol.EncodeWriter(path);
+        var writer = new CacheHeader((int)ServiceCommand.Writer, bytes.Length);
+        Assert.True(writer.ValidRequest());
+        Assert.False((writer with { Length = 0 }).ValidRequest());
+        Assert.False((writer with { Length = CacheProtocol.RequestLimit + 1 }).ValidRequest());
+        Assert.False((writer with { Extra = 1 }).ValidRequest());
+        Assert.False((writer with { Token = Guid.NewGuid() }).ValidRequest());
+        Assert.Equal(path, CacheProtocol.DecodeWriter(bytes));
+        Assert.Throws<DecoderFallbackException>(() => CacheProtocol.DecodeWriter([0xff]));
+    }
+
+    [Fact]
     public void TrackedHitsRequireOneBitPerEntryAndNoDirtySection()
     {
         var tracked = Request(CacheKind.Tracked);

@@ -22,7 +22,28 @@ public sealed class ActivityLogTests : IDisposable
 	{
 		var store = new LogStore(Logs);
 		Add(store, temp.FullName, 1);
+		store.Append(temp.FullName, "{}"u8.ToArray(), FileIdentity.At(temp.FullName));
 		Assert.False(Directory.Exists(Logs));
+	}
+
+	[Fact]
+	public void QueuedEventsKeepTheOriginalWorktreeWhenItsPathIsReused()
+	{
+		var store = new LogStore(Logs);
+		string root = Root("main");
+		var id = FileIdentity.At(root);
+		Assert.NotNull(id);
+		Add(store, root, 1);
+		string moved = Path.Combine(temp.FullName, "moved");
+		Directory.Move(root, moved);
+		store.Append(root, Encoding.UTF8.GetBytes(Line(2)), id);
+		Assert.Empty(store.Tail(root, 3));
+		Directory.CreateDirectory(root);
+		Add(store, root, 3);
+		store.Append(root, Encoding.UTF8.GetBytes(Line(4)), id);
+
+		Assert.Equal([Line(1), Line(2), Line(4)], store.Tail(moved, 3));
+		Assert.Equal([Line(3)], store.Tail(root, 3));
 	}
 
 	[Fact]

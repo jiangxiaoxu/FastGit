@@ -77,7 +77,7 @@ public sealed class IndexRecoveryTests
             repo.ApplyChanges(new(false, false, false,
                 [new("other", ChangeKind.Added)], null, null));
             Assert.Null(repo.Begin(4, Lookup(view)));
-            Assert.Equal("/\0", repo.WriterHints()?.Utf8);
+            Assert.Equal("/\0", repo.WriterHints(view.IndexPath)?.Utf8);
             Assert.True(repo.Begin(4, Seed(view))!.Hit);
             Assert.False(repo.Publish(2, pending.Token, [3], []));
             var recovered = repo.Begin(4, view)!;
@@ -240,13 +240,14 @@ public sealed class IndexRecoveryTests
             var directory = repo.Begin(3, view)!;
 
             repo.ApplyChanges(new(false, true, false, [], null, null));
-            Assert.Equal("/\0", repo.WriterHints()?.Utf8);
+            Assert.Equal("/\0", repo.WriterHints(view.IndexPath)?.Utf8);
             repo.ApplyChanges(new(false, true, true,
                 [new("a", ChangeKind.Modified)], null, null));
             Assert.True(repo.Publish(2, pending.Token, records, []));
             Assert.False(repo.Publish(3, directory.Token, [1], []));
             Assert.Equal(new byte[] { 2 }, repo.Begin(4, tracked)!.Data);
-            Assert.Equal("a\0", repo.WriterHints()?.Utf8);
+            Assert.Null(repo.WriterHints(view.IndexPath + ".other"));
+            Assert.Equal("a\0", repo.WriterHints(view.IndexPath)?.Utf8);
 
             void Add(int position, string name)
             {

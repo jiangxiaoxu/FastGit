@@ -71,7 +71,7 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
 
     internal bool ValidRequest() => !Hit && !Refs && ((ServiceCommand)Code switch
     {
-        ServiceCommand.Begin => Token == default && Extra == 0 &&
+        ServiceCommand.Begin or ServiceCommand.Writer => Token == default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.RequestLimit,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
@@ -80,7 +80,7 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length <= CacheProtocol.RequestLimit,
         ServiceCommand.LfsLookup => Token == default && Extra == 0 &&
             Length is > 32 and <= CacheProtocol.RequestLimit,
-        ServiceCommand.Writer or ServiceCommand.Start or ServiceCommand.Stop or
+        ServiceCommand.Start or ServiceCommand.Stop or
             ServiceCommand.Stats or ServiceCommand.Doctor or ServiceCommand.DoctorJson or
             ServiceCommand.Invalidate => Length == 0 && Extra == 0 && Token == default,
         _ => false
@@ -120,6 +120,11 @@ internal static class CacheProtocol
     internal const int VersionSize = 88;
     private const int Prefix = sizeof(int) + VersionSize;
     private static readonly UTF8Encoding Utf8 = new(false, true);
+
+    // The writer can outlive a change of .git. Preserve the exact spelling
+    // it resolved before waiting for the lock or reading pathspecs.
+    internal static byte[] EncodeWriter(string indexPath) => Utf8.GetBytes(indexPath);
+    internal static string DecodeWriter(ReadOnlySpan<byte> data) => Utf8.GetString(data);
 
     // The index version has exactly the same layout at the Git/DLL
     // boundary. File IDs on ReFS require all 128 bits.

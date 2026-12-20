@@ -171,13 +171,12 @@ internal static unsafe partial class NativeClient
 
     private static void FetchHints(byte* hints, int capacity)
     {
+        publication = null;
         try
         {
-            if (capacity < 2 || writerRoot == null) return;
-            var signal = Service.WriterHints(writerRoot,
+            if (capacity < 2 || writerRoot == null || writerIndex == null) return;
+            publication = Service.WriterHints(writerRoot, writerIndex.IndexPath,
                 new Span<byte>(hints, capacity));
-            if (signal != null)
-                publication = signal;
         }
         catch (Exception) { } // Always leave execution to the builtin.
     }

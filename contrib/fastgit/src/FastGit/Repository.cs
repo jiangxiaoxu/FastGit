@@ -45,7 +45,9 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             }
             if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin, pid))
             {
-                if (probe) return null;
+                // A late reader may still name the index used before a
+                // .git file changed. Do not reattach it after the reset.
+                if (probe || target.IndexPath != IndexLock.DefaultIndex(root)) return null;
             }
             if (watch == null) StartWatching(target);
 
@@ -72,9 +74,11 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             switch (request.Kind)
             {
                 case CacheKind.Tracked:
-                    // Only the volume journal sees writes through a name
-                    // outside this tree. Never infer these from a watcher.
-                    if (!watch.HasJournal || watch.RootIdentity.Volume != version.Id.Volume)
+                    // Git checks each tracked file against the worktree
+                    // volume. A linked worktree's external index has its
+                    // own directory watch and independent version checks.
+                    if (!watch.HasJournal || target.RelativeIndex != null &&
+                        watch.RootIdentity.Volume != version.Id.Volume)
                     {
                         trackedMisses++;
                         BypassOnce(Bypass.Tracked, "tracked",
@@ -168,7 +172,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 fills.Take(pid, token, out var changed, out var delta) is not { } ticket)
                 return false;
             source = Source(ticket.Kind);
-            if (!ReadIndex(layout, version, out _))
+            if (checkIndex ? !ReadIndex(layout, version, out _) : !CurrentIndex(layout))
             {
                 reason = "index unavailable";
                 return false;

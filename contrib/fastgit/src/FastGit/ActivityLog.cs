@@ -9,8 +9,8 @@ internal static class ActivityLog
 {
 	private static readonly LogStore Logs = new();
 
-	internal static void Append(string root, byte[] json) =>
-		Logs.Append(root, json);
+	internal static void Append(string root, byte[] json, FileIdentity? rootId) =>
+		Logs.Append(root, json, rootId);
 
 	internal static string PathFor(string root) => Logs.PathFor(root);
 
@@ -53,9 +53,11 @@ internal sealed class LogStore(string? directory = null,
 		Convert.ToHexString(SHA256.HashData(
 			Encoding.UTF8.GetBytes(value)));
 
-	internal string PathFor(string root)
+	internal string PathFor(string root, FileIdentity? rootId = null)
 	{
-		string key = FileIdentity.At(root) is { } id
+		// Queued daemon events belong to the original worktree even if its
+		// path has disappeared or been reused before the writer runs.
+		string key = (rootId ?? FileIdentity.At(root)) is { } id
 			? $"{id.Volume:X16}{id.Id:X32}"
 			: Path.TrimEndingDirectorySeparator(
 				Path.GetFullPath(root)).ToUpperInvariant();
@@ -166,7 +168,7 @@ internal sealed class LogStore(string? directory = null,
 		return files;
 	}
 
-	internal void Append(string root, byte[] json)
+	internal void Append(string root, byte[] json, FileIdentity? rootId = null)
 	{
 		try
 		{
@@ -175,7 +177,7 @@ internal sealed class LogStore(string? directory = null,
 				json.AsSpan().ContainsAny(
 					(byte)'\r', (byte)'\n'))
 				return;
-			string path = PathFor(root);
+			string path = PathFor(root, rootId);
 			// A repository can contain LOCALAPPDATA. Don't let the log
 			// itself keep invalidating the directory view it describes.
 			if (RepositoryLayout.WorktreeInput(root, path) != null)

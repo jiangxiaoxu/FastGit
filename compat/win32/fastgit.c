@@ -26,6 +26,7 @@ struct cache_reply {
 	unsigned char token[16];
 	unsigned char *block;
 	int32_t len, dirty_len, hit, refs;
+	uint64_t worktree_volume;
 };
 
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
@@ -394,7 +395,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 			GetProcAddress(module, "fastgit_cache_free_v1");
 		if (cache_publish && cache_free && index_digest)
 			cache_begin = (begin_fn)(FARVOIDPROC)
-				GetProcAddress(module, "fastgit_cache_begin_v1");
+				GetProcAddress(module, "fastgit_cache_begin_v2");
 	}
 	if (reader) {
 		if (index_query)
@@ -514,7 +515,7 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	int ok = 0;
 
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct index_version) == 88);
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 40);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 48);
 	if (!root || key_len > INT_MAX ||
 	    !cache_begin(root, repo_get_git_dir(repo), repo_get_common_dir(repo),
 			 repo_get_index_file(repo), v, kind, key, key_len, &reply))
@@ -534,7 +535,8 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	view->dirty_len = reply.dirty_len;
 	view->hit = reply.hit;
 	view->refs = reply.refs;
-	view->volume = v->file.VolumeSerialNumber;
+	/* Linked worktrees can keep their index on a different volume. */
+	view->volume = reply.worktree_volume;
 	memcpy(view->token, reply.token, sizeof(view->token));
 	ok = 1;
 done:

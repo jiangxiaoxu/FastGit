@@ -268,7 +268,8 @@ function Assert-Rejected([string[]]$Command, $Before) {
 	}
 }
 
-function Test-DelayedPathspec([string]$Verb) {
+function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
+	[string]$Other) {
 	# Reuse the isolated reader's environment but keep stdin open.
 	$probe = @{}
 	$before = Get-HotReadStats {
@@ -284,9 +285,11 @@ function Test-DelayedPathspec([string]$Verb) {
 	$start = $probe.Start
 	$start.ArgumentList.Clear()
 	$command = $Verb, '--pathspec-from-file=-', '--pathspec-file-nul'
+	if ($Other) { $command += '-u' }
 	foreach ($arg in $command) { $start.ArgumentList.Add($arg) }
 	$ref = $bypass + @{ GIT_INDEX_FILE = "$sandbox/$Verb.index" }
-	[File]::Copy("$repo/.git/index", $ref.GIT_INDEX_FILE)
+	if ($Other) { $ref.GIT_INDEX_FILE = "$sandbox/retarget.index" }
+	[File]::Copy("$GitDir/index", $ref.GIT_INDEX_FILE)
 	$edit = "edited during $Verb"
 	$data = $utf8.GetBytes("late file`0" * 16384)
 	$writer = [Diagnostics.Process]::Start($start)
@@ -308,6 +311,21 @@ function Test-DelayedPathspec([string]$Verb) {
 		if ((Get-NativeText $query) -or $writer.HasExited) {
 			throw "Expected a hidden edit before $Verb received EOF"
 		}
+		if ($Other) {
+			# The waiting writer owns the original lock. A clean bitmap
+			# for the other index says nothing about 'late file'.
+			if (![File]::Exists("$GitDir/index.lock")) { throw 'Missing original lock' }
+			$link = [File]::ReadAllText("$repo/.git")
+			[File]::SetAttributes("$repo/.git", [FileAttributes]::Normal)
+			[File]::WriteAllText("$repo/.git", "gitdir: $Other`n")
+			$bytes = [File]::ReadAllBytes("$Other/index")
+			$null = Invoke-Program $git @('ls-files', '-mz')
+			$pending = Get-Stats
+			if (!$pending.watching -or $pending.indexEntries -ne 1 -or
+				($pending.journal -and $pending.cleanEntries -ne 1)) {
+				throw 'Expected the other index to verify only keep'
+			}
+		}
 		$writer.StandardInput.Close()
 		if (!$writer.WaitForExit(10000) -or !$out.Wait(5000) -or
 			!$err.Wait(5000)) {
@@ -327,7 +345,13 @@ function Test-DelayedPathspec([string]$Verb) {
 		$stdout.Dispose()
 		$stderr.Dispose()
 	}
-	if ([File]::Exists("$repo/.git/index.lock")) {
+	if ($Other) {
+		[File]::WriteAllText("$repo/.git", $link)
+		if (![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes("$Other/index"))) {
+			throw 'Delayed add changed the other index'
+		}
+	}
+	if ([File]::Exists("$GitDir/index.lock")) {
 		throw "$Verb left index.lock after reading pathspecs"
 	}
 	if (![File]::Exists("$repo/late file") -or
@@ -344,9 +368,33 @@ function Test-DelayedPathspec([string]$Verb) {
 	$got = Invoke-Program $git $list -Environment $bypass
 	Assert-ProgramEqual $got $want "staged entries after delayed $Verb"
 	Assert-Writer $pending "$Verb after pathspec EOF"
+	if ($Other) { return }
 	$reset = 'checkout', 'HEAD', '--', 'late file'
 	$null = Get-NativeText ($scan + $reset)
 	Initialize-FrozenIndex
+}
+
+function Test-RetargetedAdd([string]$Repo) {
+	[void][Directory]::CreateDirectory($repo)
+	$first = "$sandbox/first"
+	$other = "$sandbox/second".Replace('\', '/')
+	foreach ($name in 'keep', 'late file') {
+		[File]::WriteAllText("$repo/$name", 'base')
+		[File]::SetLastWriteTimeUtc("$repo/$name", $old)
+	}
+	$init = 'init', '-q', '--template=', '--separate-git-dir'
+	$null = Get-NativeText ($init + $other)
+	$null = Get-NativeText @('add', 'keep')
+	[File]::Delete("$repo/.git")
+	$null = Get-NativeText ($init + $first)
+	$null = Get-NativeText @('add', '--all')
+	$null = Get-NativeText @('-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
+		'commit', '-qm', 'base')
+	[File]::WriteAllText("$sandbox/frozen", ($hook -join "`n"))
+	[File]::AppendAllLines("$first/config", [string[]]@(
+		'[core]', 'fsmonitor = ../frozen', 'fsmonitorHookVersion = 2'))
+	Initialize-FrozenIndex
+	Test-DelayedPathspec 'add' $first $other
 }
 
 $sandbox = New-TestSandbox
@@ -712,7 +760,8 @@ try {
 	}
 
 	Test-WriterHints
+	Test-RetargetedAdd "$sandbox/retarget"
 	Write-Host 'Portable writer checks passed with frozen FSMonitor.'
 } finally {
-	Remove-TestSandbox @($repo)
+	Remove-TestSandbox @($repo, "$sandbox/retarget")
 }

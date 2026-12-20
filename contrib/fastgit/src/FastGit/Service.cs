@@ -63,10 +63,11 @@ internal static partial class Service
         }
     }
 
-    public static CacheReply? Begin(CacheRequest request)
+    public static CacheReply? Begin(CacheRequest request, out ulong worktreeVolume)
     {
         var reply = Exchange(request.Root, ServiceCommand.Begin,
-            CacheProtocol.Encode(request), default, out _, query: request);
+            CacheProtocol.Encode(request), default, out var endpoint, query: request);
+        worktreeVolume = endpoint.Volume;
         if (reply == null) return null;
         var header = reply.Header;
         if (reply.Extra is [.., not 0] ||
@@ -80,20 +81,20 @@ internal static partial class Service
         ReadOnlyMemory<byte> extra) =>
         Exchange(root, ServiceCommand.Publish, data, extra, out _, ticket) != null;
 
-    public static string? WriterHints(string root, Span<byte> output)
+    public static string? WriterHints(string root, string indexPath, Span<byte> output)
     {
         // Only a complete response may narrow the FSMonitor recheck.
         if (output.Length < 2) return null;
         output[0] = (byte)'/';
         output[1] = 0;
-        var reply = Exchange(root, ServiceCommand.Writer, default, default, out string name,
-            hintLimit: output.Length);
+        var reply = Exchange(root, ServiceCommand.Writer, CacheProtocol.EncodeWriter(indexPath),
+            default, out var endpoint, hintLimit: output.Length);
         if (reply == null || reply.Data is [.., not 0]) return null;
         reply.Data.CopyTo(output);
         // C reserves a final zero byte even for a full reply. A shorter
         // recheck must not expose bytes from a previous longer list.
         if (reply.Data.Length < output.Length) output[reply.Data.Length] = 0;
-        return name + ".published";
+        return endpoint.Name + ".published";
     }
 
     public static int? Call(Route route)
@@ -134,14 +135,15 @@ internal static partial class Service
     }
 
     private static Packet? Exchange(string root, ServiceCommand command, ReadOnlyMemory<byte> data,
-        ReadOnlyMemory<byte> extra, out string name, Guid ticket = default, CacheRequest? query = null,
-        int hintLimit = 0, string[]? args = null)
+        ReadOnlyMemory<byte> extra, out (string Name, ulong Volume) endpoint, Guid ticket = default,
+        CacheRequest? query = null, int hintLimit = 0, string[]? args = null)
     {
-        name = "";
+        endpoint = default;
         var header = new CacheHeader((int)command, data.Length, extra.Length, ticket);
         if (Git.InstallRoot == null || !header.ValidRequest() ||
             FileIdentity.At(root) is not { } rootId) return null;
-        name = Id(root, rootId);
+        string name = Id(root, rootId);
+        endpoint = (name, rootId.Volume);
         if (command == ServiceCommand.Stop) StopPreviousService(name, wait: true);
         bool clean = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
         bool probe = clean || command == ServiceCommand.Writer || query?.Kind == CacheKind.Lookup;
@@ -150,11 +152,11 @@ internal static partial class Service
         if (!canStart && !Running(name)) return null;
         // One small write on the hot path. Publish sends the supplied
         // buffers directly, without concatenating the large binary fields.
-        bool begin = clean || command == ServiceCommand.Begin;
-        byte[] request = new byte[RequestHeader + (begin ? data.Length : 0)];
+        bool inline = clean || command is ServiceCommand.Begin or ServiceCommand.Writer;
+        byte[] request = new byte[RequestHeader + (inline ? data.Length : 0)];
         header.Write(request);
         Build.Value.CopyTo(request, CacheHeader.Size);
-        if (begin) data.CopyTo(request.AsMemory(RequestHeader));
+        if (inline) data.CopyTo(request.AsMemory(RequestHeader));
 
         for (int attempt = 0; ; attempt++)
         {
@@ -197,7 +199,7 @@ internal static partial class Service
                 ? ServerProcess(serverPid) : null;
             var token = deadline.Token;
             pipe.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
-            if (!begin && data.Length != 0)
+            if (!inline && data.Length != 0)
                 pipe.WriteAsync(data, token).AsTask().GetAwaiter().GetResult();
             if (extra.Length != 0)
                 pipe.WriteAsync(extra, token).AsTask().GetAwaiter().GetResult();
@@ -364,7 +366,7 @@ internal static partial class Service
             EventResetMode.ManualReset, StopEventName(install, Environment.ProcessId));
         using var published = new EventWaitHandle(false,
             EventResetMode.AutoReset, name + ".published");
-        using var activity = new ActivityWriter(entry => entry.Save(root));
+        using var activity = new ActivityWriter(entry => entry.Save(root, rootId));
         using var repository = new Repository(root, activity.Enqueue);
         using var clean = new LfsCleanCache();
         var cleanVerification = new LfsVerification(() =>
@@ -513,7 +515,8 @@ internal static partial class Service
                     }
                 }
                 else if (command == ServiceCommand.Writer)
-                    reply = Packet.From(repository.WriterHints());
+                    reply = Packet.From(repository.WriterHints(CacheProtocol.DecodeWriter(
+                        Read(pipe, header.Length, deadline.Token))));
                 else
                 {
                     if (command == ServiceCommand.Invalidate) clean.Clear();

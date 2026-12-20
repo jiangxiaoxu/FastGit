@@ -83,12 +83,12 @@ internal static unsafe partial class NativeClient
         protected override void Dispose(bool disposing) { }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v1")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v2")]
     public static int CacheBegin(byte* worktree, byte* gitDir, byte* commonDir,
         byte* index, byte* version, int kind, byte* key, int keyLength, byte* reply)
     {
         if (reply == null) return 0;
-        var output = new Span<byte>(reply, 40);
+        var output = new Span<byte>(reply, 48);
         output.Clear();
         byte* block = null;
         try
@@ -103,7 +103,7 @@ internal static unsafe partial class NativeClient
                 DirectoryPath(commonDir), Path.GetFullPath(Argument(index), root),
                 CacheProtocol.ReadVersion(new(version, CacheProtocol.VersionSize)),
                 (CacheKind)kind, new ReadOnlySpan<byte>(key, keyLength).ToArray());
-            var cache = Service.Begin(request);
+            var cache = Service.Begin(request, out ulong worktreeVolume);
             if (cache == null) return 0;
 
             // Give Git one allocation with no managed pointers. Git can
@@ -122,6 +122,7 @@ internal static unsafe partial class NativeClient
             WriteInt32LittleEndian(output[28..], cache.Dirty.Length);
             WriteInt32LittleEndian(output[32..], cache.Hit ? 1 : 0);
             WriteInt32LittleEndian(output[36..], cache.Refs ? 1 : 0);
+            WriteUInt64LittleEndian(output[40..], worktreeVolume);
             return 1;
         }
         catch (Exception)

@@ -61,14 +61,17 @@ internal sealed partial class Repository
 
     // Hints only add checks to the writer's native FSMonitor result. Any
     // doubt about the index or a missing independent baseline forces '/'.
-    public Result? WriterHints()
+    public Result? WriterHints(string indexPath)
     {
         if (watch == null || index == null) return null;
         writerChecks++;
+        // Decline a different index. The caller retains its full recheck
+        // without waking this worktree's service for an unrelated write.
+        if (layout == null || layout.IndexPath != indexPath) return null;
         try
         {
             if (checkIndex || tracked is not { Count: > 0 } ||
-                !Drain(WatchRead.Writer) || !CurrentIndex(layout!)) return All();
+                !Drain(WatchRead.Writer) || !CurrentIndex(layout)) return All();
             return Result.Ok(EncodeWriterHints(tracked.UnverifiedPaths()));
         }
         catch (Exception e) when (Unavailable(e))

@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace FastGit;
 
 internal sealed partial class Repository
@@ -38,8 +40,35 @@ internal sealed partial class Repository
     {
         if (index == null || checkIndex) return false;
         using var file = OpenIndex(target, out var actual);
-        if (file == null || actual != version.Metadata) return RejectIndex();
+        if (file == null || actual != version.Metadata ||
+            version.Id.Volume != watch!.RootIdentity.Volume &&
+            !MatchesExternalIndex(file, target.IndexPath, version, index.Data))
+            return RejectIndex();
         return true;
+    }
+
+    // The worktree journal cannot see writes on another volume. Probes
+    // and publications lack a fresh digest from Git. Compare the bytes
+    // under the same read handle, then rule out a concurrent replacement.
+    internal static bool MatchesExternalIndex(FileStream file, string path,
+        IndexVersion version, ReadOnlySpan<byte> remaining)
+    {
+        if (remaining.Length != version.Length) return false;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Min(remaining.Length, 256 * 1024));
+        try
+        {
+            while (!remaining.IsEmpty)
+            {
+                var block = buffer.AsSpan(0, Math.Min(buffer.Length, remaining.Length));
+                file.ReadExactly(block);
+                if (!block.SequenceEqual(remaining[..block.Length])) return false;
+                remaining = remaining[block.Length..];
+            }
+            return FileIdentity.IndexVersionOf(file, version.HashLength) == version.Metadata &&
+                FileIdentity.At(path) == version.Id;
+        }
+        catch (Exception e) when (Unavailable(e)) { return false; }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     // The reader and the publisher each check identity on a real handle.
