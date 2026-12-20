@@ -30,6 +30,7 @@
 #include "hex.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
+#include "compat/win32/fastgit-lfs.h"
 #include "ewah/ewok.h"
 #include "preload-index.h"
 #endif
@@ -66,6 +67,8 @@ static const char *format;
 #ifdef WITH_FASTGIT
 static struct fastgit_listing *listing;
 static unsigned int listing_offset;
+static int lfs_scan;
+static char lfs_index_target[GIT_SHA256_HEXSZ + 1];
 #endif
 
 static const char *tag_cached = "";
@@ -413,8 +416,7 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 	struct strbuf fullname = STRBUF_INIT;
 #ifdef WITH_FASTGIT
 	struct bitmap *matches = NULL;
-	const char *request = getenv("FASTGIT_LFS_SPARSE");
-	int lfs_checkout = request && !strcmp(request, "1") &&
+	int lfs_checkout = lfs_scan &&
 		show_cached && show_sparse_dirs && format && !line_terminator &&
 		!strcmp(format, "%(objectmode) %(objecttype) %(objectname) %(objectsize)\t%(path)") &&
 		pathspec.nr == 1 &&
@@ -444,8 +446,13 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 #ifdef WITH_FASTGIT
 	/* Only this private -z scan advertises guarded refresh records.
 	 * A Git without this extension still receives ordinary pathnames. */
-	if (lfs_checkout)
-		printf("fastgit-lfs-index-v1%c", 0);
+	if (lfs_checkout) {
+		if (!*lfs_index_target)
+			die("incompatible Git LFS index protocol");
+		if (strcmp(lfs_index_target, fastgit_lfs_index_target(repo)))
+			die("LFS index target changed during scan");
+		printf("fastgit-lfs-index-v2 %s%c", lfs_index_target, 0);
+	}
 	if (listing)
 		match_flags = CE_MATCH_IGNORE_FSMONITOR;
 	/* prune_index() leaves full names in a shorter, sorted index. Use
@@ -663,6 +670,9 @@ int cmd_ls_files(int argc,
 		 struct repository *repo)
 {
 	int require_work_tree = 0, show_tag = 0, i;
+#ifdef WITH_FASTGIT
+	const char *lfs_request;
+#endif
 	char *max_prefix;
 	struct dir_struct dir = DIR_INIT;
 	struct pattern_list *pl;
@@ -748,6 +758,19 @@ int cmd_ls_files(int argc,
 		prefix_len = strlen(prefix);
 	repo_config(repo, git_default_config, NULL);
 
+#ifdef WITH_FASTGIT
+	/* Reading the index can run an FSMonitor hook. Never label its
+	 * entries with the destination found only after that read. */
+	lfs_request = getenv("FASTGIT_LFS_SPARSE");
+	lfs_scan = lfs_request && !strcmp(lfs_request, "1");
+	if (lfs_scan) {
+		const char *version = getenv("FASTGIT_LFS_INDEX");
+
+		if (version && !strcmp(version, "2"))
+			memcpy(lfs_index_target, fastgit_lfs_index_target(repo),
+			       sizeof(lfs_index_target));
+	}
+#endif
 	if (repo_read_index(repo) < 0)
 		die("index file corrupt");
 

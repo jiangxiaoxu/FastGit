@@ -87,27 +87,23 @@ index 9c799bd69e6c..365c204b1eb9 100644
 +	}
 +	// Only checkout and pull use this scan. Select stage 0 and filter
 +	// skip-worktree in one index snapshot, before any pointer is queued.
-+	cmd.Env = append(cmd.Environ(), "FASTGIT_LFS_SPARSE=1")
++	cmd.Env = append(cmd.Environ(), "FASTGIT_LFS_SPARSE=1", "FASTGIT_LFS_INDEX=2")
 +	return cmd, nil
  }
  
  func ResolveRef(ref string) (*Ref, error) {
-@@ -641,8 +649,16 @@ func RewriteLocalPathAsURL(path string) string {
+@@ -641,8 +649,12 @@ func RewriteLocalPathAsURL(path string) string {
  	return fmt.Sprintf("file://%s%s", slash, filepath.ToSlash(path))
  }
  
 -func UpdateIndexFromStdin() (*subprocess.Cmd, error) {
 -	return git("update-index", "-q", "--refresh", "--stdin")
-+func UpdateIndexFromStdin(guard bool) (*subprocess.Cmd, error) {
-+	if !guard {
++func UpdateIndexFromStdin(target string) (*subprocess.Cmd, error) {
++	if target == "" {
 +		return git("update-index", "-q", "--refresh", "--stdin")
 +	}
-+	cmd, err := git("update-index", "-q", "--unmerged", "--refresh", "-z", "--stdin")
-+	if err != nil {
-+		return nil, err
-+	}
-+	cmd.Env = append(cmd.Environ(), "FASTGIT_LFS_INDEX=1")
-+	return cmd, nil
++	// An older Git must reject this before interpreting records as paths.
++	return git("update-index", "--fastgit-lfs-index-v2="+target)
  }
  
  // RecentBranches returns branches with commit dates on or after the given date/time
@@ -115,7 +111,15 @@ diff --git a/git/ls_tree_scanner.go b/git/ls_tree_scanner.go
 index 97d50127fa35..bcc452a8ae8b 100644
 --- a/git/ls_tree_scanner.go
 +++ b/git/ls_tree_scanner.go
-@@ -10,21 +10,25 @@ import (
+@@ -3,6 +3,7 @@ package git
+ import (
+ 	"bufio"
+ 	"bytes"
++	"errors"
+ 	"io"
+ 	"strconv"
+ 	"strings"
+@@ -10,21 +11,26 @@ import (
  
  // An entry from ls-tree or rev-list including a blob sha and tree path
  type TreeBlob struct {
@@ -123,11 +127,11 @@ index 97d50127fa35..bcc452a8ae8b 100644
 -	Size     int64
 -	Mode     int32
 -	Filename string
-+	Oid       string
-+	Size      int64
-+	Mode      int32
-+	IndexMode int32
-+	Filename  string
++	Oid         string
++	Size        int64
++	Mode        int32
++	IndexTarget string
++	Filename    string
  }
  
  type LsTreeScanner struct {
@@ -136,7 +140,8 @@ index 97d50127fa35..bcc452a8ae8b 100644
 +	s           *bufio.Scanner
 +	tree        *TreeBlob
 +	checkHeader bool
-+	guardIndex  bool
++	indexTarget string
++	headerErr   error
  }
  
 -func NewLsTreeScanner(r io.Reader) *LsTreeScanner {
@@ -149,16 +154,19 @@ index 97d50127fa35..bcc452a8ae8b 100644
  }
  
  func (s *LsTreeScanner) TreeBlob() *TreeBlob {
-@@ -32,7 +36,7 @@ func (s *LsTreeScanner) TreeBlob() *TreeBlob {
+@@ -32,7 +38,10 @@ func (s *LsTreeScanner) TreeBlob() *TreeBlob {
  }
  
  func (s *LsTreeScanner) Err() error {
 -	return nil
++	if s.headerErr != nil {
++		return s.headerErr
++	}
 +	return s.s.Err()
  }
  
  func (s *LsTreeScanner) Scan() bool {
-@@ -43,6 +47,18 @@ func (s *LsTreeScanner) Scan() bool {
+@@ -43,6 +52,23 @@ func (s *LsTreeScanner) Scan() bool {
  
  func (s *LsTreeScanner) next() (*TreeBlob, bool) {
  	hasNext := s.s.Scan()
@@ -166,8 +174,13 @@ index 97d50127fa35..bcc452a8ae8b 100644
 +	// A stock Git starts with a normal record, which must not be lost.
 +	if s.checkHeader {
 +		s.checkHeader = false
-+		if hasNext && string(s.s.Bytes()) == "fastgit-lfs-index-v1" {
-+			s.guardIndex = true
++		if hasNext && bytes.HasPrefix(s.s.Bytes(), []byte("fastgit-lfs-index-")) {
++			target, ok := strings.CutPrefix(s.s.Text(), "fastgit-lfs-index-v2 ")
++			if !ok || len(target) != 64 || strings.Trim(target, "0123456789abcdef") != "" {
++				s.headerErr = errors.New("invalid or incompatible Git LFS index header")
++				return nil, false
++			}
++			s.indexTarget = target
 +			hasNext = s.s.Scan()
 +		}
 +	}
@@ -177,20 +190,16 @@ index 97d50127fa35..bcc452a8ae8b 100644
  	line := s.s.Text()
  	parts := strings.SplitN(line, "\t", 2)
  	if len(parts) < 2 {
-@@ -70,7 +86,11 @@ func (s *LsTreeScanner) next() (*TreeBlob, bool) {
+@@ -70,7 +96,7 @@ func (s *LsTreeScanner) next() (*TreeBlob, bool) {
  
  	oid := attrs[2]
  	filename := parts[1]
 -	return &TreeBlob{Oid: oid, Size: sz, Mode: int32(mode), Filename: filename}, hasNext
-+	t := &TreeBlob{Oid: oid, Size: sz, Mode: int32(mode), Filename: filename}
-+	if s.guardIndex {
-+		t.IndexMode = t.Mode
-+	}
-+	return t, true
++	return &TreeBlob{Oid: oid, Size: sz, Mode: int32(mode), Filename: filename, IndexTarget: s.indexTarget}, true
  }
  
  func scanNullLines(data []byte, atEOF bool) (advance int, token []byte, err error) {
-@@ -83,9 +103,9 @@ func scanNullLines(data []byte, atEOF bool) (advance int, token []byte, err erro
+@@ -83,9 +109,9 @@ func scanNullLines(data []byte, atEOF bool) (advance int, token []byte, err erro
  		return i + 1, data[0:i], nil
  	}
  
@@ -214,7 +223,7 @@ index 4d569d1a886d..6bdf775da42b 100644
  	"strings"
  	"testing"
  
-@@ -23,14 +24,47 @@ func assertScannerDone(t *testing.T, scanner genericScanner) {
+@@ -23,14 +24,54 @@ func assertScannerDone(t *testing.T, scanner genericScanner) {
  }
  
  func TestLsTreeParser(t *testing.T) {
@@ -235,36 +244,43 @@ index 4d569d1a886d..6bdf775da42b 100644
 +}
 +
 +func TestFastGitIndexHeader(t *testing.T) {
-+	const header = "fastgit-lfs-index-v1\x00"
++	target := strings.Repeat("a", 64)
++	header := "fastgit-lfs-index-v2 " + target + "\x00"
 +	const row = "100755 blob d899f6551a51cf19763c5955c7a06a2726f018e9 42\tone,two\x00"
 +	for _, tc := range []struct {
-+		input string
-+		index bool
-+		modes []int32
++		input   string
++		index   bool
++		targets []string
 +	}{
-+		{header + row + row, true, []int32{0100755, 0100755}},
-+		{row, true, []int32{0}},
-+		{row + header + row, true, []int32{0, 0}},
-+		{header + row, false, []int32{0}},
++		{header + row + row, true, []string{target, target}},
++		{row, true, []string{""}},
++		{row + header + row, true, []string{"", ""}},
++		{header + row, false, []string{""}},
 +		{header, true, nil},
 +	} {
 +		scanner := NewLsTreeScanner(strings.NewReader(tc.input), tc.index)
-+		var modes []int32
++		var targets []string
 +		for scanner.Scan() {
 +			if blob := scanner.TreeBlob(); blob != nil {
 +				assert.Equal(t, "one,two", blob.Filename)
-+				modes = append(modes, blob.IndexMode)
++				assert.Equal(t, int32(0o100755), blob.Mode)
++				targets = append(targets, blob.IndexTarget)
 +			}
 +		}
 +		assert.NoError(t, scanner.Err())
-+		assert.Equal(t, tc.modes, modes)
++		assert.Equal(t, tc.targets, targets)
++	}
++	for _, bad := range []string{"fastgit-lfs-index-v1", "fastgit-lfs-index-v2 ", "fastgit-lfs-index-v2 " + strings.Repeat("z", 64)} {
++		scanner := NewLsTreeScanner(strings.NewReader(bad+"\x00"+row), true)
++		assert.False(t, scanner.Scan())
++		assert.Error(t, scanner.Err())
 +	}
 +}
 +
  func assertNextTreeBlob(t *testing.T, scanner *LsTreeScanner, oid, filename string) {
  	assertNextScan(t, scanner)
  	b := scanner.TreeBlob()
-@@ -40,11 +74,11 @@ func assertNextTreeBlob(t *testing.T, scanner *LsTreeScanner, oid, filename stri
+@@ -40,11 +81,11 @@ func assertNextTreeBlob(t *testing.T, scanner *LsTreeScanner, oid, filename stri
  }
  
  func BenchmarkLsTreeParser(b *testing.B) {
@@ -364,7 +380,7 @@ index d7cd1df32084..8e8259c84c35 100644
  
  			if p := scanner.Pointer(); p != nil {
  				p.Name = t.Filename
-+				p.IndexMode = t.IndexMode
++				p.IndexMode, p.IndexTarget = t.Mode, t.IndexTarget
  				pointers <- p
  			}
 -
@@ -606,7 +622,7 @@ diff --git a/lfs/scanner.go b/lfs/scanner.go
 index bd9a41595361..e5fe3d4ee549 100644
 --- a/lfs/scanner.go
 +++ b/lfs/scanner.go
-@@ -23,10 +23,11 @@ const (
+@@ -23,10 +23,12 @@ const (
  // and the file name associated with the object, taken from the
  // rev-list output.
  type WrappedPointer struct {
@@ -614,15 +630,16 @@ index bd9a41595361..e5fe3d4ee549 100644
 -	Name    string
 -	SrcName string
 -	Status  string
-+	Sha1      string
-+	Name      string
-+	SrcName   string
-+	Status    string
-+	IndexMode int32 // Nonzero only after the guarded ls-files header.
++	Sha1        string
++	Name        string
++	SrcName     string
++	Status      string
++	IndexMode   int32
++	IndexTarget string // Empty for ordinary Git.
  	*Pointer
  }
  
-@@ -95,10 +96,11 @@ func NewStringChannelWrapper(stringChan <-chan string, errorChan <-chan error) *
+@@ -95,10 +97,11 @@ func NewStringChannelWrapper(stringChan <-chan string, errorChan <-chan error) *
  type TreeBlobChannelWrapper struct {
  	*tools.BaseChannelWrapper
  	Results <-chan git.TreeBlob

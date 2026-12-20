@@ -164,29 +164,56 @@ void fastgit_initialize(void)
 	index_protocol = index_event(name);
 }
 
-static HANDLE index_owner_event(const char *path, int len)
+int fastgit_index_parent_id(const char *path, int len, FILE_ID_INFO *id, int *legacy)
 {
 	wchar_t parent[MAX_LONG_PATH];
 	DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-	FILE_ID_INFO id;
-	uint64_t halves[2];
 	int root = offset_1st_component(path);
 	HANDLE dir;
 	BOOL ok;
-	char name[96];
 
 	if (len < root)
 		len = root;
 	if (xutftowcs_path_ex(parent, path, MAX_LONG_PATH, len, MAX_PATH,
 			      are_long_paths_enabled()) < 0)
-		return NULL;
+		return 0;
 	dir = CreateFileW(parent, 0, share, NULL, OPEN_EXISTING,
 			  FILE_FLAG_BACKUP_SEMANTICS, NULL);
 	if (dir == INVALID_HANDLE_VALUE)
-		return NULL;
-	ok = GetFileInformationByHandleEx(dir, FileIdInfo, &id, sizeof(id));
+		return 0;
+	ok = GetFileInformationByHandleEx(dir, FileIdInfo, id, sizeof(*id));
+	/* Owner events require a full ID. LFS can distinguish a legacy ID
+	 * on a filesystem that does not implement FileIdInfo. */
+	if (legacy) {
+		DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+
+		*legacy = 0;
+		if (error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_FUNCTION ||
+		    error == ERROR_NOT_SUPPORTED) {
+			BY_HANDLE_FILE_INFORMATION info;
+
+			if (GetFileInformationByHandle(dir, &info)) {
+				uint64_t file = ((uint64_t)info.nFileIndexHigh << 32) |
+						info.nFileIndexLow;
+				memset(id, 0, sizeof(*id));
+				id->VolumeSerialNumber = info.dwVolumeSerialNumber;
+				memcpy(id->FileId.Identifier, &file, sizeof(file));
+				*legacy = 1;
+				ok = TRUE;
+			}
+		}
+	}
 	CloseHandle(dir);
-	if (!ok)
+	return ok;
+}
+
+static HANDLE index_owner_event(const char *path, int len)
+{
+	FILE_ID_INFO id;
+	uint64_t halves[2];
+	char name[96];
+
+	if (!fastgit_index_parent_id(path, len, &id, NULL))
 		return NULL;
 
 	/* Match FileIdentity's little-endian UInt128 on Windows. */

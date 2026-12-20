@@ -436,7 +436,7 @@ new file mode 100644
 index 000000000000..f7d51524aadf
 --- /dev/null
 +++ b/commands/fastgit_checkout_test.go
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,298 @@
 +package commands
 +
 +import (
@@ -677,16 +677,15 @@ index 000000000000..f7d51524aadf
 +		{0o100755, sha256, "x\ty\nz", "100755," + sha256 + ",x\ty\nz\x00"},
 +	} {
 +		input := &checkoutIndexBuffer{}
-+		i := &gitIndexer{guard: tc.mode != 0, input: input, wait: func() error { return nil }}
-+		p := &lfs.WrappedPointer{IndexMode: tc.mode, Sha1: tc.oid, Name: tc.name}
-+		require.NoError(t, i.Add(p, nil))
-+		if tc.mode == 0 {
-+			p.IndexMode = 0o100644
-+		} else {
-+			p.IndexMode = 0
++		i := &gitIndexer{input: input, wait: func() error { return nil }}
++		if tc.mode != 0 {
++			i.target = strings.Repeat("a", 64)
 +		}
++		p := &lfs.WrappedPointer{IndexTarget: i.target, IndexMode: tc.mode, Sha1: tc.oid, Name: tc.name}
++		require.NoError(t, i.Add(p, nil))
++		p.IndexTarget = strings.Repeat("b", 64)
 +		require.ErrorContains(t, i.Add(p, nil), "protocol")
-+		p.IndexMode = tc.mode
++		p.IndexTarget = i.target
 +		require.NoError(t, i.Add(p, nil))
 +		require.NoError(t, i.Close())
 +		require.Equal(t, tc.want+tc.want, input.String())
@@ -937,7 +936,7 @@ index 923217afdcfb..5f385235f147 100644
  }
  
  type noOpCheckout struct {
-@@ -175,45 +241,110 @@ func (c *noOpCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
+@@ -175,45 +241,109 @@ func (c *noOpCheckout) RunToPath(p *lfs.WrappedPointer, path string) error {
  	return nil
  }
  
@@ -957,7 +956,7 @@ index 923217afdcfb..5f385235f147 100644
 -	output bytes.Buffer
 -	mu     sync.Mutex
 +	fastGit          bool
-+	guard            bool
++	target           string
 +	record           []byte
 +	largeFileWarning bool
 +	proofs           fastGitIndex
@@ -969,8 +968,8 @@ index 923217afdcfb..5f385235f147 100644
 +	mu               sync.Mutex
 +}
 +
-+func (i *gitIndexer) start(guard bool) error {
-+	cmd, err := git.UpdateIndexFromStdin(guard)
++func (i *gitIndexer) start(target string) error {
++	cmd, err := git.UpdateIndexFromStdin(target)
 +	if err != nil {
 +		return err
 +	}
@@ -980,7 +979,7 @@ index 923217afdcfb..5f385235f147 100644
 +	if err != nil {
 +		return err
 +	}
-+	if guard && i.fastGit {
++	if target != "" && i.fastGit {
 +		if token := i.proofs.open(); token != "" {
 +			// ExecCommand caches its environment across children.
 +			cmd.Env = append(cmd.Environ(), token)
@@ -991,7 +990,7 @@ index 923217afdcfb..5f385235f147 100644
 +		i.proofs.close()
 +		return err
 +	}
-+	i.guard, i.wait, i.input = guard, cmd.Wait, stdin
++	i.target, i.wait, i.input = target, cmd.Wait, stdin
 +	return nil
  }
  
@@ -1006,9 +1005,8 @@ index 923217afdcfb..5f385235f147 100644
 -		// Fire up the update-index command
 -		cmd, err := git.UpdateIndexFromStdin()
 -		if err != nil {
-+	guard := p.IndexMode != 0
 +	if i.wait == nil && !i.closed {
-+		if err := i.start(guard); err != nil {
++		if err := i.start(p.IndexTarget); err != nil {
 +			i.closed = true
 +			if dst != nil {
 +				dst.Close()
@@ -1031,7 +1029,7 @@ index 923217afdcfb..5f385235f147 100644
 +		return nil
 +	}
 +
-+	if guard != i.guard {
++	if p.IndexTarget != i.target {
 +		if dst != nil {
 +			dst.Close()
  		}
@@ -1041,11 +1039,11 @@ index 923217afdcfb..5f385235f147 100644
  	}
  
 -	i.input.Write([]byte(path + "\n"))
-+	// Only a cooperating ls-files supplies IndexMode. Give update-index
++	// Only a cooperating ls-files supplies IndexTarget. Give update-index
 +	// the scanned mode and Git blob ID to check under the index lock.
 +	record := i.record[:0]
 +	end := byte('\n')
-+	if guard {
++	if i.target != "" {
 +		record = strconv.AppendInt(record, int64(p.IndexMode), 8)
 +		record = append(record, ',')
 +		record = append(record, p.Sha1...)
@@ -1070,7 +1068,7 @@ index 923217afdcfb..5f385235f147 100644
  	return nil
  }
  
-@@ -225,13 +356,20 @@ func (i *gitIndexer) Close() error {
+@@ -225,13 +355,20 @@ func (i *gitIndexer) Close() error {
  	i.mu.Lock()
  	defer i.mu.Unlock()
  

@@ -1008,8 +1008,10 @@ int cmd_update_index(int argc,
 	struct repository *r = the_repository;
 	struct odb_transaction *transaction;
 #ifdef WITH_FASTGIT
-	const char *lfs_request = getenv("FASTGIT_LFS_INDEX");
-	int lfs_checkout;
+	const char *lfs_target = NULL;
+	const char *lfs_args[] = {
+		"update-index", "-q", "--unmerged", "--refresh", "-z", "--stdin", NULL
+	};
 #endif
 	struct option options[] = {
 		OPT_BIT('q', NULL, &refresh_args.flags,
@@ -1190,15 +1192,24 @@ int cmd_update_index(int argc,
 
 	the_repository->index->updated_skipworktree = 1;
 #ifdef WITH_FASTGIT
-	lfs_checkout = lfs_request && !strcmp(lfs_request, "1") &&
-		argc == 6 && !prefix_length && !strcmp(argv[1], "-q") &&
-		!strcmp(argv[2], "--unmerged") && !strcmp(argv[3], "--refresh") &&
-		!strcmp(argv[4], "-z") && !strcmp(argv[5], "--stdin");
-	if (lfs_checkout && newfd < 0)
-		unable_to_lock_die(repo_get_index_file(r), lock_error);
-	/* With core.ignoreStat, refresh preserves a cleared CE_VALID bit. */
-	if (lfs_checkout && !assume_unchanged && getenv("FASTGIT_LFS_REFRESH"))
-		refresh_args.lfs = fastgit_lfs_index_begin();
+	/* A v1 producer can outlive a hot update. Never parse its records as
+	 * ordinary paths. Only the exact private v2 invocation supplies a target. */
+	if (argc == 2 && skip_prefix(argv[1], "--fastgit-lfs-index-v2=", &lfs_target)) {
+		if (newfd < 0)
+			unable_to_lock_die(repo_get_index_file(r), lock_error);
+		if (prefix_length || strcmp(lfs_target, fastgit_lfs_index_target(r)))
+			die("LFS index target changed during checkout");
+		argv = lfs_args;
+		argc = ARRAY_SIZE(lfs_args) - 1;
+		/* With core.ignoreStat, refresh preserves a cleared CE_VALID bit. */
+		if (!assume_unchanged && getenv("FASTGIT_LFS_REFRESH"))
+			refresh_args.lfs = fastgit_lfs_index_begin();
+	} else if (getenv("FASTGIT_LFS_INDEX") && argc == ARRAY_SIZE(lfs_args) - 1 &&
+		   !strcmp(argv[1], "-q") && !strcmp(argv[2], "--unmerged") &&
+		   !strcmp(argv[3], "--refresh") && !strcmp(argv[4], "-z") &&
+		   !strcmp(argv[5], "--stdin")) {
+		die("incompatible Git LFS index protocol");
+	}
 #endif
 
 	/*
@@ -1292,13 +1303,13 @@ int cmd_update_index(int argc,
 
 		setup_work_tree(the_repository);
 #ifdef WITH_FASTGIT
-		if (lfs_checkout)
+		if (lfs_target)
 			getline_fn = read_lfs_record;
 #endif
 		while (getline_fn(&buf, stdin) != EOF) {
 			char *p;
 #ifdef WITH_FASTGIT
-			if (lfs_checkout) {
+			if (lfs_target) {
 				update_lfs_path(buf.buf, refresh_args.lfs);
 				continue;
 			}

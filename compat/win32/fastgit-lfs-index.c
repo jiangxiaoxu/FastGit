@@ -1,6 +1,7 @@
 #define USE_THE_REPOSITORY_VARIABLE
 
 #include "../../git-compat-util.h"
+#include "../../abspath.h"
 #include "../../hash.h"
 #include "../../hex.h"
 #include "../../object-file.h"
@@ -10,6 +11,41 @@
 #include "../../trace2.h"
 #include "fastgit.h"
 #include "fastgit-lfs.h"
+
+/* Bind a scan to Git's resolved destinations, not the index contents.
+ * Unrelated entries may be staged while LFS is downloading. */
+const char *fastgit_lfs_index_target(struct repository *repo)
+{
+	const char *paths[] = {
+		repo_get_work_tree(repo), repo_get_git_dir(repo),
+		repo_get_common_dir(repo)
+	};
+	const char *index, *sep;
+	FILE_ID_INFO parent;
+	int legacy;
+	const struct git_hash_algo *algo = &hash_algos[GIT_HASH_SHA256];
+	struct git_hash_ctx ctx;
+	unsigned char digest[GIT_SHA256_RAWSZ];
+
+	if (!paths[0])
+		die("LFS index refresh requires a worktree");
+	git_hash_init(&ctx, algo);
+	for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
+		const char *path = absolute_path(paths[i]);
+		git_hash_update(&ctx, path, strlen(path) + 1);
+	}
+	/* Replacing an index is normal. Replacing its parent under the
+	 * same pathname must not redirect a pending refresh. */
+	index = absolute_path(repo_get_index_file(repo));
+	sep = find_last_dir_sep(index);
+	if (!sep || !fastgit_index_parent_id(index, sep - index, &parent, &legacy))
+		die("cannot identify LFS index directory");
+	git_hash_update(&ctx, index, strlen(index) + 1);
+	git_hash_update(&ctx, &legacy, sizeof(legacy));
+	git_hash_update(&ctx, &parent, sizeof(parent));
+	git_hash_final(digest, &ctx);
+	return hash_to_hex_algop(digest, algo);
+}
 
 /* The matching Git LFS keeps its output open without write or delete
  * sharing. Each slot describes exactly one ordinary update-index stdin
