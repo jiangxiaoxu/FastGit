@@ -63,6 +63,51 @@ function Test-ShortDirectory([string]$Repo) {
     $null = Invoke-Program $client @('fastgit', 'stop')
 }
 
+function Test-DistributedCloses([string]$Repo, [string[]]$Query) {
+    $before = Get-Stats
+    if (!$before.journal) { return }
+
+    function Assert-Modified([int]$Count) {
+        [IO.File]::WriteAllText($trace, '')
+        $actual = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
+        Assert-ProgramEqual $actual (Invoke-Native ($scan + $status + '-uno')) "distributed edits ($Count)"
+        if ($utf8.GetString($actual.Stdout).Split([char]0).Length -ne $Count + 1 -or
+            (Get-FastGitTraceValue $trace 'tracked/checked') -ne $Count -or
+            (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1026 - $Count) {
+            throw "Expected only $Count modified files to be checked"
+        }
+    }
+
+    # Drain the two notifications before closing the handles. ReFS can
+    # report their CLOSE records with no new notification in the next batch.
+    $paths = foreach ($n in 2..132) { "$repo/Assets/Models/Group-$n/edited.uasset" }
+    $writers = @()
+    try {
+        foreach ($path in $paths[0, 1]) {
+            $writer = [IO.FileStream]::new($path, 'Open', 'Write', 'ReadWrite,Delete', 1)
+            $writers += $writer
+            $writer.Position = $writer.Length
+            $writer.WriteByte(43)
+            $writer.Flush($true)
+        }
+        Assert-Modified 2
+    } finally {
+        foreach ($writer in $writers) { $writer.Dispose() }
+    }
+    # Cross the 128-event shortcut threshold with independent parents.
+    foreach ($path in $paths[2..130]) { [IO.File]::WriteAllText($path, 'new data') }
+    Assert-Modified 131
+    $after = Get-Stats
+    if ($after.pid -ne $before.pid -or $after.overflows -ne $before.overflows -or $after.cleanEntries -ne 895) {
+        throw "Lost clean siblings after delayed closes. $($after | ConvertTo-Json -Compress)"
+    }
+    foreach ($path in $paths) {
+        [IO.File]::WriteAllText($path, 'base')
+        [IO.File]::SetLastWriteTimeUtc($path, $old)
+    }
+    Write-Host "ReFS delayed closes and 129 edits retained $($after.cleanEntries) clean entries."
+}
+
 function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
     $query = @('-c', 'core.fscache=true') + $readOnly
     $index = "$repo/.git/index"
@@ -122,6 +167,13 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             ($step -eq 'partial' -and (Get-FastGitTraceValue $trace 'directory/reused') -lt 1) -or
             ($step -eq 'hot' -and (Get-FastGitTraceValue $trace 'directory/hit') -ne 1)) {
             throw "Expected $step directory reuse without prefetch"
+        }
+    }
+    if (!$Shared -and [IO.DriveInfo]::new($repo).DriveFormat -eq 'ReFS') {
+        Test-DistributedCloses $repo $tracked
+        if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+            ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
+            throw 'Distributed closes changed the index'
         }
     }
     [IO.File]::Delete($extra)

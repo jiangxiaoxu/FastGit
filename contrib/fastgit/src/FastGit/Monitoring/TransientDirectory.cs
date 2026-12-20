@@ -10,11 +10,11 @@ internal sealed unsafe partial class JournalFence
         out ParentId failed)
     {
         failed = candidates[0];
-        GapDetail = "transient input unavailable";
+        GapDetail = GapDetailCode.TransientInputUnavailable;
         if (_layout == null || VolumeFormat != "ReFS") return false;
         if (budget.Expired)
         {
-            GapDetail = "transient time limit";
+            GapDetail = GapDetailCode.TransientTimeLimit;
             return false;
         }
         if (FileIdentity.At(_root) is not { } root ||
@@ -62,13 +62,13 @@ internal sealed unsafe partial class JournalFence
     internal static bool VerifyTransientDirectories(IReadOnlyList<ParentId> candidates,
         Watermark start, Watermark end, ReadBudget budget, HashSet<UInt128> anchors,
         Func<long, ReadOnlyMemory<byte>> read, Func<UInt128, bool> outside,
-        Func<Watermark?> query, out ParentId failed, out string? detail)
+        Func<Watermark?> query, out ParentId failed, out GapDetailCode? detail)
     {
         failed = default;
-        detail = "transient input unavailable";
+        detail = GapDetailCode.TransientInputUnavailable;
         if (candidates.Count == 0 || start.Next < 0 ||
             !end.Covers(start)) return false;
-        detail = "transient history mismatch";
+        detail = GapDetailCode.TransientHistoryMismatch;
         var members = new Dictionary<UInt128, TransientHistory>();
         var outers = new Dictionary<UInt128, ParentId>();
         foreach (var id in candidates)
@@ -88,7 +88,7 @@ internal sealed unsafe partial class JournalFence
         int limit = budget.ReplayPages;
         ParentId problem = candidates[0];
         bool missingBirth = false;
-        string? conflict = null;
+        GapDetailCode? conflict = null;
         long first = start.Next, position = first;
         if (!Replay(end.Next, out failed, out detail))
         {
@@ -112,14 +112,14 @@ internal sealed unsafe partial class JournalFence
             if (members[id.Value].Step != 7)
             {
                 failed = id;
-                detail = "transient history mismatch";
+                detail = GapDetailCode.TransientHistoryMismatch;
                 return false;
             }
         foreach (var (outer, id) in outers)
             if (!InTime(out detail) || !outside(outer))
             {
                 failed = id;
-                detail ??= "delete parent unavailable";
+                detail ??= GapDetailCode.DeleteParentUnavailable;
                 return false;
             }
         if (!InTime(out detail) || Recheck(end, out detail) is not { } mark) return false;
@@ -129,7 +129,7 @@ internal sealed unsafe partial class JournalFence
             // one additional range by its span and the original deadline.
             if (mark.Next - end.Next > budget.BeginHistory())
             {
-                detail = "transient history window";
+                detail = GapDetailCode.TransientHistoryWindow;
                 return false;
             }
             limit = int.MaxValue;
@@ -138,24 +138,24 @@ internal sealed unsafe partial class JournalFence
         }
         return InTime(out detail);
 
-        bool InTime(out string? reason)
+        bool InTime(out GapDetailCode? reason)
         {
             bool expired = budget.Expired;
-            reason = expired ? "transient time limit" : null;
+            reason = expired ? GapDetailCode.TransientTimeLimit : null;
             return !expired;
         }
 
-        Watermark? Recheck(Watermark previous, out string? reason)
+        Watermark? Recheck(Watermark previous, out GapDetailCode? reason)
         {
-            reason = "transient input unavailable";
+            reason = GapDetailCode.TransientInputUnavailable;
             if (query() is not { } current) return null;
-            reason = "transient suffix changed";
+            reason = GapDetailCode.TransientSuffixChanged;
             if (!current.Covers(previous) || current.First > first) return null;
             reason = null;
             return current;
         }
 
-        bool Replay(long through, out ParentId unresolved, out string? reason)
+        bool Replay(long through, out ParentId unresolved, out GapDetailCode? reason)
         {
             problem = candidates[0];
             missingBirth = false;
@@ -163,10 +163,10 @@ internal sealed unsafe partial class JournalFence
             bool ok = historyReader.Replay(ref position, through, Check, limit);
             unresolved = problem;
             if (ok) reason = null;
-            else if (historyReader.TimedOut) reason = "transient time limit";
+            else if (historyReader.TimedOut) reason = GapDetailCode.TransientTimeLimit;
             else if (missingBirth || historyReader.Exceeded(limit))
-                reason = "transient history window";
-            else reason = conflict ?? "transient input unavailable";
+                reason = GapDetailCode.TransientHistoryWindow;
+            else reason = conflict ?? GapDetailCode.TransientInputUnavailable;
             return ok;
         }
 
@@ -176,7 +176,7 @@ internal sealed unsafe partial class JournalFence
         {
             if (Record(usn, child, parent, reason, source, attributes)) return true;
             conflict ??= usn >= end.Next
-                ? "transient suffix changed" : "transient history mismatch";
+                ? GapDetailCode.TransientSuffixChanged : GapDetailCode.TransientHistoryMismatch;
             return false;
         }
 
@@ -199,7 +199,7 @@ internal sealed unsafe partial class JournalFence
                     if (parent == 0 || members.ContainsKey(parent)) return false;
                     if (anchors.Contains(parent))
                     {
-                        conflict = "delete parent in scope";
+                        conflict = GapDetailCode.DeleteParentInScope;
                         return false;
                     }
                     history.Outer = parent;

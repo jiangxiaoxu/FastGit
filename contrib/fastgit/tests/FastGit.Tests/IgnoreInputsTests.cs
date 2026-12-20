@@ -281,7 +281,7 @@ public sealed partial class IgnoreInputsTests
         Assert.False(inputs.Changed(root, 7, [new(Name, ChangeKind.Added)]));
         Assert.True(inputs.Read(Record(Second, Name), root));
         Assert.False(inputs.Changed(root, 7, []));
-        Assert.True(new Changes(false, false, true, [], null, null).Any);
+        Assert.True(new Changes(false, true, []).Any);
     }
 
     [Fact]

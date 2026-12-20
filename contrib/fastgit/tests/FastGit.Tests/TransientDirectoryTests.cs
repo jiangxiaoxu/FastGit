@@ -1,4 +1,5 @@
 using static System.Buffers.Binary.BinaryPrimitives;
+using static FastGit.GapDetailCode;
 using static FastGit.JournalFence;
 
 namespace FastGit;
@@ -72,7 +73,7 @@ public sealed class TransientDirectoryTests
         Func<UInt128, bool>? outside = null, Clock? clock = null,
         int start = 0, int first = 0, ParentId[]? candidates = null,
         HashSet<UInt128>? anchors = null, Action<ParentId>? failure = null,
-        string? expectedDetail = null, int pagesRead = 0, int size = Size)
+        GapDetailCode? expectedDetail = null, int pagesRead = 0, int size = Size)
     {
         var budget = new ReadBudget(clock ?? new Clock());
         for (int i = 0; i < pagesRead; i++) Assert.True(budget.TryBeginPage());
@@ -89,8 +90,8 @@ public sealed class TransientDirectoryTests
         if (result) Assert.Null(detail);
         else
         {
-            Assert.NotNull(detail);
-            Assert.Equal(detail, ActivityEntry.SafeGapDetail(detail));
+            var text = Assert.NotNull(detail).Text();
+            Assert.Equal(text, ActivityEntry.SafeGapDetail(text));
             if (expectedDetail != null) Assert.Equal(expectedDetail, detail);
             failure?.Invoke(failed);
         }
@@ -104,9 +105,9 @@ public sealed class TransientDirectoryTests
         Assert.True(Accepts([new(9, Outer, 1), .. Batch[..3],
             new(7, 0, 0x80000200), .. Batch[3..], new(8, Outer, 1)], end: 9));
         Assert.False(Accepts(Batch, outside: _ => false,
-            expectedDetail: "delete parent unavailable"));
+            expectedDetail: DeleteParentUnavailable));
         Assert.False(Accepts(Batch, end: Batch.Length - 1,
-            expectedDetail: "transient history mismatch"));
+            expectedDetail: TransientHistoryMismatch));
         for (int i = 0; i < Batch.Length; i++)
         {
             Assert.False(Accepts([.. Batch[..i], .. Batch[(i + 1)..]]));
@@ -128,14 +129,14 @@ public sealed class TransientDirectoryTests
         {
             Assert.True(Accepts(Batch, start: start, perPage: 2));
             Assert.False(Accepts(Batch, start: start, first: 1,
-                expectedDetail: "transient history window"));
+                expectedDetail: TransientHistoryWindow));
             Assert.False(Accepts(Batch, start: start, end: 6));
         }
         Assert.False(Accepts(Batch, start: 6));
         Assert.False(Accepts([new(Leaf, 9, 1), .. Batch], start: 6));
         Assert.True(Accepts([new(9, 8, 0x2000, 0x10), .. Batch], start: 6));
         Assert.False(Accepts([.. Batch[..3], new(8, Folder, 1), .. Batch[3..]],
-            start: 6, expectedDetail: "transient history mismatch"));
+            start: 6, expectedDetail: TransientHistoryMismatch));
         Assert.False(Accepts([.. Batch[..3], new(9, 8, 0x2000, 0x10), .. Batch[3..]], start: 6));
 
         // Both watermark checks must cover the prefix, not just this drain.
@@ -222,15 +223,15 @@ public sealed class TransientDirectoryTests
         if (pages > 4)
             Assert.False(Accepts(records, perPage: perPage,
                 pagesRead: pages - 1, candidates: candidates,
-                expectedDetail: "transient history window"));
+                expectedDetail: TransientHistoryWindow));
         Assert.False(Accepts(records, perPage: perPage, pagesRead: pages,
             candidates: [.. candidates, candidates[0]],
-            expectedDetail: "transient history mismatch"));
+            expectedDetail: TransientHistoryMismatch));
         records[^1] = records[^1] with { Parent = 9 };
         Assert.False(Accepts(records, perPage: perPage, pagesRead: pages,
             candidates: candidates,
             failure: id => Assert.Equal(candidates[^1], id),
-            expectedDetail: "transient history mismatch"));
+            expectedDetail: TransientHistoryMismatch));
     }
 
     [Fact]
@@ -246,7 +247,7 @@ public sealed class TransientDirectoryTests
         {
             Assert.False(Accepts([conflict, .. Batch]));
             Assert.False(Accepts([.. Batch, conflict], end: Batch.Length,
-                expectedDetail: "transient suffix changed"));
+                expectedDetail: TransientSuffixChanged));
         }
         foreach (uint change in new uint[] { 0x100, 0x200, 0x800, 0x10000 })
             Assert.False(Accepts([.. Batch, new(Outer, 8, change, 0x10)],
@@ -263,7 +264,7 @@ public sealed class TransientDirectoryTests
         Assert.False(Accepts([.. Batch, sibling], anchors: [sibling.Child]));
         Assert.False(Accepts([.. Batch, sibling, nested], anchors: [nested.Child]));
         Assert.False(Accepts(Batch, anchors: [Outer],
-            expectedDetail: "delete parent in scope"));
+            expectedDetail: DeleteParentInScope));
         foreach (var anchor in new[] { Folder, Leaf })
             Assert.False(Accepts(Batch, anchors: [anchor]));
         foreach (uint reason in new uint[] { 0x100, 0x200, 0x800, 0x10000 })
@@ -284,8 +285,8 @@ public sealed class TransientDirectoryTests
             Mark(8) with { Journal = 6 }
         })
         {
-            string expected = bad == null
-                ? "transient input unavailable" : "transient suffix changed";
+            GapDetailCode expected = bad == null
+                ? TransientInputUnavailable : TransientSuffixChanged;
             Assert.False(Accepts(Batch, query: () => bad, expectedDetail: expected));
             int queries = 0;
             Assert.False(Accepts([.. Batch, new(7, 8, 1)], end: Batch.Length,
@@ -298,11 +299,11 @@ public sealed class TransientDirectoryTests
     public void ALookbackCannotMaskALaterFailure()
     {
         Assert.False(Accepts([.. Batch, new(8, Folder, 1)], start: 5, end: 7,
-            expectedDetail: "transient suffix changed"));
+            expectedDetail: TransientSuffixChanged));
         var clock = new Clock();
         Assert.False(Accepts(Batch, start: 5, clock: clock,
             query: () => { clock.Now = 12; return Mark(7); },
-            expectedDetail: "transient time limit"));
+            expectedDetail: TransientTimeLimit));
     }
 
     [Fact]
@@ -313,7 +314,7 @@ public sealed class TransientDirectoryTests
             bool verified = VerifyTransientDirectories([Candidate], Mark(0),
                 Mark(7), new ReadBudget(new Clock()), [], _ => page, _ => true,
                 () => Mark(7), out _, out var detail);
-            Assert.Equal("transient input unavailable", detail);
+            Assert.Equal(TransientInputUnavailable, detail);
             return verified;
         }
         Assert.False(Verify([]));
@@ -328,19 +329,19 @@ public sealed class TransientDirectoryTests
         WriteInt64LittleEndian(duplicate.AsSpan(8 + Size + 40), Usn(0));
         Assert.False(Verify(duplicate));
 
-        Assert.False(Accepts(Batch, perPage: 1, expectedDetail: "transient history window"));
+        Assert.False(Accepts(Batch, perPage: 1, expectedDetail: TransientHistoryWindow));
         Assert.True(Accepts([.. Batch, new(7, 8, 1)], end: 7, perPage: 2));
         Assert.False(Accepts(Batch, query: () => Mark(7) with
-            { Next = Usn(7) + 8 * 1024 * 1024 + 8 }, expectedDetail: "transient history window"));
+            { Next = Usn(7) + 8 * 1024 * 1024 + 8 }, expectedDetail: TransientHistoryWindow));
         var clock = new Clock();
         Assert.False(Accepts(Batch, outside: _ => { clock.Now = 100; return true; },
-            clock: clock, expectedDetail: "transient time limit"));
+            clock: clock, expectedDetail: TransientTimeLimit));
     }
 
     [Fact]
     public void CompletingAReadAtTheDeadlinePreservesTheFailure()
     {
-        void Reject(int end, string expected, params byte[][] pages)
+        void Reject(int end, GapDetailCode expected, params byte[][] pages)
         {
             var clock = new Clock();
             int reads = 0;
@@ -354,19 +355,19 @@ public sealed class TransientDirectoryTests
             Assert.Equal(expected, detail);
         }
 
-        Reject(7, "transient input unavailable", Page(0, Batch)[..^1]);
+        Reject(7, TransientInputUnavailable, Page(0, Batch)[..^1]);
         var partial = Page(0, Batch[..^1]);
-        Reject(6, "transient history mismatch", partial);
-        Reject(7, "transient time limit", partial);
-        Reject(7, "transient suffix changed", Page(0, Batch),
+        Reject(6, TransientHistoryMismatch, partial);
+        Reject(7, TransientTimeLimit, partial);
+        Reject(7, TransientSuffixChanged, Page(0, Batch),
             Page(7, [new(Outer, 8, 0x200, 0x10)]));
-        Reject(7, "transient input unavailable", Page(0, Batch), Page(7, [new(8, 9, 1)])[..^1]);
-        Reject(7, "transient time limit", Page(0, Batch), Page(7, [new(8, 9, 1)]));
+        Reject(7, TransientInputUnavailable, Page(0, Batch), Page(7, [new(8, 9, 1)])[..^1]);
+        Reject(7, TransientTimeLimit, Page(0, Batch), Page(7, [new(8, 9, 1)]));
 
         var lookupClock = new Clock();
         Assert.False(Accepts(Batch, clock: lookupClock,
             outside: _ => { lookupClock.Now = 12; return false; },
-            expectedDetail: "delete parent unavailable"));
+            expectedDetail: DeleteParentUnavailable));
     }
 
     [Theory]
@@ -383,7 +384,7 @@ public sealed class TransientDirectoryTests
                 clock.Now = 12;
                 return Page(5, Batch[5..]);
             }, _ => true, () => end, out _, out var detail));
-        Assert.Equal(reason, detail);
+        Assert.Equal(reason, detail?.Text());
     }
 
     [Theory]
@@ -400,17 +401,17 @@ public sealed class TransientDirectoryTests
         Assert.True(Accepts(history, start: start, perPage: 1,
             pagesRead: pages));
         Assert.False(Accepts([other, .. history], start: start + 1, perPage: 1, pagesRead: pages,
-            expectedDetail: "transient history window"));
+            expectedDetail: TransientHistoryWindow));
         Entry[] extended = [.. history, .. Enumerable.Repeat(other, 5)];
         Assert.True(Accepts(extended, start: start, end: history.Length, perPage: 1, pagesRead: pages));
         extended[^1] = new(8, Folder, 1);
         Assert.False(Accepts(extended, start: start, end: history.Length, perPage: 1, pagesRead: pages,
-            expectedDetail: "transient suffix changed"));
+            expectedDetail: TransientSuffixChanged));
         var clock = new Clock();
         Assert.False(Accepts(history, start: start, perPage: 1,
             pagesRead: pages, clock: clock,
             outside: _ => { clock.Now = 12; return true; },
-            expectedDetail: "transient time limit"));
+            expectedDetail: TransientTimeLimit));
     }
 
     [Theory]
@@ -424,15 +425,15 @@ public sealed class TransientDirectoryTests
         int padding = start + 5 * perPage - Batch.Length;
         Entry[] history = [.. Batch[..5],
             .. Enumerable.Repeat(new Entry(8, 9, 1), padding), .. Batch[5..]];
-        bool Verify(Entry[] records, string? detail = null) =>
+        bool Verify(Entry[] records, GapDetailCode? detail = null) =>
             Accepts(records, start: start, perPage: perPage, pagesRead: 5, size: size,
                 expectedDetail: detail);
 
         Assert.True(Verify(history));
-        Assert.False(Verify(history[..^1], "transient history mismatch"));
-        Assert.False(Verify([.. history[..^2], history[^1]], "transient history mismatch"));
+        Assert.False(Verify(history[..^1], TransientHistoryMismatch));
+        Assert.False(Verify([.. history[..^2], history[^1]], TransientHistoryMismatch));
         history[^1] = history[^1] with { Parent = 9 };
-        Assert.False(Verify(history, "transient history mismatch"));
+        Assert.False(Verify(history, TransientHistoryMismatch));
     }
 
     [Theory]
@@ -457,7 +458,7 @@ public sealed class TransientDirectoryTests
                 if (position == cut) return tail;
                 return position == Usn(0) ? prefix : default;
             }, _ => true, () => end, out _, out var detail);
-        Assert.Equal(covered ? null : "transient input unavailable", detail);
+        Assert.Equal<GapDetailCode?>(covered ? null : TransientInputUnavailable, detail);
         Assert.Equal(Usn(0) + (padding & ~4095L), earliest);
         Assert.Equal(covered, result);
     }

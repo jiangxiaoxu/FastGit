@@ -126,7 +126,7 @@ internal sealed class DeferredDeletes
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
-    internal string? RejectDetail { get; private set; }
+    internal GapDetailCode? RejectDetail { get; private set; }
     internal HashSet<string>? ScopedParents { get; private set; }
     internal bool DirectOnly => files.Count != 0 &&
         files.Values.All(file => file.Complete && file.Kind == WriteKind.Direct);
@@ -344,7 +344,7 @@ internal sealed class DeferredDeletes
                     if (file.Kind == WriteKind.Reopened && file.Step == 2 &&
                         reason == (Link | Close) && attrs == FileAttributes.Archive &&
                         parent == file.Parent && usn < file.Terminal)
-                        RejectDetail = "delete history empty unlink";
+                        RejectDetail = GapDetailCode.DeleteHistoryEmptyUnlink;
                     return false;
                 }
                 if (file.Terminal == long.MaxValue)
@@ -363,8 +363,9 @@ internal sealed class DeferredDeletes
                 if (directory && (reason & (OldName | NewName | Reparse)) != 0 ||
                     knownParent && (!directory || (reason & (Create | Delete | Link)) != 0))
                 {
-                    if (knownParent) RejectDetail = "delete history parent changed";
-                    else if ((reason & Reparse) == 0) RejectDetail = "delete history directory rename";
+                    if (knownParent) RejectDetail = GapDetailCode.DeleteHistoryParentChanged;
+                    else if ((reason & Reparse) == 0)
+                        RejectDetail = GapDetailCode.DeleteHistoryDirectoryRename;
                     return false;
                 }
             }
@@ -406,7 +407,7 @@ internal sealed unsafe partial class JournalFence
     private bool ConfirmDeletes(DeferredDeletes deletes, long start,
         Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending, bool allowScoped)
     {
-        GapDetail = "delete history incomplete";
+        GapDetail = GapDetailCode.DeleteHistoryIncomplete;
         if (VolumeFormat != "ReFS") return false;
         int maxHistory = budget.BeginHistory();
         var local = allowScoped ? deletes : null;
@@ -435,7 +436,7 @@ internal sealed unsafe partial class JournalFence
             return Confirm(first);
         }
         // The start of the unlink predates this read's history budget.
-        GapDetail = "delete history window exhausted";
+        GapDetail = GapDetailCode.DeleteHistoryWindowExhausted;
         return false;
 
         bool Confirm(long first)
@@ -455,9 +456,9 @@ internal sealed unsafe partial class JournalFence
                  Query(_volume) is not { } latest || !latest.Covers(mark) ||
                  latest.First > first))
             {
-                if (GapDetail is not ("delete history time limit" or
-                    "delete history span limit"))
-                    GapDetail = "delete history changed";
+                if (GapDetail is not (GapDetailCode.DeleteHistoryTimeLimit or
+                    GapDetailCode.DeleteHistorySpanLimit))
+                    GapDetail = GapDetailCode.DeleteHistoryChanged;
                 return false;
             }
             if (!InBudget()) return false;
@@ -490,7 +491,7 @@ internal sealed unsafe partial class JournalFence
         bool InBudget()
         {
             if (!budget.Expired) return true;
-            GapDetail = "delete history time limit";
+            GapDetail = GapDetailCode.DeleteHistoryTimeLimit;
             return false;
         }
 
@@ -499,7 +500,7 @@ internal sealed unsafe partial class JournalFence
             // Leave room for the current drain and page alignment.
             if (through - position > maxHistory + 1024 * 1024)
             {
-                GapDetail = "delete history span limit";
+                GapDetail = GapDetailCode.DeleteHistorySpanLimit;
                 return false;
             }
             while (position < through)
@@ -509,7 +510,7 @@ internal sealed unsafe partial class JournalFence
                 if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through))
                 {
                     if (!deletes.MissingStart)
-                        GapDetail = deletes.RejectDetail ?? "delete history mismatch";
+                        GapDetail = deletes.RejectDetail ?? GapDetailCode.DeleteHistoryMismatch;
                     return false;
                 }
             }
@@ -529,13 +530,13 @@ internal sealed unsafe partial class JournalFence
         if (path.Length < 7 || !path.StartsWith(_root.AsSpan(0, 6),
             StringComparison.OrdinalIgnoreCase))
         {
-            GapDetail = "delete parent unavailable";
+            GapDetail = GapDetailCode.DeleteParentUnavailable;
             return false;
         }
         string location = path.ToString();
         if (FileIdentity.At(location) is not { } identity || identity.Id != parent)
         {
-            GapDetail = "delete parent unavailable";
+            GapDetail = GapDetailCode.DeleteParentUnavailable;
             return false;
         }
         if (batch == null) return CheckDeleteScope([(location, identity)], deletes);
@@ -556,14 +557,14 @@ internal sealed unsafe partial class JournalFence
                  FileIdentity.At(_layout.Root)?.Volume != parent.Id.Volume ||
                  !Directory.Exists(parent.Location)))
             {
-                GapDetail = "delete parent in scope";
+                GapDetail = GapDetailCode.DeleteParentInScope;
                 return false;
             }
             // Layout inputs use DOS paths without the extended prefix.
             parent.Location = parent.Location[4..];
         }
         if (!_layout.HasInputIn(parents)) return true;
-        GapDetail = "delete parent in scope";
+        GapDetail = GapDetailCode.DeleteParentInScope;
         return false;
 
         // A linked worktree can refer to a Git directory via another
@@ -577,14 +578,14 @@ internal sealed unsafe partial class JournalFence
             int size = ReadPath(folder, name);
             if (size == 0)
             {
-                GapDetail = "delete parent unavailable";
+                GapDetail = GapDetailCode.DeleteParentUnavailable;
                 return false;
             }
             var path = name[..size].TrimEnd('\\');
             foreach (var directory in directories)
                 if (Inside(directory.Location, path))
                 {
-                    GapDetail = "delete in Git metadata";
+                    GapDetail = GapDetailCode.DeleteInGitMetadata;
                     return false;
                 }
             return true;

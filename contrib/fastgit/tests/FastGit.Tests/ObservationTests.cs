@@ -104,13 +104,13 @@ public sealed class ObservationTests
                 File.AppendAllText(tracked, "edit");
 
                 HashSet<string> parents = new(StringComparer.Ordinal);
-                var gap = fence.Drain(parents, out _, out var trees, out _);
-                if (gap != null && gap != JournalFence.DeletedDirectory)
+                var result = fence.Drain(parents, out _, out var trees, out _);
+                if (result.Outcome != DrainOutcome.Complete && result.Gap != GapReason.DeletedDirectory)
                 {
-                    gaps.Add(gap);
+                    gaps.Add(result.Gap?.Text(result.Error) ?? result.Outcome.ToString());
                     continue;
                 }
-                Assert.Null(gap);
+                Assert.Equal(DrainOutcome.Complete, result.Outcome);
                 Assert.Contains("Scratch", parents);
                 Assert.Contains("", parents);
                 Assert.Equal(new JournalFence.DeletedTree("Scratch", 2,
@@ -407,9 +407,8 @@ public sealed class ObservationTests
             List<string> gaps = [];
             bool Retry(Changes result)
             {
-                if (result.Lost && (result.Reason is "USN missing parent" or
-                    "USN parent path unavailable" ||
-                    result.Reason?.StartsWith("USN parent open failed:", StringComparison.Ordinal) == true))
+                if (result.Result.Gap is GapReason.MissingParent or
+                    GapReason.ParentPathUnavailable or GapReason.ParentOpenFailed)
                 {
                     gaps.Add($"{result.Reason} {result.GapDetail}");
                     return true;

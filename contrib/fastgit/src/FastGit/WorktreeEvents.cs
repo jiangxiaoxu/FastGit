@@ -48,7 +48,7 @@ internal sealed partial class Repository
         // for a write through a hard link outside this worktree.
         int cleanBefore = tracked?.Count ?? 0;
         var changes = watch.Drain(Observe, !probe, tracked);
-        if (changes.Deferred)
+        if (changes.Outcome == DrainOutcome.Deferred)
         {
             // Only a short probe may decline and leave the watch alive.
             // Every other caller needs either a complete drain or a reset.
@@ -60,11 +60,11 @@ internal sealed partial class Repository
             else Reset("incomplete worktree check");
             return false;
         }
-        if (changes.Lost)
+        if (changes.Outcome != DrainOutcome.Complete)
         {
             // Retry once with a fresh journal cursor. If the volume keeps
             // falling behind, avoid opening the same blocked parent in a loop.
-            if (watch.JournalBlocked)
+            if (changes.Result.RetryLater)
             {
                 long now = Environment.TickCount64;
                 if (blockedAt != 0 && now - blockedAt < Observation.WatchOnlyLifetimeMs)

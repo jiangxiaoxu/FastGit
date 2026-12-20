@@ -74,8 +74,8 @@ public sealed class IndexRecoveryTests
 
             // The handle is available again, but no full reader
             // has confirmed the bytes yet.
-            repo.ApplyChanges(new(false, false, false,
-                [new("other", ChangeKind.Added)], null, null));
+            repo.ApplyChanges(new(false, false,
+                [new("other", ChangeKind.Added)]));
             Assert.Null(repo.Begin(4, Lookup(view)));
             Assert.Equal("/\0", repo.WriterHints(view.IndexPath)?.Utf8);
             Assert.True(repo.Begin(4, Seed(view))!.Hit);
@@ -127,8 +127,8 @@ public sealed class IndexRecoveryTests
         WithIndex((repo, view) =>
         {
             var pending = repo.Begin(1, view)!;
-            repo.ApplyChanges(new(false, true, false,
-                [new("other", ChangeKind.Added)], null, null));
+            repo.ApplyChanges(new(true, false,
+                [new("other", ChangeKind.Added)]));
             Assert.Null(repo.Begin(2, Lookup(view)));
             if (anotherReader)
                 Assert.True(repo.Begin(2, Seed(view))!.Hit);
@@ -139,7 +139,7 @@ public sealed class IndexRecoveryTests
                 e => e.Kind == "cache" && e.Reason == "cold fill");
 
             // Reconfirming the index cannot restore revoked rules.
-            repo.ApplyChanges(new(false, true, true, [], null, null));
+            repo.ApplyChanges(new(true, true, []));
             Assert.True(repo.Begin(3, Seed(view))!.Hit);
             for (int i = 0; i < 2; i++)
                 Assert.False(repo.Publish(2, hit.Token, [2], []));
@@ -187,9 +187,8 @@ public sealed class IndexRecoveryTests
             Assert.Equal(2L, update.Generation);
 
             events.Clear();
-            var batch = new Changes(false, false, false,
-                [new("one", ChangeKind.Added), new("two", ChangeKind.Removed)],
-                null, null);
+            var batch = new Changes(false, false,
+                [new("one", ChangeKind.Added), new("two", ChangeKind.Removed)]);
             repo.ApplyChanges(batch);
             var dirty = Assert.Single(events);
             Assert.Equal(("invalidate", "watch", "worktree change"),
@@ -239,10 +238,10 @@ public sealed class IndexRecoveryTests
             Assert.Equal(new byte[] { 1 }, pending.Data);
             var directory = repo.Begin(3, view)!;
 
-            repo.ApplyChanges(new(false, true, false, [], null, null));
+            repo.ApplyChanges(new(true, false, []));
             Assert.Equal("/\0", repo.WriterHints(view.IndexPath)?.Utf8);
-            repo.ApplyChanges(new(false, true, true,
-                [new("a", ChangeKind.Modified)], null, null));
+            repo.ApplyChanges(new(true, true,
+                [new("a", ChangeKind.Modified)]));
             Assert.True(repo.Publish(2, pending.Token, records, []));
             Assert.False(repo.Publish(3, directory.Token, [1], []));
             Assert.Equal(new byte[] { 2 }, repo.Begin(4, tracked)!.Data);

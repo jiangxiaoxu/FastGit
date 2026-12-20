@@ -5,12 +5,16 @@ internal sealed record ListingWrite(string Path, JournalFence.FileWrite File);
 internal sealed record GapContext(long? UsnStart = null, long? UsnEnd = null,
     int? MixedParents = null, int? ClientPid = null);
 
-internal sealed record Changes(bool Lost, bool Index, bool Rules,
-    List<PathChange> Paths, string? Reason, string? GapDetail)
+internal sealed record Changes(bool Index, bool Rules, List<PathChange> Paths,
+    DrainResult Result = default)
 {
+    public DrainOutcome Outcome => Result.Outcome;
+    public bool Lost => Outcome == DrainOutcome.Lost;
+    public bool Deferred => Outcome == DrainOutcome.Deferred;
+    public string? Reason => Result.Gap?.Text(Result.Error);
+    public string? GapDetail => Result.Detail?.Text();
     public GapContext? GapContext { get; init; }
     public bool Any => Lost || Index || Rules || Paths.Count != 0;
-    public bool Deferred { get; init; }
     public ListingWrite? ListingWrite { get; init; }
 }
 
@@ -38,7 +42,6 @@ internal sealed class Observation : IDisposable
     internal long NtfsUnlinksFromHistory => journal?.NtfsUnlinksFromHistory ?? 0;
     internal long JournalPagesPrefetched => journal?.JournalPagesPrefetched ?? 0;
     internal long JournalPagesReused => journal?.JournalPagesReused ?? 0;
-    public bool JournalBlocked => journal?.RetryLater == true;
     public FileIdentity RootIdentity => worktree.Identity;
     public int BufferBytes => worktree.BufferBytes;
     public int PeakBatchBytes => worktree.PeakBatchBytes;
@@ -145,26 +148,29 @@ internal sealed class Observation : IDisposable
         long? usnStart = journal?.NextUsn;
         GapContext? Context() => journal == null ? null :
             new(usnStart, journal.BatchEnd, journal.MixedParents);
-        string? gap = journal?.Drain(parents, out ambiguous, out deleted,
+        var result = journal?.Drain(parents, out ambiguous, out deleted,
             out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes,
-            clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0);
-        if (journal?.Deferred == true)
+            clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0) ?? DrainResult.Complete;
+        if (result.Outcome == DrainOutcome.Deferred)
         {
             snapshots = snapshots?.ForProbe();
             return DeclineProbe();
         }
         if (snapshots != null) snapshots = snapshots.NextBatch();
-        string? detail = journal?.GapDetail;
-        if (!StillWatchingOriginalPaths()) gap ??= "directory identity changed";
-        if (gap != null) return new(true, index, false, [], gap, detail) { GapContext = Context() };
+        if (!StillWatchingOriginalPaths() && result.Outcome == DrainOutcome.Complete)
+            result = DrainResult.Lost(GapReason.DirectoryIdentityChanged);
+        if (result.Outcome == DrainOutcome.Lost)
+            return new(index, false, [], result) { GapContext = Context() };
         if (staged != null)
             foreach (var id in staged) ObserveFile(id);
 
         // Git owns refs, objects and configuration. Only the actual index
         // and directory rules need invalidation under the metadata tree.
         parents.RemoveWhere(IsMetadata);
+        GapReason? gap = null;
+        GapDetailCode? detail = null;
         List<PathChange> events = [];
-        if (!worktree.Drain(events, largeRead)) gap ??= worktree.LastLoss ?? "watcher overflow";
+        if (!worktree.Drain(events, largeRead)) gap = worktree.LastLoss ?? GapReason.WatcherOverflow;
         List<PathChange> paths = [];
         foreach (var item in events)
         {
@@ -174,7 +180,7 @@ internal sealed class Observation : IDisposable
             {
                 if (item.Kind != ChangeKind.Modified || path != ".git" ||
                     gitDirectory == null || FileIdentity.At(layout.GitDir) != gitDirectory)
-                    gap ??= "directory identity changed";
+                    gap ??= GapReason.DirectoryIdentityChanged;
             }
             else if (path.StartsWith(".git/", cmp))
             {
@@ -196,7 +202,7 @@ internal sealed class Observation : IDisposable
         if (externalIndex != null)
         {
             events.Clear();
-            if (!externalIndex.Drain(events)) gap ??= externalIndex.LastLoss ?? "watcher overflow";
+            if (!externalIndex.Drain(events)) gap ??= externalIndex.LastLoss ?? GapReason.WatcherOverflow;
             string name = Path.GetFileName(layout.IndexPath);
             if (events.Exists(item => item.Path.Equals(name, cmp))) index = true;
         }
@@ -204,16 +210,17 @@ internal sealed class Observation : IDisposable
         if (gap == null && edits.Rotation is { } rotation &&
             !rotation.Match(paths, parents, ref rules, edits))
         {
-            gap = JournalFence.DeletedDirectory;
-            detail = "unmatched deletion";
+            gap = GapReason.DeletedDirectory;
+            detail = GapDetailCode.UnmatchedDeletion;
         }
         // A watch event can precede its USN record by one drain. Keep
         // the single data-write shortcut below for an unchanged listing.
         if (gap == null && parents.Count != 0 && VolumeFormat == "ReFS" &&
             deleted == null && !edits.UnsafeDirectory && edits.Rotation == null &&
             (edits.DataWrite == null || paths.Count != 0 || index || rules) &&
-            imports?.RecoverWrites(journal!, layout.Root, paths, parents, ObserveFile) == true)
+            imports?.RecoverWrites(journal!, layout.Root, parents) is { } plan)
         {
+            plan.Apply(paths, ObserveFile);
             parents.Clear();
             // As for an import, an exterior alias can hide a former name.
             rules |= journal!.LinksChanged;
@@ -251,7 +258,7 @@ internal sealed class Observation : IDisposable
         if (gap == null && parents.Count != 0)
         {
             if (imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
-                gap = "USN directory without matching notifications";
+                gap = GapReason.UnmatchedNotifications;
             // An exterior link change can hide a former local name.
             // Its ID was withdrawn before filtering parents. Keep the
             // other tracked entries, but retire all walks and rules.
@@ -260,8 +267,8 @@ internal sealed class Observation : IDisposable
 
         if (gap == null && deleted != null && !ScopeDeletions(deleted, paths, ref rules, edits))
         {
-            gap = JournalFence.DeletedDirectory;
-            detail = "unmatched deletion";
+            gap = GapReason.DeletedDirectory;
+            detail = GapDetailCode.UnmatchedDeletion;
         }
         if (gap == null && edits.LinkParents != null)
             rules |= RelistParents(paths, edits.LinkParents);
@@ -272,7 +279,8 @@ internal sealed class Observation : IDisposable
             foreach (var parent in scopes) paths.Add(new(parent, ChangeKind.Removed));
             rules = true;
         }
-        return new(gap != null, index, rules, paths, gap, detail)
+        return new(index, rules, paths, gap is { } reason
+            ? DrainResult.Lost(reason, detail) : DrainResult.Complete)
         {
             ListingWrite = listingWrite, GapContext = gap == null ? null : Context()
         };
@@ -281,9 +289,10 @@ internal sealed class Observation : IDisposable
         {
             // Leave both notification queues armed and unconsumed. A
             // known overflow or a moved watch is already a real gap.
-            string? loss = worktree.LastLoss ?? externalIndex?.LastLoss;
-            if (!StillWatchingOriginalPaths()) loss ??= "directory identity changed";
-            return new(loss != null, false, false, [], loss, null) { Deferred = loss == null };
+            var loss = worktree.LastLoss ?? externalIndex?.LastLoss;
+            if (!StillWatchingOriginalPaths()) loss ??= GapReason.DirectoryIdentityChanged;
+            return new(false, false, [], loss is { } cause
+                ? DrainResult.Lost(cause) : DrainResult.Deferred);
         }
     }
 

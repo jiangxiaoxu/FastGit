@@ -168,13 +168,13 @@ internal sealed partial record DirectoryRotation(string Root, string Staging,
 
 internal sealed partial class ImportedDirectories
 {
-    internal string RotationFailure { get; private set; } = "mixed deletion";
+    internal GapDetailCode RotationFailure { get; private set; } = GapDetailCode.MixedDeletion;
 
     internal DirectoryRotation? TryCombinedRotation((string Path, UInt128 Id)? origin,
         List<(string Path, UInt128 Id)> areas, bool probe, ReadBudget budget,
         Func<FileWrite, bool, string?> resolveChild, Func<IReadOnlySet<UInt128>, bool> confirm)
     {
-        RotationFailure = "mixed parent count";
+        RotationFailure = GapDetailCode.MixedParentCount;
         if (areas.Count is < 1 or > 2 || areas.Count == 2 && origin == null) return null;
 
         // Resolve all surviving names before checking one common journal suffix.
@@ -183,7 +183,7 @@ internal sealed partial class ImportedDirectories
         var outer = areas[0];
         if (origin is { } parent)
         {
-            RotationFailure = "mixed origin";
+            RotationFailure = GapDetailCode.MixedOrigin;
             var area = areas[^1];
             if (!DirectoryRotation.Direct(parent.Path, area.Path))
             {
@@ -191,13 +191,13 @@ internal sealed partial class ImportedDirectories
                 outer = areas[^1];
                 if (!DirectoryRotation.Direct(parent.Path, area.Path)) return null;
             }
-            RotationFailure = "mixed staged";
+            RotationFailure = GapDetailCode.MixedStaged;
             staged = TryRotation(new(parent.Path, area.Id, parent.Id, true),
                 budget, resolveChild, ids => { members = ids; return true; });
             if (staged == null || staged.Staging != area.Path) return null;
             if (areas.Count == 2)
             {
-                RotationFailure = "mixed overlap";
+                RotationFailure = GapDetailCode.MixedOverlap;
                 if (members!.Contains(outer.Id) ||
                     !parent.Path.StartsWith(outer.Path + "/", StringComparison.Ordinal))
                     return null;
@@ -207,7 +207,7 @@ internal sealed partial class ImportedDirectories
         DirectoryRotation? result = staged;
         if (origin == null || areas.Count == 2)
         {
-            RotationFailure = "mixed sibling";
+            RotationFailure = GapDetailCode.MixedSibling;
             bool Collect(IReadOnlySet<UInt128> ids)
             {
                 if (members == null) members = ids;
@@ -225,7 +225,7 @@ internal sealed partial class ImportedDirectories
             if (result == null) return null;
             if (staged != null) result = result with { ExtraGuard = true, Nested = staged };
         }
-        RotationFailure = "mixed suffix";
+        RotationFailure = GapDetailCode.MixedSuffix;
         if (budget.Expired || !confirm(members!) || budget.Expired) return null;
         return result! with { Probe = probe };
     }

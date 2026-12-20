@@ -1,4 +1,5 @@
 using static System.Buffers.Binary.BinaryPrimitives;
+using static FastGit.GapDetailCode;
 
 namespace FastGit;
 
@@ -1128,7 +1129,7 @@ public sealed class DeferredDeletesTests
         var deletes = new DeferredDeletes();
         Assert.True(deletes.Add(Child, Usn(7)));
         var link = History[^2];
-        Check("delete history empty unlink", link);
+        Check(DeleteHistoryEmptyUnlink, link);
         Check(null, link with { Parent = 8 });
         Check(null, link with { Attributes = 0x220 });
         Check(null, link with { Source = 1 });
@@ -1136,14 +1137,14 @@ public sealed class DeferredDeletesTests
         Check(null, History[1]);
 
         var move = new Entry(5, 6, 0x1000, Attributes: (uint)FileAttributes.Directory);
-        Check("delete history directory rename", move);
-        Check("delete history directory rename", move with { Reason = 0x2000 });
-        Check("delete history parent changed", move with { Child = Parent });
-        Check("delete history parent changed", move with { Child = Parent, Reason = 0x80000200 });
+        Check(DeleteHistoryDirectoryRename, move);
+        Check(DeleteHistoryDirectoryRename, move with { Reason = 0x2000 });
+        Check(DeleteHistoryParentChanged, move with { Child = Parent });
+        Check(DeleteHistoryParentChanged, move with { Child = Parent, Reason = 0x80000200 });
         Check(null, move with { Reason = 0x100000 });
         Check(null, move with { Reason = 0x101000 });
 
-        void Check(string? detail, Entry entry, int start = 0)
+        void Check(GapDetailCode? detail, Entry entry, int start = 0)
         {
             long position = Usn(start);
             Assert.False(deletes.Replay(Page(start, Reopened[0], Reopened[1], entry),

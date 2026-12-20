@@ -39,8 +39,8 @@ public sealed class DirectoryWatchTests : IDisposable
         Assert.Null(watch.BatchLoss(16, 16, 31, TimeSpan.FromSeconds(1)));
         Assert.Null(watch.BatchLoss(16, 16, 32, before));
         Assert.Null(watch.BatchLoss(16, 16, 512, before));
-        Assert.Equal("watcher batch limit", watch.BatchLoss(16, 16, 32, limit));
-        Assert.Equal("watcher batch limit",
+        Assert.Equal("watcher batch limit", watch.BatchLoss(16, 16, 32, limit)?.Text());
+        Assert.Equal(GapReason.WatcherBatchLimit,
             watch.BatchLoss(16, 16, 512, TimeSpan.FromSeconds(1)));
     }
 
@@ -52,13 +52,13 @@ public sealed class DirectoryWatchTests : IDisposable
         int remaining = watch.ByteLimit - 64 * 1024 + 16;
         var normal = TimeSpan.FromMilliseconds(12);
         var extended = TimeSpan.FromMilliseconds(24);
-        Assert.Equal("watcher batch limit", watch.BatchLoss(16, remaining, 32, normal));
-        Assert.Equal("watcher batch limit",
+        Assert.Equal(GapReason.WatcherBatchLimit, watch.BatchLoss(16, remaining, 32, normal));
+        Assert.Equal(GapReason.WatcherBatchLimit,
             watch.BatchLoss(16, remaining - 1, 32, normal, largeRead: true));
         Assert.Null(watch.BatchLoss(16, remaining, 32, normal, largeRead: true));
         Assert.Null(watch.BatchLoss(16, remaining, 128,
             extended - TimeSpan.FromTicks(1), largeRead: true));
-        Assert.Equal("watcher batch limit",
+        Assert.Equal(GapReason.WatcherBatchLimit,
             watch.BatchLoss(16, remaining, 128, extended, largeRead: true));
     }
 
@@ -70,13 +70,13 @@ public sealed class DirectoryWatchTests : IDisposable
         var elapsed = TimeSpan.FromSeconds(1);
 
         Assert.Null(watch.BatchLoss(size, size, 0, elapsed));
-        Assert.Equal("watcher overflow", watch.BatchLoss(0, 0, 32, elapsed));
+        Assert.Equal("watcher overflow", watch.BatchLoss(0, 0, 32, elapsed)?.Text());
         Assert.Equal("invalid notification",
-            watch.BatchLoss(-1, 0, 32, elapsed));
-        Assert.Equal("invalid notification",
+            watch.BatchLoss(-1, 0, 32, elapsed)?.Text());
+        Assert.Equal(GapReason.InvalidNotification,
             watch.BatchLoss(size + 1, size, 32, elapsed));
         Assert.Equal("watcher byte limit",
-            watch.BatchLoss(size, size - 1, 32, elapsed));
+            watch.BatchLoss(size, size - 1, 32, elapsed)?.Text());
     }
 
     [Fact]
@@ -277,12 +277,15 @@ public sealed class DirectoryWatchTests : IDisposable
         var prior = new PathChange("prior", ChangeKind.Modified);
         List<PathChange> changes = [prior];
         Assert.False(busy.Drain(changes));
+        Assert.Equal(GapReason.WatcherOverflow, busy.LastLoss);
+        Assert.Null(quiet.LastLoss);
         Assert.Equal(prior, Assert.Single(changes));
         Assert.True(busy.CanCollect);
         Assert.True(quiet.CanCollect);
         Expect(quiet, new PathChange("keep", ChangeKind.Added));
         File.WriteAllText(Path.Combine(left, "after"), "ok");
         Expect(busy, new PathChange("after", ChangeKind.Added));
+        Assert.Null(busy.LastLoss);
     }
 
     [Fact]
@@ -293,7 +296,7 @@ public sealed class DirectoryWatchTests : IDisposable
         if (watch.BufferBytes != 16 * 1024 * 1024) return;
 
         PrimeSmallTransfer(watch);
-        Assert.Equal("invalid notification", watch.BatchLoss(
+        Assert.Equal(GapReason.InvalidNotification, watch.BatchLoss(
             watch.ReadBytes + 1, watch.ByteLimit, 0, TimeSpan.Zero));
         File.Create(Path.Combine(_root, "next")).Dispose();
         Expect(watch, new PathChange("next", ChangeKind.Added));
@@ -349,7 +352,7 @@ public sealed class DirectoryWatchTests : IDisposable
         }
         Burst(900);
         Assert.False(regular.Drain([]));
-        Assert.Equal("watcher overflow", regular.LastLoss);
+        Assert.Equal(GapReason.WatcherOverflow, regular.LastLoss);
         large.CollectWorktree();
         Assert.Equal(large.BufferBytes, large.ReadBytes);
         Assert.InRange(large.PeakBatchBytes, 11 * 1024 * 1024,
@@ -366,7 +369,7 @@ public sealed class DirectoryWatchTests : IDisposable
         Burst(1350);
         large.CollectWorktree();
         Assert.False(large.Drain(changes));
-        Assert.Equal("watcher overflow", large.LastLoss);
+        Assert.Equal(GapReason.WatcherOverflow, large.LastLoss);
         Assert.Equal(900 * 4, changes.Count);
         File.Create(Path.Combine(_root, "after")).Dispose();
         Expect(large, new PathChange("after", ChangeKind.Added));

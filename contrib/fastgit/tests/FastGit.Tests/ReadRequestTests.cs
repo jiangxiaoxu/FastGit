@@ -132,7 +132,16 @@ public sealed class ReadRequestTests
     }
 
     [Theory]
-    [InlineData("add", "--", "[ab]")]
+    [InlineData("add")]
+    [InlineData("stage")]
+    [InlineData("rm")]
+    [InlineData("mv")]
+    [InlineData("checkout-index")]
+    public void EarlyLockWritersLeaveOptionParsingToGit(string name) =>
+        Assert.True(IndexLock.NativeIndex.EarlyLock(name));
+
+    [Theory]
+    [InlineData("reset", "--", "[ab]")]
     [InlineData("update-index", "--refresh")]
     [InlineData("update-index", "--really-refresh", "--", "file")]
     [InlineData("sparse-checkout", "init")]
@@ -151,7 +160,7 @@ public sealed class ReadRequestTests
 
     [Theory]
     [InlineData("status")]
-    [InlineData("add", "-n", "--", "file")]
+    [InlineData("pull", "--dry-run")]
     [InlineData("update-index", "--show-index-version")]
     [InlineData("update-index", "--show-index-v")]
     [InlineData("update-index", "--test-untracked-cache")]

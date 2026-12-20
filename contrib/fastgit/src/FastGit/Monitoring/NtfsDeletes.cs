@@ -363,7 +363,8 @@ internal sealed unsafe partial class JournalFence
                 (source, allowLfs) => allowLfs && snapshots?.IsUnlinkSource(source, parent) == true ||
                     OutsideWatch(source),
                 () => Query(_volume), out recovery, out timedOut);
-            if (!success && !timedOut && unavailable) GapDetail ??= "NTFS unlink unavailable";
+            if (!success && !timedOut && unavailable)
+                GapDetail ??= GapDetailCode.NtfsUnlinkUnavailable;
             return success;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)

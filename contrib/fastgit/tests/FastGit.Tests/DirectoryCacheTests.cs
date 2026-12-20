@@ -89,8 +89,8 @@ public sealed class DirectoryCacheTests
             Assert.Equal(("directory", "preload rejected"), (bypass.Command, bypass.Reason));
 
             events.Clear();
-            repo.ApplyChanges(new(false, false, false,
-                [new("a", ChangeKind.Modified), new("a", ChangeKind.Modified)], null, null));
+            repo.ApplyChanges(new(false, false,
+                [new("a", ChangeKind.Modified), new("a", ChangeKind.Modified)]));
             var edit = Assert.Single(events);
             Assert.Equal(1, edit.InvalidatedEntries);
             Assert.Equal(2, edit.ChangedPaths);
@@ -106,8 +106,8 @@ public sealed class DirectoryCacheTests
         bool rules, bool before) =>
         WithPreload((repo, view, tracked, record) =>
         {
-            var changes = new Changes(false, false, rules,
-                rules ? [] : [new("other", ChangeKind.Added)], null, null);
+            var changes = new Changes(false, rules,
+                rules ? [] : [new("other", ChangeKind.Added)]);
             var cold = repo.Begin(1, tracked)!;
             if (before) repo.ApplyChanges(changes);
             Assert.True(repo.Publish(1, cold.Token, record, []));
@@ -162,9 +162,9 @@ public sealed class DirectoryCacheTests
             Assert.Empty(clean.Dirty);
 
             // With both views dirty, Git must refresh the primary.
-            repo.ApplyChanges(new(false, false, false,
+            repo.ApplyChanges(new(false, false,
                 [new("dir/new", ChangeKind.Added),
-                 new("old", ChangeKind.Removed)], null, null));
+                 new("old", ChangeKind.Removed)]));
             var exact = repo.Begin(1, pair)!;
             Assert.True(exact.Hit);
             Assert.NotEqual(Guid.Empty, exact.Token);
@@ -208,8 +208,8 @@ public sealed class DirectoryCacheTests
             Assert.False(repo.Begin(1, primary)!.Hit);
 
             // A miss must leave the writable walk's changes intact.
-            repo.ApplyChanges(new(false, false, false,
-                [new("dir/new", ChangeKind.Added)], null, null));
+            repo.ApplyChanges(new(false, false,
+                [new("dir/new", ChangeKind.Added)]));
             var miss = repo.Begin(1, pair)!;
             Assert.False(miss.Hit);
             Assert.True(repo.Publish(1, miss.Token, [1], []));

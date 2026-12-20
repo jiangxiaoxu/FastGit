@@ -1,12 +1,16 @@
 #requires -Version 7.2
 using namespace System.IO
 
-param([Parameter(Mandatory)][string]$Root)
+param(
+	[Parameter(Mandatory)][string]$Root,
+	[Parameter(Mandatory)][Alias('Git')][string]$StockGit
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Commands.ps1"
 $Root = (Get-Item -LiteralPath $Root).FullName
+$StockGit = (Get-Item -LiteralPath $StockGit).FullName
 $git = (Get-Item -LiteralPath "$Root/cmd/git.exe").FullName
 $Exe = "$Root/ucrt64/libexec/fastgit/fastgit-daemon.exe"
 if (![File]::Exists($Exe)) { throw "Missing daemon at $Exe" }
@@ -268,6 +272,52 @@ function Assert-Rejected([string[]]$Command, $Before) {
 	}
 }
 
+function Test-PathspecFilename {
+	# Git consumes the next argument as a filename, even for -n or -h.
+	# Start each spelling from the same clean bit hiding the edit to f.
+	$index = "$repo/.git/index"
+	$original = [File]::ReadAllBytes($index)
+	$edit = [File]::ReadAllText("$repo/f")
+	$ref = @{ GIT_INDEX_FILE = "$sandbox/pathspec.index" }
+	$list = 'ls-files', '--stage', '-z'
+	$names = '-n', '-h', '--dry-run'
+	foreach ($name in $names) { [File]::WriteAllText("$repo/$name", "f`n") }
+	foreach ($command in @('add', '--pathspec-from-file', '-n'),
+		@('add', '--pathspec-from-file=-n'),
+		@('stage', '--pathspec-from-file', '-n'),
+		@('stage', '--pathspec-from-file=-n'),
+		@('stage', '--pathspec-from-file', '-h'),
+		@('rm', '--pathspec-from-file', '-n'),
+		@('rm', '--pathspec-from-file=-n'),
+		@('restore', '--pathspec-from-file', '--dry-run'),
+		@('checkout', '--pathspec-from-file', '-h')) {
+		[File]::WriteAllBytes($ref.GIT_INDEX_FILE, $original)
+		$remove = $command[0] -eq 'rm'
+		$want = Invoke-Program $StockGit ($scan + $command) -Environment $ref `
+			-ExpectedExit ([int]$remove)
+		$entries = Invoke-Program $StockGit $list -Environment $ref
+		# The reference index is private, but both commands use the same file.
+		$expected = [File]::ReadAllText("$repo/f")
+		$restore = $command[0] -in 'restore', 'checkout'
+		if ($restore) {
+			if ($expected -cne 'base') { throw "Git did not restore f for $command" }
+			[File]::WriteAllText("$repo/f", $edit)
+		}
+		$got = Invoke-Program $git $command -ExpectedExit -1
+		if (![File]::Exists("$repo/f") -or [File]::ReadAllText("$repo/f") -cne $expected) {
+			throw "$command did not leave the expected contents of f"
+		}
+		if ($remove -and ![Linq.Enumerable]::SequenceEqual($original, [File]::ReadAllBytes($index))) {
+			throw "$command changed the index after rejecting removal"
+		}
+		Assert-ProgramEqual $got $want "$command"
+		Assert-ProgramEqual (Invoke-Program $StockGit $list) $entries "$command index"
+		if ($restore) { [File]::WriteAllText("$repo/f", $edit) }
+		[File]::WriteAllBytes($index, $original)
+	}
+	foreach ($name in $names) { [File]::Delete("$repo/$name") }
+}
+
 function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
 	[string]$Other) {
 	# Reuse the isolated reader's environment but keep stdin open.
@@ -285,10 +335,10 @@ function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
 	$start = $probe.Start
 	$start.ArgumentList.Clear()
 	$command = $Verb, '--pathspec-from-file=-', '--pathspec-file-nul'
-	if ($Other) { $command += '-u' }
+	if ($Other -and $Verb -eq 'add') { $command += '-u' }
 	foreach ($arg in $command) { $start.ArgumentList.Add($arg) }
-	$ref = $bypass + @{ GIT_INDEX_FILE = "$sandbox/$Verb.index" }
-	if ($Other) { $ref.GIT_INDEX_FILE = "$sandbox/retarget.index" }
+	$ref = @{ GIT_INDEX_FILE = "$sandbox/$Verb.index" }
+	if ($Other) { $ref.GIT_INDEX_FILE = "$sandbox/retarget-$Verb.index" }
 	[File]::Copy("$GitDir/index", $ref.GIT_INDEX_FILE)
 	$edit = "edited during $Verb"
 	$data = $utf8.GetBytes("late file`0" * 16384)
@@ -312,9 +362,11 @@ function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
 			throw "Expected a hidden edit before $Verb received EOF"
 		}
 		if ($Other) {
-			# The waiting writer owns the original lock. A clean bitmap
-			# for the other index says nothing about 'late file'.
-			if (![File]::Exists("$GitDir/index.lock")) { throw 'Missing original lock' }
+			# Both writers must remember the original index. Only add
+			# holds the lock before EOF. The other index lacks 'late file'.
+			if ([File]::Exists("$GitDir/index.lock") -ne ($Verb -eq 'add')) {
+				throw "Unexpected index lock during $Verb pathspec input"
+			}
 			$link = [File]::ReadAllText("$repo/.git")
 			[File]::SetAttributes("$repo/.git", [FileAttributes]::Normal)
 			[File]::WriteAllText("$repo/.git", "gitdir: $Other`n")
@@ -347,8 +399,9 @@ function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
 	}
 	if ($Other) {
 		[File]::WriteAllText("$repo/.git", $link)
-		if (![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes("$Other/index"))) {
-			throw 'Delayed add changed the other index'
+		if ([File]::Exists("$Other/index.lock") -or
+			![Linq.Enumerable]::SequenceEqual($bytes, [File]::ReadAllBytes("$Other/index"))) {
+			throw "Delayed $Verb locked or changed the other index"
 		}
 	}
 	if ([File]::Exists("$GitDir/index.lock")) {
@@ -360,21 +413,21 @@ function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
 			$utf8.GetString($got.Stderr))
 	}
 	$code = [int]($Verb -eq 'rm')
-	$want = Invoke-Program $git ($scan + $command) -Environment $ref `
+	$want = Invoke-Program $StockGit ($scan + $command) -Environment $ref `
 		-StdinBytes $data -ExpectedExit $code
 	Assert-ProgramEqual $got $want "delayed $Verb"
 	$list = 'ls-files', '--stage', '-z'
-	$want = Invoke-Program $git $list -Environment $ref
-	$got = Invoke-Program $git $list -Environment $bypass
+	$want = Invoke-Program $StockGit $list -Environment $ref
+	$got = Invoke-Program $StockGit $list
 	Assert-ProgramEqual $got $want "staged entries after delayed $Verb"
 	Assert-Writer $pending "$Verb after pathspec EOF"
-	if ($Other) { return }
+	if ($Other -and $Verb -eq 'add') { return }
 	$reset = 'checkout', 'HEAD', '--', 'late file'
 	$null = Get-NativeText ($scan + $reset)
 	Initialize-FrozenIndex
 }
 
-function Test-RetargetedAdd([string]$Repo) {
+function Test-RetargetedWriters([string]$Repo) {
 	[void][Directory]::CreateDirectory($repo)
 	$first = "$sandbox/first"
 	$other = "$sandbox/second".Replace('\', '/')
@@ -394,6 +447,7 @@ function Test-RetargetedAdd([string]$Repo) {
 	[File]::AppendAllLines("$first/config", [string[]]@(
 		'[core]', 'fsmonitor = ../frozen', 'fsmonitorHookVersion = 2'))
 	Initialize-FrozenIndex
+	Test-DelayedPathspec 'rm' $first $other
 	Test-DelayedPathspec 'add' $first $other
 }
 
@@ -448,6 +502,7 @@ try {
 	}
 	[File]::WriteAllText("$repo/f", 'scoped edit')
 	if (Get-NativeText $query) { throw 'Expected a hidden edit to f' }
+	Test-PathspecFilename
 	$null = Invoke-Program $git @('add', '--', 'f')
 	if ((Get-NativeText @('cat-file', 'blob', ':f')) -cne 'scoped edit' -or
 		(Get-NativeText @('ls-files', '-f', '--', 'g')) -cne "h g`n" -or
@@ -627,8 +682,12 @@ try {
 		}
 		switch ($case) {
 			'cold-commit' {
-				$null = Invoke-Program $git @('commit', '-qam', $case)
+				# -m consumes --dry-run as the subject. -a must include both edits.
+				$null = Invoke-Program $git @('commit', '-qam', '--dry-run')
 				if ((Get-Stats).running) { throw 'Commit started a daemon' }
+				if ((Get-NativeText @('log', '-1', '--format=%s')) -cne "--dry-run`n") {
+					throw 'Commit lost the subject following -m'
+				}
 				$tree = 'HEAD'
 			}
 			'idle-add' {
@@ -760,7 +819,7 @@ try {
 	}
 
 	Test-WriterHints
-	Test-RetargetedAdd "$sandbox/retarget"
+	Test-RetargetedWriters "$sandbox/retarget"
 	Write-Host 'Portable writer checks passed with frozen FSMonitor.'
 } finally {
 	Remove-TestSandbox @($repo, "$sandbox/retarget")

@@ -310,6 +310,43 @@ public sealed class TrackedCacheTests
         Assert.Equal((UInt128)0, cache.VerifiedId("Dir/A"));
     }
 
+    [Fact]
+    public void OnlyAnUnmatchedLocalCloseCanSuspendTheWriteShortcut()
+    {
+        var writes = JournalFence.TrackedWrites.Capture(Verified(Index("Dir/A")),
+            Enumerable.Repeat(new PathChange("Dir/A", ChangeKind.Modified), 129).ToArray())!;
+        var matched = new JournalFence.ParentId(76, true);
+        var parent = new JournalFence.ParentId(77, true);
+        var outside = new JournalFence.ParentId(((UInt128)1 << 96) | 77, true);
+        var legacy = parent with { Extended = false };
+        var locations = new DirectoryLocations();
+        locations.RememberLocal(matched, "Dir");
+        locations.RememberLocal(parent, "Late");
+        locations.RememberLocal(legacy, "Other");
+        locations.RememberOutside(outside);
+        bool Check(JournalFence.ParentId id, uint reason = 0x80000002, uint child = 2,
+            FileAttributes attributes = FileAttributes.Archive) =>
+            writes.NeedsCloseCheck(id, child, reason, attributes, locations);
+
+        writes.Observe(matched, 1, 0x80000002, FileAttributes.Archive);
+        Assert.False(Check(matched, child: 1));
+        Assert.False(Check(parent, 2));
+        Assert.False(Check(parent, 0x80000100));
+        Assert.False(Check(parent, attributes: FileAttributes.Directory));
+        Assert.False(Check(parent, attributes: FileAttributes.ReparsePoint));
+        Assert.False(Check(outside));
+        Assert.False(Check(legacy));
+        Assert.True(Check(parent));
+        Assert.True(Check(parent, 0x80000000));
+        Assert.True(Check(parent, 0x80008001));
+
+        locations.Observe(parent, 0x80000200);
+        Assert.False(Check(parent));
+        locations.RememberLocal(parent, "Late");
+        writes.Observe(matched, 1, 0x80001000, FileAttributes.Archive);
+        Assert.False(Check(parent));
+    }
+
     [Theory]
     [InlineData(0x100u, false, true)]
     [InlineData(0x200u, false, true)]

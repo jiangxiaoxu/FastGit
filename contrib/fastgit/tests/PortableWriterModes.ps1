@@ -79,9 +79,8 @@ try {
 	$names = 'entry', '-u', '--index', 'keep/a', 'drop/b'
 	foreach ($name in $names) { [File]::WriteAllText("$repo/$name", $name) }
 	$null = Invoke-Program $Git (@('add', '--') + $names)
-	$seed = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
-		'commit', '-qm', 'base'
-	$null = Invoke-Program $Git $seed
+	$identity = '-c', 'user.name=Test', '-c', 'user.email=a@test.invalid'
+	$null = Invoke-Program $Git ($identity + @('commit', '-qm', 'base'))
 
 	# Prepare the previous writer's index with a changed blob and an
 	# unrelated addition. Both must survive checkout-index's stat update.
@@ -143,11 +142,33 @@ try {
 		Assert-Blocked @('apply', '--index', '--numstat', '--apply') $patch
 		if ([File]::Exists("$repo/patched")) { throw 'Blocked apply changed the worktree' }
 
+		# Only a real writer should wait. Let Git parse options and report
+		# invalid interactive requests before a busy lock can mask them.
+		[File]::WriteAllText("$repo/-n", "drop/b`n")
+		Assert-Blocked @('add', '--pathspec-from-file', '-n')
+		Assert-Blocked @('rm', '--pathspec-from-file', '-n')
+		[File]::Delete("$repo/-n")
+		[File]::WriteAllText("$repo/--dry-run", "drop/b`n")
+		Assert-Blocked @('restore', '--pathspec-from-file', '--dry-run')
+		[File]::Delete("$repo/--dry-run")
+		Assert-Native @('checkout', '-h')
+		Assert-Blocked @('mv', '--', 'keep/a', 'moved')
+		Assert-Native @('stage', '-n', '--', 'entry') 128
+		Assert-Native @('rm', '--dry-run', '--', 'drop/b') 128
+		Assert-Native @('mv', '-n', '--', 'keep/a', 'moved') 128
+		if (![File]::Exists("$repo/drop/b") -or ![File]::Exists("$repo/keep/a") -or
+			[File]::Exists("$repo/moved")) {
+			throw 'A blocked rm or mv changed the worktree'
+		}
+		Assert-Native @('add', '-h')
+		Assert-Blocked @('add', '--interactive')
+		Assert-Native @('add', '--interactive', '--pathspec-from-file=-n') 128
+		Assert-Blocked ($identity + @('commit', '-am', '-h'))
+		Assert-Native ($identity + @('commit', '--dry-run')) 128
 		Assert-Native @('stash', 'list')
 		Assert-Native @('update-index', '--show-index-v')
 		Assert-Native @('rebase', '--show-current-patch') 128
-		Assert-Native @('-c', 'user.name=Test', '-c', 'user.email=a@test.invalid',
-			'am', '--show-current-patch=diff') 128
+		Assert-Native ($identity + @('am', '--show-current-patch=diff')) 128
 		# Status only tries the optional lock. An explicit refresh must wait.
 		Assert-Native @('status', '--verbose')
 		Assert-Native @('status', '--porcelain=v2', '-z', '-uall')

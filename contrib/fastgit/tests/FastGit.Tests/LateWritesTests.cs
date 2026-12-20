@@ -61,14 +61,14 @@ public sealed class LateWritesTests
         batch.Locate(A, "a");
         batch.Record(A, 3, 0x80000002, Regular);
         batch.Record(A, 4, 0x80000002, Regular);
+        Assert.Null(batch.CheckWrites(["a", "missing"], Resolve));
+        var plan = Assert.NotNull(batch.CheckWrites(["a"], Resolve));
         List<PathChange> paths = [];
-        Assert.False(batch.TryRecoverWrites(paths, ["a", "missing"], Resolve));
-        Assert.Empty(paths);
-        Assert.True(batch.TryRecoverWrites(paths, ["a"], Resolve));
+        plan.Apply(paths, id => Assert.Fail($"Already observed {id}"));
         Assert.Equal(new PathChange[]
         {
             new("a/3", ChangeKind.Modified), new("a/4", ChangeKind.Modified)
-        }, paths.OrderBy(item => item.Path, StringComparer.Ordinal));
+        }, paths);
     }
 
     [Fact]
@@ -76,34 +76,40 @@ public sealed class LateWritesTests
     {
         var batch = new ImportedDirectories();
         batch.Locate(A, "a");
+        batch.Record(A, Created, 0x80000100, Regular);
         batch.Record(A, 3, 0x80000000, Regular);
         batch.Record(A, 3, 0x80000000, Regular);
         batch.Record(A, 4, 0x80000100, FileAttributes.Directory);
         batch.Record(A, 5, 0x80008000, FileAttributes.Directory);
-        List<PathChange> paths = [];
-        List<UInt128> observed = [];
         var visits = new HashSet<UInt128>();
-        Assert.True(batch.TryRecoverWrites(paths, ["a"], (write, directory) =>
+        var plan = Assert.NotNull(batch.CheckWrites(["a"], (write, directory) =>
         {
             Assert.True(visits.Add(write.Child));
-            Assert.Equal(write.Child != 3, directory);
+            Assert.Equal(write.Child == 4 || write.Child == 5, directory);
             return Resolve(write, directory);
-        }, observeFile: observed.Add));
-        Assert.True(visits.SetEquals([3, 4, 5]));
-        Assert.Equal((UInt128)3, Assert.Single(observed));
+        }));
+        Assert.True(visits.SetEquals([Created, 3, 4, 5]));
+        List<PathChange> paths = [];
+        List<UInt128> observed = [];
+        plan.Apply(paths, id =>
+        {
+            Assert.Empty(paths);
+            observed.Add(id);
+        });
+        Assert.Equal(new UInt128[] { Created, 3 }, observed);
         Assert.Equal(new PathChange[]
         {
+            new("a/new", ChangeKind.Added),
             new("a/3", ChangeKind.Modified), new("a/4", ChangeKind.Added),
             new("a/5", ChangeKind.Modified)
-        }, paths.OrderBy(item => item.Path, StringComparer.Ordinal));
+        }, paths);
     }
 
     [Fact]
     public void OnlyMissingChildrenAreVerifiedOnceAndAppended()
     {
-        List<PathChange> paths = [Concurrent];
         var visits = new HashSet<FileWrite>();
-        Assert.True(Batch().TryRecoverWrites(paths, ["a", "b"], (write, directory) =>
+        var plan = Assert.NotNull(Batch().CheckWrites(["a", "b"], (write, directory) =>
         {
             Assert.False(directory);
             Assert.True(visits.Add(write));
@@ -111,21 +117,19 @@ public sealed class LateWritesTests
         }));
         Assert.True(visits.SetEquals([new("a", 3, A.Value, true),
             new("a", 4, A.Value, true), new("b", Created, B.Value, true)]));
-        Assert.Equal(Concurrent, paths[0]);
+        List<PathChange> paths = [Concurrent];
+        plan.Apply(paths, id => Assert.Fail($"Already observed {id}"));
         Assert.Equal(new PathChange[]
         {
+            Concurrent,
             new("a/3", ChangeKind.Modified), new("a/4", ChangeKind.Modified),
             new("b/new", ChangeKind.Added)
-        }, paths.Skip(1).OrderBy(item => item.Path, StringComparer.Ordinal));
+        }, paths);
     }
 
     private static void Reject(ImportedDirectories batch,
-        Func<FileWrite, bool, string?>? resolve = null, ReadBudget budget = default)
-    {
-        List<PathChange> paths = [Concurrent];
-        Assert.False(batch.TryRecoverWrites(paths, ["a", "b"], resolve ?? Resolve, budget));
-        Assert.Equal(Concurrent, Assert.Single(paths));
-    }
+        Func<FileWrite, bool, string?>? resolve = null, ReadBudget budget = default) =>
+        Assert.Null(batch.CheckWrites(["a", "b"], resolve ?? Resolve, budget));
 
     [Theory]
     [InlineData(0x80000000u)]

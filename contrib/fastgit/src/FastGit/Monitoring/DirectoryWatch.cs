@@ -49,7 +49,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     internal int QueueTarget { get; init; }
     internal int PeakBatchBytes { get; private set; }
     internal int PeakQueueBytes { get; private set; }
-    internal string? LastLoss { get; private set; }
+    internal GapReason? LastLoss { get; private set; }
 
     // Reserve bytes for the entire next completion. Finish its short
     // names even if they cross the entry target, then pause collection
@@ -207,18 +207,18 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     // The background collector yields after one turn. A foreground
     // drain must finish or invalidate. Only a full worktree read may
     // spend an extra 12 ms on many completions totaling at most 64 KiB.
-    internal string? BatchLoss(int size, int remaining, int completed,
+    internal GapReason? BatchLoss(int size, int remaining, int completed,
         TimeSpan elapsed, bool largeRead = false)
     {
-        if (size == 0) return "watcher overflow";
-        if (size < 0 || size > ReadBytes) return "invalid notification";
-        if (size > remaining) return "watcher byte limit";
+        if (size == 0) return GapReason.WatcherOverflow;
+        if (size < 0 || size > ReadBytes) return GapReason.InvalidNotification;
+        if (size > remaining) return GapReason.WatcherByteLimit;
         if (completed >= BatchesPerTurn)
         {
             bool shortBurst = largeRead && BufferBytes == WorktreeBufferSize &&
                 ByteLimit - remaining + size <= DefaultBufferSize;
             if (elapsed >= TimeSpan.FromMilliseconds(shortBurst ? 24 : 12))
-                return "watcher batch limit";
+                return GapReason.WatcherBatchLimit;
         }
         return null;
     }
@@ -247,7 +247,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
                     }
 
                     PeakBatchBytes = Math.Max(PeakBatchBytes, size);
-                    string? loss = BatchLoss(size, remaining, batch,
+                    var loss = BatchLoss(size, remaining, batch,
                         Stopwatch.GetElapsedTime(started), largeRead);
                     if (loss == null)
                     {
@@ -286,7 +286,7 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
     // A large completion can take thousands of string allocations to
     // decode. Give the kernel the pinned buffer back before that work.
     // A small completion needs neither a copy nor a second buffer.
-    private string? AppendBatch(int size, List<PathChange> changes, bool small)
+    private GapReason? AppendBatch(int size, List<PathChange> changes, bool small)
     {
         var data = _buffer.AsSpan(0, size);
         byte[]? copy = null;
@@ -298,16 +298,16 @@ internal sealed unsafe partial class DirectoryWatch : IDisposable
         if (copy == null)
         {
             bool valid = AppendChanges(data, changes);
-            if (!Arm(valid && small)) return "watcher overflow";
-            return valid ? null : "invalid notification";
+            if (!Arm(valid && small)) return GapReason.WatcherOverflow;
+            return valid ? null : GapReason.InvalidNotification;
         }
 
         try
         {
             data.CopyTo(copy);
-            if (!Arm()) return "watcher overflow";
+            if (!Arm()) return GapReason.WatcherOverflow;
             return AppendChanges(copy.AsSpan(0, size), changes)
-                ? null : "invalid notification";
+                ? null : GapReason.InvalidNotification;
         }
         finally
         {

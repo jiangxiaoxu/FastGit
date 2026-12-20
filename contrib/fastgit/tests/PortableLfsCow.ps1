@@ -175,7 +175,7 @@ function Test-CrossVolumeSkip {
 function Assert-LfsIndexTrace([string]$Trace, [int]$Lines, [int]$Verified, [long]$Bytes) {
 	$events = Get-Content -LiteralPath $Trace | ConvertFrom-Json
 	$updates = @($events | Where-Object {
-		$_.event -eq 'start' -and ($_.argv -join ' ') -cmatch '(^| )update-index -q --unmerged --refresh -z --stdin$'
+		$_.event -eq 'start' -and ($_.argv -join ' ') -cmatch '(^| )update-index --fastgit-lfs-index-v2=[0-9a-f]{64}$'
 	})
 	if ($updates.Count -ne 1) { throw "Expected one LFS update-index, got $($updates.Count)" }
 	$data = @($events | Where-Object {

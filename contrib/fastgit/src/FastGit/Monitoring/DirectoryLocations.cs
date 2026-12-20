@@ -44,6 +44,10 @@ internal sealed class DirectoryLocations
     internal string? RemovedName(JournalFence.ParentId id) =>
         removed?.GetValueOrDefault((id.FirstChild, id.Extended));
 
+    // A hint to spend a lookup, never evidence of a current location.
+    internal bool WasLocal(JournalFence.ParentId id) =>
+        local.ContainsKey(id.Key) || previousLocal.ContainsKey(id.Key);
+
     internal void EndBatch() => removed?.Clear();
 
     internal void Clear()

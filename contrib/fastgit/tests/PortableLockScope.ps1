@@ -309,7 +309,8 @@ function Assert-ProbeRelease {
 
 function Test-HeldCommit([string]$Client, [string]$Label,
 	[string]$Target = $repo, [switch]$Recover, [switch]$Crash,
-	[Diagnostics.Process]$EarlierWaiter, [switch]$Bypass, [switch]$Nested) {
+	[Diagnostics.Process]$EarlierWaiter, [switch]$Bypass, [switch]$Nested,
+	[switch]$Handoff) {
 	$parse = 'rev-parse', '--path-format=absolute', '--git-path', 'index'
 	$resolved = Invoke-Program $Git $parse $Target
 	$index = $utf8.GetString($resolved.Stdout).Trim()
@@ -393,6 +394,17 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 				[Directory]::GetFiles($dir, $backups).Length) {
 				throw "Lost the active lock for $Label"
 			}
+			if ($Handoff) {
+				# The second commit must resolve HEAD after the first publishes.
+				# Skip the hook so only the first commit can add hook.txt.
+				$next = 'commit', '--no-verify', '--allow-empty', '-qm', 'next'
+				$null = Invoke-Program $script:client $next $repo `
+					-Environment @{ FASTGIT_LOCK_TIMEOUT_MS = '8000' } -OnStarted {
+					param($waiter)
+					Wait-IndexClient $waiter
+					[File]::WriteAllText("$repo/.git/hook-release", '')
+				}
+			}
 		} finally {
 			[File]::WriteAllText("$repo/.git/hook-release", '')
 			# Let the blocked child release its working directory if
@@ -417,6 +429,7 @@ function Test-HeldCommit([string]$Client, [string]$Label,
 	}
 	Assert-Blob 'HEAD:tracked.txt' $Label
 	Assert-Blob 'HEAD:hook.txt' "hook $Label"
+	if ($Handoff) { Assert-Blob 'HEAD^:hook.txt' "hook $Label" }
 	Assert-Blob ':tracked.txt' $Label $Target $context
 	Assert-Blob ':hook.txt' "hook $Label" $Target $context
 	if ([File]::Exists($lock)) { throw "$Label left a lock" }
@@ -496,7 +509,7 @@ done
 			$reply.Result -cne 'no-such-object missing') {
 			throw 'Stock Git batch reader did not become ready'
 		}
-		Test-HeldCommit $portable 'native' -Recover
+		Test-HeldCommit $portable 'native' -Recover -Handoff
 		if ($reader.HasExited) { throw 'Stock Git reader stopped' }
 	} finally {
 		$reader.StandardInput.Close()

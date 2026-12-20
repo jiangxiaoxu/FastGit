@@ -34,7 +34,7 @@ public sealed partial class JournalFenceTests
         var id = new ParentId(2, true) { Edits = edits };
         Assert.Null(TransientBlocker(id));
         Assert.Null(TransientBlocker(id with { Edits = edits with { Created = 1 } }));
-        Assert.Equal("transient unsupported ID", TransientBlocker(id with { Extended = false }));
+        Assert.Equal(GapDetailCode.TransientUnsupportedId, TransientBlocker(id with { Extended = false }));
         foreach (var mixed in new[]
         {
             id with { Ambiguous = true }, id with { DeletedSubtree = true },
@@ -44,7 +44,7 @@ public sealed partial class JournalFenceTests
             id with { Edits = edits with { Removed = 0 } },
             id with { Edits = edits with { Removed = 2 } }
         })
-            Assert.Equal("transient mixed edits", TransientBlocker(mixed));
+            Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(mixed));
     }
 
     [Fact]
@@ -387,18 +387,57 @@ public sealed partial class JournalFenceTests
         finally { batch.Dispose(); }
     }
 
-    [Theory]
-    [InlineData("USN time limit", null, true)]
-    [InlineData("USN missing parent", "delete history time limit", true)]
-    [InlineData("USN parent open failed: 87", "transient time limit", true)]
-    [InlineData("USN time limit", "transient history mismatch", false)]
-    [InlineData("USN missing parent", "delete history mismatch", false)]
-    [InlineData("USN missing parent", "delete history span limit", false)]
-    [InlineData("USN parent open failed: 87", "transient history window", false)]
-    [InlineData("USN journal discontinuity", "transient time limit", false)]
-    public void OnlyAnUnambiguousProbeTimeoutCanDeferTheOriginalInterval(
-        string gap, string? detail, bool expected) =>
-        Assert.Equal(expected, ProbeTimedOut(gap, detail));
+    [Fact]
+    public void EveryGapHasADistinctLogDescription()
+    {
+        var reasons = new HashSet<string>();
+        foreach (var reason in Enum.GetValues<GapReason>())
+        {
+            var text = reason.Text(87);
+            Assert.NotEqual("other", text);
+            Assert.True(reasons.Add(text));
+            Assert.Equal(text, ActivityEntry.SafeReason(text));
+        }
+        var details = new HashSet<string>();
+        foreach (var code in Enum.GetValues<GapDetailCode>())
+        {
+            var text = code.Text();
+            Assert.True(details.Add(text));
+            Assert.Equal(text, ActivityEntry.SafeGapDetail(text));
+        }
+    }
+
+    [Fact]
+    public void OnlyAnUnambiguousProbeTimeoutCanDeferTheOriginalInterval()
+    {
+        // Compare against the original text-based policy for every reason,
+        // including unknown errors and a conflict alongside a timeout.
+        GapDetailCode?[] details = [null, .. Enum.GetValues<GapDetailCode>()
+            .Select(d => (GapDetailCode?)d), (GapDetailCode)255];
+        foreach (var reason in Enum.GetValues<GapReason>().Append((GapReason)255))
+        foreach (int error in reason == GapReason.ParentOpenFailed ? new[] { 5, 87, 123 } : [0])
+        foreach (var detail in details)
+        {
+            var full = DrainResult.Lost(reason, detail, error);
+            var probe = full.ForProbe();
+            bool defer = (reason.Text(error), detail?.Text()) is
+                ("USN time limit", null) or
+                ("USN missing parent", "delete history time limit") or
+                ("USN parent open failed: 87", "transient time limit");
+            Assert.Equal(DrainOutcome.Lost, full.Outcome);
+            Assert.Equal(defer ? DrainOutcome.Deferred : DrainOutcome.Lost, probe.Outcome);
+            Assert.Equal(reason is GapReason.TimeLimit or GapReason.ParentLimit || error == 5,
+                full.RetryLater);
+            if (defer)
+            {
+                Assert.Null(probe.Gap);
+                Assert.False(probe.RetryLater);
+            }
+            else Assert.Equal(full, probe);
+        }
+        Assert.Equal(DrainOutcome.Complete, DrainResult.Complete.ForProbe().Outcome);
+        Assert.Equal(DrainOutcome.Deferred, DrainResult.Deferred.ForProbe().Outcome);
+    }
 
     [Theory]
     [InlineData(2, false, 12)]
@@ -1222,9 +1261,9 @@ public sealed partial class JournalFenceTests
                 File.AppendAllText(file, "x");
                 var observed = new HashSet<UInt128>();
                 HashSet<string> paths = [];
-                var gap = fence.Drain(paths, out _, out var deleted,
+                var result = fence.Drain(paths, out _, out var deleted,
                     out var edits, observeFile: id => observed.Add(id));
-                if (gap != null)
+                if (result.Outcome != DrainOutcome.Complete)
                 {
                     Assert.Equal(default, edits);
                     Assert.Empty(paths);
@@ -1300,11 +1339,11 @@ public sealed partial class JournalFenceTests
                 File.AppendAllText(Path.Combine(root, "a"), "a");
                 File.AppendAllText(Path.Combine(nested, "b"), "b");
                 var observed = new HashSet<UInt128>();
-                var gap = fence.Drain(changed, out _, out var candidate,
+                var result = fence.Drain(changed, out _, out var candidate,
                     out var edits, observeFile: id => observed.Add(id));
                 Assert.Null(edits.DataWrite);
                 Assert.Null(edits.RuleWrite);
-                if (gap != null)
+                if (result.Outcome != DrainOutcome.Complete)
                 {
                     Assert.Equal(default, edits);
                     Assert.Empty(changed);
