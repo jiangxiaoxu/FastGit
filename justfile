@@ -52,6 +52,11 @@ audit-trace $trace_file:
     @$ErrorActionPreference = 'Stop'; \
     & ./{{backend}}/tests/Audit-Trace.ps1 -Path $env:trace_file; exit $LASTEXITCODE
 
+# Summarize gaps and subsequent fills in an existing activity log.
+audit-activity $log_file:
+    @$ErrorActionPreference = 'Stop'; \
+    & ./{{backend}}/scripts/Measure-ActivityImpact.ps1 -Path $env:log_file
+
 # Run fast managed tests or a filter. Use unit for all managed tests, all to include CLI.
 test $filter="":
     if ($env:filter) { just --justfile {{backend}}/justfile test $env:filter } \

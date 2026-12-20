@@ -339,14 +339,27 @@ and size before writing in place. Ineligible paths return to Git LFS
 before any write. If a copy fails after cloning, the worker attempts
 to restore the pointer and reports the error without replaying checkout.
 
-The private `ls-files` scan starts with a NUL-terminated
-`fastgit-lfs-index-v1` record. With that header, Git LFS runs
-`git update-index -q --unmerged --refresh -z --stdin` with
-`FASTGIT_LFS_INDEX=1`. Each NUL-terminated record contains the original
-mode, Git blob ID and path in `--cacheinfo` format. Under the index
-lock, Git rejects a missing, unmerged or skipped entry and any change
-to the selected mode or blob. Unrelated conflicts remain untouched.
-Without the header, Git LFS sends ordinary newline-separated paths.
+Git LFS requests the private `ls-files` scan with `FASTGIT_LFS_SPARSE=1`
+and `FASTGIT_LFS_INDEX=2`. The first NUL-terminated record is
+`fastgit-lfs-index-v2 <target>`. The 64-digit SHA-256 digest covers
+the absolute worktree, Git directory, common directory and index
+paths, plus the index parent directory's volume and file ID.
+Git records this target before reading the index and checks it again
+before emitting the header. A hook can change the directory during
+the read.
+Only a filesystem that lacks `FileIdInfo` can use a separately tagged
+legacy ID. Lock ownership still requires the full ID.
+Git LFS passes the target once per batch to
+`git update-index --fastgit-lfs-index-v2=<target>`. A Git that cannot
+read these records rejects the option before consuming stdin. A stock
+scan without a header keeps the ordinary newline-separated path protocol.
+Incompatible private headers and legacy private writes fail explicitly.
+
+Under the index lock, Git verifies the target before reading the first
+record. Each NUL-terminated record contains the original mode, Git blob
+ID and path in `--cacheinfo` format. Git rejects a missing, unmerged
+or skipped entry and any change to the selected mode or blob. Staging
+an unrelated file can replace the index without invalidating the batch.
 
 With the standard filter, same-volume storage and no `GIT_LFS_PROGRESS`
 log, `lfs/index-proof.patch` can hold each file and publish
@@ -565,12 +578,25 @@ verified single-link file ID can account for a child's USN writes without
 opening its parent. The file itself still loses its clean bit. Mixed
 edits and ambiguous names keep the normal parent checks.
 
+On ReFS, a batch can also begin a parent's history with an unmatched
+file close from an earlier write. If the service recently located that
+parent in the worktree, it skips the shortcut for this batch. This keeps
+the parent evidence needed to check the delayed close. A remembered
+location can request more checks, never authorize reuse.
+
+The service thread consumes one `DrainResult` per read. `Complete`
+allows it to apply the changes. `Deferred` leaves a short probe's
+interval for the next full read. `Lost` resets the observation and
+revokes outstanding tickets. A known watch failure takes precedence
+over a probe timeout. Only diagnostics translate reasons into text.
+
 On ReFS, directory notifications can arrive a read before the USN
 records for the same file. `Monitoring/LateWrites.cs` checks the full
 batch for each unmatched parent. It resolves ordinary children by ID,
 checks their exact paths and physical parents and requires a single
-link for files. Only a complete match adds the corresponding paths
-to the invalidation batch. A simultaneous exterior link change needs
+link for files. Only a complete match yields a plan. Applying it
+revokes any remaining IDs and appends the recovered paths for both
+live entries and pending fills. A simultaneous exterior link change needs
 independent evidence and invalidates all directory views. A short
 probe can defer a large group of file closes to the next full read
 without advancing the journal.
@@ -671,8 +697,16 @@ for coverage and limits.
   These options leave the repository, worktree and index unchanged.
   They remain on Git's command line and allow normal writer checks.
 - `fastgit_before_write_v1` checks the worktree and default index after
-  repository setup. `checkout-index`, `am` and `rebase` first resolve
-  their options. `apply` waits only when a parsed patch needs the
+  repository setup. For `add`, `stage`, `rm`, `mv`, `commit`, `checkout`
+  and `restore`, the client receives the command name and global options.
+  Git parses the remaining arguments before requesting coordination.
+  A pathspec file named `-h` or a commit message of `--dry-run` cannot
+  disable it. An explicit `commit --dry-run` keeps Git's lock behavior.
+  An implicit preview such as `commit --porcelain` still gets writer
+  hints. After waiting for a prior writer, `commit` reads the branch,
+  operation state and HEAD before validating options such as `--amend`.
+  `checkout-index`, `am` and `rebase` also resolve their options first.
+  `apply` waits only when a parsed patch needs the
   default index lock. `WriterHints.cs` supplies extra
   paths for `fsmonitor.c` to invalidate. The hint probe contacts only
   an existing service. Its request includes the absolute index path
@@ -726,8 +760,9 @@ for coverage and limits.
   waits share the queue timeout. Release the ticket on acquisition.
   Then call `fastgit_recheck()` (`fastgit_recheck_v1` in the DLL)
   just before the index read, after any pathspec input.
-  `add` reads that input while holding the lock and
-  `rm` reads it before joining the queue. Never retry a write after
+  `add` reads that input while holding the lock.
+  `rm` binds the index before reading the input and joins the queue
+  after consuming it. Never retry a write after
   Git has read its index. Interactive add keeps the preflight check
   without a ticket.
 - `builtin/stash.c` preloads the working tree in parallel for
@@ -795,6 +830,12 @@ orders of two read/publish pairs, an edit, a replacement and a gap.
 This bounded model assumes the notifications were delivered. Test actual
 delivery separately when changing the watcher.
 
+For delayed closes, `just test 'FullyQualifiedName~ReplayLateWrites'`
+replays synthetic USN pages with controlled identity lookups, including
+a missing identity and a fill started before the changes. The
+[short probe test](tests/FastGit.Tests/ObservationTests.cs) checks
+the watch queues and journal cursor across repeated probes.
+
 For comparisons with stock Git, run `just prepare` once and put the
 matching Git first on the test process's PATH.
 
@@ -849,7 +890,8 @@ Use `just test 'FullyQualifiedName~LfsCleanCacheTests'` for the managed
 digest cache and select `CacheProtocolTests` for the request format.
 
 `just test-portable lfs` runs the packaged LFS group. Select
-`PortableLfsSparse` for conflicts and scan errors, `PortableLfsStore`
+`PortableLfsSparse` for conflicts, scan errors, concurrent staging and
+index redirection during download, `PortableLfsStore`
 for store selection and integrity, `PortableLfsDiff` for changes during
 a diff and `PortableLfsCow` for checkout order and block sharing.
 Use a ReFS directory for `TEMP` and `TMP` when running
@@ -881,6 +923,22 @@ To investigate invalidation, rejected fills or fallback, start with
 batch counts with `git fastgit logs --jsonl --limit 100`. The default
 [activity log](PORTABLE.md#activity-logs) omits paths, command lines
 and normal fast hits.
+
+Run `just audit-activity <file>` from the fork root on one existing
+activity JSONL file in append order. Use `git fastgit logs --path` in
+the worktree to locate it. The report separates versions. For an
+aggregate input, each row must also identify its worktree with a
+hexadecimal `file` digest. Keep each worktree's original event order.
+
+`largeGaps` counts gaps that revoked at least 500,000 tracked entries.
+`nextSlowFills` counts cold or partial fills of at least 10 seconds
+in the generation immediately following a gap in the same daemon run.
+`nextSlowGenerations` counts those generations once, even with
+overlapping fills. Override the thresholds with `-LargeEntries` and
+`-SlowMs` on `scripts/Measure-ActivityImpact.ps1`. Check skipped
+lines, queue drops and missing counts before comparing reports. A gap
+can have no subsequent fill or several. These counts cannot establish
+a cause, a hit rate or the number of full scans.
 
 To audit cache reuse, run this command from the fork root on an existing
 Git Trace2 EVENT JSONL file. The audit requires Trace2 session data that

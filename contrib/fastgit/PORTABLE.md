@@ -98,6 +98,10 @@ Before expanding a pointer, `git lfs checkout` and `git lfs pull`
 verify the object's size and SHA-256. If verification fails, the
 pointer stays intact. If you stage a different blob or mode during
 a transfer, the index update stops and preserves your staged change.
+The bundled Git also checks the selected paths and the identity of
+the index's parent directory. Redirecting `.git` to another index or
+replacing that directory stops the refresh even when both indexes
+contain the same pointer. You can still stage unrelated files.
 Scan, write and index errors return a nonzero exit status. Files
 already expanded can remain in the worktree.
 
@@ -350,6 +354,11 @@ that exit. Queue time and lock retries share the same limit. Linked
 worktrees with separate indexes can proceed independently.
 
 Registration order can differ from process start or completion order.
+Git parses `--pathspec-from-file` before deciding whether to wait.
+For example, `git add --pathspec-from-file -n` reads a file named `-n`
+and gets the same writer checks as `git add --pathspec-from-file=-n`.
+With `git commit -am --dry-run`, Git uses `--dry-run` as the commit
+message and makes a real commit. Use `git commit --dry-run -a` to preview.
 Interactive add, other Git builds and commands using alternate indexes
 do not participate. If coordination is unavailable, Git's exclusive
 lock still applies. Commands that already read the index can still

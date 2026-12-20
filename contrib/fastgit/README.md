@@ -46,7 +46,10 @@ git fastgit stats --full --json
 
 排查缓存失效时, 先在工作树根目录用 `git fastgit report --json` 查看原因分布, 再用 `git fastgit logs --jsonl --limit 50` 查看最近的失效批次 (`invalidate`), 回填拒绝 (`reject`) 和回退 (`bypass`). 默认的[活动日志](PORTABLE.md#activity-logs)按工作树保存为 JSONL, 省略路径和命令行. 服务在后台写入, 队列满时丢弃日志. 普通快速命中不会记录, 日志为空也可能命中.
 
-确认单次命令的复用情况时, 优先使用同一构建已有的 Git Trace2 EVENT 日志. 在 FastGit 源码根目录运行 `just audit-trace <文件路径>` 可离线审计这类 JSONL 文件, 无需构建或再次运行 Git.
+在 FastGit 源码根目录, 可按目的选用两种离线检查. 都不需要构建或重放 Git 命令.
+
+- `just audit-activity <活动日志路径>` 按版本统计监控缺口, 撤销的缓存项和下一代的慢回填. 用 `git fastgit logs --path` 可找到当前工作树的日志. [统计口径](BUILD.md#inspecting-cache-reuse)中的相邻事件只能用于定位, 不能直接推算全扫次数.
+- `just audit-trace <Trace2路径>` 审计同一构建已有的 Git Trace2 EVENT JSONL, 确认单次命令的复用情况.
 
 没有现成记录时, 只跟踪原本要做的操作. 下面以集成版 Git 查询目标工作树为例. 确保临时目录在工作树外, 每次用新文件. 不要全局开启跟踪, 也不要重放写操作. 原始日志可能含路径和命令参数, 请勿公开.
 

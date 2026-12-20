@@ -70,6 +70,9 @@ jobs:
       - name: Test the development backend against stock Git
         run: just test all
 
+      - name: Check offline activity reports
+        run: ./contrib/fastgit/tests/ActivityImpact.ps1
+
       - name: Test the standalone NativeAOT build
         run: just test-publish all
 
