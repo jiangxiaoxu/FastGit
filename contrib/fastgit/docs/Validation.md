@@ -1,5 +1,13 @@
 # Windows x64 验证记录
 
+## 2026-12-21 ReFS 同批删除、改名与迟到关闭
+
+在新建 ReFS 工作树中, 0.5.27 有两个可重复的全量复查场景. 删除含 8 个文件的目录, 同时在另一分支写入临时文件、显式删除目标再改名, 会导致 1039 项全部复查. 直接覆盖目标并不总能复现. 另一个场景先让 Git 消费两个尚未关闭的写入通知, 随后关闭文件, 在另一分支创建和移除临时硬链接. 这一批的 12 条 USN 记录会导致 1031 项全部复查. 去掉前两个迟到的关闭记录, 缺口消失.
+
+[删除与替换](../tests/FastGit.Tests/DeletedSiblingTests.cs)核对实际名称、文件 ID、删除证据、规则和在途回填. [文件轮换](../tests/FastGit.Tests/FileRotationTests.cs)核对同一批里连续改名、重新创建与独立删除的顺序. [迟到关闭与硬链接](../tests/FastGit.Tests/LateLinkTests.cs)要求检查文件的实际链接数或明确的删除证据. 两次链接变化也可能留下三个名字, 此时仍须回退.
+
+[计时测试](../tests/FastGit.Tests/FillTimingTests.cs)覆盖超过 4 秒的计数传递、无效时间、舍入和纯服务请求. [活动日志测试](../tests/PortableLogs.ps1)核对实际回填的两层分项之和, [并行预加载测试](../tests/Monitor.ps1)检查 Trace2 的 Git 和 FastGit 客户端计时. 这些数据只描述单次回填内的时间分配, 不能替代同一条件下的官方 Git 对照.
+
 ## 2026-12-21 ReFS 缓存失效与目录预取
 
 基线为 0.5.26. 在新建临时仓中比较开发构建和 Git for Windows 2.56.1.windows.2. 下表的状态查询使用 `--no-optional-locks status --porcelain=v1 -z -uall`. 每批文件操作只做一次, 两个服务观察同一工作树. 用官方 Git 逐字节核对标准输出和错误输出, 检查退出码, 索引内容, 文件标识和修改时间.

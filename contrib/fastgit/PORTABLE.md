@@ -517,7 +517,8 @@ a drop in cache reuse, check `kind`, `command` and `reason` together.
 - For `cache`, `command` identifies the data requested (`tracked`,
   `directory` or `index`). `clientPid` identifies the Git process.
   `reason` distinguishes a cold fill, a slow partial fill or a slow
-  request. A fill can include time spent computing the data in Git.
+  request. A fill runs from ticket issue to the service accepting
+  the result. The initial request has its own timer.
 - For `gap`, `command=watch` indicates a loss of monitoring
   coverage. Check `gap` and `gapDetail` for the cause and `gapPhase` for
   the check that detected it. When available, `mixedParents` counts mixed
@@ -535,6 +536,34 @@ batch or changed paths in an index update. `invalidatedEntries` counts
 verified tracked entries revoked. `dirtyViews` counts directory views
 that became dirty and `droppedViews` counts views discarded. A missing
 count means it was not recorded.
+
+### Reading fill times
+
+For a recorded cold or partial fill, `gitMs` and `fastGitMs` add up
+to `elapsedMs`. These times describe one operation inside the current
+Git process and its service. They do not predict a stock Git runtime.
+
+| Field | What the interval covers |
+| --- | --- |
+| `gitMs` | Git's traversal or preload, excluding the timed FastGit phases. |
+| `fastGitClientMs` | In-process work such as direct verification, extra file checks, prefetch, view restoration and encoding. |
+| `fastGitTransferMs` | Remaining time between ticket issue and validation, including pipe transfers, queuing and scheduling. |
+| `fastGitPublishMs` | Service checks and cache update after receiving the result. |
+
+The three FastGit fields add up to `fastGitMs`. On a parallel preload,
+the extra file checks are timed on the worker that finishes last.
+Direct FastGit verification can replace a whole Git traversal and
+leave `gitMs` at zero. A slow initial request is timed separately as
+service work. A rejected publication can have a split if the ticket
+was still valid when publication began.
+
+`git fastgit report --json` sums the five fields for `timedFills`
+successful fills with a complete split. Older rows and slow initial
+requests still contribute to `cacheMs`. A command may use multiple
+tickets and `ls-files -mo` can nest a directory fill inside a tracked
+one. These totals can overlap. Use Trace2 for whole-command latency.
+
+### Log delivery
 
 The daemon uses a queue of 128 events. Cache requests never wait for queue
 space or log writes. The background writer can lag behind, so recent
@@ -609,6 +638,12 @@ that used a worktree-relative lookup. `tracked/workers` reports the
 number of preload threads, limited by the amount of work and the
 number of physical CPU cores. `tracked/fscache` counts `lstat` calls
 in Git's native FSCache preload.
+
+At publication, `tracked/git_us` and `directory/git_us` record Git
+work in microseconds. `tracked/fastgit_client_us` and
+`directory/fastgit_client_us` record the remaining in-process work.
+Use the [fill times](#reading-fill-times) for transfer and service
+costs. The trace also covers attempts that the service rejects.
 
 `directory/preload_fscache` marks a directory request the daemon
 accepted for preload reuse. `directory/preload_local` means only the

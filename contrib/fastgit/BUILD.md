@@ -461,14 +461,38 @@ and a 32-byte build digest.
    from the identity used to select the pipe. Git checks tracked file
    IDs against that volume. A hit can include dirty paths. Even a miss
    can return a ticket for publishing new evidence.
-2. Git does the remaining work locally. `fastgit_cache_publish_v1`
-   borrows Git's buffers for one synchronous call. `CacheFills.cs`
+2. Git does the remaining work locally. `fastgit_cache_publish_v2`
+   borrows Git's buffers for one synchronous call. For publication
+   only, the client appends two little-endian 64-bit durations to the
+   request header and build digest. They measure the client interval
+   and its Git traversal in nanoseconds. The service reads these 16
+   bytes only after matching the build. They do not change either
+   payload limit or any cache decision. `CacheFills.cs`
    binds each ticket to the calling PID and records intervening file
    IDs and paths, including changes drained by another request.
    `Repository.cs` checks the watch and index again before accepting
    data. A rejected fill leaves the builtin's result intact.
 3. Release every successful begin with `fastgit_cache_release`, which
    calls `fastgit_cache_free_v1` for the reply allocation.
+
+The [activity log](PORTABLE.md#activity-logs) splits one ticket at
+a time. The server's monotonic clock measures the time from ticket
+issue to completion, including validation after receiving both buffers.
+The native client uses local differences from `getnanotime()` between
+the return from Begin and entry to Publish. The difference between the
+two intervals before validation includes transport and scheduling.
+The service rounds cumulative boundaries to hundredths of a millisecond
+before subtracting them. Invalid measurements leave the split absent.
+
+For FSCache preload, charge the extra identity checks on the last
+worker to finish to FastGit. Adding every worker would count parallel
+time more than once. Direct verification replaces the entire preload.
+For serial refresh and listings, the client times individual miss
+checks. For directories, it excludes prefetch, restoration, rule
+capture, subtree reuse, extra UNTR reads and record encoding from
+Git's walk. A nested directory lookup also charges its accelerator
+work to the outer listing. These are elapsed phases in this build.
+They cannot measure how long another executable would have taken.
 
 Tracked fills use 20-byte records with an index position and file ID.
 A zero ID revokes a clean bit. If the revocations take less space as a
@@ -607,6 +631,15 @@ independent evidence and invalidates all directory views. A short
 probe can defer a large group of file closes to the next full read
 without advancing the journal.
 
+`Monitoring/LateLinks.cs` handles a local temporary file whose create,
+write and close precede link changes while another directory still has
+delayed writes. Verify the parent by ID and require either one current
+link under that parent or an explicit deletion and a confirmed missing
+ID. Recheck the journal suffix and input identities before using the
+plan. Revoke the affected file IDs and parent scopes, including pending
+fills, and retire directory views. Link counts cannot be inferred from
+the number of change records.
+
 `Monitoring/LateReplacements.cs` handles a same-directory file
 replacement or a temporary file created, written, closed and removed
 before the next journal read. Both need an explicit final deletion,
@@ -647,6 +680,15 @@ also needs the ordered file IDs and a verified destination. When a
 rename or repeated replacement occurs in a separate branch during a
 deletion, the service checks those names and the remaining deletion
 independently. Both must pass before Git can reuse unrelated subtrees.
+The surviving parent may contain both a removed subtree and a live
+branch where the editor explicitly deletes the destination before a
+rename. The removed names and the replacement need separate evidence.
+Unrelated delayed closes cannot supply missing deletion notifications.
+`Monitoring/FileRotation.cs` verifies concurrent renames and the
+recreation of the vacated names, including multiple rotations in one
+batch. It checks each live identity, each explicit deletion and the
+order of the new writes and closes. The participating branches must
+be disjoint and pass a common final journal check.
 `Monitoring/MixedDirectory.cs` also recognizes a temporary directory
 whose ordinary files are created concurrently or renamed in place
 before cleanup. It matches the full sequence of names against the
