@@ -257,7 +257,12 @@ internal sealed class Observation : IDisposable
             paths.Clear();
             foreach (string name in aliases) paths.Add(new(name, ChangeKind.Modified));
         }
-        if (gap == null && parents.Count != 0)
+        // Late closes in unrelated directories may share a batch with a
+        // deletion. They cannot supply a missing name to either proof.
+        var late = gap == null && parents.Count != 0 && deleted != null &&
+            VolumeFormat == "ReFS" && !edits.UnsafeDirectory && edits.Rotation == null
+            ? imports?.RecoverIndependentCloses(journal!, layout.Root, parents) : null;
+        if (gap == null && parents.Count != 0 && late == null)
         {
             if (imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
                 gap = GapReason.UnmatchedNotifications;
@@ -267,16 +272,33 @@ internal sealed class Observation : IDisposable
             else if (journal!.LinksChanged) rules = true;
         }
 
-        if (gap == null && deleted != null &&
-            !ScopeDeletions(deleted, paths, ref rules, edits,
-                VolumeFormat == "ReFS" && imports != null
-                    ? (imports.IndependentReplacement, ignoreInputs) : null))
+        bool verifiedLinks = false;
+        if (gap == null && deleted != null)
         {
-            gap = GapReason.DeletedDirectory;
-            detail = GapDetailCode.UnmatchedDeletion;
+            bool Verify(Dictionary<string, List<PathChange>> groups)
+            {
+                if (!imports!.IndependentReplacements(groups, edits.LinkParents)) return false;
+                verifiedLinks = edits.LinkParents != null;
+                return true;
+            }
+            if (!ScopeDeletions(deleted, paths, ref rules, edits,
+                    VolumeFormat == "ReFS" && imports != null ? (Verify, ignoreInputs) : null) ||
+                late != null && journal!.LinksChanged && !verifiedLinks)
+            {
+                gap = GapReason.DeletedDirectory;
+                detail = GapDetailCode.UnmatchedDeletion;
+            }
+            else late?.Apply(paths, ObserveFile);
         }
         if (gap == null && edits.LinkParents != null)
-            rules |= RelistParents(paths, edits.LinkParents);
+        {
+            if (verifiedLinks)
+            {
+                foreach (var parent in edits.LinkParents) paths.Add(new(parent, ChangeKind.Removed));
+                rules = true;
+            }
+            else rules |= RelistParents(paths, edits.LinkParents);
+        }
         // A scoped close cannot stand in for a missing watch event.
         // Revoke descendants in both the live bitmap and pending fills.
         if (gap == null && edits.ScopedDeletes is { } scopes)
@@ -335,7 +357,7 @@ internal sealed class Observation : IDisposable
     // distinguish the actual directory from a late, same-sized removal.
     internal static bool ScopeDeletions(IReadOnlyList<JournalFence.DeletedTree> trees,
         List<PathChange> paths, ref bool rules, JournalFence.FileEdits edits = default,
-        (Func<string, List<PathChange>, bool> Verify, IgnoreInputs Inputs)? replacements = null)
+        (Func<Dictionary<string, List<PathChange>>, bool> Verify, IgnoreInputs Inputs)? replacements = null)
     {
         if (trees.Count == 0 || edits.UnsafeDirectory) return false;
 
@@ -375,49 +397,98 @@ internal sealed class Observation : IDisposable
         var structural = new Dictionary<string, bool>(StringComparer.Ordinal);
         if (edits.StructuralParents != null)
             foreach (var parent in edits.StructuralParents) structural[parent] = false;
-        // A rename or reused temporary name outside the deleted forest
-        // needs its own physical proof. Recheck all remaining notifications
-        // without that branch. Do not recursively split more parents.
-        bool Independent(string path, ref bool changedRules)
+        var directories = structural.GetAlternateLookup<ReadOnlySpan<char>>();
+        // Split independent file publications once. Each physical parent
+        // needs its own ordered events and all groups share one suffix.
+        bool Independent(ref bool changedRules)
         {
-            string parent = Parent(path).ToString();
-            if (replacements is not { } proof || edits.LinkParents != null ||
-                !structural.ContainsKey(parent) ||
-                !RepositoryLayout.OrdinaryPath(parent) ||
-                !JournalFence.ReadBudget.CanGrow((long)paths.Count * 96)) return false;
+            if (replacements is not { } proof ||
+                !JournalFence.ReadBudget.CanGrow((long)paths.Count * 160)) return false;
             const StringComparison fold = StringComparison.OrdinalIgnoreCase;
-            string prefix = parent + "/";
-            foreach (var tree in trees)
-                if (tree.Rewritten || tree.Parent.Length == 0 || tree.Parent.Equals(parent, fold) ||
-                    tree.Parent.StartsWith(prefix, fold) || parent.StartsWith(tree.Parent + "/", fold))
-                    return false;
-
-            List<PathChange> own = [], remaining = [];
+            var groups = new Dictionary<string, List<PathChange>>(StringComparer.OrdinalIgnoreCase);
+            var created = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in paths)
             {
-                if (item.Path.StartsWith(prefix, fold)) own.Add(item);
-                else
+                if (!RepositoryLayout.OrdinaryPath(item.Path)) return false;
+                if (item.Kind == ChangeKind.Modified) continue;
+                bool split = item.Kind == ChangeKind.RenamedFrom ||
+                    item.Kind == ChangeKind.Added && !created.Add(item.Path);
+                if (directories.TryGetValue(Parent(item.Path), out string? parent, out _))
                 {
-                    if (item.Path.Length < prefix.Length && prefix[item.Path.Length] == '/' &&
-                        prefix.StartsWith(item.Path, fold) &&
-                        (item.Kind != ChangeKind.Modified ||
-                         !prefix.StartsWith(item.Path, StringComparison.Ordinal))) return false;
-                    remaining.Add(item);
+                    structural[parent] = true;
+                    if (split) groups.TryAdd(parent, []);
+                }
+                else if (split) return false;
+            }
+            var ancestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string parent in groups.Keys)
+            {
+                if (!RepositoryLayout.OrdinaryPath(parent)) return false;
+                string prefix = parent + "/";
+                foreach (var tree in trees)
+                {
+                    // A surviving parent can contain the deleted tree and
+                    // a live sibling. Never separate the deleted branch.
+                    if (tree.Rewritten || tree.Parent.Length == 0 || tree.Parent.Equals(parent, fold) ||
+                        tree.Parent.StartsWith(prefix, fold) ||
+                        parent.StartsWith(tree.Parent + "/", fold) &&
+                            !parent.StartsWith(tree.Parent, StringComparison.Ordinal) ||
+                        tree.KnownPath is { } old &&
+                            (parent.Equals(old, fold) || parent.StartsWith(old + "/", fold)))
+                        return false;
+                }
+                for (var name = parent.AsSpan(); !name.IsEmpty; name = Parent(name))
+                {
+                    string value = name.ToString();
+                    if (ancestors.TryGetValue(value, out string? prior) && prior != value ||
+                        value != parent && groups.ContainsKey(value)) return false;
+                    ancestors.Add(value);
                 }
             }
-            if (!proof.Verify(parent, own) ||
+            List<PathChange> remaining = [];
+            var branches = groups.GetAlternateLookup<ReadOnlySpan<char>>();
+            foreach (var item in paths)
+            {
+                if (ancestors.TryGetValue(item.Path, out string? ancestor))
+                {
+                    if (item.Path != ancestor || item.Kind != ChangeKind.Modified) return false;
+                    // The wider removal below subsumes this notification.
+                    if (groups.ContainsKey(ancestor)) continue;
+                }
+                var direct = Parent(item.Path);
+                if (branches.TryGetValue(direct, out string? branch, out var own))
+                {
+                    if (!direct.SequenceEqual(branch)) return false;
+                    // A separately changed directory can sit beside the
+                    // rotating files. Never let it stand in for a file.
+                    if (!structural.GetValueOrDefault(item.Path))
+                    {
+                        own.Add(item);
+                        continue;
+                    }
+                    if (item.Kind != ChangeKind.Modified) return false;
+                }
+                for (var name = direct; !name.IsEmpty; name = Parent(name))
+                    if (branches.TryGetValue(Parent(name), out branch, out _) &&
+                        (!Parent(name).SequenceEqual(branch) ||
+                         !directories.TryGetValue(name, out bool changed) || !changed))
+                        return false;
+                remaining.Add(item);
+            }
+            if (!proof.Verify(groups) ||
                 !ScopeDeletions(trees, remaining, ref changedRules, edits)) return false;
             paths.Clear();
             paths.AddRange(remaining);
-            paths.AddRange(own);
-            // The initial rule check saw the actual names. It could not
-            // see this wider scope until both journal checks succeeded.
-            var scope = new PathChange(parent, ChangeKind.Removed);
-            paths.Add(scope);
-            if (!changedRules) proof.Inputs.ForgetLocal([scope]);
+            List<PathChange> scopes = [];
+            foreach (var (parent, own) in groups)
+            {
+                paths.AddRange(own);
+                scopes.Add(new(parent, ChangeKind.Removed));
+            }
+            paths.AddRange(scopes);
+            if (!changedRules) proof.Inputs.ForgetLocal(scopes);
             return true;
         }
-        var directories = structural.GetAlternateLookup<ReadOnlySpan<char>>();
         var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var added = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         for (int n = 0; n < paths.Count; n++)
@@ -428,12 +499,12 @@ internal sealed class Observation : IDisposable
             {
                 case ChangeKind.Modified: break;
                 case ChangeKind.Added:
-                    if (!added.TryAdd(item.Path, n)) return Independent(item.Path, ref rules);
+                    if (!added.TryAdd(item.Path, n)) return Independent(ref rules);
                     break;
                 case ChangeKind.Removed:
                     if (!removed.Add(item.Path)) return false;
                     break;
-                case ChangeKind.RenamedFrom: return Independent(item.Path, ref rules);
+                case ChangeKind.RenamedFrom: return Independent(ref rules);
                 default: return false;
             }
             if (item.Kind != ChangeKind.Modified &&

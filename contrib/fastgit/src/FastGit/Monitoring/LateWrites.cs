@@ -25,22 +25,81 @@ internal sealed partial class ImportedDirectories
     internal LateWritePlan? RecoverWrites(JournalFence journal, string root,
         HashSet<string> unmatched)
     {
-        if (source != journal || batch != journal.Batch || !journal.CanCheckImport(this) ||
-            !journal.Watches(root)) return null;
+        if (source != journal || batch != journal.Batch || !journal.Watches(root)) return null;
         var budget = readBudget;
         budget.Extend(busy: true);
+        bool localLinks = !journal.CanCheckImport(this);
         return CheckWrites(unmatched, journal.ResolveChild, budget,
-            new(journal.ConfirmedGone, journal.ConfirmLateParent, journal.CheckExterior, ConfirmLateBatch));
+            new(journal.ConfirmedGone, journal.ConfirmLateParent, journal.CheckExterior,
+                localLinks ? ConfirmPhysicalBatch : ConfirmLateBatch), localLinks);
     }
 
     internal readonly record struct LateChild(FileWrite File, bool Directory, uint Reason, int First);
+
+    // The deletion proof still needs the original notifications and all
+    // structural events. Only recover unrelated data closes here.
+    internal LateWritePlan? RecoverIndependentCloses(JournalFence journal, string root,
+        HashSet<string> unmatched)
+    {
+        if (source != journal || batch != journal.Batch || !journal.Watches(root)) return null;
+        var budget = readBudget;
+        budget.Extend(busy: true);
+        return CheckIndependentCloses(unmatched, journal.ResolveWrite, ConfirmPhysicalBatch, budget);
+    }
+
+    internal LateWritePlan? CheckIndependentCloses(HashSet<string> unmatched,
+        Func<FileWrite, string?> resolve, Func<IReadOnlySet<UInt128>, ReadBudget, bool> confirm,
+        ReadBudget budget = default)
+    {
+        if (incompleteJournal || unmatched.Count == 0 || collapsed == null ||
+            !ReadBudget.CanGrow((long)records.Count * 160)) return null;
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var parents = new Dictionary<UInt128, string>();
+        foreach (var ((id, _), name) in locations)
+        {
+            if (budget.Expired || name != null && !names.Add(name)) return null;
+            if (name != null && unmatched.Contains(name)) parents.Add(id, name);
+        }
+        if (parents.Count != unmatched.Count) return null;
+        foreach (var parent in collapsed.Values)
+            if (budget.Expired || parent != null && !names.Add(parent)) return null;
+
+        var children = new Dictionary<UInt128, LateChild>();
+        var members = new HashSet<UInt128>();
+        foreach (var entry in records)
+        {
+            if (budget.Expired || parents.ContainsKey(entry.Child)) return null;
+            if (!parents.TryGetValue(entry.Parent, out var parent)) continue;
+            if (entry.Attributes != FileAttributes.Archive || (entry.Reason & ~Data) != Close ||
+                (entry.Reason & Data) == 0) return null;
+            members.Add(entry.Parent);
+            members.Add(entry.Child);
+            children[entry.Child] = new(new(parent, entry.Child, entry.Parent, true),
+                false, entry.Reason, 0);
+        }
+        if (!members.IsSupersetOf(parents.Keys)) return null;
+        foreach (var entry in records)
+            if (budget.Expired || children.ContainsKey(entry.Parent) ||
+                children.TryGetValue(entry.Child, out var child) && child.File.ParentId != entry.Parent)
+                return null;
+        budget = budget.ForImport(children.Count);
+        var recovered = new List<PathChange>(children.Count);
+        foreach (var (file, _, _, _) in children.Values)
+        {
+            if (budget.Expired || resolve(file) is not { } path ||
+                !DirectoryRotation.Direct(file.Parent, path) || !names.Add(path)) return null;
+            recovered.Add(new(path, ChangeKind.Modified));
+        }
+        return !budget.Expired && confirm(members, budget) && !budget.Expired
+            ? new(children, recovered) : null;
+    }
 
     // ReFS can deliver multiple closes without another watch event, or
     // deliver the name before a create or write reaches the journal.
     // Recover every child of every missing parent from this one batch.
     internal LateWritePlan? CheckWrites(HashSet<string> unmatched,
         Func<FileWrite, bool, string?> resolveChild, ReadBudget budget = default,
-        LateWriteChecks? checks = null)
+        LateWriteChecks? checks = null, bool localLinks = false)
     {
         if (incompleteJournal || unmatched.Count == 0 ||
             !ReadBudget.CanGrow((long)records.Count * 160)) return null;
@@ -48,6 +107,11 @@ internal sealed partial class ImportedDirectories
         HashSet<UInt128>? exterior = null;
         if (rejected && (checks == null ||
             (exterior = DeletedOutside(checks.Value.Outside, budget)) == null)) return null;
+        HashSet<UInt128>? linkMembers = null;
+        HashSet<string>? links = null;
+        if (localLinks && (checks == null || !CheckLateLinks(linkMembers = [],
+            links = new(StringComparer.Ordinal), resolveChild, checks.Value, budget) ||
+            exterior?.Overlaps(linkMembers) == true)) return null;
         Dictionary<UInt128, Temporary?>? scopes = null;
         var children = new Dictionary<UInt128, LateChild>();
         var missing = new HashSet<string>(unmatched, StringComparer.Ordinal);
@@ -58,6 +122,11 @@ internal sealed partial class ImportedDirectories
             if (exterior?.Contains(entry.Parent) == true) continue;
             if (!locations.TryGetValue((entry.Parent, true), out string? parent)) return null;
             if (parent == null || !unmatched.Contains(parent)) continue;
+            if (links?.Contains(parent) == true)
+            {
+                missing.Remove(parent);
+                continue;
+            }
             if (entry.Reason == ClosedDelete)
             {
                 if (checks == null || parent.Length == 0 || !RepositoryLayout.OrdinaryPath(parent) ||
@@ -125,6 +194,8 @@ internal sealed partial class ImportedDirectories
             names.Clear();
         }
         var recovered = new List<PathChange>(children.Count);
+        if (links != null)
+            foreach (var parent in links) recovered.Add(new(parent, ChangeKind.Removed));
         foreach (var (file, directory, reason, _) in children.Values)
         {
             if (reason == ClosedDelete)
@@ -144,9 +215,10 @@ internal sealed partial class ImportedDirectories
             if (scopes?.ContainsKey(file.ParentId) != true)
                 recovered.Add(new(path, (reason & Create) != 0 ? ChangeKind.Added : ChangeKind.Modified));
         }
-        if (scopes != null || exterior != null)
+        if (scopes != null || exterior != null || linkMembers != null)
         {
             var members = exterior ?? [];
+            if (linkMembers != null) members.UnionWith(linkMembers);
             foreach (var (file, _, _, _) in children.Values)
             {
                 members.Add(file.ParentId);

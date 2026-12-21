@@ -373,8 +373,8 @@ public sealed partial class IgnoreInputsTests
         List<PathChange> batch = [from, to, new("cache/gone", ChangeKind.Removed)];
         var edits = new JournalFence.FileEdits { StructuralParents = [parent] };
         bool rules = inputs.Changed(root, First.Volume, batch);
-        bool Verified(string path, List<PathChange> own) =>
-            path == parent && own is [var a, var b] && a == from && b == to;
+        bool Verified(Dictionary<string, List<PathChange>> groups) =>
+            groups.Count == 1 && groups[parent] is [var a, var b] && a == from && b == to;
 
         // The rename is valid but the directory deletion is incomplete.
         Assert.False(Observation.ScopeDeletions([new("cache", 2)], batch, ref rules, edits,
@@ -382,7 +382,7 @@ public sealed partial class IgnoreInputsTests
         Assert.True(inputs.Intersects([First.Id]));
         batch.Insert(2, new("cache/gone/item", ChangeKind.Removed));
         Assert.False(Observation.ScopeDeletions([new("cache", 2)], batch, ref rules, edits,
-            ((_, _) => false, inputs)));
+            (_ => false, inputs)));
         Assert.True(inputs.Intersects([First.Id]));
         List<PathChange> withConflict = [.. batch];
         Assert.True(Observation.ScopeDeletions([new("cache", 2)], batch, ref rules, edits,

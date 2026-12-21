@@ -5,14 +5,50 @@ namespace FastGit;
 
 internal sealed partial class ImportedDirectories
 {
-    internal bool IndependentReplacement(string parent, List<PathChange> paths)
+    internal bool IndependentReplacements(Dictionary<string, List<PathChange>> groups,
+        HashSet<string>? linkParents)
     {
-        if (source is not { LinksChanged: false } || batch != source.Batch)
+        if (source == null || batch != source.Batch || source.LinksChanged != (linkParents != null))
             return false;
         var budget = readBudget;
         budget.Extend(busy: true);
-        return CheckReplacement(parent, paths, budget, source.ResolveWrite,
-            source.ConfirmedGone, ConfirmLateBatch);
+        var members = new HashSet<UInt128>();
+        bool Collect(IReadOnlySet<UInt128> ids, ReadBudget time)
+        {
+            foreach (var id in ids)
+                if (time.Expired || !members.Add(id)) return false;
+            return true;
+        }
+        foreach (var (parent, paths) in groups)
+        {
+            // A linked scratch name may be reused. Its complete physical
+            // history is verified below, separately from the publications.
+            if (linkParents?.Contains(parent) == true)
+            {
+                foreach (var item in paths)
+                    if (budget.Expired || item.Kind is not (Added or Removed or Modified) ||
+                        !DirectoryRotation.Direct(parent, item.Path)) return false;
+                continue;
+            }
+            if (!CheckReplacement(parent, paths, budget, source.ResolveWrite,
+                source.ConfirmedGone, Collect)) return false;
+        }
+        if (groups.Count == 0 || budget.Expired) return false;
+        return linkParents == null ? ConfirmLateBatch(members, budget) :
+            ConfirmReplacementLinks(members, linkParents, source.ResolveChild,
+                new(source.ConfirmedGone, source.ConfirmLateParent,
+                    source.CheckExterior, ConfirmPhysicalBatch), budget);
+    }
+
+    // The replacement and every unrelated link must be disjoint and
+    // stay valid through the same journal suffix.
+    internal bool ConfirmReplacementLinks(IReadOnlySet<UInt128> ids, HashSet<string> expected,
+        Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ReadBudget budget)
+    {
+        var members = new HashSet<UInt128>(ids);
+        var parents = new HashSet<string>(StringComparer.Ordinal);
+        return CheckLateLinks(members, parents, resolve, checks, budget) &&
+            parents.SetEquals(expected) && checks.Confirm(members, budget) && !budget.Expired;
     }
 
     // An independent editor can repeatedly publish to the same name while
@@ -50,21 +86,37 @@ internal sealed partial class ImportedDirectories
         if (changes.Count < 2) return false;
         var rows = new ReplacementRows(local, budget);
         var members = new HashSet<UInt128> { id };
+        if (changes[0].Kind is RenamedFrom or Removed &&
+            changes.Exists(p => p.Kind == Added) && changes.Exists(p => p.Kind == Removed))
+            return CheckFileRotation(parent, id, local, changes, modified, members, budget, resolve, gone) &&
+                Isolated(members, budget, id) && confirm(members, budget) && !budget.Expired;
         if (changes[1].Kind == Removed)
         {
-            // ReFS reports a replacement as removal of the staged name
-            // and modification of the destination. The watch can coalesce
-            // repeated modifications, but never the structural pairs.
+            // Overwrite reports a removed staging name and a modified
+            // destination. An explicit delete before the move has the same
+            // journal sequence, but names the removed target and both ends
+            // of the rename. The watch may coalesce repeated modifications.
             UInt128 previous = 0;
+            string? destination = null;
+            bool overwrite = false;
             var scratch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (changes.Count % 2 != 0) return false;
-            for (int n = 0; n < changes.Count; n += 2)
+            for (int n = 0; n < changes.Count;)
             {
-                var (path, kind) = changes[n];
+                var (path, kind) = changes[n++];
+                var removed = changes[n++];
                 UInt128 next = rows.Next.Child;
-                if (kind != Added || changes[n + 1] != new PathChange(path, Removed) ||
+                if (kind != Added || removed.Kind != Removed ||
                     scratch.TryGetValue(path, out var prior) && prior != path ||
                     !members.Add(next) || !rows.CreateFile(id, next)) return false;
+                if (removed.Path == path) overwrite = true;
+                else
+                {
+                    destination ??= removed.Path;
+                    if (removed.Path != destination || n == changes.Count ||
+                        changes[n++] != new PathChange(path, RenamedFrom) ||
+                        changes[n++] != new PathChange(destination, RenamedTo)) return false;
+                }
                 scratch.Add(path);
                 modified.Remove(path);
                 UInt128 old = rows.Next.Child;
@@ -74,7 +126,8 @@ internal sealed partial class ImportedDirectories
                 previous = next;
             }
             if (budget.Expired || resolve(new(parent, previous, id, true)) is not { } target ||
-                !modified.Remove(target) || scratch.Contains(target)) return false;
+                destination != null && destination != target || scratch.Contains(target) ||
+                !modified.Remove(target) && overwrite) return false;
         }
         else
         {

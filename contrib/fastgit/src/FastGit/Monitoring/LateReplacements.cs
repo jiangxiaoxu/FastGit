@@ -88,8 +88,10 @@ internal sealed partial class ImportedDirectories
     }
 
     private bool ConfirmLateBatch(IReadOnlySet<UInt128> members, ReadBudget budget) =>
-        source != null && batch == source.Batch && !source.LinksChanged &&
-        source.ConfirmLateBatch(start, members, budget);
+        source is { LinksChanged: false } && ConfirmPhysicalBatch(members, budget);
+
+    private bool ConfirmPhysicalBatch(IReadOnlySet<UInt128> members, ReadBudget budget) =>
+        source != null && batch == source.Batch && source.ConfirmLateBatch(start, members, budget);
 }
 
 internal sealed unsafe partial class JournalFence
