@@ -22,7 +22,7 @@ internal static partial class Service
 
     // A different pipe family keeps command-executing daemons isolated
     // even while the installer is replacing the individual images.
-    private static string Id(string root, FileIdentity identity) =>
+    internal static string Id(string root, FileIdentity identity) =>
         PipePrefix + Convert.ToHexString(Digest(
             Environment.UserDomainName + "\\" + Environment.UserName + "\0" +
             Git.InstallRoot + "\0" +
@@ -146,6 +146,7 @@ internal static partial class Service
         endpoint = (name, rootId.Volume);
         if (command == ServiceCommand.Stop) StopPreviousService(name, wait: true);
         bool clean = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
+        bool seed = query?.Kind == CacheKind.Seed;
         bool probe = clean || command == ServiceCommand.Writer || query?.Kind == CacheKind.Lookup;
         bool canStart = command == ServiceCommand.LfsClean ? ticket == default : !probe && command is not
             (ServiceCommand.Publish or ServiceCommand.Stop or ServiceCommand.Stats);
@@ -186,8 +187,14 @@ internal static partial class Service
                         deadline.CancelAfter(timeout);
                     }
                 }
+                else if (seed) timeout = ProbeTimeoutMs;
                 pipe.Connect(timeout);
             }
+
+            // ls-files already has its index. Allow a cold start and the
+            // usual build handshake, but never wait out a busy daemon or
+            // a slow journal read just to warm a later :path lookup.
+            if (seed) deadline.CancelAfter(ProbeTimeoutMs);
 
             // Stop and Retire close the server end before another Start
             // can run. LFS also verifies the server image before sending
