@@ -133,9 +133,9 @@ internal static unsafe partial class NativeClient
         }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v1")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v2")]
     public static int CachePublish(byte* worktree, byte* token, byte* data,
-        int length, byte* extra, int extraLength)
+        int length, byte* extra, int extraLength, ulong clientNs, ulong gitNs)
     {
         try
         {
@@ -147,7 +147,8 @@ internal static unsafe partial class NativeClient
             if (ticket == default) return 0;
             using var body = new BorrowedBuffer(data, length);
             using var rules = new BorrowedBuffer(extra, extraLength);
-            return Service.Publish(CacheRoot(worktree), ticket, body.Memory, rules.Memory) ? 1 : 0;
+            return Service.Publish(CacheRoot(worktree), ticket, body.Memory, rules.Memory,
+                new(clientNs, gitNs)) ? 1 : 0;
         }
         catch (Exception) { return 0; }
     }

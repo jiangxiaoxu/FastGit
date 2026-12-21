@@ -37,6 +37,22 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
 internal sealed record CacheReply(Guid Token, bool Hit, bool Refs, byte[] Data,
     byte[] Dirty);
 
+// Publish-only diagnostic prefix. Durations, never timestamps from another
+// process. Timing data cannot change whether a cache record is accepted.
+internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs)
+{
+    internal const int Size = 16;
+
+    internal void Write(Span<byte> bytes)
+    {
+        WriteUInt64LittleEndian(bytes, ClientNs);
+        WriteUInt64LittleEndian(bytes[8..], GitNs);
+    }
+
+    internal static FillTiming Read(ReadOnlySpan<byte> bytes) =>
+        new(ReadUInt64LittleEndian(bytes), ReadUInt64LittleEndian(bytes[8..]));
+}
+
 // No user command line crosses this pipe. Publish has two independently
 // bounded binary sections. LfsClean uses the token to distinguish fills.
 internal enum ServiceCommand

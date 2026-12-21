@@ -33,6 +33,7 @@
 #include "strbuf.h"
 #include "submodule-config.h"
 #include "symlinks.h"
+#include "trace.h"
 #include "trace2.h"
 #include "tree.h"
 #include "hex.h"
@@ -2646,7 +2647,8 @@ static int reuse_untracked_leaf(struct dir_struct *dir,
 {
 	const struct stat_data *sd;
 	struct stat st;
-	int coherent;
+	int coherent, valid;
+	uint64_t start;
 
 	if (!dir->internal.fastgit_use_untracked || !fastgit_check_others ||
 	    !node || !node->valid || !path->len || check_only || node->check_only ||
@@ -2657,12 +2659,15 @@ static int reuse_untracked_leaf(struct dir_struct *dir,
 	dir->internal.fastgit_leaf_candidates++;
 	if (dir->internal.fastgit_native_untracked)
 		return 0; /* valid_cached_dir() can use the preload directly. */
-	if (fscache_lstat_directory(path->buf, &st, &coherent) || !coherent ||
-	    match_stat_data_racy(istate, sd, &st) ||
-	    sd->sd_mtime.nsec != ST_MTIME_NSEC(st) ||
-	    sd->sd_ctime.sec != (unsigned int)st.st_ctime ||
-	    sd->sd_ctime.nsec != ST_CTIME_NSEC(st) ||
-	    directory_exists_in_index(istate, path->buf, path->len - 1) != index_directory)
+	start = getnanotime();
+	valid = !fscache_lstat_directory(path->buf, &st, &coherent) && coherent &&
+		!match_stat_data_racy(istate, sd, &st) &&
+		sd->sd_mtime.nsec == ST_MTIME_NSEC(st) &&
+		sd->sd_ctime.sec == (unsigned int)st.st_ctime &&
+		sd->sd_ctime.nsec == ST_CTIME_NSEC(st) &&
+		directory_exists_in_index(istate, path->buf, path->len - 1) == index_directory;
+	dir->internal.fastgit_untracked_ns += getnanotime() - start;
+	if (!valid)
 		return 0;
 
 	node->fastgit_seen = 1;
@@ -2899,6 +2904,9 @@ static int open_cached_dir(struct cached_dir *cdir,
 			   int check_only)
 {
 	const char *c_path;
+#ifdef WITH_FASTGIT
+	uint64_t reopen = 0;
+#endif
 
 	memset(cdir, 0, sizeof(*cdir));
 	cdir->untracked = untracked;
@@ -2912,6 +2920,7 @@ static int open_cached_dir(struct cached_dir *cdir,
 			return 0;
 		if (fastgit_directory_refreshing(dir)) {
 			/* Reopening for evidence alone does not justify a write. */
+			reopen = getnanotime();
 			dir->internal.fastgit_reopened++;
 			untracked->recurse = 1;
 			cdir->reopened = untracked;
@@ -2942,6 +2951,8 @@ static int open_cached_dir(struct cached_dir *cdir,
 		untracked->fastgit_seen = 1;
 	if (check_only && cdir->reopened && untracked->dirs_nr)
 		order_reopened_directory(dir, cdir, untracked);
+	if (reopen)
+		dir->internal.fastgit_untracked_ns += getnanotime() - reopen;
 #endif
 	return 0;
 }
@@ -2960,7 +2971,14 @@ static int read_cached_dir(struct cached_dir *cdir,
 			cdir->d_type = item->util ? (int)(intptr_t)item->util - 1 : DT_DIR;
 			return 0;
 		}
-		de = read_disk_entry(dir, cdir);
+		if (cdir->reopened) {
+			uint64_t start = getnanotime();
+
+			de = read_disk_entry(dir, cdir);
+			dir->internal.fastgit_untracked_ns += getnanotime() - start;
+		} else {
+			de = read_disk_entry(dir, cdir);
+		}
 #else
 		de = readdir_skip_dot_and_dotdot(cdir->fdir);
 #endif
@@ -3170,8 +3188,12 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 	}
 #ifdef WITH_FASTGIT
 	/* Only exhaustion of the disk stream clears d_name. */
-	if (cdir.reopened && !dir->internal.fastgit_read_error)
+	if (cdir.reopened && !dir->internal.fastgit_read_error) {
+		uint64_t start = getnanotime();
+
 		refresh_reopened_directory(&cdir, dir->untracked, !cdir.d_name);
+		dir->internal.fastgit_untracked_ns += getnanotime() - start;
+	}
 #endif
 	close_cached_dir(&cdir);
 #ifdef WITH_FASTGIT

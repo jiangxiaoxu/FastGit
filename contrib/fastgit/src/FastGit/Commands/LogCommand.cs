@@ -123,6 +123,21 @@ internal static class LogCommand
 			? count : null;
 	}
 
+	internal static decimal? Milliseconds(JsonElement entry, string name) =>
+		entry.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+		value.TryGetDecimal(out decimal ms) && ms is >= 0 and <= long.MaxValue ? ms : null;
+
+	// New writers balance both totals in hundredths of a millisecond.
+	// Never substitute zero for a missing duration in an older or damaged row.
+	internal static (decimal Git, decimal FastGit, decimal Client, decimal Transfer, decimal Publish)?
+		ReadFillTiming(JsonElement entry, decimal? elapsed) =>
+		Milliseconds(entry, "gitMs") is { } git &&
+		Milliseconds(entry, "fastGitMs") is { } fastGit && git + fastGit == elapsed &&
+		Milliseconds(entry, "fastGitClientMs") is { } client &&
+		Milliseconds(entry, "fastGitTransferMs") is { } transfer &&
+		Milliseconds(entry, "fastGitPublishMs") is { } publish && client + transfer + publish == fastGit
+			? (git, fastGit, client, transfer, publish) : null;
+
 	// Encode each object separately so malformed strings cannot leave
 	// partial JSON or unescaped terminal controls in the output.
 	private static string Encode(JsonElement entry)
@@ -152,6 +167,7 @@ internal static class LogCommand
 				? text : "?";
 		}
 
+		string kind = Field("kind");
 		string reason = Field("reason", "");
 		string? detail = ActivityEntry.SafeGapDetail(Field("gapDetail"));
 		string? renewal = ActivityEntry.SafeRenewalDetail(
@@ -161,12 +177,23 @@ internal static class LogCommand
 			reason += $"  {gap}";
 		long recovered = RecoveredDeletes(entry);
 		string line = $"{Field("timeUtc")}  {Field("elapsedMs"),7} ms  " +
-			$"{Field("kind")} {Field("command")}" +
+			$"{kind} {Field("command")}" +
 			(reason.Length == 0 ? "" : $"  {reason}") +
 			(detail == null ? "" : $" ({detail})") +
 			(renewal == null ? "" : $"  renewalBlocker=lfs ({renewal})") +
 			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
-		if (Field("kind") == "gap")
+		if (kind is "cache" or "reject")
+		{
+			decimal? elapsed = Milliseconds(entry, "elapsedMs");
+			if (kind == "cache" && reason == "slow request" && Milliseconds(entry, "gitMs") == 0 &&
+				Milliseconds(entry, "fastGitMs") is { } ms && ms == elapsed)
+				line += $"  gitMs=0  fastGitMs={ms}";
+			else if ((kind == "reject" || reason is "cold fill" or "partial fill") &&
+				ReadFillTiming(entry, elapsed) is { } t)
+				line += $"  gitMs={t.Git}  fastGitMs={t.FastGit}  fastGitClientMs={t.Client}" +
+					$"  fastGitTransferMs={t.Transfer}  fastGitPublishMs={t.Publish}";
+		}
+		else if (kind == "gap")
 		{
 			string phase = Field("gapPhase");
 			if (phase is "begin" or "lookup" or "publish" or "writer" or "prefetch" or "background")

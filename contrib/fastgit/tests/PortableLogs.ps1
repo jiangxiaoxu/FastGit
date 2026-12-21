@@ -58,7 +58,7 @@ function Assert-Report {
 	$report = $utf8.GetString($full.Stdout) | ConvertFrom-Json
 	$text = Read-Logs @()
 	if ($full.Stderr.Length -or $report.loggedEvents -ne 9 -or
-		$report.cacheEvents -ne 1 -or $report.cacheMs -ne 1.25 -or
+		$report.cacheEvents -ne 1 -or $report.cacheMs -ne 1.25 -or $report.timedFills -ne 0 -or
 		$report.gapEvents -ne 1 -or $report.lockEvents -ne 1 -or
 		$report.invalidationEvents -ne 1 -or $report.rejectedEvents -ne 1 -or
 		$report.bypassEvents -ne 1 -or $report.queueDrops -ne 5 -or
@@ -311,6 +311,16 @@ try {
 			throw "Cache event did not identify the Git client and index. $row"
 		}
 	}
+	$fills = @($events | Where-Object {
+		$_.kind -eq 'cache' -and $_.reason -in 'cold fill', 'partial fill'
+	})
+	foreach ($row in $fills) {
+		if ([decimal]$row.gitMs + [decimal]$row.fastGitMs -ne [decimal]$row.elapsedMs -or
+			[decimal]$row.fastGitClientMs + [decimal]$row.fastGitTransferMs +
+				[decimal]$row.fastGitPublishMs -ne [decimal]$row.fastGitMs) {
+			throw "Unbalanced cache fill times. $row"
+		}
+	}
 	foreach ($row in $initial) {
 		if ([DateTimeOffset]$row.timeUtc -lt $hotStart) { continue }
 		if ($row.kind -ne 'cache' -or $row.reason -notin 'slow request', 'partial fill' -or
@@ -336,7 +346,7 @@ try {
 	$report = Invoke-Program $client @('fastgit', 'report', '--json') $repo $common
 	$reportText = $utf8.GetString($report.Stdout)
 	$view = $reportText | ConvertFrom-Json
-	if ($report.Stderr.Length -or $view.loggedEvents -ne $events.Count -or
+	if ($report.Stderr.Length -or $view.loggedEvents -ne $events.Count -or $view.timedFills -ne $fills.Count -or
 		$view.invalidationEvents -ne @($events | Where-Object kind -eq 'invalidate').Count -or
 		$view.rejectedEvents -ne @($events | Where-Object kind -eq 'reject').Count -or
 		$view.bypassEvents -ne @($events | Where-Object kind -eq 'bypass').Count -or
@@ -345,6 +355,14 @@ try {
 		$view.eventReasons.reason -notcontains 'cold fill' -or
 		$view.eventReasons.reason -notcontains 'index lock timeout') {
 		throw 'Incorrect data events in the offline report'
+	}
+	foreach ($name in 'gitMs', 'fastGitMs', 'fastGitClientMs', 'fastGitTransferMs', 'fastGitPublishMs') {
+		$total = 0d
+		foreach ($row in $fills) {
+			if ($null -eq $row.$name -or $row.$name -lt 0) { throw "Invalid $name in $row" }
+			$total += [decimal]$row.$name
+		}
+		if ([decimal]$view.$name -ne $total) { throw "Incorrect $name in the offline report" }
 	}
 	$text = [File]::ReadAllText($file) + $summary + $json + $jsonl + $keep + $reportText
 	$mode = [StringComparison]::OrdinalIgnoreCase

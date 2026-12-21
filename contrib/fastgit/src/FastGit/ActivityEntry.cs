@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -15,6 +14,11 @@ internal sealed class ActivityEntry(string kind, string command,
     public string Command { get; } = kind == "lock" ? SafeCommand(command) :
         IsDataCommand(command) ? command : "other";
     public double ElapsedMs { get; } = elapsedMs;
+    public double? GitMs { get; private set; }
+    public double? FastGitMs { get; private set; }
+    public double? FastGitClientMs { get; private set; }
+    public double? FastGitTransferMs { get; private set; }
+    public double? FastGitPublishMs { get; private set; }
     public string Reason { get; } = SafeReason(reason) ?? "other";
     public DateTime TimeUtc { get; } = DateTime.UtcNow;
     public int Pid { get; } = Environment.ProcessId;
@@ -40,8 +44,34 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? DroppedViews { get; init; }
     public long? QueueDrops { get; internal set; }
 
-    internal static double Since(long start) =>
-        Math.Round(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 2);
+    internal void RequestTime()
+    {
+        GitMs = 0;
+        FastGitMs = ElapsedMs;
+    }
+
+    internal void FillTime(FillTiming timing, TimeSpan beforePublish)
+    {
+        // The ticket spans the response to Begin, local work, the return trip
+        // and the final validation. Keep transmit and scheduling delays out
+        // of the measured Git walk. Unknown timings stay absent in the log.
+        if (timing.ClientNs == 0 || timing.GitNs > timing.ClientNs ||
+            beforePublish.Ticks < 0 || timing.ClientNs > (ulong)beforePublish.Ticks * 100)
+            return;
+
+        // Round boundaries once, then subtract in hundredths of a millisecond.
+        // Both subtotals must still add up in the serialized event.
+        long total = (long)Math.Round(ElapsedMs * 100);
+        long before = (long)Math.Round(beforePublish.TotalMilliseconds * 100);
+        long client = (long)Math.Round(timing.ClientNs / 10_000d);
+        long git = (long)Math.Round(timing.GitNs / 10_000d);
+        if (before > total || client > before) return;
+        GitMs = git / 100d;
+        FastGitMs = (total - git) / 100d;
+        FastGitClientMs = (client - git) / 100d;
+        FastGitTransferMs = (before - client) / 100d;
+        FastGitPublishMs = (total - before) / 100d;
+    }
 
     internal static bool IsDataCommand(string? command) =>
         command is "tracked" or "directory" or "index" or "watch" or "publish";

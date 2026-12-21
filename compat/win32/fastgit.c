@@ -9,6 +9,7 @@
 #include "../../read-cache-ll.h"
 #include "../../repository.h"
 #include "../../strbuf.h"
+#include "../../trace.h"
 #include "../../trace2.h"
 #include "fastgit.h"
 #include "lazyload.h"
@@ -37,7 +38,8 @@ typedef int (__cdecl *begin_fn)(const char *, const char *, const char *,
 				const char *, const struct index_version *, int,
 				const void *, int, struct cache_reply *);
 typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
-				  const void *, int, const void *, int);
+				  const void *, int, const void *, int,
+				  uint64_t, uint64_t);
 typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
@@ -425,7 +427,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		index_digest = (digest_fn)(FARVOIDPROC)
 			GetProcAddress(module, "fastgit_index_digest_v1");
 		cache_publish = (publish_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_publish_v1");
+			GetProcAddress(module, "fastgit_cache_publish_v2");
 		cache_free = (free_fn)(FARVOIDPROC)
 			GetProcAddress(module, "fastgit_cache_free_v1");
 		if (cache_publish && cache_free && index_digest)
@@ -599,6 +601,8 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 		return 0;
 	if (kind == FASTGIT_DIRECTORY && view->dirty_len)
 		trace2_data_intmax("fastgit", istate->repo, "directory/dirty_bytes", view->dirty_len);
+	view->client_start = getnanotime();
+	view->git_ns = 0;
 	return 1;
 }
 
@@ -607,12 +611,23 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 {
 	const char *phase = view->kind == FASTGIT_TRACKED ? "tracked-publish" : "directory-publish";
 	int saved_errno = errno;
+	uint64_t client_ns = getnanotime() - view->client_start;
 	int accepted;
 
 	trace2_region_enter("fastgit", phase, NULL);
 	accepted = len <= INT_MAX && extra_len <= INT_MAX &&
-		cache_publish(view->root, view->token, data, len, extra, extra_len);
+		cache_publish(view->root, view->token, data, len, extra, extra_len,
+			      client_ns, view->git_ns);
 	trace2_region_leave("fastgit", phase, NULL);
+	if (view->git_ns <= client_ns) {
+		const char *git = view->kind == FASTGIT_TRACKED ?
+			"tracked/git_us" : "directory/git_us";
+		const char *client = view->kind == FASTGIT_TRACKED ?
+			"tracked/fastgit_client_us" : "directory/fastgit_client_us";
+
+		trace2_data_intmax("fastgit", NULL, git, view->git_ns / 1000);
+		trace2_data_intmax("fastgit", NULL, client, (client_ns - view->git_ns) / 1000);
+	}
 	errno = saved_errno;
 	return accepted;
 }

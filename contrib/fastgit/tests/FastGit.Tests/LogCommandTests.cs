@@ -139,6 +139,30 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
+	public void CacheLogsShowMeasuredTimesIncludingZeroWithoutInventingMissingParts()
+	{
+		const string fill = """
+			{"kind":"cache","command":"directory","reason":"cold fill","elapsedMs":4,
+			 "gitMs":3,"fastGitMs":1,"fastGitClientMs":0,"fastGitTransferMs":0,"fastGitPublishMs":1}
+			""";
+		string[] lines =
+		[
+			fill, fill.Replace("cache", "reject").Replace("cold fill", "stale fill"),
+			"""{"kind":"cache","command":"index","reason":"slow request","elapsedMs":511,"gitMs":0,"fastGitMs":511}""",
+			fill.Replace("fastGitTransferMs", "missing"),
+			fill.Replace("fastGitMs\":1", "fastGitMs\":-1"),
+			"""{"kind":"cache","command":"tracked","reason":"cold fill","elapsedMs":123}"""
+		];
+		var rows = LogCommand.Format(lines, LogFormat.Text).Utf8.TrimEnd().Split('\n');
+		Assert.Equal(lines.Length, rows.Length);
+		const string timing = "gitMs=3  fastGitMs=1  fastGitClientMs=0  fastGitTransferMs=0  fastGitPublishMs=1";
+		Assert.EndsWith(timing, rows[0]);
+		Assert.EndsWith(timing, rows[1]);
+		Assert.EndsWith("gitMs=0  fastGitMs=511", rows[2]);
+		Assert.All(rows[3..], row => Assert.DoesNotContain("Ms=", row));
+	}
+
+	[Fact]
 	public void HumanOutputShowsTimingsWithoutTerminalControls()
 	{
 		string[] lines =

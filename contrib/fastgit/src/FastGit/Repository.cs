@@ -26,6 +26,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     public CacheReply? Begin(int pid, CacheRequest request)
     {
         long start = Stopwatch.GetTimestamp();
+        long? issued = null;
         try
         {
             if (pid <= 0 || request.Root != root) return null;
@@ -139,7 +140,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 default:
                     return null;
             }
-            var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null);
+            issued = Stopwatch.GetTimestamp();
+            var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null, issued);
             if (batch && data == null) preload = (token, pid, generation, false);
             return new(token, data != null, refs, data ?? [], dirty);
         }
@@ -151,19 +153,22 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         }
         finally
         {
-            if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= ActivityEntry.SlowMs)
-                Record(pid, request.Kind, start, "slow request");
+            var elapsed = Stopwatch.GetElapsedTime(start, issued ?? Stopwatch.GetTimestamp());
+            if (elapsed.TotalMilliseconds >= ActivityEntry.SlowMs)
+                Record(pid, request.Kind, elapsed, "slow request");
         }
     }
 
-    public bool Publish(int pid, Guid token, byte[] data, byte[] extra)
+    public bool Publish(int pid, Guid token, byte[] data, byte[] extra, FillTiming timing = default)
     {
+        long publishing = Stopwatch.GetTimestamp();
+        var pending = fills.Pending(pid, token);
         bool accepted = false;
         string source = "publish", reason = "stale fill";
         int? dropped = null;
         try
         {
-            if (watch == null || layout == null || !fills.Owns(pid, token) ||
+            if (watch == null || layout == null || pending == null ||
                 data.Length > CacheProtocol.DataLimit || extra.Length > CacheProtocol.ExtraLimit)
                 return false;
             // Do not allow a concurrent Begin or a writer probe to consume
@@ -228,8 +233,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             accepted = true;
             lastRejection = default;
             observedAt = DateTime.UtcNow;
-            if (!ticket.Hit || ActivityEntry.Since(ticket.Start) >= ActivityEntry.SlowMs)
-                Record(pid, ticket.Kind, ticket.Start, ticket.Hit ? "partial fill" : "cold fill");
+            var elapsed = Stopwatch.GetElapsedTime(ticket.Start);
+            if (!ticket.Hit || elapsed.TotalMilliseconds >= ActivityEntry.SlowMs)
+                Record(pid, ticket.Kind, elapsed, ticket.Hit ? "partial fill" : "cold fill",
+                    timing, Stopwatch.GetElapsedTime(ticket.Start, publishing));
             return true;
         }
         catch (Exception e) when (Unavailable(e))
@@ -240,7 +247,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         }
         finally
         {
-            if (!accepted) Rejected(pid, source, reason, dropped);
+            if (!accepted) Rejected(pid, source, reason, dropped, pending, publishing, timing);
         }
     }
 

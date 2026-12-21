@@ -10,6 +10,7 @@
 #include "../../string-list.h"
 #include "../../symlinks.h"
 #include "../../thread-utils.h"
+#include "../../trace.h"
 #include "../../trace2.h"
 #include "fastgit.h"
 #include "fastgit-preload.h"
@@ -27,6 +28,7 @@ struct fastgit_directory {
 	struct index_state *index;
 	struct fscache *prefetch;
 	struct fastgit_view view;
+	uint64_t load_start, walk_start, hook_ns;
 	struct strbuf inputs;
 	struct string_list nested;
 	struct string_list checked;
@@ -91,10 +93,12 @@ void fastgit_end_others(struct dir_struct *dir)
 void fastgit_clear_directory(struct dir_struct *dir)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
+	uint64_t git_ns;
 
 	if (!cache)
 		return;
 	fastgit_end_others(dir);
+	git_ns = cache->view.git_ns;
 	if (cache->begun)
 		fastgit_cache_release(&cache->view);
 	strbuf_release(&cache->inputs);
@@ -107,6 +111,10 @@ void fastgit_clear_directory(struct dir_struct *dir)
 	free(cache->names);
 	free(cache->old_checks);
 	free(cache->old_nested);
+	/* ls-files -mo may have an outer tracked ticket. Its traversal
+	 * includes this walk, but must not count the cache calls as Git. */
+	if (cache->listing && cache->begun)
+		fastgit_charge_listing(cache->index, getnanotime() - cache->load_start - git_ns);
 	FREE_AND_NULL(dir->internal.fastgit);
 }
 
@@ -121,6 +129,7 @@ void fastgit_begin_exclude(int fd, const char *path, size_t size)
 	FILE_BASIC_INFO basic;
 	struct strbuf *inputs = &observing->inputs;
 	size_t identity = observing->begun ? sizeof(id) + sizeof(basic.ChangeTime) : 0;
+	uint64_t start = getnanotime();
 
 	if (identity + GIT_SHA256_RAWSZ + strlen(path) + 1 > INPUT_LIMIT - inputs->len) {
 		fastgit_check_others = 0;
@@ -139,6 +148,7 @@ void fastgit_begin_exclude(int fd, const char *path, size_t size)
 		strbuf_add(inputs, &id, sizeof(id));
 		strbuf_add(inputs, &basic.ChangeTime, sizeof(basic.ChangeTime));
 	}
+	observing->hook_ns += getnanotime() - start;
 	if (!size)
 		fastgit_finish_exclude(path, "", 0);
 }
@@ -147,6 +157,7 @@ void fastgit_finish_exclude(const char *path, const char *buf, size_t size)
 {
 	struct git_hash_ctx ctx;
 	unsigned char digest[GIT_SHA256_RAWSZ];
+	uint64_t start = getnanotime();
 
 	/* Hash the raw bytes before Git appends LF or skips a BOM. */
 	git_hash_init(&ctx, &hash_algos[GIT_HASH_SHA256]);
@@ -154,16 +165,19 @@ void fastgit_finish_exclude(const char *path, const char *buf, size_t size)
 	git_hash_final(digest, &ctx);
 	strbuf_add(&observing->inputs, digest, sizeof(digest));
 	strbuf_add(&observing->inputs, path, strlen(path) + 1);
+	observing->hook_ns += getnanotime() - start;
 }
 
 void fastgit_record_nested(const char *path, int nested)
 {
+	uint64_t start = getnanotime();
 	struct string_list_item *item = string_list_insert(&observing->nested, path);
 	void *value = (void *)(intptr_t)(nested + 1);
 
 	if (item->util && item->util != value)
 		fastgit_check_others = 0;
 	item->util = value;
+	observing->hook_ns += getnanotime() - start;
 }
 
 static int directory_key(struct dir_struct *dir, struct index_state *istate,
@@ -409,24 +423,25 @@ void fastgit_record_walk(struct dir_struct *dir, const char *prefix,
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 
-	if (cache->reuse_walks)
+	if (cache->reuse_walks) {
+		uint64_t start = getnanotime();
+
 		record_walk(cache, prefix, check_only ? state : WALKED_EMPTY);
+		cache->hook_ns += getnanotime() - start;
+	}
 }
 
 /* The caller already visited the parent and applied its exclusion rules.
  * A previously collapsed directory may have stopped at the first visible
  * child. Its absence from the old name list says nothing about siblings. */
-int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
-			  struct untracked_cache_dir *untracked,
-			  enum path_treatment *check)
+static int reuse_subtree(struct dir_struct *dir, const char *prefix,
+			 struct untracked_cache_dir *untracked,
+			 enum path_treatment *check)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	size_t first, nested, pos = 0;
 	int recorded, checked;
 
-	if (!cache || !cache->names || !fastgit_check_others ||
-	    (cache->opened && starts_with(prefix, cache->opened)))
-		return 0;
 	first = first_name(cache->old_checks, cache->old_check_nr, prefix);
 	recorded = first < cache->old_check_nr && !strcmp(cache->old_checks[first], prefix);
 	checked = recorded && decision(cache->old_checks[first]) != WALKED_EMPTY;
@@ -503,6 +518,25 @@ int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 	}
 	cache->reused++;
 	return 1;
+}
+
+int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
+			  struct untracked_cache_dir *untracked,
+			  enum path_treatment *check)
+{
+	struct fastgit_directory *cache = dir->internal.fastgit;
+	uint64_t prior, start;
+	int reused;
+
+	if (!cache || !cache->names || !fastgit_check_others ||
+	    (cache->opened && starts_with(prefix, cache->opened)))
+		return 0;
+	/* A subtree check can itself record a nested repository. */
+	prior = cache->hook_ns;
+	start = getnanotime();
+	reused = reuse_subtree(dir, prefix, untracked, check);
+	cache->hook_ns = prior + (getnanotime() - start);
+	return reused;
 }
 
 /*
@@ -924,10 +958,13 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	size_t key_len = GIT_SHA256_RAWSZ;
 	int partial, reuse = 0, expand = 0, preloaded = 0;
 
-	if (!cache || cache->unsafe || !ps ||
-	    !directory_key(dir, istate, path, len, ps, dir->flags,
-			   cache->writable && dir->untracked, key))
+	if (!cache || cache->unsafe || !ps)
 		return 0;
+	if (cache->listing)
+		cache->load_start = getnanotime();
+	if (!directory_key(dir, istate, path, len, ps, dir->flags,
+			   cache->writable && dir->untracked, key))
+		goto unavailable;
 	/* Ask for a second key in the same observation. Both hashes must
 	 * include exactly the same global ignore inputs. */
 	if (!cache->listing && !cache->writable && !len && !ps->nr) {
@@ -950,7 +987,7 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 				 key_len + (preloaded ? sizeof(no_ticket) : 0), &cache->view)) {
 		if (preloaded)
 			trace2_data_intmax("fastgit", istate->repo, "directory/preload_local", 1);
-		return 0;
+		goto unavailable;
 	}
 	cache->begun = 1;
 	cache->borrowed = !memcmp(cache->view.token, no_ticket, sizeof(no_ticket));
@@ -996,7 +1033,7 @@ reread:
 	    can_use_untracked_leaves(istate)) {
 		dir->internal.fastgit_use_untracked = 1;
 		dir->internal.fastgit_native_untracked = preloaded && !dir->untracked->use_fsmonitor;
-		return 0;
+		goto walk;
 	}
 	if (dir->untracked && !cache->writable)
 		dir->untracked = NULL;
@@ -1009,6 +1046,19 @@ reread:
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
 	     !cache->view.hit || (cache->borrowed && !cache->names)))
 		prefetch_directories(cache);
+walk:
+	/* Key lookup, view restoration and parallel prefetch are complete.
+	 * Only the caller's recursive walk and sorting can be Git time. */
+	cache->hook_ns = 0;
+	dir->internal.fastgit_untracked_ns = 0;
+	cache->walk_start = getnanotime();
+	return 0;
+
+unavailable:
+	/* The fallback walk is Git's. The failed lookup can include a pipe
+	 * timeout and still belongs to the outer listing's FastGit time. */
+	if (cache->listing)
+		fastgit_charge_listing(istate, getnanotime() - cache->load_start);
 	return 0;
 }
 
@@ -1076,11 +1126,14 @@ void fastgit_store_directory(struct dir_struct *dir)
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	struct strbuf data = STRBUF_INIT;
 	uint32_t header[6];
-	uint64_t total;
+	uint64_t total, walk, hooks;
 	int published;
 
 	if (!cache || !cache->begun)
 		return;
+	walk = getnanotime() - cache->walk_start;
+	hooks = cache->hook_ns + dir->internal.fastgit_untracked_ns;
+	cache->view.git_ns = walk - hooks;
 	fastgit_end_others(dir);
 	if (cache->prefetch) {
 		size_t unused = fscache_end_prefetch(cache->prefetch);

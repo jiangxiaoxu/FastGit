@@ -27,6 +27,7 @@ public sealed class ReportTests
 		Assert.Equal(1, report.GetProperty("gapEvents").GetInt32());
 		Assert.Equal(1, report.GetProperty("lockEvents").GetInt32());
 		Assert.Equal(10.75m, report.GetProperty("cacheMs").GetDecimal());
+		Assert.Equal(0, report.GetProperty("timedFills").GetInt32());
 		Assert.Equal(0, report.GetProperty("statusScans").GetInt32());
 		var reasons = report.GetProperty("eventReasons");
 		Assert.Equal(5, reasons.GetArrayLength());
@@ -36,7 +37,48 @@ public sealed class ReportTests
 		var summary = ActivityReport.Format(lines, 100, false).Utf8;
 		Assert.Contains("USN missing parent (delete history incomplete)", summary);
 		Assert.Contains("index lock timeout", summary);
+		Assert.DoesNotContain("Timed fills", summary);
 		Assert.DoesNotContain("Forwarded", summary);
+	}
+
+	[Fact]
+	public void OnlyCompleteSuccessfulFillsContributeToTheTimingBreakdown()
+	{
+		const string cold = """
+			{"kind":"cache","command":"tracked","reason":"cold fill","elapsedMs":2.3,
+			 "gitMs":1.25,"fastGitMs":1.05,"fastGitClientMs":0.1,"fastGitTransferMs":0.9,"fastGitPublishMs":0.05}
+			""";
+		string[] lines =
+		[
+			cold,
+			"""
+			{"kind":"cache","command":"directory","reason":"partial fill","elapsedMs":0.13,
+			 "gitMs":0,"fastGitMs":0.13,"fastGitClientMs":0.03,"fastGitTransferMs":0,"fastGitPublishMs":0.1}
+			""",
+			"""{"kind":"cache","command":"tracked","reason":"cold fill","elapsedMs":5}""",
+			"""{"kind":"cache","command":"index","reason":"slow request","elapsedMs":501,"gitMs":0,"fastGitMs":501}""",
+			cold.Replace("cache", "reject"),
+			cold.Replace("tracked", "watch"),
+			cold.Replace("cold fill", "slow request"),
+			cold.Replace("1.25", "1.26"),
+			cold.Replace("0.05", "0.04"),
+			cold.Replace("0.05", "null"),
+			cold.Replace("0.05", "\"0.05\""),
+			cold.Replace("0.05", "1e300"),
+			cold.Replace("0.05", "-0.05").Replace("0.9", "1.0")
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		var report = doc.RootElement;
+		Assert.Equal(lines.Length - 1, report.GetProperty("cacheEvents").GetInt32());
+		Assert.Equal(526.83m, report.GetProperty("cacheMs").GetDecimal());
+		Assert.Equal(2, report.GetProperty("timedFills").GetInt32());
+		Assert.Equal(1.25m, report.GetProperty("gitMs").GetDecimal());
+		Assert.Equal(1.18m, report.GetProperty("fastGitMs").GetDecimal());
+		Assert.Equal(0.13m, report.GetProperty("fastGitClientMs").GetDecimal());
+		Assert.Equal(0.9m, report.GetProperty("fastGitTransferMs").GetDecimal());
+		Assert.Equal(0.15m, report.GetProperty("fastGitPublishMs").GetDecimal());
+		var summary = ActivityReport.Format(lines, 100, false).Utf8;
+		Assert.Contains($"Timed fills 2   Git {1.25m:F2} ms   FastGit {1.18m:F2} ms", summary);
 	}
 
 	[Fact]

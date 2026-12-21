@@ -31,6 +31,8 @@ struct fastgit_view {
 	uint64_t volume;
 	unsigned char token[16];
 	const char *root;
+	/* Local monotonic durations only. No shared epoch with the daemon. */
+	uint64_t client_start, git_ns;
 };
 
 void fastgit_bind_index(struct index_state *istate, const char *path,

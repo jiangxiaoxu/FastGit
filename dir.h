@@ -375,6 +375,7 @@ struct dir_struct {
 		int fastgit_use_untracked, fastgit_native_untracked;
 		unsigned int fastgit_untracked_nodes;
 		unsigned int fastgit_leaf_candidates, fastgit_leaf_hits;
+		uint64_t fastgit_untracked_ns;
 #endif
 	} internal;
 };

@@ -78,8 +78,8 @@ internal static partial class Service
     }
 
     public static bool Publish(string root, Guid ticket, ReadOnlyMemory<byte> data,
-        ReadOnlyMemory<byte> extra) =>
-        Exchange(root, ServiceCommand.Publish, data, extra, out _, ticket) != null;
+        ReadOnlyMemory<byte> extra, FillTiming timing) =>
+        Exchange(root, ServiceCommand.Publish, data, extra, out _, ticket, timing: timing) != null;
 
     public static string? WriterHints(string root, string indexPath, Span<byte> output)
     {
@@ -136,7 +136,7 @@ internal static partial class Service
 
     private static Packet? Exchange(string root, ServiceCommand command, ReadOnlyMemory<byte> data,
         ReadOnlyMemory<byte> extra, out (string Name, ulong Volume) endpoint, Guid ticket = default,
-        CacheRequest? query = null, int hintLimit = 0, string[]? args = null)
+        CacheRequest? query = null, int hintLimit = 0, string[]? args = null, FillTiming timing = default)
     {
         endpoint = default;
         var header = new CacheHeader((int)command, data.Length, extra.Length, ticket);
@@ -154,10 +154,12 @@ internal static partial class Service
         // One small write on the hot path. Publish sends the supplied
         // buffers directly, without concatenating the large binary fields.
         bool inline = clean || command is ServiceCommand.Begin or ServiceCommand.Writer;
-        byte[] request = new byte[RequestHeader + (inline ? data.Length : 0)];
+        int prefix = command == ServiceCommand.Publish ? FillTiming.Size : 0;
+        byte[] request = new byte[RequestHeader + (inline ? data.Length : prefix)];
         header.Write(request);
         Build.Value.CopyTo(request, CacheHeader.Size);
         if (inline) data.CopyTo(request.AsMemory(RequestHeader));
+        if (prefix != 0) timing.Write(request.AsSpan(RequestHeader));
 
         for (int attempt = 0; ; attempt++)
         {
@@ -515,9 +517,12 @@ internal static partial class Service
                             ? repository.Begin(pid, query) : null);
                     else
                     {
+                        // Only matching builds exchange the publish-specific
+                        // prefix. Keep the handshake and both payloads intact.
+                        var timing = FillTiming.Read(Read(pipe, FillTiming.Size, deadline.Token));
                         byte[] data = Read(pipe, header.Length, deadline.Token);
                         byte[] extra = Read(pipe, header.Extra, deadline.Token);
-                        reply = Packet.Empty(repository.Publish(pid, header.Token, data, extra)
+                        reply = Packet.Empty(repository.Publish(pid, header.Token, data, extra, timing)
                             ? 0 : Declined);
                     }
                 }

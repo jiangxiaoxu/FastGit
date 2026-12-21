@@ -10,6 +10,7 @@
 #include "../../revision.h"
 #include "../../strbuf.h"
 #include "../../symlinks.h"
+#include "../../trace.h"
 #include "../../trace2.h"
 #include "../win32.h"
 #include "fastgit.h"
@@ -45,6 +46,7 @@ struct tracked_entry {
 struct fastgit_listing {
 	struct index_state *index;
 	struct fastgit_view view;
+	uint64_t git_start, fastgit_ns;
 	stat_by_name_fn stat_by_name;
 	relative_stat_fn relative_stat;
 	HANDLE root;
@@ -443,6 +445,31 @@ static void append_entry(struct fastgit_listing *scan, const struct tracked_entr
 	scan->entries[scan->nr++] = *entry;
 }
 
+static struct fastgit_listing *begin_serial(struct index_state *istate)
+{
+	serial = begin_scan(istate, 0);
+	if (serial->ticket)
+		serial->git_start = getnanotime();
+	return serial;
+}
+
+/* ls-files -m -o can fill the directory cache inside the tracked scan. */
+void fastgit_charge_listing(struct index_state *istate, uint64_t fastgit_ns)
+{
+	if (serial && serial->index == istate && serial->git_start)
+		serial->fastgit_ns += fastgit_ns;
+}
+
+static void finish_traversal(struct fastgit_listing *scan, uint64_t fastgit_ns)
+{
+	if (scan->git_start) {
+		uint64_t elapsed = getnanotime() - scan->git_start;
+
+		if (elapsed > fastgit_ns)
+			scan->view.git_ns = elapsed - fastgit_ns;
+	}
+}
+
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload,
@@ -476,13 +503,13 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		literal.nr = istate->cache_nr;
 		literal.matches = matches = fastgit_literal_matches(istate, pathspec);
 	}
-	scan = begin_scan(istate, use_fscache);
 	if (!preload) {
 		/* Preserve Git's ordering and early exits when it would not
 		 * have started any preload workers. */
-		serial = scan;
+		begin_serial(istate);
 		return NULL;
 	}
+	scan = begin_scan(istate, use_fscache);
 	if (scan->use_fscache) {
 		/* Native workers own disjoint index slots. Refresh and diff
 		 * can keep using their merged FSCache as in ordinary Git. */
@@ -510,8 +537,10 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 				}
 			}
 		}
+		scan->git_start = getnanotime();
 		return scan;
 	}
+	/* Direct verification replaces Git's preload, so leave git_ns zero. */
 	if (!scan->view.hit && (!pathspec || !pathspec->nr)) {
 		scan->alloc = istate->cache_nr;
 		ALLOC_ARRAY(scan->entries, scan->alloc);
@@ -633,13 +662,17 @@ void fastgit_check_serial(struct index_state *istate, const struct cache_entry *
 	if (clean_hit(serial, pos, ce)) {
 		ce_mark_uptodate(actual);
 	} else {
+		uint64_t start;
+
 		serial->checked++;
 		if (!serial->ticket)
 			return;
+		start = getnanotime();
 		entry = (struct tracked_entry){ .pos = pos };
 		check_entry(serial, &serial->leading, &entry, NULL);
 		if (has_id(&entry) || bit_set(serial, pos))
 			append_entry(serial, &entry);
+		serial->fastgit_ns += getnanotime() - start;
 	}
 	update_monitor(serial, actual);
 }
@@ -670,10 +703,12 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 	return checked;
 }
 
-void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat)
+void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
+			 uint64_t verify_ns)
 {
 	unsigned int added = 0;
 
+	finish_traversal(scan, verify_ns);
 	if (scan->unverified)
 		direct = NULL;
 	if (scan->relative_stat) {
@@ -711,8 +746,7 @@ struct fastgit_listing *fastgit_begin_listing(struct index_state *istate)
 	if (!fastgit_active || istate != the_repository->index || !istate->cache_nr)
 		return NULL;
 	refresh_fsmonitor(istate);
-	serial = begin_scan(istate, 0);
-	return serial;
+	return begin_serial(istate);
 }
 
 int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
@@ -721,6 +755,7 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 {
 	struct tracked_entry entry = { .pos = pos };
 	int clean, saved_errno;
+	uint64_t start;
 
 	if (!scan) {
 		*stat_err = lstat(path, st);
@@ -733,6 +768,7 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 	if (clean_hit(scan, pos, ce))
 		return 1;
 	scan->checked++;
+	start = scan->ticket ? getnanotime() : 0;
 	*stat_err = read_stat(scan, path, st, entry.id);
 	clean = match_entry(scan, ce, &entry, st, *stat_err);
 	saved_errno = errno;
@@ -743,6 +779,8 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 		memset(entry.id, 0, sizeof(entry.id));
 	if (has_id(&entry) || bit_set(scan, pos))
 		append_entry(scan, &entry);
+	if (start)
+		scan->fastgit_ns += getnanotime() - start;
 	errno = saved_errno;
 	return clean;
 }
@@ -842,8 +880,10 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 
 	if (!scan)
 		return;
-	if (scan == serial)
+	if (scan == serial) {
+		finish_traversal(scan, scan->fastgit_ns);
 		serial = NULL;
+	}
 	trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
 	trace2_data_intmax("fastgit", scan->index->repo, "tracked/checked", scan->checked);
 	if (scan->ticket) {

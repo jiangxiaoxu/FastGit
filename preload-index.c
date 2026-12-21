@@ -21,6 +21,7 @@
 #include "config.h"
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit-preload.h"
+#include "trace.h"
 #endif
 
 static struct fscache *fscache;
@@ -49,6 +50,7 @@ struct thread_data {
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan;
 	struct fastgit_lookup lookup;
+	uint64_t verify_ns, finished;
 #endif
 };
 
@@ -119,8 +121,12 @@ static void *preload_thread(void *_data)
 			continue;
 		ce_mark_uptodate(ce);
 #ifdef WITH_FASTGIT
-		if (p->scan)
+		if (p->scan) {
+			uint64_t start = getnanotime();
+
 			fastgit_record_preload(p->scan, cep - index->cache - 1, id, &p->lookup);
+			p->verify_ns += getnanotime() - start;
+		}
 #endif
 		mark_fsmonitor_valid(index, ce);
 	} while (--nr > 0);
@@ -133,6 +139,10 @@ static void *preload_thread(void *_data)
 	}
 	cache_def_clear(&cache);
 	merge_fscache(fscache);
+#ifdef WITH_FASTGIT
+	if (p->scan)
+		p->finished = getnanotime();
+#endif
 	return NULL;
 }
 
@@ -149,6 +159,7 @@ void preload_index(struct index_state *index,
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan;
 	unsigned int by_parent = 0;
+	uint64_t last_finished = 0, verify_ns = 0;
 #endif
 
 	repo_config_get_bool(index->repo, "core.preloadindex", &core_preload_index);
@@ -166,7 +177,7 @@ void preload_index(struct index_state *index,
 		threads = entries / THREAD_COST;
 		if (threads < 2) {
 			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries);
-			fastgit_end_preload(scan, t2_sum_lstat);
+			fastgit_end_preload(scan, t2_sum_lstat, 0);
 			trace2_data_intmax("index", NULL, "preload/sum_lstat", t2_sum_lstat);
 			return;
 		}
@@ -229,6 +240,12 @@ void preload_index(struct index_state *index,
 		t2_sum_lstat += p->t2_nr_lstat;
 #ifdef WITH_FASTGIT
 		by_parent += p->lookup.by_name;
+		/* Worker checks overlap. Charge only the checks on the last
+		 * worker to finish, preserving the wall time of the preload. */
+		if (p->finished > last_finished) {
+			last_finished = p->finished;
+			verify_ns = p->verify_ns;
+		}
 #endif
 	}
 	stop_progress(&pd.progress);
@@ -236,7 +253,7 @@ void preload_index(struct index_state *index,
 	if (by_parent)
 		trace2_data_intmax("fastgit", index->repo, "tracked/by_parent", by_parent);
 	if (scan)
-		fastgit_end_preload(scan, t2_sum_lstat);
+		fastgit_end_preload(scan, t2_sum_lstat, verify_ns);
 #endif
 
 	if (pathspec) {

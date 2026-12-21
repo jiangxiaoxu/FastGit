@@ -20,6 +20,12 @@ internal sealed class ActivityReport(int limit)
 	public int GapEvents { get; private set; }
 	public int LockEvents { get; private set; }
 	public decimal CacheMs { get; private set; }
+	public int TimedFills { get; private set; }
+	public decimal GitMs { get; private set; }
+	public decimal FastGitMs { get; private set; }
+	public decimal FastGitClientMs { get; private set; }
+	public decimal FastGitTransferMs { get; private set; }
+	public decimal FastGitPublishMs { get; private set; }
 	private readonly Dictionary<(string, string, string, string?), EventReason> events = [];
 	public EventReason[] EventReasons => events.Values
 		.OrderBy(r => r.Kind, StringComparer.Ordinal)
@@ -78,10 +84,18 @@ internal sealed class ActivityReport(int limit)
 			if (kind == "cache")
 			{
 				CacheEvents++;
-				if (entry.TryGetProperty("elapsedMs", out var elapsed) &&
-					elapsed.ValueKind == JsonValueKind.Number &&
-					elapsed.TryGetDecimal(out var ms) && ms is > 0 and <= long.MaxValue)
-					CacheMs += ms;
+				decimal? elapsed = LogCommand.Milliseconds(entry, "elapsedMs");
+				CacheMs += elapsed ?? 0;
+				if (name is "tracked" or "directory" && reason is "cold fill" or "partial fill" &&
+					LogCommand.ReadFillTiming(entry, elapsed) is { } t)
+				{
+					TimedFills++;
+					GitMs += t.Git;
+					FastGitMs += t.FastGit;
+					FastGitClientMs += t.Client;
+					FastGitTransferMs += t.Transfer;
+					FastGitPublishMs += t.Publish;
+				}
 			}
 			else if (kind == "invalidate") InvalidationEvents++;
 			else if (kind == "reject") RejectedEvents++;
@@ -171,6 +185,10 @@ internal sealed class ActivityReport(int limit)
 		{
 			lines.Add($"Cache events {CacheEvents} ({CacheMs:F2} ms)   monitoring gaps {GapEvents}" +
 				$"   lock events {LockEvents}");
+			if (TimedFills > 0)
+				lines.Add($"Timed fills {TimedFills}   Git {GitMs:F2} ms   FastGit {FastGitMs:F2} ms" +
+					$" (client {FastGitClientMs:F2} ms, transfer {FastGitTransferMs:F2} ms," +
+					$" publish {FastGitPublishMs:F2} ms)");
 			if (InvalidationEvents + RejectedEvents + BypassEvents > 0)
 				lines.Add($"Invalidations {InvalidationEvents}   rejected fills {RejectedEvents}" +
 					$"   bypasses {BypassEvents}");

@@ -25,9 +25,10 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     private Batch? tail;
     private long oldest, end;
 
-    internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false)
+    internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false,
+        long? started = null)
     {
-        long now = Stopwatch.GetTimestamp();
+        long now = started ?? Stopwatch.GetTimestamp();
         // Complete hits never need to return their ticket. A stream of
         // them should not evict a cold fill still walking a large tree.
         foreach (var (token, item) in pending)
@@ -43,9 +44,11 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         return id;
     }
 
-    internal bool Owns(int pid, Guid token) =>
+    internal Ticket? Pending(int pid, Guid token) =>
         pending.TryGetValue(token, out var item) && item.Ticket.Pid == pid &&
-        Stopwatch.GetElapsedTime(item.Ticket.Start).TotalMilliseconds <= LifetimeMs;
+        Stopwatch.GetElapsedTime(item.Ticket.Start).TotalMilliseconds <= LifetimeMs ? item.Ticket : null;
+
+    internal bool Owns(int pid, Guid token) => Pending(pid, token) != null;
 
     // Allow for list growth (32 bytes per slot) and Take's pre-sized
     // hash set (48) or path list and string overhead (16 + 32).

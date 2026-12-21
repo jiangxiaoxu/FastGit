@@ -103,12 +103,19 @@ internal sealed partial class Repository
         _ => "index"
     };
 
-    private void Record(int pid, CacheKind kind, long start, string reason) =>
-        log?.Invoke(new ActivityEntry("cache", Source(kind), ActivityEntry.Since(start), reason)
+    private void Record(int pid, CacheKind kind, TimeSpan elapsed, string reason,
+        FillTiming timing = default, TimeSpan beforePublish = default)
+    {
+        if (log == null) return;
+        var entry = new ActivityEntry("cache", Source(kind), Math.Round(elapsed.TotalMilliseconds, 2), reason)
         {
             ClientPid = pid, IndexEntries = index?.Entries.Length,
             Journal = watch?.HasJournal, Generation = generation
-        });
+        };
+        if (reason == "slow request") entry.RequestTime();
+        else entry.FillTime(timing, beforePublish);
+        log(entry);
+    }
 
     private void Invalidation(string source, string reason, int entries, int dropped,
         int? paths = null, int? dirty = null, GapContext? gap = null) =>
@@ -139,15 +146,21 @@ internal sealed partial class Repository
         });
     }
 
-    private void Rejected(int pid, string source, string reason, int? dropped)
+    private void Rejected(int pid, string source, string reason, int? dropped,
+        CacheFills.Ticket? pending, long publishing, FillTiming timing)
     {
         rejectedPublishes++;
         if (lastRejection == (source, reason)) return;
         lastRejection = (source, reason);
-        log?.Invoke(new ActivityEntry("reject", source, 0, reason)
+        if (log == null) return;
+        double ms = pending == null ? 0 : Stopwatch.GetElapsedTime(pending.Start).TotalMilliseconds;
+        var entry = new ActivityEntry("reject", source, Math.Round(ms, 2), reason)
         {
             ClientPid = pid, Journal = watch?.HasJournal, Generation = generation, DroppedViews = dropped
-        });
+        };
+        if (pending != null)
+            entry.FillTime(timing, Stopwatch.GetElapsedTime(pending.Start, publishing));
+        log(entry);
     }
 
     private void RecordWatch(Observation current)

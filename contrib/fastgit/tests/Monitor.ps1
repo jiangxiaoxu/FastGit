@@ -150,6 +150,12 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
                 (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
                 throw "Expected one shared preload. Tracked $count, prefetched $attempted"
             }
+            foreach ($kind in 'tracked', 'directory') {
+                if ((Get-FastGitTraceValue $trace "$kind/git_us") -le 0 -or
+                    (Get-FastGitTraceValue $trace "$kind/fastgit_client_us") -le 0) {
+                    throw "Missing $kind traversal or client timing on a shared preload"
+                }
+            }
         } elseif ($step -eq 'cold') {
             # The leaf with a tracked .gitignore must be read by Git.
             # The parent listing may need more than one buffer.
