@@ -547,16 +547,22 @@ the new fill. Conflicting versions invalidate all directory views.
   in its current parent listing.
   UNTR does not record every option used by a previous writer. As with
   stock Git, a cache built under different case rules can be stale.
-- A cold, unscoped `git --no-optional-locks status` can prefetch
-  directories from the sorted index when no preload data or usable
-  UNTR nodes are available. With FSCache and index preload enabled,
-  up to four workers enumerate directories after the
-  service issues a ticket. Git accepts only complete, exact-name
-  listings that fit in one buffer and contain no `.gitignore`. A
-  temporary watch cancels unused predictions on any change or error.
-  Git still chooses where to descend and reads the ignore rules.
-  Writable status keeps its usual traversal order for UNTR updates.
-- An index-only `ls-files` can seed the service's index. For selected
+- An unscoped `status` can prefetch directories from the sorted index
+  when Git has no preload data and needs a full walk. This includes
+  an empty UNTR root after switching untracked modes while holding
+  the optional index lock. With FSCache and index preload enabled,
+  up to four workers enumerate directories after the service issues a
+  ticket. Git skips predictions for the immediate parent of an
+  up-to-date tracked `.gitignore`. It still accepts only complete,
+  exact-name listings that fit in one buffer and contain no
+  `.gitignore`. A temporary watch cancels unused predictions on any
+  change or error. Git chooses where to descend, reads the ignore
+  rules and builds UNTR in its usual order.
+- An index-only `ls-files` can seed the service's index. If a running
+  service is busy, the client allows 50 ms to connect. Once connected,
+  it allows 50 ms to send the seed and receive a reply. Git already
+  has the index and can finish without a reply. Service startup and
+  replacement keep their separate timeouts. For selected
   `rev-parse`, `cat-file` and `show` invocations with a single `:<path>`
   or `:<stage>:<path>`, `object-name.c` can query an existing service
   for the mode and object ID. A miss leaves lookup and diagnostics to
@@ -601,6 +607,15 @@ independent evidence and invalidates all directory views. A short
 probe can defer a large group of file closes to the next full read
 without advancing the journal.
 
+`Monitoring/LateReplacements.cs` handles a same-directory file
+replacement or a temporary file created, written, closed and removed
+before the next journal read. Both need an explicit final deletion,
+a verified non-root parent and an uninterrupted journal. A replacement
+also needs both rename records and a surviving single-link file under
+that parent. Git rechecks the whole parent, including ignore rules.
+If the batch also contains a deleted exterior tree, the service
+verifies its directory IDs back to a surviving exterior ancestor.
+
 `Monitoring/DirectoryWatch.cs` keeps the initial 16 MiB buffer on fixed
 local worktrees. During a full read, two consecutive completions of
 at most 64 KiB let it request 1 MiB on the next read. After 32 batches,
@@ -626,6 +641,12 @@ also cover an ignore file removed with the original directory.
 `Monitoring/SiblingRotation.cs` checks a same-parent swap with a short-lived
 lock directory. It verifies both renames, the retired files, the surviving
 file IDs and the lock's removal before invalidating the common parent.
+The lock may predate the batch if the entire exchange and release are
+present. A cleanup followed by a file replacement in a lower directory
+also needs the ordered file IDs and a verified destination. When a
+rename or repeated replacement occurs in a separate branch during a
+deletion, the service checks those names and the remaining deletion
+independently. Both must pass before Git can reuse unrelated subtrees.
 `Monitoring/MixedDirectory.cs` also recognizes a temporary directory
 whose ordinary files are created concurrently or renamed in place
 before cleanup. It matches the full sequence of names against the
@@ -660,12 +681,14 @@ collecting notifications and defers more probes until a full read.
 That read must validate the entire interval. A gap, a lost watch or a
 failed full read invalidates the cached data.
 
-For a busy full read, queued worktree notifications can extend the
-40 ms budget up to one second. A directory moved into the worktree
+For a busy full read, the service estimates the extra time needed for
+queued worktree notifications and the initial journal backlog. It uses
+the larger estimate. The backlog allows 1 ms per 64 KiB, capped at
+1 ms per 128 verified tracked entries. A directory moved into the worktree
 can generate one notification for an entire tree. Up to 256 children
 retain the existing untimed identity checks. For larger imports, a
 matched move can allow 1 ms per distinct local child in addition to the
-40 ms base. Both allowances run from the same start and share the
+40 ms base. All allowances run from the same start and share the
 one-second ceiling. Later pages and changes elsewhere on the volume
 cannot renew the deadline. A short probe can leave a large import for
 a full read before consuming the notifications.
@@ -674,13 +697,17 @@ a full read before consuming the notifications.
 ReFS. A late close after replacement needs a complete USN history, a
 matching directory and a different current index. Every other metadata
 file in the same batch still needs independent evidence.
-`Monitoring/DeferredDeletes.cs` checks two more ReFS histories. A
+`Monitoring/DeferredDeletes.cs` checks delayed ReFS deletions. A
 security change on the creating handle followed by a separate reset
 to normal attributes needs a complete history outside the worktree.
 It cannot stand in for an index replacement. Inside the worktree a
 direct write, unlink and final close with no rename can be traced to
 one stable, non-root parent. The service invalidates its whole subtree
 and all directory views. It still checks every other notification.
+`Monitoring/RemovedParents.cs` can account for the final close of a
+temporary file after its directories have disappeared. It replays the
+file and directory lifetimes up to a verified exterior parent, then
+checks for concurrent changes without advancing the active cursor.
 `Monitoring/InitialUnlinks.cs` can use a filtered journal read at
 startup to locate an earlier unlink. It must replay the unfiltered
 range and verify the file identity and deletion state before reuse.
