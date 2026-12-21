@@ -314,10 +314,19 @@ try {
 	$fills = @($events | Where-Object {
 		$_.kind -eq 'cache' -and $_.reason -in 'cold fill', 'partial fill'
 	})
+	$phases = 'gitMs', 'fastGitMs', 'fastGitClientMs', 'fastGitTransferMs', 'fastGitPublishMs'
+	$totals = @{}
 	foreach ($row in $fills) {
-		if ([decimal]$row.gitMs + [decimal]$row.fastGitMs -ne [decimal]$row.elapsedMs -or
-			[decimal]$row.fastGitClientMs + [decimal]$row.fastGitTransferMs +
-				[decimal]$row.fastGitPublishMs -ne [decimal]$row.fastGitMs) {
+		$ms = @{}
+		foreach ($name in $phases + 'elapsedMs') {
+			if ($null -eq $row.$name -or $row.$name -lt 0) { throw "Invalid $name in $row" }
+			# A direct Double-to-Decimal cast can retain binary rounding
+			# noise. Compare the decimal values printed in the JSON.
+			$ms[$name] = [decimal]::Parse([string]$row.$name, [Globalization.CultureInfo]::InvariantCulture)
+			$totals[$name] += $ms[$name]
+		}
+		if ($ms.gitMs + $ms.fastGitMs -ne $ms.elapsedMs -or
+			$ms.fastGitClientMs + $ms.fastGitTransferMs + $ms.fastGitPublishMs -ne $ms.fastGitMs) {
 			throw "Unbalanced cache fill times. $row"
 		}
 	}
@@ -356,13 +365,9 @@ try {
 		$view.eventReasons.reason -notcontains 'index lock timeout') {
 		throw 'Incorrect data events in the offline report'
 	}
-	foreach ($name in 'gitMs', 'fastGitMs', 'fastGitClientMs', 'fastGitTransferMs', 'fastGitPublishMs') {
-		$total = 0d
-		foreach ($row in $fills) {
-			if ($null -eq $row.$name -or $row.$name -lt 0) { throw "Invalid $name in $row" }
-			$total += [decimal]$row.$name
-		}
-		if ([decimal]$view.$name -ne $total) { throw "Incorrect $name in the offline report" }
+	foreach ($name in $phases) {
+		$total = [decimal]::Parse([string]$view.$name, [Globalization.CultureInfo]::InvariantCulture)
+		if ($total -ne $totals[$name]) { throw "Incorrect $name in the offline report" }
 	}
 	$text = [File]::ReadAllText($file) + $summary + $json + $jsonl + $keep + $reportText
 	$mode = [StringComparison]::OrdinalIgnoreCase
