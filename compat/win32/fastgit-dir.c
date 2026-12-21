@@ -802,7 +802,7 @@ static void prefetch_directories(struct fastgit_directory *cache)
 	int preload = 1, saved_errno = errno;
 
 	if (!HAVE_THREADS || istate->cache_nr < 1000 || !core_fscache ||
-	    !is_fscache_enabled(".") || use_optional_locks())
+	    !is_fscache_enabled(".") || (!cache->writable && use_optional_locks()))
 		return;
 	repo_config_get_bool(istate->repo, "core.preloadindex", &preload);
 	if (!preload)
@@ -810,6 +810,7 @@ static void prefetch_directories(struct fastgit_directory *cache)
 	for (unsigned int i = 0; i < istate->cache_nr; i++) {
 		const struct cache_entry *ce = istate->cache[i];
 		const char *p = ce->name;
+		unsigned int len = ce_namelen(ce);
 
 		if (!ce_uptodate(ce) || !S_ISREG(ce->ce_mode) || ce_stage(ce) ||
 		    ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE | CE_INTENT_TO_ADD |
@@ -824,6 +825,22 @@ static void prefetch_directories(struct fastgit_directory *cache)
 			ALLOC_GROW(paths, nr + 1, alloc);
 			paths[nr].name = ce->name;
 			paths[nr++].len = p - ce->name;
+		}
+		/* FSCache always discards a prediction containing .gitignore.
+		 * In index order only descendants (e.g. !src/) can follow
+		 * this parent before its ignore file. Keep those predictions. */
+		if (len > 11 && ce->name[len - 10] == '.' &&
+		    !strcasecmp(ce->name + len - 11, "/.gitignore")) {
+			size_t pos = nr;
+
+			len -= 11;
+			while (pos && paths[pos - 1].len > len)
+				pos--;
+			if (pos && paths[pos - 1].len == len &&
+			    !memcmp(paths[pos - 1].name, ce->name, len)) {
+				MOVE_ARRAY(paths + pos - 1, paths + pos, nr - pos);
+				nr--;
+			}
 		}
 	}
 	count = min(nr / 256, ARRAY_SIZE(workers));
@@ -983,9 +1000,14 @@ reread:
 	}
 	if (dir->untracked && !cache->writable)
 		dir->untracked = NULL;
-	if (!preloaded && (!cache->view.hit || (cache->borrowed && !cache->names)) &&
-	    !cache->listing && !cache->writable &&
-	    !len && !ps->nr && !(dir->flags & DIR_SHOW_IGNORED_TOO))
+	/* Switching between normal and all can replace UNTR with an empty
+	 * root even on a daemon hit. Git must populate the new nodes itself.
+	 * Prefetch only the listings it would otherwise read serially. */
+	if (!preloaded && !cache->listing && !len && !ps->nr &&
+	    !(dir->flags & DIR_SHOW_IGNORED_TOO) &&
+	    (dir->untracked ?
+	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
+	     !cache->view.hit || (cache->borrowed && !cache->names)))
 		prefetch_directories(cache);
 	return 0;
 }

@@ -151,12 +151,12 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
                 throw "Expected one shared preload. Tracked $count, prefetched $attempted"
             }
         } elseif ($step -eq 'cold') {
-            # Both parents and all 513 leaves are predicted. The parent
-            # listing may need more than one buffer and be read by Git.
+            # The leaf with a tracked .gitignore must be read by Git.
+            # The parent listing may need more than one buffer.
             $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
             $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
-            if ($attempted -ne 515 -or $null -eq $unused -or
-                $ready - $unused -lt 513 -or
+            if ($attempted -ne 514 -or $null -eq $unused -or
+                $ready - $unused -lt 512 -or
                 (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
                 throw "Incomplete prefetch. Tried $attempted, ready $ready, unused $unused"
             }
@@ -176,10 +176,37 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             throw 'Distributed closes changed the index'
         }
     }
-    [IO.File]::Delete($extra)
     if ($Shared) {
+        [IO.File]::Delete($extra)
         [IO.File]::WriteAllText($edited, 'base')
         [IO.File]::SetLastWriteTimeUtc($edited, $old)
+    } else {
+        # Switching modes forces Git to rebuild UNTR even when the
+        # daemon already has a (now dirty) view for the requested mode.
+        $reference = @{ GIT_INDEX_FILE = "$sandbox/switch.index"; FASTGIT_BYPASS = '1' }
+        [IO.File]::Copy($index, $reference.GIT_INDEX_FILE)
+        foreach ($mode in 'normal', 'all', 'normal') {
+            if ($mode -eq 'all') {
+                [IO.File]::Delete($extra)
+                [IO.Directory]::SetLastWriteTimeUtc([IO.Path]::GetDirectoryName($extra), $old.AddMinutes(1))
+            }
+            $switch = '-c', 'core.fscache=true', '-c', 'core.untrackedCache=true',
+                '-c', "status.showUntrackedFiles=$mode", 'status', '--porcelain=v2', '-z', "-u$mode"
+            $expected = Invoke-Program $Git $switch -Environment $reference
+            [IO.File]::WriteAllText($trace, '')
+            $actual = Invoke-Program $client $switch -Environment @{ GIT_TRACE2_EVENT = $trace }
+            Assert-ProgramEqual $actual $expected "rebuild UNTR for $mode"
+            if (![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($index),
+                    [IO.File]::ReadAllBytes($reference.GIT_INDEX_FILE))) {
+                throw "Index differs from stock Git after switching to $mode"
+            }
+            $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
+            $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
+            $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
+            if ($attempted -ne 514 -or $null -eq $unused -or $ready - $unused -lt 512) {
+                throw "Unexpected UNTR prefetch for $mode. Tried $attempted, ready $ready, unused $unused"
+            }
+        }
     }
     $null = Invoke-Program $client @('fastgit', 'stop')
 }
@@ -221,7 +248,8 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $folders = foreach ($n in 1..513) {
         $dir = "$repo/Assets/Models/Group-$n"
         $null = [IO.Directory]::CreateDirectory($dir)
-        foreach ($name in 'edited.uasset', 'clean.uasset') {
+        $clean = if ($n -eq 513) { '.gitignore' } else { 'clean.uasset' }
+        foreach ($name in 'edited.uasset', $clean) {
             [IO.File]::WriteAllText("$dir/$name", 'base')
             [IO.File]::SetLastWriteTimeUtc("$dir/$name", $old)
         }
