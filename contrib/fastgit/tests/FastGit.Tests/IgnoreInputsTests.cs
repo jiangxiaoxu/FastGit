@@ -316,6 +316,91 @@ public sealed partial class IgnoreInputsTests
     }
 
     [Fact]
+    public void LateReplacementForgetsLocalRulesAndDirtiesCurrentAndPendingWalks()
+    {
+        string root = Path.GetTempPath();
+        const string rule = "docs/.gitignore";
+        var rules = new IgnoreInputs();
+        Assert.True(rules.Read([.. Record(First, rule), .. Record(Second, "docs-old/.gitignore")], root));
+        var cache = new DirectoryCache();
+        Assert.True(cache.Put("live", [1], []));
+        var fills = new CacheFills();
+        var ticket = fills.Begin(1, CacheKind.Directory, "late", false);
+
+        // The previous watch batch consumed the names. The old name
+        // might have supplied a rule, even when the new one is ordinary.
+        var batch = new ImportedDirectories();
+        var parent = new JournalFence.ParentId(2, true);
+        batch.Record(parent, First.Id, 0x80000200, FileAttributes.Archive);
+        foreach (uint reason in new uint[] { 0x1000, 0x2000, 0x80002000 })
+            batch.Record(parent, 4, reason, FileAttributes.Archive);
+        batch.Locate(parent, "DOCS");
+        var plan = Assert.NotNull(batch.CheckWrites(["DOCS"], (_, _) => "DOCS/file",
+            checks: new(id => id == First.Id, _ => false, _ => false, (_, _) => true)));
+        rules.Observe(First.Id);
+        fills.Observe(First.Id);
+        fills.Observe((UInt128)4);
+        List<PathChange> paths = [];
+        plan.Apply(paths, _ => Assert.Fail("Both IDs were already revoked."));
+        Assert.False(rules.Changed(root, First.Volume, paths));
+        Assert.False(rules.Intersects([First.Id]));
+        Assert.True(rules.Intersects([Second.Id]));
+
+        Assert.Equal(1, cache.Invalidate(paths));
+        fills.Observe(paths);
+        Assert.NotNull(fills.Take(1, ticket, out var ids, out var delta));
+        var stale = new IgnoreInputs();
+        Assert.True(stale.Read(Record(First, rule), root));
+        Assert.True(stale.Intersects(ids));
+        Assert.True(cache.Put("late", [2], delta));
+        foreach (string key in new[] { "live", "late" })
+        {
+            Assert.Null(cache.GetClean(key));
+            Assert.NotNull(cache.Get(key, out var dirty));
+            Assert.Equal("DOCS\0"u8.ToArray(), dirty);
+        }
+    }
+
+    [Fact]
+    public void IndependentReplacementForgetsRulesOnlyAfterBothBranchesMatch()
+    {
+        const string parent = "docs";
+        string root = Path.GetTempPath();
+        var inputs = new IgnoreInputs();
+        Assert.True(inputs.Read([.. Record(First, Name), .. Record(Second, "docs-old/.gitignore")], root));
+        PathChange from = new("docs/draft", ChangeKind.RenamedFrom);
+        PathChange to = new("docs/final", ChangeKind.RenamedTo);
+        List<PathChange> batch = [from, to, new("cache/gone", ChangeKind.Removed)];
+        var edits = new JournalFence.FileEdits { StructuralParents = [parent] };
+        bool rules = inputs.Changed(root, First.Volume, batch);
+        bool Verified(string path, List<PathChange> own) =>
+            path == parent && own is [var a, var b] && a == from && b == to;
+
+        // The rename is valid but the directory deletion is incomplete.
+        Assert.False(Observation.ScopeDeletions([new("cache", 2)], batch, ref rules, edits,
+            (Verified, inputs)));
+        Assert.True(inputs.Intersects([First.Id]));
+        batch.Insert(2, new("cache/gone/item", ChangeKind.Removed));
+        Assert.False(Observation.ScopeDeletions([new("cache", 2)], batch, ref rules, edits,
+            ((_, _) => false, inputs)));
+        Assert.True(inputs.Intersects([First.Id]));
+        List<PathChange> withConflict = [.. batch];
+        Assert.True(Observation.ScopeDeletions([new("cache", 2)], batch, ref rules, edits,
+            (Verified, inputs)));
+        Assert.False(rules);
+        Assert.Contains(new PathChange(parent, ChangeKind.Removed), batch);
+        Assert.False(inputs.Intersects([First.Id]));
+        Assert.True(inputs.Intersects([Second.Id]));
+
+        // An unrelated rule write still requires a full reset.
+        inputs.Observe(Second.Id);
+        rules = inputs.Changed(root, First.Volume, withConflict);
+        Assert.True(Observation.ScopeDeletions([new("cache", 2)], withConflict,
+            ref rules, edits, (Verified, inputs)));
+        Assert.True(rules);
+    }
+
+    [Fact]
     public void DirectoryRenameRetiresBothEndpointsWithoutFileEvents()
     {
         string root = Path.GetTempPath();

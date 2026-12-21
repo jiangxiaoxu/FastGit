@@ -6,6 +6,7 @@ namespace FastGit;
 internal sealed partial record DirectoryRotation
 {
     internal int RetiredFiles { get; init; }
+    internal bool ExistingGuard { get; init; }
 
     // Both sides stay under Root. Match the lock's file rename, both
     // halves of the exchange and the final release in journal order.
@@ -31,14 +32,20 @@ internal sealed partial record DirectoryRotation
             return item.Kind == kind && Direct(parent, item.Path) ? item.Path : null;
         }
 
-        if (Take(Root, Added) is not { } guard ||
-            Take(guard, Added) is not { } temp || Take(guard, RenamedFrom) != temp ||
-            Take(guard, RenamedTo) is not { } owner || owner.Equals(temp, fold)) return false;
-        if (guardOnly)
-            return Take(Root, RenamedFrom) == guard &&
-                Take(Root, RenamedTo) is { } released && !released.Equals(guard, fold) &&
-                Take(released, Removed) == released + owner[guard.Length..] &&
-                Take(Root, Removed) == released && position == changes.Count && !Budget.Expired;
+        string? guard = null, owner = null;
+        if (!ExistingGuard)
+        {
+            guard = Take(Root, Added);
+            if (guard == null || Take(guard, Added) is not { } temp ||
+                Take(guard, RenamedFrom) != temp ||
+                (owner = Take(guard, RenamedTo)) == null || owner.Equals(temp, fold)) return false;
+            if (guardOnly)
+                return Take(Root, RenamedFrom) == guard &&
+                    Take(Root, RenamedTo) is { } released && !released.Equals(guard, fold) &&
+                    Take(released, Removed) == released + owner[guard.Length..] &&
+                    Take(Root, Removed) == released && position == changes.Count && !Budget.Expired;
+        }
+        else if (guardOnly) return false;
         if (Take(Root, Added) is not { } stage) return false;
 
         var installed = new HashSet<string>(StringComparer.Ordinal);
@@ -52,13 +59,15 @@ internal sealed partial record DirectoryRotation
         var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < RetiredFiles; i++)
             if (Take(old, Removed) is not { } gone || !removed.Add(gone)) return false;
-        if (Take(Root, Removed) != old || Take(Root, RenamedFrom) != guard ||
+        if (Take(Root, Removed) != old || Take(Root, RenamedFrom) is not { } locked ||
+            guard != null && locked != guard ||
             Take(Root, RenamedTo) is not { } release ||
-            Take(release, Removed) != release + owner[guard.Length..] ||
+            Take(release, Removed) is not { } leaf ||
+            owner != null && leaf != release + owner[locked.Length..] ||
             Take(Root, Removed) != release || position != changes.Count) return false;
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { Current, stage, old, guard, release };
+            { Current, stage, old, locked, release };
         return names.Count == 5 && !Budget.Expired;
     }
 }
@@ -149,12 +158,23 @@ internal sealed partial class ImportedDirectories
                         { Steps = [], Budget = budget, Files = new HashSet<string>() }
                     : null;
         }
-        UInt128 guard = Next();
-        var owners = new List<UInt128>();
-        if (!Lock(guard, owners)) return null;
+        // The lock may have been acquired before this read. In that
+        // case it is an existing tree and must be retired in full. Never
+        // complete a partial acquisition with the later release.
+        UInt128 guard = 0, ownerId = 0;
         UInt128 current = Next();
         var installed = new List<UInt128>();
         if (!DirectoryCreated(current) || !FilesCreated(current, installed)) return null;
+        if (position < local.Count && local[position].Parent == current)
+        {
+            if (installed.Count != 1 || !Rename(current, installed[0], file)) return null;
+            guard = current;
+            ownerId = installed[0];
+            current = Next();
+            installed.Clear();
+            if (!DirectoryCreated(current) || !FilesCreated(current, installed)) return null;
+        }
+        else if (nested != null) return null;
         UInt128 old = Next();
         if (!seen.Add(old) || !Rename(id, old, dir) || !Rename(id, current, dir)) return null;
         int retired = 0;
@@ -164,7 +184,16 @@ internal sealed partial class ImportedDirectories
             if (!seen.Add(child) || !Take(old, child, deleted, file)) return null;
             retired++;
         }
-        if (retired == 0 || !Take(id, old, deleted, dir) || !Release(guard, owners[0]) ||
+        if (retired == 0 || !Take(id, old, deleted, dir)) return null;
+        bool existingGuard = guard == 0;
+        if (existingGuard)
+        {
+            if (local.Count - position != 5) return null;
+            guard = Next();
+            ownerId = local[position + 3].Child;
+            if (!seen.Add(guard) || !seen.Add(ownerId)) return null;
+        }
+        if (!Release(guard, ownerId) ||
             position != local.Count || budget.Expired ||
             resolveChild(new(root, current, id, true), true) is not { } live ||
             !DirectoryRotation.Direct(root, live)) return null;
@@ -177,7 +206,8 @@ internal sealed partial class ImportedDirectories
         }
         return !budget.Expired && confirm(members) && !budget.Expired
             ? new(root, root, live, 1)
-                { Steps = [], Budget = budget, Files = files, RetiredFiles = retired }
+                { Steps = [], Budget = budget, Files = files, RetiredFiles = retired,
+                    ExistingGuard = existingGuard }
             : null;
     }
 }

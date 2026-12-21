@@ -19,7 +19,9 @@ internal sealed partial class ImportedDirectories
         bool Extended, uint Reason, FileAttributes Attributes);
     private readonly List<Entry> records = [];
     private readonly Dictionary<(UInt128, bool), string?> locations = [];
+    private Dictionary<(UInt128, bool), string?>? collapsed;
     private JournalFence? source;
+    private Watermark start;
     private ReadBudget readBudget;
     private long batch;
     private int bareCloses;
@@ -32,6 +34,7 @@ internal sealed partial class ImportedDirectories
         rejected = incompleteJournal = false;
         records.Clear();
         locations.Clear();
+        collapsed?.Clear();
     }
 
     internal void RejectIncompleteJournal() => incompleteJournal = true;
@@ -60,17 +63,25 @@ internal sealed partial class ImportedDirectories
     // from a successfully resolved exterior parent, not a vanished ID.
     internal void Locate(ParentId id, string? name)
     {
-        if (rejected) return;
-        if (id.DeletedSubtree ||
-            !locations.TryAdd((id.Value, id.Extended), name))
+        if (rejected && incompleteJournal) return;
+        // An import cannot use a folded subtree. Keep the other physical
+        // parents for checks that independently account for the deletion.
+        if (id.DeletedSubtree)
+        {
             rejected = true;
+            if (locations.ContainsKey(id.Key) || !(collapsed ??= []).TryAdd(id.Key, name))
+                incompleteJournal = true;
+        }
+        else if (collapsed?.ContainsKey(id.Key) == true || !locations.TryAdd(id.Key, name))
+            rejected = incompleteJournal = true;
     }
 
-    internal void Complete(JournalFence journal, ReadBudget budget)
+    internal void Complete(JournalFence journal, ReadBudget budget, Watermark start)
     {
         source = journal;
         batch = journal.Batch;
         readBudget = budget;
+        this.start = start;
     }
 
     // Neither endpoint of a closed exterior link change may appear in

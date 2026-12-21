@@ -100,12 +100,35 @@ public sealed partial class JournalFenceTests
     }
 
     [Theory]
+    [InlineData(false, 0, long.MaxValue, int.MaxValue, 12)]
+    [InlineData(true, 0, 32 * 1024 * 1024, 0, 40)]
+    [InlineData(true, 0, 32 * 1024 * 1024, 127, 40)]
+    [InlineData(true, 0, 32 * 1024 * 1024, 128, 41)]
+    [InlineData(true, 0, 16 * 1024 * 1024 - 1, 517389, 295)]
+    [InlineData(true, 0, 16 * 1024 * 1024, 517389, 296)]
+    [InlineData(true, 2096, 16 * 1024 * 1024, 1024, 286)]
+    [InlineData(true, 2096, 16 * 1024 * 1024, 517389, 296)]
+    [InlineData(true, 0, long.MaxValue, int.MaxValue, 1000)]
+    public void JournalBacklogIsBoundedByTheOriginalCleanSet(
+        bool fullRead, int queued, long bytes, int clean, int limit)
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock, fullRead, queued, bytes, clean);
+        clock.Milliseconds = limit - 1;
+        for (int i = 0; i < 5; i++) Assert.True(budget.TryBeginPage());
+        clock.Milliseconds++;
+        Assert.False(budget.TryBeginPage());
+        Assert.True(budget.Expired);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(int.MaxValue)]
     public void ADirectoryDeletionRaceKeepsTheOriginalShortDeadline(int worktreeChanges)
     {
         var clock = new TestClock();
-        var budget = new ReadBudget(clock, largeRead: true, worktreeChanges);
+        var budget = new ReadBudget(clock, largeRead: true, worktreeChanges,
+            long.MaxValue, int.MaxValue);
         var batch = new ParentBatch(stackalloc ParentId[1]);
         try
         {

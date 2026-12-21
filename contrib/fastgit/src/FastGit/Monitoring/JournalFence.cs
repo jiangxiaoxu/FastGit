@@ -144,16 +144,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
     // Keep the original small batch even on slow volumes. A large
     // foreground read can spend longer on a busy volume to avoid a full
     // scan. Leave room for the rest of a 50 ms writer probe otherwise.
-    internal struct ReadBudget(TimeProvider clock, bool largeRead = false, int worktreeChanges = 0)
+    internal struct ReadBudget(TimeProvider clock, bool largeRead = false,
+        int worktreeChanges = 0, long journalBytes = 0, int cleanEntries = 0)
     {
         internal const int MaxHistoryBytes = 16 * 1024 * 1024;
         private const int ProbeMs = 12, LargeReadMs = 40, MaxReadMs = 1_000;
         private readonly long started = clock.GetTimestamp();
-        // Opening hundreds of surviving ReFS parents can take longer
-        // than the journal read. Size the allowance once from the local
-        // queue. More traffic on the volume cannot renew the deadline.
-        private readonly int foregroundMs = Math.Min(MaxReadMs,
-            LargeReadMs + Math.Max(0, worktreeChanges - InlineParents) / 8);
+        // Other worktrees can fill the volume journal while this watch
+        // stays quiet. Allow 1 ms per 64 KiB already waiting, up to 1 ms
+        // per 128 verified entries at risk. The local queue can justify
+        // more time for parent lookups. Neither estimate grows on retry.
+        private readonly int foregroundMs = LargeReadMs + (int)Math.Min(
+            MaxReadMs - LargeReadMs, Math.Max(
+                Math.Max(0, worktreeChanges - InlineParents) / 8,
+                Math.Min(journalBytes / PageSize, cleanEntries / 128)));
         private int pages, limitMs;
 
         public readonly int ReplayPages => Math.Max(BasePages, pages);
@@ -475,7 +479,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ImportedDirectories? imports = null,
         Action<UInt128>? observeFile = null,
         LfsSnapshots? lfs = null, bool largeRead = false, TrackedWrites? trackedWrites = null,
-        TimeProvider? clock = null, int worktreeChanges = 0)
+        TimeProvider? clock = null, int worktreeChanges = 0, int cleanEntries = 0)
     {
         // A writer or :path probe has less time than a foreground scan.
         // Decline a probe without consuming any part of the interval.
@@ -483,7 +487,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         var saved = (_cursor, pendingDeletes, pendingNtfs, ntfsDestination);
         var result = ReadChanges(directories, out ambiguous, out deleted, out edits,
             imports, observeFile, lfs, largeRead, trackedWrites, clock ?? TimeProvider.System,
-            worktreeChanges);
+            worktreeChanges, cleanEntries);
         if (!largeRead) result = result.ForProbe();
         if (result.Outcome == DrainOutcome.Deferred)
             (_cursor, pendingDeletes, pendingNtfs, ntfsDestination) = saved;
@@ -496,7 +500,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private DrainResult ReadChanges(HashSet<string> directories, out bool ambiguous,
         out List<DeletedTree>? deleted, out FileEdits edits, ImportedDirectories? imports,
         Action<UInt128>? observeFile, LfsSnapshots? lfs, bool largeRead,
-        TrackedWrites? trackedWrites, TimeProvider clock, int worktreeChanges)
+        TrackedWrites? trackedWrites, TimeProvider clock, int worktreeChanges, int cleanEntries)
     {
         Batch++;
         using var preview = TakeJournalCache();
@@ -540,7 +544,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             capture = imports;
             snapshots = lfs;
-            var budget = new ReadBudget(clock, largeRead, worktreeChanges);
+            var budget = new ReadBudget(clock, largeRead, worktreeChanges,
+                end.Next - start.Next, cleanEntries);
             // Continue mutates ReFS history. Charge a short probe for
             // preserving the original evidence in case it must defer.
             if (!largeRead && pending != null)
@@ -641,7 +646,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     deleted = candidate;
                     edits = files;
                     directories.UnionWith(changed);
-                    capture?.Complete(this, budget);
+                    capture?.Complete(this, budget, start);
                     OutsideParentHits += outsideHits;
                     MatchedWriteParents += matchedWrites;
                     TransientDirectories += transient;

@@ -269,8 +269,9 @@ internal sealed class IgnoreInputs
 
     // An atomic save can change the rule ID. Moving a directory can
     // replace all rules below it without a single child notification.
-    private void ForgetLocal(List<PathChange> paths)
+    internal void ForgetLocal(List<PathChange> paths)
     {
+        if (files.Count == 0) return;
         HashSet<string>? changed = null;
         foreach (var item in paths)
             if (item.Kind != ChangeKind.Modified ||

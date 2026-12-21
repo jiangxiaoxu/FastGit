@@ -150,7 +150,8 @@ internal sealed class Observation : IDisposable
             new(usnStart, journal.BatchEnd, journal.MixedParents);
         var result = journal?.Drain(parents, out ambiguous, out deleted,
             out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes,
-            clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0) ?? DrainResult.Complete;
+            clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0,
+            tracked?.Count ?? 0) ?? DrainResult.Complete;
         if (result.Outcome == DrainOutcome.Deferred)
         {
             snapshots = snapshots?.ForProbe();
@@ -222,7 +223,8 @@ internal sealed class Observation : IDisposable
         {
             plan.Apply(paths, ObserveFile);
             parents.Clear();
-            // As for an import, an exterior alias can hide a former name.
+            // Include recovered parents before checking the rule inputs.
+            // An exterior alias can still hide a name outside that scope.
             rules |= journal!.LinksChanged;
         }
 
@@ -265,7 +267,10 @@ internal sealed class Observation : IDisposable
             else if (journal!.LinksChanged) rules = true;
         }
 
-        if (gap == null && deleted != null && !ScopeDeletions(deleted, paths, ref rules, edits))
+        if (gap == null && deleted != null &&
+            !ScopeDeletions(deleted, paths, ref rules, edits,
+                VolumeFormat == "ReFS" && imports != null
+                    ? (imports.IndependentReplacement, ignoreInputs) : null))
         {
             gap = GapReason.DeletedDirectory;
             detail = GapDetailCode.UnmatchedDeletion;
@@ -329,7 +334,8 @@ internal sealed class Observation : IDisposable
     // Require the entire deleted forest. A previously resolved ID can
     // distinguish the actual directory from a late, same-sized removal.
     internal static bool ScopeDeletions(IReadOnlyList<JournalFence.DeletedTree> trees,
-        List<PathChange> paths, ref bool rules, JournalFence.FileEdits edits = default)
+        List<PathChange> paths, ref bool rules, JournalFence.FileEdits edits = default,
+        (Func<string, List<PathChange>, bool> Verify, IgnoreInputs Inputs)? replacements = null)
     {
         if (trees.Count == 0 || edits.UnsafeDirectory) return false;
 
@@ -369,6 +375,48 @@ internal sealed class Observation : IDisposable
         var structural = new Dictionary<string, bool>(StringComparer.Ordinal);
         if (edits.StructuralParents != null)
             foreach (var parent in edits.StructuralParents) structural[parent] = false;
+        // A rename or reused temporary name outside the deleted forest
+        // needs its own physical proof. Recheck all remaining notifications
+        // without that branch. Do not recursively split more parents.
+        bool Independent(string path, ref bool changedRules)
+        {
+            string parent = Parent(path).ToString();
+            if (replacements is not { } proof || edits.LinkParents != null ||
+                !structural.ContainsKey(parent) ||
+                !RepositoryLayout.OrdinaryPath(parent) ||
+                !JournalFence.ReadBudget.CanGrow((long)paths.Count * 96)) return false;
+            const StringComparison fold = StringComparison.OrdinalIgnoreCase;
+            string prefix = parent + "/";
+            foreach (var tree in trees)
+                if (tree.Rewritten || tree.Parent.Length == 0 || tree.Parent.Equals(parent, fold) ||
+                    tree.Parent.StartsWith(prefix, fold) || parent.StartsWith(tree.Parent + "/", fold))
+                    return false;
+
+            List<PathChange> own = [], remaining = [];
+            foreach (var item in paths)
+            {
+                if (item.Path.StartsWith(prefix, fold)) own.Add(item);
+                else
+                {
+                    if (item.Path.Length < prefix.Length && prefix[item.Path.Length] == '/' &&
+                        prefix.StartsWith(item.Path, fold) &&
+                        (item.Kind != ChangeKind.Modified ||
+                         !prefix.StartsWith(item.Path, StringComparison.Ordinal))) return false;
+                    remaining.Add(item);
+                }
+            }
+            if (!proof.Verify(parent, own) ||
+                !ScopeDeletions(trees, remaining, ref changedRules, edits)) return false;
+            paths.Clear();
+            paths.AddRange(remaining);
+            paths.AddRange(own);
+            // The initial rule check saw the actual names. It could not
+            // see this wider scope until both journal checks succeeded.
+            var scope = new PathChange(parent, ChangeKind.Removed);
+            paths.Add(scope);
+            if (!changedRules) proof.Inputs.ForgetLocal([scope]);
+            return true;
+        }
         var directories = structural.GetAlternateLookup<ReadOnlySpan<char>>();
         var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var added = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -380,11 +428,12 @@ internal sealed class Observation : IDisposable
             {
                 case ChangeKind.Modified: break;
                 case ChangeKind.Added:
-                    if (!added.TryAdd(item.Path, n)) return false;
+                    if (!added.TryAdd(item.Path, n)) return Independent(item.Path, ref rules);
                     break;
                 case ChangeKind.Removed:
                     if (!removed.Add(item.Path)) return false;
                     break;
+                case ChangeKind.RenamedFrom: return Independent(item.Path, ref rules);
                 default: return false;
             }
             if (item.Kind != ChangeKind.Modified &&

@@ -8,7 +8,7 @@ namespace FastGit;
 // closes. The latter record has no parent. A link change alone cannot tell
 // us whether the last name was removed or another name was added. Require
 // the complete history of a new, single-directory file, including its birth.
-internal sealed class DeferredDeletes
+internal sealed partial class DeferredDeletes
 {
     internal static bool IsDetail(string? detail) => detail is
         "parentless directory" or "parentless data change" or
@@ -47,6 +47,18 @@ internal sealed class DeferredDeletes
         Create | Extend | Overwrite | Basic, Create | Extend | Overwrite | Basic | Close,
         Link | Close, Delete | Close
     ];
+    // A copy may only overwrite the allocation or only set timestamps
+    // before close. These shorter histories require an exterior parent.
+    private static ReadOnlySpan<uint> OverwrittenSequence =>
+    [
+        Create, Create | Extend, Create | Extend | Overwrite,
+        Create | Extend | Overwrite | Close, Link | Close, Delete | Close
+    ];
+    private static ReadOnlySpan<uint> TimestampedSequence =>
+    [
+        Create, Create | Extend, Create | Extend | Basic,
+        Create | Extend | Basic | Close, Link | Close, Delete | Close
+    ];
     // For a large copy ReFS can set SparseFile before extending the
     // destination, then clear it when the creating handle closes.
     private static ReadOnlySpan<uint> SparseCopySequence =>
@@ -65,7 +77,11 @@ internal sealed class DeferredDeletes
         Link | Close, Delete | Close
     ];
 
-    private enum WriteKind { Original, Direct, Reopened, Copied, SparseCopy, SecurityChange }
+    private enum WriteKind
+    {
+        Original, Direct, Reopened, Copied, SparseCopy, SecurityChange,
+        Overwritten, Timestamped
+    }
 
     private sealed class History(long terminal, long from = 0)
     {
@@ -81,6 +97,8 @@ internal sealed class DeferredDeletes
             WriteKind.Copied => CopiedSequence,
             WriteKind.SparseCopy => SparseCopySequence,
             WriteKind.SecurityChange => SecurityChangeSequence,
+            WriteKind.Overwritten => OverwrittenSequence,
+            WriteKind.Timestamped => TimestampedSequence,
             _ => Sequence
         };
         internal bool Complete => Step == Pattern.Length;
@@ -97,6 +115,11 @@ internal sealed class DeferredDeletes
                 Kind = WriteKind.Copied;
             if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Security))
                 Kind = WriteKind.SecurityChange;
+            if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Basic))
+                Kind = WriteKind.Timestamped;
+            if (Step == 3 && Kind == WriteKind.Copied &&
+                reason == (Create | Extend | Overwrite | Close))
+                Kind = WriteKind.Overwritten;
             // Only the original sequence has an optional rename.
             if (Kind == WriteKind.Original && Step == 3 && reason == (Link | Close))
             {
@@ -126,6 +149,7 @@ internal sealed class DeferredDeletes
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
+    internal bool CheckRemoved { get; private set; }
     internal GapDetailCode? RejectDetail { get; private set; }
     internal HashSet<string>? ScopedParents { get; private set; }
     internal bool DirectOnly => files.Count != 0 &&
@@ -156,6 +180,7 @@ internal sealed class DeferredDeletes
         parents.Clear();
         ScopedParents = null;
         MissingStart = false;
+        CheckRemoved = false;
         RejectDetail = null;
         foreach (var file in files.Values)
         {
@@ -363,7 +388,12 @@ internal sealed class DeferredDeletes
                 if (directory && (reason & (OldName | NewName | Reparse)) != 0 ||
                     knownParent && (!directory || (reason & (Create | Delete | Link)) != 0))
                 {
-                    if (knownParent) RejectDetail = GapDetailCode.DeleteHistoryParentChanged;
+                    if (knownParent)
+                    {
+                        CheckRemoved = reason == (Delete | Close) && attrs == FileAttributes.Directory &&
+                            parent != 0 && parent != child && ReadUInt32LittleEndian(page[60..]) == 0;
+                        RejectDetail = GapDetailCode.DeleteHistoryParentChanged;
+                    }
                     else if ((reason & Reparse) == 0)
                         RejectDetail = GapDetailCode.DeleteHistoryDirectoryRename;
                     return false;
@@ -388,7 +418,8 @@ internal sealed class DeferredDeletes
         foreach (var (id, file) in files)
         {
             if (file.Parent != parent.Id) continue;
-            if (!file.Complete || file.Kind == WriteKind.SecurityChange) return false;
+            if (!file.Complete || file.Kind is WriteKind.SecurityChange or
+                WriteKind.Overwritten or WriteKind.Timestamped) return false;
             if (initial?.Matches(parent, id, file.Unlink, file.Terminal, end) != true &&
                 (observed?.Directory != parent || current == null ||
                  !observed.Matches(current.Value, id, file.Placed, file.Unlink, file.Terminal, end)))
@@ -431,7 +462,20 @@ internal sealed unsafe partial class JournalFence
             if (!Replay(first, end.Next))
             {
                 if (deletes.MissingStart && first != end.First) continue;
-                return false;
+                if (!deletes.CheckRemoved || budget.Expired || _layout == null ||
+                    FileIdentity.At(_root) is not { } root ||
+                    _layout.InputAnchors(root.Volume) is not { } anchors) return false;
+                if (!deletes.VerifyRemovedParents(first, start, end, budget, anchors,
+                    position => ReadPage(_volume, end.Journal, position,
+                        buffer.AsSpan(0, PageSize), out int size)
+                        ? buffer.AsMemory(0, size) : default,
+                    OutsideWatch, () => Query(_volume), out bool timedOut))
+                {
+                    if (timedOut) GapDetail = GapDetailCode.DeleteHistoryTimeLimit;
+                    return false;
+                }
+                GapDetail = null;
+                return true;
             }
             return Confirm(first);
         }
