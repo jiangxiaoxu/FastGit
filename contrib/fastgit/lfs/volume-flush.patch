@@ -16,7 +16,7 @@ diff --git a/tools/fastgit_flush_windows.go b/tools/fastgit_flush_windows.go
 new file mode 100644
 --- /dev/null
 +++ b/tools/fastgit_flush_windows.go
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,269 @@
 +package tools
 +
 +import (
@@ -39,11 +39,16 @@ new file mode 100644
 +	volume, process, request, ack, stop windows.Handle
 +}
 +
-+func fastGitFlushEnabled(key string) bool {
-+	v, set := os.LookupEnv(key)
-+	if !set {
-+		return true
-+	}
++func fastGitFlushEnabled() bool {
++	return fastGitBool(os.Getenv("FASTGIT_LFS_FLUSH"))
++}
++
++func fastGitPromptEnabled() bool {
++	v, set := os.LookupEnv("GIT_TERMINAL_PROMPT")
++	return !set || fastGitBool(v)
++}
++
++func fastGitBool(v string) bool {
 +	v = strings.ToLower(v)
 +	switch v {
 +	case "on", "true", "yes":
@@ -106,7 +111,7 @@ new file mode 100644
 +}
 +
 +func OpenFastGitVolumeFlush(root string) *FastGitVolumeFlush {
-+	if !FastGitFilesEnabled() || !fastGitFlushEnabled("FASTGIT_LFS_FLUSH") {
++	if !FastGitFilesEnabled() || !fastGitFlushEnabled() {
 +		return nil
 +	}
 +	volume := fastGitVolume(root)
@@ -132,7 +137,7 @@ new file mode 100644
 +func fastGitMayPrompt() bool {
 +	_, ci := os.LookupEnv("CI")
 +	_, ssh := os.LookupEnv("SSH_CONNECTION")
-+	if ci || ssh || !fastGitFlushEnabled("GIT_TERMINAL_PROMPT") {
++	if ci || ssh || !fastGitPromptEnabled() {
 +		return false
 +	}
 +	user := windows.NewLazySystemDLL("user32.dll")
@@ -285,10 +290,11 @@ diff --git a/tools/fastgit_flush_windows_test.go b/tools/fastgit_flush_windows_t
 new file mode 100644
 --- /dev/null
 +++ b/tools/fastgit_flush_windows_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,93 @@
 +package tools
 +
 +import (
++	"os"
 +	"testing"
 +	"unsafe"
 +
@@ -357,14 +363,20 @@ new file mode 100644
 +	for _, exe := range []string{`C:\repo\git-lfs.exe`, `.\ucrt64\bin\git-lfs.exe`, `C:\ucrt64\bin\git.exe`} {
 +		require.Empty(t, fastGitFlushHelper(exe))
 +	}
++	for _, key := range []string{"FASTGIT_LFS_FLUSH", "GIT_TERMINAL_PROMPT"} {
++		t.Setenv(key, "")
++		require.NoError(t, os.Unsetenv(key))
++	}
++	require.False(t, fastGitFlushEnabled())
++	require.True(t, fastGitPromptEnabled())
 +	for _, v := range []string{"0", "off", "NO", "", "invalid"} {
 +		t.Setenv("FASTGIT_LFS_FLUSH", v)
-+		require.False(t, fastGitFlushEnabled("FASTGIT_LFS_FLUSH"))
++		require.False(t, fastGitFlushEnabled())
 +		require.Nil(t, OpenFastGitVolumeFlush(""))
 +	}
 +	for _, v := range []string{"1", "On", "TRUE", "-1", "yes"} {
 +		t.Setenv("FASTGIT_LFS_FLUSH", v)
-+		require.True(t, fastGitFlushEnabled("FASTGIT_LFS_FLUSH"))
++		require.True(t, fastGitFlushEnabled())
 +	}
 +	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 +	require.False(t, fastGitMayPrompt())

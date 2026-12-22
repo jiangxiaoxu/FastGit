@@ -167,7 +167,7 @@ struct fastgit_flush *fastgit_flush_begin(const char *worktree)
 	struct fastgit_flush *flush;
 	DWORD error;
 
-	if ((enabled && git_parse_maybe_bool(enabled) != 1) ||
+	if (!enabled || git_parse_maybe_bool(enabled) != 1 ||
 	    !worktree_volume(worktree, path))
 		return NULL;
 	CALLOC_ARRAY(flush, 1);
