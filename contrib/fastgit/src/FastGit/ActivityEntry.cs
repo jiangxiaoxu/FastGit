@@ -47,6 +47,7 @@ internal sealed class ActivityEntry(string kind, string command,
     public bool? Preloaded { get; private set; }
     public int? Prefetched { get; private set; }
     public int? PrefetchUnused { get; private set; }
+    public string? PrefetchDetail { get; private set; }
     public int? UntrackedCandidates { get; private set; }
     public int? UntrackedHits { get; private set; }
     public int? UntrackedNodes { get; private set; }
@@ -187,6 +188,8 @@ internal sealed class ActivityEntry(string kind, string command,
                     query.HasFlag(FillQuery.Literal) ? "literal" : "plain";
             }
             DirectoryStages(work, limitNs);
+            // A native walk during a rebuild can prefetch without a cache ticket.
+            if (Kind == "foreground") PrefetchWork(work);
             if ((flags & (FillFlags.Prepare | FillFlags.Walk)) == 0) return;
         }
         else if (query != default || Kind == "foreground") return;
@@ -204,17 +207,15 @@ internal sealed class ActivityEntry(string kind, string command,
         };
         if (DirectoryRestore == null) return;
         if (query == default && work.PathspecItems >= 0) PathspecItems = work.PathspecItems;
-        if (Kind != "foreground" && work.Checked >= 0) DirectoriesVisited = work.Checked;
+        if (Kind != "foreground")
+        {
+            if (work.Checked >= 0) DirectoriesVisited = work.Checked;
+            PrefetchWork(work);
+        }
         if (work.Reused >= 0) DirectoriesReused = work.Reused;
         if (work.ReusedChecks >= 0 && work.ReusedChecks <= work.Reused)
             ChecksReused = work.ReusedChecks;
         Preloaded = flags.HasFlag(FillFlags.Preloaded);
-        if (flags.HasFlag(FillFlags.Prefetch) && work.Prefetched >= 0)
-        {
-            Prefetched = work.Prefetched;
-            if (work.PrefetchUnused >= 0 && work.PrefetchUnused <= work.Prefetched)
-                PrefetchUnused = work.PrefetchUnused;
-        }
         if (flags.HasFlag(FillFlags.Untracked))
         {
             if (work.UntrackedCandidates >= 0) UntrackedCandidates = work.UntrackedCandidates;
@@ -222,6 +223,19 @@ internal sealed class ActivityEntry(string kind, string command,
             if (flags.HasFlag(FillFlags.NativeUntracked) && work.UntrackedNodes >= 0)
                 UntrackedNodes = work.UntrackedNodes;
         }
+    }
+
+    private void PrefetchWork(in FillTiming work)
+    {
+        var flags = work.Flags;
+        // Starting the watch can fail before any counts are available.
+        if (flags.HasFlag(FillFlags.PrefetchError)) PrefetchDetail = "watch error";
+        else if (flags.HasFlag(FillFlags.PrefetchChanged))
+            PrefetchDetail = flags.HasFlag(FillFlags.PrefetchScoped) ? "scoped change" : "changed";
+        if (!flags.HasFlag(FillFlags.Prefetch) || work.Prefetched < 0) return;
+        Prefetched = work.Prefetched;
+        if (work.PrefetchUnused >= 0 && work.PrefetchUnused <= work.Prefetched)
+            PrefetchUnused = work.PrefetchUnused;
     }
 
     private void DirectoryStages(in FillTiming work, ulong? limitNs)
@@ -319,6 +333,9 @@ internal sealed class ActivityEntry(string kind, string command,
     internal static string? SafeDirectoryFallback(string? value) =>
         FallbackNames.Contains(value) ? value : null;
 
+    internal static string? SafePrefetchDetail(string? value) =>
+        value is "changed" or "scoped change" or "watch error" ? value : null;
+
     internal static string? SafeServiceDetail(string? value) =>
         value is "cold start" or "start" or "stop" or "detached" or "retire" or "error" ? value : null;
 
@@ -358,7 +375,10 @@ internal sealed class ActivityEntry(string kind, string command,
         "transient directory limit" or "transient deletion unconfirmed" or
         "transient input unavailable" or "transient history mismatch" or
         "transient history window" or "transient time limit" or
-        "transient suffix changed" => detail,
+        "transient suffix changed" or "late link history" or "late link parent" or
+        "late link identity" or "late link notifications" or "late write capture" or
+        "late write history" or "late write identity" or "late write confirmation" or
+        "late write time limit" => detail,
         _ when DeferredDeletes.IsDetail(detail) => detail,
         _ => null
     };

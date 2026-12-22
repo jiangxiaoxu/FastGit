@@ -57,7 +57,8 @@ internal enum FillMode
 internal enum FillFlags
 {
     Preloaded = 1, Prefetch = 2, Untracked = 4, NativeUntracked = 8,
-    Prepare = 16, Walk = 32, Hooks = 64, Encode = 128, Verify = 256, Write = 512
+    Prepare = 16, Walk = 32, Hooks = 64, Encode = 128, Verify = 256, Write = 512,
+    PrefetchChanged = 1024, PrefetchError = 2048, PrefetchScoped = 4096
 }
 
 [Flags]

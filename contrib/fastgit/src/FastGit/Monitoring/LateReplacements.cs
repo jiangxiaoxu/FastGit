@@ -9,7 +9,7 @@ internal sealed partial class ImportedDirectories
     private const uint ClosedDelete = 0x80000200;
     internal readonly record struct LateWriteChecks(Func<UInt128, bool> Gone,
         Func<FileWrite, bool> Parent, Func<UInt128, bool> Outside,
-        Func<IReadOnlySet<UInt128>, ReadBudget, bool> Confirm);
+        Func<IReadOnlySet<UInt128>, ReadBudget, bool> Confirm, LinkWatch? Watch = null);
 
     private readonly record struct Temporary(int First, int Last)
     {

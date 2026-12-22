@@ -6,6 +6,8 @@ internal sealed partial class ImportedDirectories
 {
     private const uint HardLink = 0x10000, ClosedLink = HardLink | Close;
     private enum LinkStep : byte { None, Created, Written, Closed, Linked, Deleted }
+    internal readonly record struct LinkWatch(List<PathChange> Paths,
+        Func<FileWrite, ReadBudget, string[]?> Resolve);
 
     // ReFS can report the name that survived a link operation, even if
     // another directory received the notification. Collect all affected
@@ -16,6 +18,7 @@ internal sealed partial class ImportedDirectories
         Func<FileWrite, bool, string?> resolveChild, LateWriteChecks checks, ReadBudget budget)
     {
         if (incompleteJournal || !ReadBudget.CanGrow((long)records.Count * 160)) return false;
+        LateWriteFailure = GapDetailCode.LateLinkHistory;
         var linked = new Dictionary<UInt128, FileWrite>();
         foreach (var entry in records)
         {
@@ -70,20 +73,66 @@ internal sealed partial class ImportedDirectories
                 files.TryGetValue(entry.Child, out var file) && file.File.ParentId != entry.Parent)
                 return false;
 
+        LateWriteFailure = GapDetailCode.LateLinkParent;
         foreach (var file in linked.Values)
             if (budget.Expired || !checks.Parent(file)) return false;
-        // Link counts cannot be inferred from the number of edits. Check
-        // the live single name or verify an explicit final deletion by ID.
+        // The same two LINK records can leave one name or three. Only
+        // a physical lookup can distinguish the two histories.
+        HashSet<string>? added = null;
         foreach (var (file, step) in files.Values)
         {
             if (budget.Expired) return false;
+            if (step is not (LinkStep.Linked or LinkStep.Deleted))
+            {
+                LateWriteFailure = GapDetailCode.LateLinkHistory;
+                return false;
+            }
+            LateWriteFailure = GapDetailCode.LateLinkIdentity;
             if (step == LinkStep.Deleted)
             {
                 if (!checks.Gone(file.Child)) return false;
             }
-            else if (step != LinkStep.Linked || resolveChild(file, false) is not { } path ||
-                !DirectoryRotation.Direct(file.Parent, path) || !names.Add(path)) return false;
+            else if (resolveChild(file, false) is { } path)
+            {
+                if (!DirectoryRotation.Direct(file.Parent, path) || !names.Add(path)) return false;
+            }
+            else
+            {
+                if (checks.Watch is not { } watch || budget.Expired ||
+                    watch.Resolve(file, budget) is not { Length: >= 2 } links) return false;
+                // Every live link must belong to this one verified parent
+                // and have its own creation event in the original drain.
+                // A recovered name cannot supply this evidence.
+                foreach (string name in links)
+                    if (budget.Expired || !DirectoryRotation.Direct(file.Parent, name) ||
+                        !names.Add(name)) return false;
+                added ??= AddedLinks(watch.Paths, parents, budget);
+                if (added == null || !added.IsSupersetOf(links))
+                {
+                    LateWriteFailure = added == null ? GapDetailCode.LateWriteCapture :
+                        GapDetailCode.LateLinkNotifications;
+                    return false;
+                }
+            }
         }
         return !budget.Expired;
+    }
+
+    private static HashSet<string>? AddedLinks(List<PathChange> paths, HashSet<string> parents,
+        ReadBudget budget)
+    {
+        if (!ReadBudget.CanGrow((long)paths.Count * 64)) return null;
+        var folders = parents.GetAlternateLookup<ReadOnlySpan<char>>();
+        var added = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (path, kind) in paths)
+        {
+            if (budget.Expired) return null;
+            if (kind == ChangeKind.Modified) continue;
+            int slash = path.LastIndexOf('/');
+            if (slash <= 0 || !folders.Contains(path.AsSpan(0, slash))) continue;
+            if (kind == ChangeKind.Added) added.Add(path);
+            else added.Remove(path);
+        }
+        return added;
     }
 }

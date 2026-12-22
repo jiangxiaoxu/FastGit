@@ -136,10 +136,11 @@ function Assert-RebuildTrace([string]$Path) {
         if (!$line.Contains('"fastgit"')) { continue }
         $event = $line | ConvertFrom-Json
         if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit') { continue }
-        # Native directory traversal now records its own fallback and hook
-        # time. Neither one claims a cache hit, a ticket or a publication.
+        # A monitored prefetch is private to this Git. It is not a
+        # daemon hit, subtree restore or publication.
         if (($event.key -ceq 'directory/fallback' -and $event.value -eq 10) -or
-            ($event.key -ceq 'directory/hooks_us' -and [long]$event.value -ge 0)) { continue }
+            ($event.key -cmatch '^directory/(hooks_us|prepare_us|prefetched|prefetch_[a-z_]+)$' -and
+             [long]$event.value -ge 0)) { continue }
         if ($event.key -cne 'rebuild_bypass' -or $event.value -ne 1) {
             $unexpected ??= $line
             continue

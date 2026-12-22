@@ -13,7 +13,8 @@ internal static unsafe partial class WorktreeLinks
     // watch event, including when the writer used a name outside the tree.
     // Start with the journal's live file handle, never a guessed sibling.
     internal static string[]? Resolve(string root, JournalFence.FileWrite write,
-        SafeFileHandle file, List<PathChange> notifications)
+        SafeFileHandle file, List<PathChange> notifications, bool localOnly = false,
+        JournalFence.ReadBudget budget = default)
     {
         if (Path.GetPathRoot(root) is not { Length: 3 } || write.Parent == null ||
             write.Child == 0 || write.ParentId == 0 || write.ParentId == write.Child ||
@@ -39,14 +40,14 @@ internal static unsafe partial class WorktreeLinks
             var names = new HashSet<string>(StringComparer.Ordinal);
             do
             {
-                if (seen.Count >= count || length is < 3 or > Capacity ||
+                if (budget.Expired || seen.Count >= count || length is < 3 or > Capacity ||
                     buffer[length - 1] != '\0') return null;
                 var link = new ReadOnlySpan<char>(buffer, length - 1);
                 if (link[0] != '\\' || link.Contains('/')) return null;
                 string full = string.Concat(path.AsSpan(0, 2), link);
                 if (!seen.Add(full)) return null;
                 bool local = link.StartsWith(prefix, StringComparison.Ordinal);
-                if (!local && link.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (!local && (localOnly || link.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
                     return null;
                 string name = link[(local ? prefix.Length : 1)..].ToString().Replace('\\', '/');
                 if (!ValidName(name)) return null;
@@ -66,7 +67,7 @@ internal static unsafe partial class WorktreeLinks
             } while (FindNextFileNameW(search, ref length, buffer) != 0);
 
             const int handleEof = 38;
-            if (Marshal.GetLastPInvokeError() != handleEof ||
+            if (Marshal.GetLastPInvokeError() != handleEof || budget.Expired ||
                 seen.Count != count || !seen.Contains(path) ||
                 !notifications.TrueForAll(item =>
                     item.Kind == ChangeKind.Modified && names.Contains(item.Path)) ||

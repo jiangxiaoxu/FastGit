@@ -26,7 +26,7 @@
 
 struct fastgit_directory {
 	int listing, writable, unsafe, begun, borrowed;
-	int scoped, reuse_walks;
+	int scoped, matching, reuse_walks;
 	struct index_state *index;
 	struct fscache *prefetch;
 	struct fastgit_view view;
@@ -35,9 +35,9 @@ struct fastgit_directory {
 	struct string_list nested;
 	struct string_list checked;
 	size_t checked_bytes;
-	/* Sorted child names borrowed from view.data for a partial walk. */
+	/* Separately sorted ordinary and ignored names borrowed from view.data. */
 	const char **names;
-	size_t nr;
+	size_t nr, ignored_nr;
 	const char **old_checks;
 	size_t old_check_nr;
 	const char **old_nested;
@@ -452,7 +452,8 @@ static int reuse_subtree(struct dir_struct *dir, const char *prefix,
 			 enum path_treatment *check)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
-	size_t first, nested, pos = 0;
+	const char **ignored = cache->names + cache->nr;
+	size_t first, nested, pos = 0, ignored_pos = 0;
 	int recorded, checked;
 
 	first = first_name(cache->old_checks, cache->old_check_nr, prefix);
@@ -474,9 +475,18 @@ static int reuse_subtree(struct dir_struct *dir, const char *prefix,
 			cache->opened = checked ? cache->old_checks[first] : cache->names[pos];
 			return 0;
 		}
-		/* A scoped walk may have pruned a parent before the index
-		 * changed. Require a previous ordinary walk of this directory,
-		 * witnessed by a descendant name or an explicit empty result. */
+		if (cache->ignored_nr) {
+			ignored_pos = first_name(ignored, cache->ignored_nr, prefix);
+			/* An explicitly ignored directory says nothing about its
+			 * children. Adding an index entry may now expose them. */
+			if (ignored_pos < cache->ignored_nr && !strcmp(ignored[ignored_pos], prefix)) {
+				cache->opened = ignored[ignored_pos];
+				return 0;
+			}
+		}
+		/* A scoped walk may have pruned or folded a parent before
+		 * the index changed. Ignored names can survive folding. Require
+		 * an ordinary descendant or a walk with no untracked names. */
 		if (cache->scoped && !recorded &&
 		    (pos == cache->nr || !starts_with(cache->names[pos], prefix)))
 			return 0;
@@ -518,6 +528,9 @@ static int reuse_subtree(struct dir_struct *dir, const char *prefix,
 		while (pos < cache->nr && starts_with(cache->names[pos], prefix))
 			restore_name(&dir->entries, &dir->nr, &dir->internal.alloc,
 				     cache->names[pos++]);
+		while (ignored_pos < cache->ignored_nr && starts_with(ignored[ignored_pos], prefix))
+			restore_name(&dir->ignored, &dir->ignored_nr, &dir->internal.ignored_alloc,
+				     ignored[ignored_pos++]);
 	}
 	/* Copy the checks belonging to this reused scope. */
 	while (first < cache->old_check_nr &&
@@ -762,7 +775,8 @@ static int restore_directory(struct dir_struct *dir, int partial, int expand)
 	memcpy(header, cursor, sizeof(header));
 	total = (uint64_t)header[1] + header[2];
 	decisions = (uint64_t)header[3] + header[4];
-	if (header[0] != DIRECTORY_FORMAT || ((partial || expand) && header[2]) ||
+	if (header[0] != DIRECTORY_FORMAT ||
+	    (header[2] && (expand || (partial && !cache->matching))) ||
 	    minimum_record_bytes(total, decisions, header[5]) >
 		    cache->view.len - sizeof(header))
 		return 0;
@@ -857,6 +871,7 @@ static int restore_directory(struct dir_struct *dir, int partial, int expand)
 	if (cursor != end)
 		goto invalid;
 	cache->nr = header[1];
+	cache->ignored_nr = header[2];
 	if (cache->borrowed)
 		trace2_data_intmax("fastgit", cache->index->repo, "directory/borrowed", 1);
 	if (partial) {
@@ -893,10 +908,10 @@ static int can_reuse_subtrees(struct dir_struct *dir)
 {
 	unsigned collapse = DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES;
 
-	/* Do not substitute a result whose parent will inspect dir_state or
-	 * discard previously collected children (e.g. status --ignored). */
+	/* In matching mode dir.c keeps walks whose parent observes
+	 * dir_state or discards children out of this path. */
 	return !(dir->flags & ~(collapse | DIR_COLLECT_KILLED_ONLY)) ||
-		dir->flags == DIR_SHOW_IGNORED;
+		dir->flags == DIR_SHOW_IGNORED || dir->internal.fastgit->matching;
 }
 
 static int simple_pathspec(const struct pathspec *ps)
@@ -956,42 +971,45 @@ static void *prefetch_worker(void *arg)
 	return NULL;
 }
 
-/* The tracked preload cannot lend us listings from before this ticket.
- * Use the sorted index only to predict directories. Git still decides
- * which ones to visit and reads the ignore files during its own walk. */
-static void prefetch_directories(struct fastgit_directory *cache, const struct pathspec *ps)
+/* Use the sorted index only to predict directories. Git still decides
+ * which ones to visit and reads the ignore files during its own walk.
+ * With no ticket, lend raw directory pages to this one walk only. */
+static struct fscache *prefetch_directories(struct index_state *istate, const struct pathspec *ps,
+					    struct fastgit_fill *fill, int refs)
 {
 	struct prefetch_worker workers[16];
 	struct fscache_path *paths = NULL;
-	struct index_state *istate = cache->index;
+	struct fscache *prefetch = NULL;
 	const char *previous = "";
 	size_t alloc = 0, nr = 0, count, started = 0, attempted = 0, done = 0;
 	int preload = 1, saved_errno = errno;
-	int require_clean = !cache->listing && !ps->nr;
+	int listing = !!(fill->query & FASTGIT_QUERY_LISTING);
+	int require_clean = !listing && !ps->nr;
+	uint64_t start = getnanotime();
 
 	/* A plain listing need not parse preload settings. An invalid value
 	 * must not introduce a diagnostic that the builtin wouldn't emit. */
 	if (!HAVE_THREADS || istate->cache_nr < 1000 || !core_fscache ||
-	    (cache->listing ? git_parse_maybe_bool(getenv("GIT_TEST_FSCACHE")) != 1 :
-	     !is_fscache_enabled(".") || (!cache->writable && use_optional_locks())))
-		return;
+	    (listing ? git_parse_maybe_bool(getenv("GIT_TEST_FSCACHE")) != 1 :
+	     !is_fscache_enabled(".") || (!(fill->query & FASTGIT_QUERY_WRITABLE) && use_optional_locks())))
+		return NULL;
 	/* An unconstrained item makes simplify_away() accept every name.
 	 * Otherwise restrict predictions to a single broad pattern. Avoid
 	 * another index-times-pathspec pass for lists of explicit paths. */
 	if (ps->nr) {
 		if (!simple_pathspec(ps))
-			return;
+			return NULL;
 		for (int i = 0; i < ps->nr; i++)
 			if (!ps->items[i].nowildcard_len) {
 				ps = NULL;
 				break;
 			}
 		if (ps && (ps->nr != 1 || !ps->has_wildcard))
-			return;
+			return NULL;
 	}
 	if (repo_config_get_maybe_bool(istate->repo, "core.preloadindex", &preload) < 0 ||
 	    !preload)
-		return;
+		return NULL;
 	for (unsigned int i = 0; i < istate->cache_nr; i++) {
 		const struct cache_entry *ce = istate->cache[i];
 		const char *p = ce->name;
@@ -1039,7 +1057,7 @@ static void prefetch_directories(struct fastgit_directory *cache, const struct p
 	count = min(nr / 256, ARRAY_SIZE(workers));
 	/* Preserve the existing ReFS and full-status I/O budget. Broad
 	 * listing and scoped reads missed the native parallel preload. */
-	if (require_clean || cache->view.refs)
+	if (require_clean || refs || fastgit_rebuild_bypass)
 		count = min(count, 4);
 	else
 		count = min(count, (size_t)online_cores());
@@ -1049,8 +1067,9 @@ static void prefetch_directories(struct fastgit_directory *cache, const struct p
 	are_long_paths_enabled();
 	are_wsl_compatible_mode_bits_enabled();
 	is_inside_windows_container();
-	cache->prefetch = fscache_begin_prefetch(cache->listing);
-	if (!cache->prefetch) {
+	prefetch = fscache_begin_prefetch(listing || fastgit_rebuild_bypass, paths, nr);
+	if (!prefetch) {
+		fill->flags |= FASTGIT_FILL_PREFETCH_ERROR;
 		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_watch_error",
 				   GetLastError());
 		goto out;
@@ -1061,7 +1080,7 @@ static void prefetch_directories(struct fastgit_directory *cache, const struct p
 		struct prefetch_worker *worker = workers + started;
 		size_t begin = nr * started / count;
 
-		worker->cache = cache->prefetch;
+		worker->cache = prefetch;
 		worker->paths = paths + begin;
 		worker->nr = nr * (started + 1) / count - begin;
 		if (pthread_create(&worker->thread, NULL, prefetch_worker, worker))
@@ -1071,18 +1090,31 @@ static void prefetch_directories(struct fastgit_directory *cache, const struct p
 		if (pthread_join(workers[i].thread, NULL))
 			die("unable to join directory prefetch");
 	for (size_t i = 0; i < started; i++)
-		done += fscache_accept_prefetch(cache->prefetch, workers[i].batch, &attempted);
+		done += fscache_accept_prefetch(prefetch, workers[i].batch, &attempted);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_workers", started);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_attempted", attempted);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetched", done);
 	if (done <= INT_MAX) {
-		cache->view.fill.flags |= FASTGIT_FILL_PREFETCH;
-		cache->view.fill.prefetched = (uint32_t)done;
+		fill->flags |= FASTGIT_FILL_PREFETCH;
+		fill->prefetched = (uint32_t)done;
 	}
 	trace2_region_leave("fastgit", "directory-prefetch", istate->repo);
 out:
 	free(paths);
 	errno = saved_errno;
+	fill->prefetch_ns = getnanotime() - start;
+	return prefetch;
+}
+
+static void finish_prefetch(struct dir_struct *dir, struct fscache *prefetch,
+			    struct fastgit_fill *fill)
+{
+	size_t unused = fscache_end_prefetch(prefetch, &fill->flags);
+
+	dir->internal.fastgit_listing_prefetch = NULL;
+	fill->prefetch_unused = unused;
+	trace2_data_intmax("fastgit", NULL, "directory/prefetch_unused", unused);
+	trace2_data_intmax("fastgit", NULL, "directory/prefetch_us", fill->prefetch_ns / 1000);
 }
 
 static int can_use_untracked_leaves(struct index_state *istate)
@@ -1167,6 +1199,7 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	struct fastgit_fill *fill;
 	static const unsigned char no_ticket[sizeof(cache->view.token)];
 	const unsigned normal = DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES;
+	const unsigned matching = DIR_SHOW_IGNORED_TOO | DIR_SHOW_IGNORED_TOO_MODE_MATCHING;
 	unsigned char key[2 * GIT_SHA256_RAWSZ + sizeof(no_ticket)];
 	size_t key_len = GIT_SHA256_RAWSZ;
 	int partial, reuse = 0, expand = 0, preloaded = 0;
@@ -1220,8 +1253,10 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	if (preloaded)
 		fill->flags |= FASTGIT_FILL_PRELOADED;
 	cache->borrowed = !memcmp(cache->view.token, no_ticket, sizeof(no_ticket));
-	cache->scoped = simple_pathspec(ps) &&
-		(!dir->flags || dir->flags == normal);
+	cache->matching = (dir->flags == matching || dir->flags == (matching | normal)) &&
+		(!ps->nr || simple_pathspec(ps));
+	cache->scoped = cache->matching ||
+		((!dir->flags || dir->flags == normal) && simple_pathspec(ps));
 	cache->reuse_walks = cache->scoped || (!len && !ps->nr);
 	if (preloaded)
 		trace2_data_intmax("fastgit", istate->repo, "directory/preload_fscache", 1);
@@ -1285,16 +1320,16 @@ reread:
 		dir->untracked = NULL;
 	/* Switching between normal and all can replace UNTR with an empty
 	 * root even on a daemon hit. Git must populate the new nodes itself.
-	 * Prefetch only the listings it would otherwise read serially. */
+	 * A matching glob also walks indexed directories even if none of
+	 * their files matched preload. Git still decides which ignored
+	 * directories to descend into and which to report as a unit. */
 	if (!fastgit_rebuild_key && !preloaded && !len &&
-	    !(dir->flags & DIR_SHOW_IGNORED_TOO) &&
+	    (!(dir->flags & DIR_SHOW_IGNORED_TOO) ||
+	     (cache->matching && (!ps->nr || ps->has_wildcard))) &&
 	    (dir->untracked ?
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
 	     !cache->view.hit || (cache->borrowed && !cache->names))) {
-		uint64_t start = getnanotime();
-
-		prefetch_directories(cache, ps);
-		fill->prefetch_ns = getnanotime() - start;
+		cache->prefetch = prefetch_directories(istate, ps, fill, cache->view.refs);
 		if (cache->listing)
 			dir->internal.fastgit_listing_prefetch = cache->prefetch;
 	}
@@ -1335,6 +1370,20 @@ native:
 	} else if (fastgit_rebuild_bypass) {
 		/* ls-files can prepare the observer before the tracked request. */
 		fastgit_clear_directory(dir);
+		/* A listing or a matching glob can visit the entire tree with
+		 * no tracked preload. The daemon cannot lend a view or accept
+		 * one now. Keep this command's monitored opendir results out
+		 * of both the daemon and Git's general-purpose stat cache. */
+		if (ps && !len && !repo_config_values(istate->repo)->apply_sparse_checkout &&
+		    ((fallback->query & FASTGIT_QUERY_LISTING) ||
+		     ((fallback->query & FASTGIT_QUERY_MATCHING) && ps->has_wildcard))) {
+			dir->internal.fastgit_listing_prefetch =
+				prefetch_directories(istate, ps, fallback, 0);
+			if (fallback->prefetch_ns) {
+				fallback->flags |= FASTGIT_FILL_PREPARE;
+				fallback->prepare_ns = fallback->prefetch_ns;
+			}
+		}
 	}
 	if (fallback->query) {
 		if (fastgit_rebuild_bypass)
@@ -1427,12 +1476,8 @@ void fastgit_store_directory(struct dir_struct *dir)
 	fill->reused_checks = cache->reused_checks;
 	fastgit_end_others(dir);
 	if (cache->prefetch) {
-		size_t unused = fscache_end_prefetch(cache->prefetch);
-
-		cache->prefetch = dir->internal.fastgit_listing_prefetch = NULL;
-		fill->prefetch_unused = unused;
-		trace2_data_intmax("fastgit", NULL, "directory/prefetch_unused", unused);
-		trace2_data_intmax("fastgit", NULL, "directory/prefetch_us", fill->prefetch_ns / 1000);
+		finish_prefetch(dir, cache->prefetch, fill);
+		cache->prefetch = NULL;
 	}
 	trace2_data_intmax("fastgit", NULL, "directory/reused", cache->reused);
 	trace2_data_intmax("fastgit", NULL, "directory/checks", cache->reused_checks);
@@ -1535,6 +1580,9 @@ void fastgit_finish_directory(struct dir_struct *dir, int restored, struct fastg
 			fill->hooks_ns = dir->internal.fastgit_untracked_ns;
 			fill->git_ns = fill->client_ns - fill->hooks_ns;
 		}
+		if (dir->internal.fastgit_listing_prefetch)
+			finish_prefetch(dir, dir->internal.fastgit_listing_prefetch, fill);
+		fill->client_ns += fill->prepare_ns;
 	}
 	if (trace2_is_enabled() && fill->query) {
 		trace2_data_intmax("fastgit", NULL, "directory/fallback", fill->fallback);

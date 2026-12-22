@@ -225,7 +225,7 @@ internal sealed class Observation : IDisposable
         if (gap == null && parents.Count != 0 && VolumeFormat == "ReFS" &&
             deleted == null && !edits.UnsafeDirectory && edits.Rotation == null &&
             (edits.DataWrite == null || paths.Count != 0 || index || rules) &&
-            imports?.RecoverWrites(journal!, layout.Root, parents) is { } plan)
+            imports?.RecoverWrites(journal!, layout.Root, parents, paths) is { } plan)
         {
             plan.Apply(paths, ObserveFile);
             parents.Clear();
@@ -276,7 +276,10 @@ internal sealed class Observation : IDisposable
         if (gap == null && parents.Count != 0 && late == null)
         {
             if (imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
+            {
                 gap = GapReason.UnmatchedNotifications;
+                detail = imports?.LateWriteFailure;
+            }
             // An exterior link change can hide a former local name.
             // Its ID was withdrawn before filtering parents. Keep the
             // other tracked entries, but retire all walks and rules.

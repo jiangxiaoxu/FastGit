@@ -48,7 +48,10 @@ enum fastgit_fill_flags {
 	FASTGIT_FILL_HOOKS = 64,
 	FASTGIT_FILL_ENCODE = 128,
 	FASTGIT_FILL_VERIFY = 256,
-	FASTGIT_FILL_WRITE = 512
+	FASTGIT_FILL_WRITE = 512,
+	FASTGIT_FILL_PREFETCH_CHANGED = 1024,
+	FASTGIT_FILL_PREFETCH_ERROR = 2048,
+	FASTGIT_FILL_PREFETCH_SCOPED = 4096
 };
 
 /* Categories only. No pattern, path or key crosses the logging boundary. */

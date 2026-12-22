@@ -42,16 +42,17 @@ int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent
 struct fscache_path {
 	const char *name;
 	unsigned int len;
+	unsigned int scope;
 };
 
 struct fscache_batch;
-struct fscache *fscache_begin_prefetch(int standalone);
+struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr);
 DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
 				      const struct fscache_path *paths, size_t nr);
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
 			      size_t *attempted);
-size_t fscache_end_prefetch(struct fscache *cache);
+size_t fscache_end_prefetch(struct fscache *cache, uint32_t *flags);
 #endif
 
 void fscache_merge(struct fscache *dest);

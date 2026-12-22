@@ -5,6 +5,36 @@ namespace FastGit;
 public sealed class DirectoryReportTests
 {
 	[Fact]
+	public void PrefetchChangesAndWatchErrorsKeepSeparateUsageTotals()
+	{
+		const string prefix = """{"kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild",""";
+		string[] lines =
+		[
+			prefix + """ "prefetchDetail":"changed","prefetched":8,"prefetchUnused":8}""",
+			prefix + """ "prefetchDetail":"scoped change","prefetched":8,"prefetchUnused":3}""",
+			prefix + """ "prefetchDetail":"watch error"}""",
+			prefix + """ "prefetched":8,"prefetchUnused":0}""",
+			prefix + """ "prefetchDetail":"private"}"""
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		var groups = doc.RootElement.GetProperty("foregroundDirectories");
+		Assert.Equal(4, groups.GetArrayLength());
+		Assert.Equal(JsonValueKind.Null, groups[0].GetProperty("prefetchDetail").ValueKind);
+		Assert.Equal(2, groups[0].GetProperty("samples").GetInt32());
+		Assert.Equal(8, groups[0].GetProperty("prefetchUsed").GetInt32());
+		Assert.Equal("changed", groups[1].GetProperty("prefetchDetail").GetString());
+		Assert.Equal(0, groups[1].GetProperty("prefetchUsed").GetInt32());
+		Assert.Equal("scoped change", groups[2].GetProperty("prefetchDetail").GetString());
+		Assert.Equal(5, groups[2].GetProperty("prefetchUsed").GetInt32());
+		Assert.Equal("watch error", groups[3].GetProperty("prefetchDetail").GetString());
+		Assert.Equal(JsonValueKind.Null, groups[3].GetProperty("prefetchUnused").ValueKind);
+		string text = ActivityReport.Format(lines, 100, false).Utf8;
+		Assert.DoesNotContain("private", text);
+		Assert.Contains("prefetch used 5/8  prefetch scoped change", text);
+		Assert.Contains("prefetch watch error", text);
+	}
+
+	[Fact]
 	public void CountsPrefetchUseAndCopiedNodesOnlyWithMatchingTotals()
 	{
 		const string prefix = """{"kind":"foreground","command":"ls-files","directoryQuery":"ls-files","elapsedMs":600,""";

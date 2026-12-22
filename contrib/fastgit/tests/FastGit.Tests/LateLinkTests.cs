@@ -25,9 +25,11 @@ public sealed partial class JournalFenceTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void LateLinkReplayRevokesMatchedParentAndOtherLateClosesAcrossPendingFill(bool deleted)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void LateLinkReplayRevokesMatchedParentAndOtherLateClosesAcrossPendingFill(
+        bool deleted, bool multiple)
     {
         // The watch has names for the links. It consumed the names of
         // two writes under a different parent before their USN closes.
@@ -77,18 +79,24 @@ public sealed partial class JournalFenceTests
         for (int i = 0; i < count; i++) batch.Locate(parents[i], names[i]);
         Assert.False(batch.OnlyExternalLinks());
 
+        List<PathChange> paths = [new("cache/item", ChangeKind.Added)];
+        if (multiple)
+        {
+            paths.Add(new("cache/alias", ChangeKind.Added));
+            paths.Add(new("cache/third", ChangeKind.Added));
+        }
         var plan = Assert.NotNull(batch.CheckWrites(["late"], (file, directory) =>
         {
             Assert.False(directory);
             if (file.Child != LinkedId) return file.Parent + "/" + file.Child;
             Assert.False(deleted);
-            return "cache/item";
+            return multiple ? null : "cache/item";
         }, budget, LinkChecks with
         {
             Gone = id => deleted && id == LinkedId,
+            Watch = new(paths, (_, _) => ["cache/alias", "cache/item", "cache/third"]),
             Confirm = (members, _) => members.SetEquals([1, 2, 3, LinkedId, 12])
         }, localLinks: true));
-        List<PathChange> paths = [new("cache/item", ChangeKind.Added)];
         plan.Apply(paths, _ => Assert.Fail("The journal already withdrew each changed ID."));
         Assert.Contains(new("cache", ChangeKind.Removed), paths);
         Assert.Contains(new("late/1", ChangeKind.Modified), paths);
@@ -103,6 +111,95 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void LateLinksCheckAllMissingParentsBesideAnOpenOverwriteAndCreate()
+    {
+        // Seven local records. The overwrite can precede its watch event
+        // until close. The two link edits can also leave three live names.
+        var batch = new ImportedDirectories();
+        batch.Record(new(340, true), 339, 1, FileAttributes.Archive);
+        foreach (uint reason in LinkReasons)
+            batch.Record(LinkFolder, LinkedId, reason, FileAttributes.Archive);
+        batch.Record(new(150, true), 351, 0x100, FileAttributes.Archive);
+        batch.Locate(new(340, true), "obj");
+        batch.Locate(LinkFolder, "cache");
+        batch.Locate(new(150, true), "logs");
+        string[] links = ["cache/long", "cache/short", "cache/third"];
+        for (int mask = 1; mask < 8; mask++)
+        {
+            var missing = new HashSet<string>(StringComparer.Ordinal);
+            var expected = new HashSet<UInt128> { 12, LinkedId };
+            var paths = new List<PathChange>();
+            if ((mask & 1) != 0) { missing.Add("obj"); expected.UnionWith([340, 339]); }
+            else paths.Add(new("obj/live", ChangeKind.Modified));
+            if ((mask & 2) != 0) missing.Add("cache");
+            else foreach (var name in links) paths.Add(new(name, ChangeKind.Added));
+            if ((mask & 4) != 0) { missing.Add("logs"); expected.UnionWith([150, 351]); }
+            else paths.Add(new("logs/new", ChangeKind.Added));
+
+            LateWritePlan? Check(bool multiple) => batch.CheckWrites(missing,
+                (file, _) => file.Child == LinkedId ? multiple ? null : "cache/short" :
+                    file.Child == 339 ? "obj/live" : "logs/new",
+                checks: LinkChecks with
+                {
+                    Watch = new(paths, (file, _) => file.Child == LinkedId ? links : null),
+                    Confirm = (members, _) => members.SetEquals(expected)
+                }, localLinks: true);
+            var single = Assert.NotNull(Check(false));
+            var siblings = Check(true);
+            if (missing.Contains("cache"))
+            {
+                Assert.Null(siblings);
+                Assert.Equal(GapDetailCode.LateLinkNotifications, batch.LateWriteFailure);
+            }
+            else
+            {
+                Assert.NotNull(siblings);
+                Assert.Null(batch.LateWriteFailure);
+            }
+            var observed = new List<UInt128>();
+            (siblings ?? single).Apply(paths, observed.Add);
+            Assert.Contains(new("obj/live", ChangeKind.Modified), paths);
+            Assert.Contains(new("cache", ChangeKind.Removed), paths);
+            Assert.Contains(new("logs/new", ChangeKind.Added), paths);
+            if (missing.Contains("logs")) Assert.Equal((UInt128)351, Assert.Single(observed));
+            else Assert.Empty(observed);
+        }
+    }
+
+    [Fact]
+    public void LateLinksRejectIncompleteOrConflictingLiveNames()
+    {
+        var batch = LinkBatch();
+        batch.Record(new(2, true), 1, 1, FileAttributes.Archive);
+        batch.Locate(new(2, true), "late");
+        string[] aliases = ["cache/a", "cache/b", "cache/c"];
+        var added = aliases.Select(name => new PathChange(name, ChangeKind.Added)).ToList();
+        LateWritePlan? Check(string[]? names, List<PathChange> paths, bool ordinary = true) =>
+            batch.CheckWrites(["late"], (file, _) => file.Child == 1 && ordinary ? "late/item" : null,
+                checks: LinkChecks with { Watch = new(paths, (_, _) => names) }, localLinks: true);
+
+        Assert.Null(Check(null, added));
+        Assert.Equal(GapDetailCode.LateLinkIdentity, batch.LateWriteFailure);
+        Assert.Null(Check(["cache/a"], added));
+        Assert.Equal(GapDetailCode.LateLinkIdentity, batch.LateWriteFailure);
+        Assert.Null(Check(aliases, [.. added, new("cache/b", ChangeKind.Removed)]));
+        Assert.Equal(GapDetailCode.LateLinkNotifications, batch.LateWriteFailure);
+        Assert.Null(Check(aliases, [added[0], added[1], new("cache/c", ChangeKind.Modified)]));
+        Assert.Equal(GapDetailCode.LateLinkNotifications, batch.LateWriteFailure);
+        Assert.Null(Check(aliases, [added[0], added[1], new("cache/C", ChangeKind.Added)]));
+        Assert.Equal(GapDetailCode.LateLinkNotifications, batch.LateWriteFailure);
+        foreach (var other in new[] { "other/c", "cache/sub/c", "cache/.gitignore", "cache/A", "cache/b" })
+        {
+            Assert.Null(Check(["cache/a", "cache/b", other], [.. added, new(other, ChangeKind.Added)]));
+            Assert.Equal(GapDetailCode.LateLinkIdentity, batch.LateWriteFailure);
+        }
+        Assert.Null(Check(aliases, added, ordinary: false));
+        Assert.Equal(GapDetailCode.LateWriteIdentity, batch.LateWriteFailure);
+        batch.Begin();
+        Assert.Null(batch.LateWriteFailure);
+    }
+
+    [Fact]
     public void LateLinksRequireFinalIdentityAndCompleteUnambiguousEvidence()
     {
         static LateWritePlan? Check(ImportedDirectories batch, string? name = "cache/live",
@@ -113,10 +210,17 @@ public sealed partial class JournalFenceTests
         foreach (string? path in new[] { null, "Cache/live", "other/new", "cache/sub/live", "cache/.gitignore" })
             Assert.Null(Check(valid, path));
         Assert.Null(Check(valid, checks: LinkChecks with { Parent = _ => false }));
+        Assert.Equal(GapDetailCode.LateLinkParent, valid.LateWriteFailure);
         Assert.Null(Check(valid, checks: LinkChecks with { Confirm = (_, _) => false }));
+        Assert.Equal(GapDetailCode.LateWriteConfirmation, valid.LateWriteFailure);
         foreach (string? parent in new[] { null, "", ".git", "cache/.git" })
             Assert.Null(Check(LinkBatch(parent)));
-        for (int i = 0; i < 3; i++) Assert.Null(Check(LinkBatch(skip: i)));
+        for (int i = 0; i < 3; i++)
+        {
+            var incomplete = LinkBatch(skip: i);
+            Assert.Null(Check(incomplete));
+            Assert.Equal(GapDetailCode.LateLinkHistory, incomplete.LateWriteFailure);
+        }
         foreach (uint reason in new uint[] { 0x10000, 0x80010002, 0x1000, 1, 0x80000800 })
         {
             var batch = LinkBatch();
@@ -135,6 +239,7 @@ public sealed partial class JournalFenceTests
         Assert.Null(Check(duplicate));
         valid.RejectIncompleteJournal();
         Assert.Null(Check(valid));
+        Assert.Equal(GapDetailCode.LateWriteCapture, valid.LateWriteFailure);
     }
 
     [Fact]
@@ -168,6 +273,7 @@ public sealed partial class JournalFenceTests
         {
             Confirm = (_, _) => { clock.Milliseconds = 100; return true; }
         }, localLinks: true));
+        Assert.Equal(GapDetailCode.LateWriteTimeLimit, batch.LateWriteFailure);
     }
 
     [Fact]
@@ -219,6 +325,9 @@ public sealed partial class JournalFenceTests
             var batch = new ImportedDirectories();
             batch.Locate(parent, "cache");
             foreach (var reason in LinkReasons) batch.Record(parent, child, reason, FileAttributes.Archive);
+            // Parent resolution retried without completing this capture.
+            Assert.Null(batch.RecoverWrites(journal, root, ["cache"], []));
+            Assert.Equal(GapDetailCode.LateWriteCapture, batch.LateWriteFailure);
             LateWritePlan? Check() => batch.CheckWrites(["cache"], journal.ResolveChild,
                 checks: new(journal.ConfirmedGone, journal.ConfirmLateParent,
                     journal.CheckExterior, (ids, _) => ids.SetEquals([parent.Value, child])),

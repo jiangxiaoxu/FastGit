@@ -372,6 +372,7 @@ struct dir_struct {
 		struct fastgit_directory *fastgit;
 		struct fscache *fastgit_listing_prefetch;
 		unsigned int fastgit_query;
+		unsigned int fastgit_folding;
 		int fastgit_reopened;
 		int fastgit_read_error;
 		int fastgit_use_untracked, fastgit_native_untracked;

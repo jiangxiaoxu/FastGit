@@ -763,6 +763,11 @@ function Test-ScopedRefresh([string]$Repo) {
 	$exclude = $roots + ':(exclude)Plugins'
 	$normal = $status + '-unormal'
 	$all = $status + '-uall'
+	$matching = $all + '--ignored=matching', '--', ':(glob)**/*.cpp', ':(glob)**/*.tmp'
+	# Match Plugins/ itself but not anchor.cpp. Only the return value
+	# from walking Deep/ tells Git whether Plugins/ has visible contents.
+	$matchingFolded = $normal + '--ignored=matching', '--', 'Source', ':(top,glob)Plugin?/',
+		':(glob)Plugins/Deep/*.cpp', ':(glob)Plugins/Deep/*.tmp'
 	$folded = $others + '--directory', '--no-empty-directory'
 	$cases = @(
 		@{ Command = $normal + '--', '.'; Checks = $true }
@@ -773,6 +778,10 @@ function Test-ScopedRefresh([string]$Repo) {
 		@{ Command = $others + $roots; Checks = $false }
 		@{ Command = $normal + $glob; Checks = $false }
 		@{ Command = $others + $glob; Checks = $false }
+		# Hotfix/ contributes only ignored names, Plugins/ only untracked
+		# ones. Both groups must survive each edit to their sibling.
+		@{ Command = $all + '--ignored=matching'; Checks = $false }
+		@{ Command = $matching; Checks = $false }
 		@{ Command = $normal + $icase; Checks = $false }
 		@{ Command = $others + $icase; Checks = $false }
 		@{ Command = $normal + $exclude; Checks = $true }
@@ -835,7 +844,10 @@ function Test-ScopedRefresh([string]$Repo) {
 	# Plugins/ stays excluded while the new rule exposes a formerly ignored leaf.
 	Assert-Listing ($normal + $exclude) '\? Source/Hotfix/\0'
 	Assert-Listing ($others + $exclude) 'Source/Hotfix/d8/ignore\.tmp\0'
+	Assert-Listing $matching '\? Source/Hotfix/d8/ignore\.tmp\0'
 	[File]::Delete("$repo/Source/Hotfix/d8/.gitignore")
+	Assert-Listing $matching '! Source/Hotfix/d8/ignore\.tmp\0'
+	[File]::WriteAllText("$repo/Plugins/Deep/hidden.tmp", 'ignored')
 	$before = Read-Checked ($normal + $roots)
 
 	# Keep the index count fixed. Opening a formerly folded Plugins/ must
@@ -849,6 +861,9 @@ function Test-ScopedRefresh([string]$Repo) {
 		throw 'Expected to reopen Plugins/ while reusing Source/'
 	}
 	$before = Assert-Hit ($normal + $roots) $opened -Trace
+	# Folding keeps the ignored file in Deep/ but can discard other.cpp.
+	# The ignored name alone cannot certify a complete walk of Deep/.
+	$before = Read-Checked $matchingFolded '! Plugins/Deep/hidden\.tmp\0'
 	# No common prefix means neither listing needs to prune the index.
 	# Removing and adding an entry can still retain disjoint subtrees.
 	foreach ($track in $false, $true) {
@@ -859,14 +874,33 @@ function Test-ScopedRefresh([string]$Repo) {
 			$null = Invoke-Native @('update-index', '--force-remove', '--', 'Plugins/anchor.cpp')
 			$pattern = '\? Plugins/\0'
 		}
-		$after = Read-Checked ($normal + $roots) $pattern -Trace
-		if ((Test-DirectoryCache $before) -and
-			($after.directoryRefreshes -ne $before.directoryRefreshes + 1 -or
-			(Get-FastGitTraceValue $tracePath 'directory/reused') -lt 1)) {
-			throw 'An index count change invalidated all scoped subtrees'
+		foreach ($command in ($normal + $roots), $matchingFolded) {
+			$expected = if ($track -and $command -contains '--ignored=matching') {
+				'\? Plugins/Deep/other\.cpp\0'
+			} else { $pattern }
+			$after = Read-Checked $command $expected -Trace
+			if ((Test-DirectoryCache $before) -and
+				($after.directoryRefreshes -ne $before.directoryRefreshes + 1 -or
+				(Get-FastGitTraceValue $tracePath 'directory/reused') -lt 1)) {
+				throw "An index count change invalidated all scoped subtrees for $command"
+			}
+			$before = $after
 		}
-		$before = $after
 	}
+
+	# Matching reports a directly ignored directory as one entry. An
+	# indexed child forces Git to reopen it, exposing the ignored sibling.
+	[File]::AppendAllText("$repo/.gitignore", "/Plugins/`n")
+	$null = Invoke-Native @('update-index', '--force-remove', '--', 'Plugins/anchor.cpp')
+	$before = Read-Checked $matching '! Plugins/\0'
+	$null = Invoke-Native @('add', '-f', '--', 'Plugins/anchor.cpp')
+	$opened = Read-Checked $matching '! Plugins/Deep/\0' -Trace
+	if ((Test-DirectoryCache $before) -and
+		($opened.directoryRefreshes -ne $before.directoryRefreshes + 1 -or
+		(Get-FastGitTraceValue $tracePath 'directory/reused') -lt 1)) {
+		throw 'Reopening an ignored directory lost the disjoint matching subtree'
+	}
+	$null = Assert-Hit $matching $opened -Trace
 
 	# Git can open .git through a differently cased explicit prefix.
 	[void][Directory]::CreateDirectory("$repo/.git/probe")

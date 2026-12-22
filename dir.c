@@ -2264,8 +2264,19 @@ static enum path_treatment treat_directory(struct dir_struct *dir,
 	/* Actually recurse into dirname now, we'll fixup the state later. */
 	untracked = lookup_untracked(dir->untracked, untracked,
 				     dirname + baselen, len - baselen);
+#ifdef WITH_FASTGIT
+	/* Matching keeps ignored names but can discard untracked names
+	 * after inspecting the return value. Neither restore a subtree nor
+	 * certify an empty one inside such a walk, even several levels down. */
+	if (dir->flags & DIR_SHOW_IGNORED_TOO_MODE_MATCHING)
+		dir->internal.fastgit_folding++;
+#endif
 	state = read_directory_recursive(dir, istate, dirname, len, untracked,
 					 check_only, stop_early, pathspec);
+#ifdef WITH_FASTGIT
+	if (dir->flags & DIR_SHOW_IGNORED_TOO_MODE_MATCHING)
+		dir->internal.fastgit_folding--;
+#endif
 
 	/* There are a variety of reasons we may need to fixup the state... */
 	if (state == path_excluded) {
@@ -3195,7 +3206,7 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 #ifdef WITH_FASTGIT
 			/* A check-only walk needs the actual dir_state. Preserve
 			 * the native child but never promote its UNTR valid bit. */
-			if (!check_only && dir->internal.fastgit &&
+			if (!check_only && dir->internal.fastgit && !dir->internal.fastgit_folding &&
 			    fastgit_reuse_subtree(dir, path.buf, ud, NULL))
 				continue;
 #endif
@@ -3260,8 +3271,10 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 #endif
 	close_cached_dir(&cdir);
 #ifdef WITH_FASTGIT
-	if (record_check || (!check_only && baselen && pathspec && pathspec->nr &&
-			     dir->nr == start_nr && fastgit_directory_refreshing(dir))) {
+	if (record_check || (!check_only && baselen && pathspec &&
+			     (pathspec->nr || (dir->flags & DIR_SHOW_IGNORED_TOO_MODE_MATCHING)) &&
+			     dir->nr == start_nr && !dir->internal.fastgit_folding &&
+			     fastgit_directory_refreshing(dir))) {
 		/* The leading base may point into a longer pathspec item. */
 		strbuf_setlen(&path, baselen);
 		fastgit_record_walk(dir, path.buf, dir_state, check_only);

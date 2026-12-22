@@ -125,12 +125,31 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
     $extra = "$repo/Assets/Models/Group-1/new.uasset"
     $edited = "$repo/Assets/Models/Group-1/edited.uasset"
     if (!$Shared) {
-        # Warm only tracked entries so the first directory read still
-        # exercises the independent prefetch path.
+        # A matching glob does not seed a directory view. The cold
+        # command can still prefetch for its own traversal while the
+        # service waits to rebuild the tracked entries.
         $tracked = $query + '-uno'
-        Assert-ProgramEqual (Invoke-Program $client $tracked) (Invoke-Native $tracked) 'tracked-only preload'
+        $matching = $query + '--ignored=matching', '--', ':(glob)**/__fastgit_no_match__'
+        [IO.File]::WriteAllText($trace, '')
+        $actual = Invoke-Program $client $matching -Environment @{ GIT_TRACE2_EVENT = $trace }
+        Assert-ProgramEqual $actual (Invoke-Native $matching) 'matching during rebuild'
         $before = Get-Stats -Wait
-        Assert-InitialRebuild $before
+        Assert-InitialRebuild $before $trace
+        if ($before.journal) {
+            $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
+            $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
+            # ReFS can deliver the preceding Group-1 timestamp change
+            # during this cold walk. All predictions share Assets/.
+            $changed = Get-FastGitTraceValue $trace 'directory/prefetch_changed'
+            if ($null -eq $ready -or $null -eq $unused -or $unused -gt $ready -or
+                ($null -eq $changed -and $ready - $unused -lt 512) -or
+                ($null -ne $changed -and $changed -ne $unused) -or
+                (Get-FastGitTraceValue $trace 'directory/prefetch_candidates') -ne 514 -or
+                $null -ne (Get-FastGitTraceValue $trace 'directory/prefetch_watch_error') -or
+                (Get-FastGitTraceValue $trace 'directory/prefetch_scopes') -ne 1) {
+                throw "Unexpected cold prefetch: ready $ready, unused $unused, changed $changed"
+            }
+        }
         if ($before.directoryMisses -or $before.directoryPublishes -or $before.directoryViews) {
             throw 'The tracked-only rebuild walked untracked directories'
         }
@@ -188,7 +207,8 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
         # all-files status that has already populated this directory view.
         $listing = '-c', 'core.fscache=true', 'ls-files', '-o', '--exclude-standard', '-z', '-x', '*.tmp'
         $broad = $query + '--', ':(icase)aSSeTs*'
-        foreach ($command in $listing, $broad, ($listing + '--', ':(icase)assets/models/group-1/*')) {
+        foreach ($command in $listing, $broad, $matching, ($query + '--ignored=matching'),
+            ($listing + '--', ':(icase)assets/models/group-1/*')) {
             $expected = Invoke-Native $command
             [IO.File]::WriteAllText($trace, '')
             $actual = Invoke-Program $client $command -Environment @{ GIT_TRACE2_EVENT = $trace }

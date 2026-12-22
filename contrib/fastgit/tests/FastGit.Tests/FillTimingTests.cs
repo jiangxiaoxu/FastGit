@@ -67,7 +67,7 @@ public sealed class FillTimingTests
     {
         // Native order, with explicit zero timings and values longer than 4s.
         ReadOnlySpan<ulong> times = [12_000_000_000, 1_234_567_890];
-        ReadOnlySpan<int> counts = [6, 1010, 2, 3, 7, 4, 14, 0, 0, 0, 1741, 2, 13, 15];
+        ReadOnlySpan<int> counts = [6, 1010 | 1024 | 4096, 2, 3, 7, 4, 14, 0, 0, 0, 1741, 2, 13, 15];
         ReadOnlySpan<ulong> stages = [5_000_000_000, 4_987_654_321, 0, 350_001, 0];
         ReadOnlySpan<int> unusedAndCopied = [3, 11];
         ReadOnlySpan<ulong> prefetch = [9_654_321];
@@ -79,7 +79,8 @@ public sealed class FillTimingTests
         MemoryMarshal.AsBytes(prefetch).CopyTo(bytes[120..]);
         var timing = new FillTiming(times[0], times[1], FillMode.Partial,
             FillFlags.Prepare | FillFlags.Walk | FillFlags.Hooks | FillFlags.Encode |
-            FillFlags.Verify | FillFlags.Write | FillFlags.Prefetch, 2, 3, 7, 4, Prefetched: 14,
+            FillFlags.Verify | FillFlags.Write | FillFlags.Prefetch | FillFlags.PrefetchChanged |
+            FillFlags.PrefetchScoped, 2, 3, 7, 4, Prefetched: 14,
             Query: FillQuery.Present | FillQuery.Writable | FillQuery.HasUntracked |
                 FillQuery.Collapsed | FillQuery.Prefix | FillQuery.Exclude | FillQuery.ICase,
             Fallback: FillFallback.DirtyPath, VerifiedNodes: 13, EncodedNodes: 15,
@@ -118,9 +119,40 @@ public sealed class FillTimingTests
         Assert.Contains("directoryHooksMs=0", text);
         Assert.Contains("directoryPrefetchMs=9.654", text);
         Assert.Contains("prefetchUnused=3", text);
+        Assert.Contains("prefetchDetail=scoped change", text);
         Assert.Contains("untrackedCopied=11", text);
         Assert.Contains("untrackedVerifyMs=4987.654", text);
         Assert.Equal(line + "\n", LogCommand.Format([line], LogFormat.JsonLines).Utf8);
+    }
+
+    [Theory]
+    [InlineData(2, null)]
+    [InlineData(2 | 4096, null)]
+    [InlineData(2 | 1024, "changed")]
+    [InlineData(2 | 1024 | 4096, "scoped change")]
+    [InlineData(2 | 1024 | 4096 | 2048, "watch error")]
+    [InlineData(2048, "watch error")]
+    public void RebuildWalkReportsPrefetchWithoutInventingARestore(int flags, string? detail)
+    {
+        var row = new ActivityEntry("foreground", "status", 50, "rebuild in progress");
+        row.DirectoryWork(new(10_000_000, 9_000_000, Flags: FillFlags.Walk | (FillFlags)flags,
+            Prefetched: 8, PrefetchUnused: 3, PrefetchNs: 500_000,
+            Query: FillQuery.Present | FillQuery.Matching, Fallback: FillFallback.Rebuild), 50_000_000);
+        Assert.Equal("rebuild", row.DirectoryFallback);
+        Assert.Null(row.DirectoryRestore);
+        Assert.Null(row.DirectoriesReused);
+        Assert.Null(row.ChecksReused);
+        Assert.Null(row.Preloaded);
+        Assert.Null(row.UntrackedCandidates);
+        Assert.Equal(detail, row.PrefetchDetail);
+        bool measured = (flags & 2) != 0;
+        Assert.Equal(measured ? 8 : (int?)null, row.Prefetched);
+        Assert.Equal(measured ? 3 : (int?)null, row.PrefetchUnused);
+        Assert.Equal(measured ? 0.5 : (double?)null, row.DirectoryPrefetchMs);
+        string line = JsonSerializer.Serialize(row, ActivityJson.Default.ActivityEntry);
+        Assert.Equal(line + "\n", LogCommand.Format([line], LogFormat.JsonLines).Utf8);
+        if (detail == null) Assert.DoesNotContain("prefetchDetail", line);
+        else Assert.Contains($"prefetchDetail={detail}", LogCommand.Format([line], LogFormat.Text).Utf8);
     }
 
     [Fact]
@@ -237,7 +269,7 @@ public sealed class FillTimingTests
             {"kind":"cache","command":"tracked","reason":"partial fill",
              "trackedMode":"private-path","trackedHits":-1,"trackedChecked":11,
              "pathspecItems":["private"],"directoryRestore":"private","checksReused":4294967296,
-             "preloaded":"private","untrackedNodes":1.5,"prefetched":null}
+             "preloaded":"private","untrackedNodes":1.5,"prefetched":null,"prefetchDetail":"private"}
             """;
         foreach (var format in new[] { LogFormat.Text, LogFormat.Json, LogFormat.JsonLines })
         {

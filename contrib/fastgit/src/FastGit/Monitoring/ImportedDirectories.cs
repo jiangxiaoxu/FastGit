@@ -30,6 +30,7 @@ internal sealed partial class ImportedDirectories
     internal void Begin()
     {
         source = null;
+        LateWriteFailure = null;
         lateCloses = 0;
         rejected = incompleteJournal = false;
         records.Clear();

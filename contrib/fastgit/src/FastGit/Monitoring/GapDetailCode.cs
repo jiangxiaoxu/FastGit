@@ -13,7 +13,9 @@ internal enum GapDetailCode : byte
     DeleteParentInScope, DeleteParentUnavailable, NtfsUnlinkUnavailable,
     TransientUnsupportedId, TransientMixedEdits, TransientDeletionUnconfirmed,
     TransientInputUnavailable, TransientHistoryMismatch, TransientHistoryWindow,
-    TransientTimeLimit, TransientSuffixChanged
+    TransientTimeLimit, TransientSuffixChanged,
+    LateLinkHistory, LateLinkParent, LateLinkIdentity, LateLinkNotifications,
+    LateWriteCapture, LateWriteHistory, LateWriteIdentity, LateWriteConfirmation, LateWriteTimeLimit
 }
 
 internal static class GapDetailCodes
@@ -58,6 +60,15 @@ internal static class GapDetailCodes
         GapDetailCode.TransientHistoryWindow => "transient history window",
         GapDetailCode.TransientTimeLimit => "transient time limit",
         GapDetailCode.TransientSuffixChanged => "transient suffix changed",
+        GapDetailCode.LateLinkHistory => "late link history",
+        GapDetailCode.LateLinkParent => "late link parent",
+        GapDetailCode.LateLinkIdentity => "late link identity",
+        GapDetailCode.LateLinkNotifications => "late link notifications",
+        GapDetailCode.LateWriteCapture => "late write capture",
+        GapDetailCode.LateWriteHistory => "late write history",
+        GapDetailCode.LateWriteIdentity => "late write identity",
+        GapDetailCode.LateWriteConfirmation => "late write confirmation",
+        GapDetailCode.LateWriteTimeLimit => "late write time limit",
         _ => "other"
     };
 }

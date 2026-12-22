@@ -32,6 +32,7 @@ $directoryLabels = [ordered]@{
 	directoryFallback = 'cold','dirty path','display flags','pathspec','prefix','borrowed','untracked',
 		'nested','invalid','rebuild','unavailable','unsafe','unsupported'
 	pathspecKind = 'none','plain','literal','glob','icase','exclude','other'
+	prefetchDetail = 'changed','scoped change','watch error'
 }
 $directoryPhases = 'directoryWalk','directoryPrepare','directoryPrefetch','untrackedVerify',
 	'directoryHooks','directoryEncode','untrackedEncode'
@@ -185,7 +186,7 @@ function Complete-ActivityGroup($group) {
 	$group.service = @($group.service.Values | ForEach-Object { [pscustomobject]$_ } | Sort-Object reason,serviceDetail)
 	$group.foregroundDirectories = @(Complete-ActivityBuckets $group.foregroundDirectories $directoryPhases ($directoryCounts + 'prefetchUsed') |
 		Sort-Object @{ Expression = 'p95Ms'; Descending = $true }, @{ Expression = 'samples'; Descending = $true },
-			command,directoryFallback,pathspecKind,directoryQuery,directoryDisplay,directoryRestore,
+			command,directoryFallback,pathspecKind,directoryQuery,directoryDisplay,directoryRestore,prefetchDetail,
 			directoryPrefix,directoryWritable,directoryUntracked)
 	$buckets = @{}
 	foreach ($sample in $group.foreground) {

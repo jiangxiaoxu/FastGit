@@ -154,6 +154,24 @@ public sealed partial class WorktreeLinksTests : IDisposable
     }
 
     [Fact]
+    public void LocalLinkRecoveryRequiresTheCompleteSetInsideTheWatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Link("Source/two");
+        Link("Source/three");
+        using var observed = FileIdentity.OpenLink(file);
+        var child = FileIdentity.Read(observed);
+        var parent = FileIdentity.At(Path.GetDirectoryName(file)!)!.Value;
+        var write = new JournalFence.FileWrite("Source", child.Id, parent.Id, true);
+        string[]? Local() => WorktreeLinks.Resolve(root, write, observed, [], localOnly: true);
+        var aliases = Local();
+        Assert.NotNull(aliases);
+        Assert.Equal(new[] { Tracked, "Source/three", "Source/two" }, aliases.Order(StringComparer.Ordinal));
+        Link("../outside");
+        Assert.Null(Local());
+    }
+
+    [Fact]
     public void AnExternalAliasNeverEntersTheWorktreeInvalidations()
     {
         if (!OperatingSystem.IsWindows()) return;

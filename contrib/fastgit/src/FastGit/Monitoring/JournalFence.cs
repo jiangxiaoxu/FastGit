@@ -1298,11 +1298,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
     public string? ResolveWrite(FileWrite write) =>
         ResolveChild(write, directory: false);
 
-    internal string[]? ResolveLinks(FileWrite write, List<PathChange> notifications)
+    internal string[]? ResolveLocalLinks(FileWrite write, ReadBudget budget) =>
+        ResolveLinks(write, [], localOnly: true, budget);
+
+    internal string[]? ResolveLinks(FileWrite write, List<PathChange> notifications,
+        bool localOnly = false, ReadBudget budget = default)
     {
         const int openReparsePoint = 0x00200000;
         using var file = OpenById(write.Child, write.Extended, BackupSemantics | openReparsePoint);
-        return WorktreeLinks.Resolve(_root[4..], write, file, notifications);
+        return WorktreeLinks.Resolve(_root[4..], write, file, notifications, localOnly, budget);
     }
 
     internal string? ResolveChild(FileWrite write, bool directory)

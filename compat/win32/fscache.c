@@ -18,6 +18,13 @@ static volatile long initialized;
 static DWORD dwTlsIndex;
 CRITICAL_SECTION fscache_cs;
 
+#ifdef WITH_FASTGIT
+struct prefetch_watch {
+	HANDLE handle;
+	volatile LONG stopped;
+};
+#endif
+
 /*
  * Store one fscache per thread to avoid thread contention and locking.
  * This is ok because multi-threaded access is 1) uncommon and 2) always
@@ -29,9 +36,10 @@ struct fscache {
 	struct hashmap map;
 #ifdef WITH_FASTGIT
 	struct hashmap prefetched;
-	HANDLE prefetch_watch;
-	volatile LONG prefetch_stop;
-	size_t prefetch_remaining;
+	struct prefetch_watch watch;
+	struct prefetch_watch *scopes;
+	unsigned int scope_nr;
+	size_t prefetch_remaining, scoped_used;
 	int standalone;
 	int collect_file_ids;
 	HANDLE parent;
@@ -84,6 +92,7 @@ struct fsentry {
 #ifdef WITH_FASTGIT
 	unsigned char coherent_directory : 1;
 	unsigned char has_file_id : 1;
+	unsigned char prefetch_scope;
 #endif
 	/*
 	 * Name of the entry. For directory listings: relative path of the
@@ -525,14 +534,103 @@ static int compare_prefetch(void *unused UNUSED, const struct fsentry *a,
 	return strcmp(a->dirent.d_name, b->dirent.d_name);
 }
 
-struct fscache *fscache_begin_prefetch(int standalone)
+#define PREFETCH_FILTER (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | \
+	FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | \
+	FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SECURITY)
+
+struct prefetch_branch {
+	size_t first, count, len;
+};
+
+static int larger_branch_first(const void *a, const void *b)
+{
+	const struct prefetch_branch *x = a, *y = b;
+
+	if (x->count != y->count)
+		return x->count > y->count ? -1 : 1;
+	return (x->first > y->first) - (x->first < y->first);
+}
+
+/*
+ * A change under an unrelated build or output directory need not waste
+ * a whole parallel walk. Protect large top-level branches independently.
+ * The non-recursive parent watch covers replacement of the branch itself,
+ * which a watch on its contents cannot see. Arm it first and never rearm.
+ * Small or inaccessible branches still have the original worktree watch.
+ */
+static void watch_prefetch_scopes(struct fscache *cache, struct fscache_path *paths, size_t nr)
+{
+	struct prefetch_branch *branches;
+	size_t count = 0, failed = 0;
+	wchar_t path[MAX_LONG_PATH];
+	HANDLE parent;
+	DWORD error = 0;
+
+	/* One extra watch per 64 predictions at most. Keep the largest
+	 * branches if there are more groups than the byte-sized slot can
+	 * address, even when every group is exactly the same size. */
+	ALLOC_ARRAY(branches, nr / 64);
+	for (size_t i = 0, next; i < nr; i = next) {
+		const char *name = paths[i].name;
+		const char *slash = memchr(name, '/', paths[i].len);
+		size_t len = slash ? (size_t)(slash - name) : paths[i].len;
+
+		/* The sorted index puts each directory's descendants together. */
+		for (next = i + 1; next < nr; next++)
+			if (paths[next].len < len || paths[next].name[len] != '/' ||
+			    memcmp(paths[next].name, name, len))
+				break;
+		for (size_t j = i; j < next; j++)
+			paths[j].scope = 0;
+		if (next - i >= 64 && len && len < MAX_LONG_PATH)
+			branches[count++] = (struct prefetch_branch){ i, next - i, len };
+	}
+	if (!count)
+		goto out;
+	if (count > UCHAR_MAX) {
+		QSORT(branches, count, larger_branch_first);
+		count = UCHAR_MAX;
+	}
+	parent = FindFirstChangeNotificationW(L".", FALSE,
+		FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME |
+		FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY);
+	if (parent == INVALID_HANDLE_VALUE) {
+		error = GetLastError();
+		failed++;
+		goto out;
+	}
+	CALLOC_ARRAY(cache->scopes, count + 1);
+	cache->scopes[0].handle = parent;
+	for (size_t i = 0; i < count; i++) {
+		const struct prefetch_branch *b = branches + i;
+		HANDLE branch;
+
+		if (xutftowcs_path_ex(path, paths[b->first].name, MAX_LONG_PATH,
+				       b->len, MAX_PATH - 2, are_long_paths_enabled()) <= 0)
+			continue;
+		branch = FindFirstChangeNotificationW(path, TRUE, PREFETCH_FILTER);
+		if (branch == INVALID_HANDLE_VALUE) {
+			if (!failed)
+				error = GetLastError();
+			failed++;
+			continue;
+		}
+		cache->scopes[++cache->scope_nr].handle = branch;
+		for (size_t j = 0; j < b->count; j++)
+			paths[b->first + j].scope = cache->scope_nr;
+	}
+out:
+	free(branches);
+	if (failed) {
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scope_failures", failed);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scope_error", error);
+	}
+}
+
+struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr)
 {
 	struct fscache *cache;
-	HANDLE watch = FindFirstChangeNotificationW(L".", TRUE,
-		FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-		FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
-		FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION |
-		FILE_NOTIFY_CHANGE_SECURITY);
+	HANDLE watch = FindFirstChangeNotificationW(L".", TRUE, PREFETCH_FILTER);
 
 	if (watch == INVALID_HANDLE_VALUE)
 		return NULL;
@@ -545,7 +643,8 @@ struct fscache *fscache_begin_prefetch(int standalone)
 	} else {
 		cache = fscache_getcache();
 	}
-	cache->prefetch_watch = watch;
+	cache->watch.handle = watch;
+	watch_prefetch_scopes(cache, paths, nr);
 	hashmap_init(&cache->prefetched, (hashmap_cmp_fn)compare_prefetch, NULL, 0);
 	return cache;
 }
@@ -556,22 +655,26 @@ struct fscache_batch {
 	size_t count, attempted;
 };
 
-/* The watch is never rearmed. Latch the first change (-1) or Windows
- * error so a single failed wait invalidates every worker's predictions. */
-static int prefetch_stopped(struct fscache *cache)
+/* A failed wait is sticky for every worker using this watch. */
+static LONG watch_stopped(struct prefetch_watch *watch)
 {
 	DWORD wait;
-	LONG reason;
+	LONG reason = InterlockedCompareExchange(&watch->stopped, 0, 0);
 
-	if (InterlockedCompareExchange(&cache->prefetch_stop, 0, 0))
-		return 1;
-	wait = WaitForSingleObject(cache->prefetch_watch, 0);
+	if (reason)
+		return reason;
+	wait = WaitForSingleObject(watch->handle, 0);
 	if (wait == WAIT_TIMEOUT)
 		return 0;
 	reason = wait == WAIT_OBJECT_0 ? -1 : (LONG)GetLastError();
-	InterlockedCompareExchange(&cache->prefetch_stop,
-				   reason ? reason : ERROR_GEN_FAILURE, 0);
-	return 1;
+	InterlockedCompareExchange(&watch->stopped, reason ? reason : ERROR_GEN_FAILURE, 0);
+	return watch->stopped;
+}
+
+static int scope_unchanged(struct fscache *cache, unsigned int scope)
+{
+	return scope && cache->watch.stopped == -1 &&
+		!watch_stopped(&cache->scopes[0]) && !watch_stopped(&cache->scopes[scope]);
 }
 
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
@@ -589,16 +692,23 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 		int missing;
 
 		/* Bound speculative storage, including directories Git may ignore. */
-		if (batch->local.mem_pool.pool_alloc >= budget ||
-		    (!(i % 64) && prefetch_stopped(cache)))
+		if (batch->local.mem_pool.pool_alloc >= budget)
 			break;
+		if ((!(i % 64) || paths[i].scope != paths[i - 1].scope) &&
+		    watch_stopped(&cache->watch) && !scope_unchanged(cache, paths[i].scope)) {
+			while (i + 1 < nr && paths[i + 1].scope == paths[i].scope)
+				i++;
+			continue;
+		}
 		if (paths[i].len >= MAX_LONG_PATH)
 			continue;
 		fsentry_init(&key.u.ent, NULL, paths[i].name, paths[i].len);
 		batch->attempted++;
 		list = fsentry_create_list(&batch->local, &key.u.ent, &missing, 1);
-		if (list)
+		if (list) {
+			list->prefetch_scope = paths[i].scope;
 			batch->lists[batch->count++] = list;
+		}
 	}
 	return batch;
 }
@@ -607,32 +717,70 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
 			      size_t *attempted)
 {
-	size_t count = batch->count;
+	size_t count = batch->count, accepted = 0;
+	LONG stopped = watch_stopped(&cache->watch);
+	int usable = !stopped;
+	unsigned int last = 0;
 
 	*attempted += batch->attempted;
 	cache->prefetch_remaining += count;
-	if (prefetch_stopped(cache)) {
-		if (batch->local.mem_pool.mp_block)
-			mem_pool_discard(&batch->local.mem_pool, 0);
-	} else {
-		for (size_t i = 0; i < count; i++)
-			hashmap_add(&cache->prefetched, &batch->lists[i]->ent);
-		mem_pool_combine(&cache->mem_pool, &batch->local.mem_pool);
+	/* Leave rejected pages out of the map. An entirely invalidated
+	 * worker can release its pool before Git starts the native walk. */
+	for (size_t i = 0; i < count; i++) {
+		struct fsentry *list = batch->lists[i];
+
+		if (stopped && last != list->prefetch_scope) {
+			last = list->prefetch_scope;
+			usable = scope_unchanged(cache, last);
+		}
+		if (!usable)
+			continue;
+		hashmap_add(&cache->prefetched, &list->ent);
+		accepted++;
 	}
+	if (accepted)
+		mem_pool_combine(&cache->mem_pool, &batch->local.mem_pool);
+	else if (batch->local.mem_pool.mp_block)
+		mem_pool_discard(&batch->local.mem_pool, 0);
 	free(batch->lists);
 	free(batch);
 	return count;
 }
 
-size_t fscache_end_prefetch(struct fscache *cache)
+size_t fscache_end_prefetch(struct fscache *cache, uint32_t *flags)
 {
 	size_t unused = cache->prefetch_remaining;
+	LONG error = cache->watch.stopped;
 
-	if (cache->prefetch_watch) {
-		FindCloseChangeNotification(cache->prefetch_watch);
-		cache->prefetch_watch = NULL;
+	if (cache->scopes) {
+		for (unsigned int i = 0; i <= cache->scope_nr; i++) {
+			if (cache->scopes[i].stopped > 0)
+				error = cache->scopes[i].stopped;
+			FindCloseChangeNotification(cache->scopes[i].handle);
+		}
+		if (flags && cache->scope_nr && !cache->scopes[0].stopped)
+			*flags |= FASTGIT_FILL_PREFETCH_SCOPED;
+		FREE_AND_NULL(cache->scopes);
 	}
-	cache->prefetch_stop = 0;
+	if (cache->watch.handle) {
+		FindCloseChangeNotification(cache->watch.handle);
+		cache->watch.handle = NULL;
+	}
+	if (flags) {
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scopes", cache->scope_nr);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scoped_used", cache->scoped_used);
+		if (cache->watch.stopped == -1) {
+			*flags |= FASTGIT_FILL_PREFETCH_CHANGED;
+			trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed", unused);
+		}
+		if (error > 0) {
+			*flags |= FASTGIT_FILL_PREFETCH_ERROR;
+			trace2_data_intmax("fastgit", NULL, "directory/prefetch_watch_error", error);
+		}
+	}
+	cache->scope_nr = 0;
+	cache->scoped_used = 0;
+	cache->watch.stopped = 0;
 	cache->prefetch_remaining = 0;
 	hashmap_clear(&cache->prefetched);
 	if (cache->standalone) {
@@ -643,27 +791,28 @@ size_t fscache_end_prefetch(struct fscache *cache)
 	return unused;
 }
 
-static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *directory)
+static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *directory,
+				      int listing)
 {
 	struct fsentry *list;
+	LONG stopped;
 
-	if (!cache->prefetch_watch)
+	if (!cache->watch.handle)
 		return NULL;
-	/* Never hide a rename between directories by lending an older page. */
-	if (prefetch_stopped(cache)) {
-		if (cache->prefetch_stop == -1)
-			trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed",
-					   cache->prefetch_remaining);
-		else
-			trace2_data_intmax("fastgit", NULL, "directory/prefetch_watch_error",
-					   cache->prefetch_stop);
-		FindCloseChangeNotification(cache->prefetch_watch);
-		cache->prefetch_watch = NULL;
+	stopped = watch_stopped(&cache->watch);
+	/* An outside name may alias a tracked file. Never serve stat data
+	 * on the strength of a branch-local watch. */
+	if (stopped && (!listing || !cache->scope_nr || stopped != -1))
 		return NULL;
-	}
 	list = hashmap_remove_entry(&cache->prefetched, directory, ent, NULL);
-	if (list)
-		cache->prefetch_remaining--;
+	if (!list)
+		return NULL;
+	if (stopped) {
+		if (!scope_unchanged(cache, list->prefetch_scope))
+			return NULL;
+		cache->scoped_used++;
+	}
+	cache->prefetch_remaining--;
 	return list;
 }
 #endif
@@ -692,7 +841,7 @@ static void fscache_clear(struct fscache *cache)
 	mem_pool_init(&cache->mem_pool, 0);
 	hashmap_clear(&cache->map);
 #ifdef WITH_FASTGIT
-	fscache_end_prefetch(cache);
+	fscache_end_prefetch(cache, NULL);
 #endif
 	hashmap_init(&cache->map, (hashmap_cmp_fn)fsentry_cmp, NULL, 0);
 	cache->lstat_requests = cache->opendir_requests = 0;
@@ -748,7 +897,13 @@ static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 
 	/* create the directory listing */
 #ifdef WITH_FASTGIT
-	fse = take_prefetched(cache, directory);
+	fse = take_prefetched(cache, directory, !key->list);
+	/* After an unrelated change the page is usable by readdir only.
+	 * Keep its file metadata out of the general-purpose stat cache. */
+	if (fse && cache->watch.stopped) {
+		fsentry_addref(fse);
+		return fse;
+	}
 #endif
 	if (!fse)
 		fse = fsentry_create_list(cache, directory, &dir_not_found, 0);
@@ -880,7 +1035,7 @@ void fscache_disable(void)
 		mem_pool_discard(&cache->mem_pool, 0);
 		hashmap_clear(&cache->map);
 #ifdef WITH_FASTGIT
-		fscache_end_prefetch(cache);
+		fscache_end_prefetch(cache, NULL);
 #endif
 		free(cache);
 	}
@@ -1126,7 +1281,7 @@ DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname)
 			       are_long_paths_enabled()) < 0)
 		return NULL;
 	fsentry_init(&key.u.ent, NULL, dirname, len);
-	list = take_prefetched(cache, &key.u.ent);
+	list = take_prefetched(cache, &key.u.ent, 1);
 	if (!list)
 		return NULL;
 	fsentry_addref(list);
