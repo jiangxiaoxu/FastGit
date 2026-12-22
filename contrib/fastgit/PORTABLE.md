@@ -119,16 +119,20 @@ with up to six concurrent block clones. Files selected by LFS include
 and exclude rules can also use the queue. `git lfs checkout` and
 `git lfs pull` use the same limits.
 
-After 4,800 successful batch writes in one checkout, FastGit tries
-to flush pending writes on the **entire volume**, including writes by
-other applications. It waits for each flush before continuing and
-repeats it every 4,800 such files and after a final partial batch.
-Set `FASTGIT_LFS_FLUSH=0` to skip these flushes and keep block cloning.
+By default, FastGit uses block cloning without flushing the volume
+or requesting elevation. Set `FASTGIT_LFS_FLUSH=1` in the environment
+to enable synchronous volume flushes for Git and Git LFS. Unset the
+variable or set it to `0` to disable them.
 
-FastGit first uses the caller's permissions on a fixed local ReFS
-volume. If access is denied, an interactive session can show one UAC
-prompt for a separate `fastgit-daemon.exe` flush helper. Git and Git LFS
-keep their original permissions. There is no prompt with
+With flushing enabled, FastGit waits for a flush after every 4,800
+successful batch writes in one checkout. Once the first full batch
+completes, it also flushes after a final partial batch. Each flush
+affects the **entire volume** and can delay other applications' I/O.
+
+FastGit first tries to flush the fixed local ReFS volume with the
+caller's permissions. If access is denied, an interactive session can
+show one UAC prompt for a separate `fastgit-daemon.exe` flush helper.
+Git and Git LFS keep their original permissions. There is no prompt with
 `GIT_TERMINAL_PROMPT=0`, with `CI` or `SSH_CONNECTION` set, or without
 a visible desktop. If you decline, the helper is unavailable or a flush
 fails, checkout continues without further flushes.
@@ -181,9 +185,19 @@ git fastgit restart
 Use Git as usual. The Git process you start reads your options and
 configuration, runs filters, compares files and formats the output.
 It can ask `fastgit-daemon.exe` for verified data while it works.
-The daemon never runs a Git command, stores its output or writes the
-index. If data is missing or cannot be verified, Git does the work
-in the same invocation.
+If data is missing or cannot be verified, Git does the work in the
+same invocation. The daemon never replays your command, caches its
+output or writes the index.
+
+On a cold request for tracked files, Git can check the worktree while
+the daemon starts. After the triggering Git process exits, the daemon
+can rebuild the cache with a low-priority, read-only helper from the
+same installation. A monitoring gap can also trigger a rebuild.
+This costs an extra scan. Only one rebuild can run per worktree.
+While it is pending or running, Git commands use their own checks
+without waiting. Writers receive no cache hints and Git LFS skips
+cached clean results. The daemon checks monitoring and the index
+again before making results available.
 
 - **Tracked files.** `status`, worktree comparisons in `diff`,
   `diff-files` and `diff-index`, and `ls-files -m` or `-d` can skip
@@ -196,14 +210,13 @@ in the same invocation.
   ignore rules, pathspecs or traversal options can require a new walk.
   After an edit, Git can reuse unaffected subtrees in a full walk
   or in repeated queries such as `git status -- Source Plugins`.
-  On a cold cache, a whole-worktree `status` that shows untracked files
-  and omits ignored files can fill the daemon cache from Git's own
-  parallel index preload. This requires `core.fscache=true` and
-  `core.fsmonitor=false`. Git carries the same FSCache into the
-  directory walk and can reuse valid nodes in the index's untracked
-  cache (UNTR) when `core.untrackedCache` is enabled. If monitoring
-  lapses during preload, Git keeps the data local to this command.
-  It does not repeat the scan to populate the daemon.
+  A whole-worktree `status` that shows untracked files and omits
+  ignored files can ask the helper to prepare directory records too.
+  With `core.fscache=true`, `core.fsmonitor=false` and parallel index
+  preload enabled, the helper can reuse its own FSCache for this walk.
+  It can also reuse valid nodes in Git's untracked cache (UNTR) when
+  `core.untrackedCache` is enabled. The helper checks its own ignore
+  rules and traversal options. Different settings may need a new walk.
   A read-only `git --no-optional-locks status` can also borrow a complete,
   up-to-date view from a writable `status`. Asking for `-uall` can still
   require opening directories that the default view collapsed.
@@ -242,8 +255,9 @@ with `FASTGIT_BYPASS=1` set for that command.
 On ReFS, FastGit can identify files whose close records arrive after
 their directory notifications. It can also recognize the creation,
 renaming and cleanup of files inside a temporary directory. When the
-journal and file identities establish which paths changed, Git can
-keep verified data for the rest of the worktree.
+journal and file identities establish which parent directories contain
+all changes, Git can recheck those subtrees and keep verified data for
+the rest of the worktree.
 
 After a large checkout, FastGit can match deleted directories and newly
 created siblings in the same batch. When a list of changed paths grows
@@ -261,7 +275,7 @@ and after a read-only status query.
 ```powershell
 git fastgit stats
 git --no-optional-locks status --short -uall
-git fastgit stats --full --json
+git fastgit stats --wait --full --json
 ```
 
 `git fastgit stats` and its alias `git fastgit status` show versions,
@@ -272,16 +286,31 @@ starts or restarts the daemon. Add `--full` for detailed counters and
 After a [hot update](#hot-update), a stopped daemon is normal until
 the next query that starts the cache.
 
+Both `stats` and `status` accept `--wait` to report after the current
+background rebuild ends. Omit it for a snapshot. A completed rebuild
+can leave only index data or no clean files. During a rebuild,
+`cleanEntries` and `directoryViews` report zero.
+
 - `git fastgit start` starts the service without scanning.
-- `git fastgit cache invalidate` clears cached data and watches.
-  `git fastgit cache rebuild` also runs a read-only Git status.
+- `git fastgit cache invalidate` cancels the current rebuild and clears
+  cached data and watches.
+- `git fastgit cache rebuild` clears the cache the same way and queues
+  a background scan directly. It returns as soon as the daemon accepts
+  the request. The helper uses the repository's stat settings and
+  `status.showUntrackedFiles`. Use `git fastgit stats --wait --full`
+  to check the result.
 - `git fastgit restart` starts a fresh daemon. `git fastgit stop`
   releases the process. Like `stats`, `stop` uses the current directory
   or explicit `-C` root and never follows `GIT_DIR` to another worktree.
 
+The helper keeps its Windows current directory outside the worktree.
+Where supported, the daemon tries to stop the scan on advance notice of
+a rename or deletion of the worktree root. If the worktree is still in
+use, run `git fastgit stop` at the root and retry.
+Moving, deleting or replacing the worktree retires the old daemon.
+
 The cache stays in memory. The private executable lives under
-`%LOCALAPPDATA%\FastGit\runtime`. Moving, deleting or replacing the
-worktree retires the old process. An idle daemon releases its data and
+`%LOCALAPPDATA%\FastGit\runtime`. An idle daemon releases its data and
 watches after 30 minutes, or two hours for indexes with more than
 4,096 entries. It keeps its counters. Polling `stats` and receiving
 file notifications do not extend the timeout. Set `FASTGIT_IDLE_TIMEOUT_MS`
@@ -307,6 +336,10 @@ Use [Trace2](#trace-a-git-command) to see what Git actually reused.
 | `rejectedPublishes` | Updates the daemon could not accept, for example after an index change. |
 | `indexEntries`, `cleanEntries` | Current entry count and number of tracked entries verified clean. |
 | `directoryViews`, `directoryBytes` | Current sets of directory records and their combined size. |
+| `rebuilding`, `rebuildPid` | Whether a rebuild is queued or running, and the helper's PID once started. |
+| `rebuildsStarted`, `rebuildsCompleted`, `rebuildsFailed` | Rebuilds queued, validated or failed. Failures include cancellations. |
+| `lastRebuildMs` | Time from queuing to completion or failure, including the wait for the triggering command to exit. |
+| `rebuildBypasses` | Bypasses handled by the daemon, including an initial request received at startup. Other clients can bypass it locally. |
 | `watching`, `journal` | Whether the directory watch and USN journal are active. |
 | `matchedWriteParents` | Parent lookups avoided when an exact notification and the journal agree on a previously verified file ID. |
 | `overflows`, `lastGap`, `lastGapPhase`, `lastGapDetail` | Monitoring gaps and the most recent reason, operation and detail. |
@@ -503,8 +536,87 @@ git fastgit logs --path
 ```
 
 `logs --jsonl` prints one JSON object per line and nothing if the log
-is empty. `logs --json` returns the same events as an array. To inspect
-a drop in cache reuse, check `kind`, `command` and `reason` together.
+is empty. `logs --json` returns the same events as an array.
+
+### Follow a rebuild
+
+Start with `git fastgit report`. For the same command and trigger,
+compare sample counts, median and P95 in the foreground table. Use
+the background table to check the outcome and duration of rebuilds.
+Keep these times separate. Git can finish while the helper runs.
+
+To inspect the most recent monitoring gap linked to a rebuild, read
+the existing log once in PowerShell. Events can arrive out of order.
+Use the same `rebuildId` within the worktree to link the processes.
+
+```powershell
+$rows = git fastgit logs --json --limit 1000 | ConvertFrom-Json
+$gap = $rows | Where-Object { $_.kind -eq 'gap' -and $_.rebuildId } |
+    Sort-Object timeUtc | Select-Object -Last 1
+if ($gap) {
+    $rows | Where-Object { $_.rebuildId -eq $gap.rebuildId } |
+        Sort-Object timeUtc |
+        Format-Table kind, command, reason, elapsedMs, trackedHits, directoryHit
+}
+```
+
+- `foreground` samples Git processes that requested cache data.
+  `rebuild trigger` identifies the initiating reader and
+  `rebuild in progress` a reader that bypassed the busy cache.
+  `rebuild during command` means Git already had a ticket when it
+  encountered a rebuild on a later request or publication. It may
+  already have reused data. Compare `preloadLstat`, `refreshLstat`
+  and `directoriesVisited` to see which checks Git performed.
+- `rebuild` records `queued`, `started` and a final `completed`,
+  `failed` or `cancelled` event. Check `trigger` and `rebuildDetail`.
+  Even a completed rebuild can leave `index only`, `directory only`
+  or `empty` results. Look at `cleanEntries` and `directoryViews`.
+  A `workerPid` on a `cache` or `reject` row identifies helper work.
+  For a cold index-only `ls-files`, the daemon can prepare the index
+  itself. This job has no helper PID and no worktree scan.
+- After a rebuild, the daemon requests an `after rebuild` sample
+  on the first eligible hit for the tracked data or directory view
+  verified by that rebuild. An index-only result has no such sample.
+  `trackedHits` counts reused entries and `trackedChecked` counts
+  entries still needing work. `directoryHit=true` marks a complete
+  restore. For partial reuse see `directory/reused` in
+  [Trace2](#trace-a-git-command). Missing fields mean unknown.
+
+Foreground `elapsedMs` measures **time inside Git** from the Windows
+entry point to Git's exit callback. It excludes the launcher, system
+loading before entry and final cleanup. `cacheBeginMs` and
+`cachePublishMs` are included. On a final rebuild row, `elapsedMs`
+runs from queuing to the outcome. Check `queueMs`, `workerMs` and
+`validationMs` for the split. `startupMs`, when present, measures the
+earlier handoff to the service and can overlap the triggering command.
+
+In `report --json`, `foreground` groups samples by reason, command and
+trigger. `timed` counts durations used for `medianMs`, `p95Ms` and
+`maxMs`. `slow` and `over10s` count samples of at least 500 ms and
+10 seconds respectively. Read `reused` against `reuseSamples`, which
+counts samples with a tracked hit count or a directory hit flag.
+The nested `cacheBegin` and `cachePublish` distributions cover time
+inside the client calls. Their P95 values can come from different
+commands and should not be added together.
+Other commands that queried the cache are sampled as `slow command`
+only at 500 ms or more. These samples cannot give an overall hit rate.
+
+`rebuilds.outcomes` counts each task once in the selected window.
+The `startup`, `queue`, `worker` and `validation` distributions use
+only the tasks that recorded that phase. A missing phase has
+`timed=0`. `workerFills` and `workerFillMs` identify the subset of
+cache events and time spent on background fills.
+The report separates `cancelled` from `failed`. The daemon's cumulative
+`rebuildsFailed` counter includes cancellations, even manual ones.
+Check `missingQueue`, `missingStart`, `missingEnd` and `conflictingEnds`
+under `rebuilds`. A rebuild may still be running, or a stage may fall
+outside the window. `unlinkedEvents` counts unusable rebuild rows.
+Foreground `unlinked` counts rebuild samples without a matching task.
+Manual rebuilds and writer probes alone produce no foreground sample.
+
+### Inspect cache events
+
+Check `kind`, `command` and `reason` together.
 
 - `invalidate` summarizes the effect of a batch of worktree changes
   (`watch`), an index update (`index`) or a cache reset. A monitoring
@@ -514,8 +626,11 @@ a drop in cache reuse, check `kind`, `command` and `reason` together.
 - `bypass` identifies a reason Git may need to check data itself, such
   as an unavailable journal. A persistent limitation can be logged once
   across many requests. Ordinary lookup misses are omitted.
+  For a rejected preload, `preloadDetail` explains why the directory
+  walk could no longer use the tracked ticket.
 - For `cache`, `command` identifies the data requested (`tracked`,
   `directory` or `index`). `clientPid` identifies the Git process.
+  For a background fill this is the helper's PID.
   `reason` distinguishes a cold fill, a slow partial fill or a slow
   request. A fill runs from ticket issue to the service accepting
   the result. The initial request has its own timer.
@@ -525,6 +640,12 @@ a drop in cache reuse, check `kind`, `command` and `reason` together.
   deletion parents. `usnStart` and `usnEnd` describe the journal range
   requested (exclusive end), updated to the range read before parent
   resolution. A journal reset can make these cursors incomparable.
+  `usnReadMs` includes `usnResolveMs` spent resolving parents.
+  Compare `usnBudgetMs` and `usnTimeoutStage` (`pages`, `parents`,
+  `history` or `boundaries`) with `usnPages`, `usnRecords`, `usnParents`, physical
+  `usnLookups` and cached `usnOutsideHits`. These counts can include
+  activity elsewhere on the volume. For a `boundaries` timeout,
+  `usnReadMs` includes elapsed time through the final scope checks.
   `clientPid` identifies the requesting process, which may differ from
   the process that changed the files.
 - For `lock`, `command` identifies the writer. `elapsedMs` covers
@@ -534,8 +655,21 @@ Where present, `generation` identifies the cache generation within one
 daemon process. `changedPaths` counts path change records in a watch
 batch or changed paths in an index update. `invalidatedEntries` counts
 verified tracked entries revoked. `dirtyViews` counts directory views
-that became dirty and `droppedViews` counts views discarded. A missing
-count means it was not recorded.
+that became dirty and `droppedViews` counts views discarded.
+`scopedParents` counts parent subtrees Git must revisit when the
+service could verify the affected directories but not individual
+names. A missing count means it was not recorded.
+
+On fill and rejection rows, `pathspecItems` counts pathspecs without
+recording their text. `coldInFlight` counts other pending cold tickets
+of the same kind and key when this ticket was issued.
+For tracked fills, `trackedMode` identifies the scan
+(`serial`, `direct` or `fscache`). Here `trackedHits` and `trackedChecked`
+count individual entries. For directories, compare `directoryRestore`
+with `directoriesVisited`, `directoriesReused` and `checksReused`.
+`preloaded` marks a preload handoff and `prefetched` counts successful
+directory prefetches. `untrackedCandidates`, `untrackedHits` and
+`untrackedNodes` show Git's use of the untracked cache.
 
 ### Reading fill times
 
@@ -558,28 +692,34 @@ service work. A rejected publication can have a split if the ticket
 was still valid when publication began.
 
 `git fastgit report --json` sums the five fields for `timedFills`
-successful fills with a complete split. Older rows and slow initial
-requests still contribute to `cacheMs`. A command may use multiple
-tickets and `ls-files -mo` can nest a directory fill inside a tracked
-one. These totals can overlap. Use Trace2 for whole-command latency.
+successful fills with a complete split. Older rows, slow initial
+requests and helper fills all contribute to `cacheMs`. A command may
+use multiple tickets and `ls-files -mo` can nest a directory fill
+inside a tracked one. These totals can overlap.
 
 ### Log delivery
 
-The daemon uses a queue of 128 events. Cache requests never wait for queue
-space or log writes. The background writer can lag behind, so recent
-events may appear later. A full queue drops events. `queueDrops` in the
-report sums only losses recorded on the selected lines. Contention,
-shutdown and I/O errors can also cause losses. Rare lock diagnostics
-are written by the Git process before it exits.
+Git posts foreground samples to shared memory without waiting for the
+daemon to write them. `timeUtc` on those rows is the client's sample
+time. `clientPid` identifies that Git process and `pid` the receiving
+daemon. `triggerPid`, when present, identifies the initiating process.
+
+`sampleDrops` reports lost or invalid foreground samples.
+`queueDrops` reports lost activity events, including failed writes.
+The daemon carries known losses forward to a later successful write.
+The report sums losses recorded in the selected window. An unavailable
+channel, abrupt exit or a final failed write can leave no record.
+Rare lock diagnostics are written by the Git process before it exits.
 
 In `report --json`, `invalidationEvents`, `rejectedEvents` and
-`bypassEvents` count event rows. `eventReasons` groups events by kind,
-source and reason. `cacheMs` sums only logged cache event durations,
-which can overlap. The slow event threshold is 500 ms. Cold fills,
-gaps, invalidations, rejections, bypasses, lock timeouts and stale lock
-recovery can be logged sooner. Normal fast hits are omitted. Use the
-[worktree counters](#read-the-counters) for cache activity and
-[Trace2](#trace-a-git-command) for individual Git commands.
+`bypassEvents` count event rows. Rebuild bypass samples count toward
+`foregroundEvents` and are separate from `bypassEvents`. `rebuildEvents`
+counts stage rows. `eventReasons` groups cache, monitoring and lock
+events by kind, source and reason. Cold fills, gaps, invalidations,
+rejections, bypasses, lock timeouts, stale lock recovery and rebuild
+events can be logged below the 500 ms threshold. Ordinary fast hits
+are omitted. Use the [worktree counters](#read-the-counters) for cache
+activity and [Trace2](#trace-a-git-command) for individual Git commands.
 
 `git fastgit logs --path` prints the current file path, even before
 the first event. Under `%LOCALAPPDATA%\FastGit\Logs`, each worktree
@@ -631,6 +771,12 @@ try {
     $env:GIT_TRACE2_PERF = $previous
 }
 ```
+
+`rebuild_bypass=1` means this Git process used its own checks while a
+rebuild was queued or running. This includes local bypasses missing
+from `rebuildBypasses`. `rebuild_transition=1` marks a command that
+already had a cache ticket when it encountered a rebuild. The helper
+does not write to the caller's trace.
 
 `tracked/hits` counts entries Git could skip and `tracked/checked`
 counts entries selected for checking. `tracked/by_name` counts checks

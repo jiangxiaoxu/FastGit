@@ -1,6 +1,6 @@
 # FastGit
 
-FastGit 在 Windows x64 上为 Git for Windows 提供工作树和索引数据缓存. 日常使用选集成版, 直接运行 `git`. Git 自己解析参数, 检查文件, 生成输出并写入索引. 后台服务只提供数据, 不执行 Git 命令, 不保存命令的 stdout, stderr 或退出码.
+FastGit 在 Windows x64 上为 Git for Windows 提供工作树和索引数据缓存. 日常使用选集成版, 直接运行 `git`. Git 自己解析参数, 检查文件, 生成输出并写入索引. 后台服务可启动随包 Git 的只读进程重建缓存, 不重放用户命令, 不保存命令的 stdout, stderr 或退出码.
 
 | 版本 | 日常命令 | 管理命令 | 用途 |
 | --- | --- | --- | --- |
@@ -19,10 +19,14 @@ FastGit 在 Windows x64 上为 Git for Windows 提供工作树和索引数据缓
 git --version
 git fastgit version
 git --no-optional-locks status -sb
-git fastgit stats --full --json
+git fastgit stats --wait --full --json
 ```
 
-首次可缓存的查询会按需启动服务并填充数据. 再次查询时, Git 复用仍然有效的记录. 无需执行 `start` 或预先生成快照. `git status` 显示工作树变化, `git fastgit status` 是 `git fastgit stats` 的别名.
+首次查询已跟踪文件时, Git 可在服务启动的同时自行检查工作树. 首次查询和监控缺口都可能触发后台重建. 服务等触发命令退出后再扫描, 期间其他 Git 命令仍自行检查, 不等重建完成. 后台扫描会额外读取文件元数据, 每个工作树同时最多运行一次重建.
+
+首次只读索引的 `git ls-files --stage` 也可把预热交给后台. 服务自行读取并核实索引, 不启动工作树扫描. 需要调用者路径参数或忽略规则的目录记录, 由实际查询时的 Git 按需提供.
+
+示例中的 `--wait` 用于等当前重建结束后查看统计. 日常使用可省略. `git status` 显示工作树变化, `git fastgit status` 是 `git fastgit stats` 的别名.
 
 ## Git 能复用哪些数据
 
@@ -34,7 +38,7 @@ git fastgit stats --full --json
 
 `-uno` 跳过未跟踪文件, `-unormal` 可折叠新目录, `-uall` 列出其中的文件. 即使切换长短格式或使用 `--porcelain=v2 -z`, Git 每次都按当前参数生成结果. `-z` 输出以 NUL 分隔, 脚本应按二进制读取.
 
-启用 `core.fscache` 并关闭 `core.fsmonitor` 时, FastGit 可直接用 Git 的并行索引预加载填充服务缓存. 这适用于查询整棵工作树, 显示未跟踪文件且不列出忽略项的 `status`. Git 遍历目录时沿用预加载的 FSCache, 启用 `core.untrackedCache` 时还可复用索引中有效的未跟踪缓存 (UNTR). 监控中断时, 服务拒收失效的记录, Git 不为填充缓存重复扫描.
+查询整棵工作树、显示未跟踪文件且不列出忽略项的 `status` 还能让后台进程准备目录记录. 启用 `core.fscache` 和并行预加载并关闭 `core.fsmonitor` 时, 后台进程可在遍历目录时沿用自己的 FSCache, 也可复用索引中有效的未跟踪缓存 (UNTR). 服务重新核对索引和监控记录后, 后续命令才能复用相符的数据.
 
 无锁 `status` 还可借用可写查询留下的完整有效记录, 切换到 `-uall` 时按需展开折叠目录.
 
@@ -44,11 +48,15 @@ git fastgit stats --full --json
 
 ## 怎样确认缓存命中
 
-排查缓存失效时, 先在工作树根目录用 `git fastgit report --json` 查看原因分布, 再用 `git fastgit logs --jsonl --limit 50` 查看最近的失效批次 (`invalidate`), 回填拒绝 (`reject`) 和回退 (`bypass`). 默认的[活动日志](PORTABLE.md#activity-logs)按工作树保存为 JSONL, 省略路径和命令行. 服务在后台写入, 队列满时丢弃日志. 普通快速命中不会记录, 日志为空也可能命中.
+在工作树根目录运行 `git fastgit report`, 可直接查看最近 1000 条[活动日志](PORTABLE.md#activity-logs). 排查重建期间的卡顿时, 按以下顺序看 `git fastgit report --json` 的结果.
+
+1. 在 `foreground` 中选同一命令和触发原因, 比较触发重建 (`rebuild trigger`)、重建中 (`rebuild in progress`) 和重建后 (`after rebuild`) 的样本数、中位耗时和 P95. `rebuild during command` 表示命令中途才遇到重建, 可能已复用部分数据. 前台 `elapsedMs` 从原生 Git 入口计到退出回调, 包含 `cacheBegin` 和 `cachePublish` 统计的请求与发布用时, 不含启动器、进入 Git 前的系统加载和末尾清理. `rebuilds.outcomes` 单列启动交接、排队、后台执行和最终核验的耗时. `workerFillMs` 是后台回填在 `cacheMs` 中占的时间, 不要加到前台耗时里.
+2. 运行 `git fastgit logs --jsonl --limit 1000`, 用同一工作树的 [`rebuildId`](PORTABLE.md#follow-a-rebuild) 关联监控缺口、回填和重建结果. `completed` 只表示核验完成. 重建后的前台样本用 `trackedHits` 和 `trackedChecked` 核对复用和实查条目数, `directoryHit=true` 表示完整复用目录记录. 子树复用需查 Trace2.
+3. 检查 `sampleDrops`、`queueDrops` 和 `rebuilds.missingEnd`. 日志异步写入, 样本可能延迟或缺失. 普通快速命中默认省略, 不能从这些样本推算全部命令的命中率. 活动日志省略路径和命令参数.
 
 在 FastGit 源码根目录, 可按目的选用两种离线检查. 都不需要构建或重放 Git 命令.
 
-- `just audit-activity <活动日志路径>` 按版本统计监控缺口, 撤销的缓存项和下一代的慢回填. 用 `git fastgit logs --path` 可找到当前工作树的日志. [统计口径](BUILD.md#inspecting-cache-reuse)中的相邻事件只能用于定位, 不能直接推算全扫次数.
+- `just audit-activity <活动日志路径>` 按版本统计前台样本、后台重建、监控缺口和后续慢回填. 用 `git fastgit logs --path` 定位当前日志. [统计口径](BUILD.md#inspecting-cache-reuse)中的相邻事件只能用于定位, 不能直接推算全扫次数.
 - `just audit-trace <Trace2路径>` 审计同一构建已有的 Git Trace2 EVENT JSONL, 确认单次命令的复用情况.
 
 没有现成记录时, 只跟踪原本要做的操作. 下面以集成版 Git 查询目标工作树为例. 确保临时目录在工作树外, 每次用新文件. 不要全局开启跟踪, 也不要重放写操作. 原始日志可能含路径和命令参数, 请勿公开.
@@ -69,11 +77,12 @@ try {
 just audit-trace $trace
 ```
 
-审计退出码 `0` 表示完整记录中未发现违反[审计规则](BUILD.md#inspecting-cache-reuse)的情况, `1` 表示发现明确矛盾, `2` 表示证据不足或日志格式有误. Git 命令自身的非零退出码单独统计. 判断复用情况要看 `TrackedHits`, `DirectoryHits` 和 `DirectoryReused`. 审计通过不能证明输出正确.
+审计退出码 `0` 表示完整记录中未发现违反[审计规则](BUILD.md#inspecting-cache-reuse)的情况, `1` 表示发现明确矛盾, `2` 表示证据不足或日志格式有误. Git 命令自身的非零退出码单独统计. `RebuildBypasses` 按命令统计从首次请求起就回退的次数, `RebuildTransitions` 统计拿到票据后才切换的次数. 判断复用情况要看 `TrackedHits`, `DirectoryHits` 和 `DirectoryReused`. 审计通过不能证明输出正确.
 
 `git fastgit stats --full --json` 显示当前服务的累计计数. 比较同一工作树的计数时先确认 `pid` 未变. `clientVersion` 和 `daemonVersion` 分别是客户端和服务版本. 服务未运行时 `running` 为 `false`, `daemonVersion` 为 `null`. 查看统计不会启动或重启服务, 也不会延长缓存驻留时间.
 
 - `trackedHits`, `directoryHits`, `indexHits` 分别统计三类数据的命中请求. 一次命令可能请求多类数据. `directoryRefreshes` 统计命中目录记录时仍有路径待复查的次数.
+- `rebuilding` 表示重建已排队或正在执行. `rebuildPid` 是后台进程号. `rebuildsCompleted` 统计通过核验的重建, 其中可能只有索引可用. `rebuildBypasses` 统计服务处理的重建回退, 包括启动时接收的首次请求. 其他客户端直接跳过请求时, 前台 Trace2 也会记录 `rebuild_bypass=1`.
 - `cleanEntries` 和 `directoryViews` 表示当前保留的已核实条目数和目录视图数. `trackedPublishes` 和 `directoryPublishes` 统计服务接受的更新次数, `rejectedPublishes` 统计拒绝次数.
 - `watching` 和 `journal` 显示目录监控和 USN 是否生效. `matchedWriteParents` 统计批量修改时通过通知和文件 ID 核对而省去的父目录查询. 命中减少时可检查 `overflows`, `lastGap`, `lastGapPhase` 和 `lastInvalidation`.
 - `deferredProbes` 统计因短时 USN 检查超时而暂缓的单对象查询或写入提示请求. Git 立即自行核对, 服务保留原游标, 等下次完整读取时核验全部变化. 监控确实中断时仍会丢弃缓存.
@@ -97,7 +106,7 @@ just audit-trace $trace
 | `doctor --json` | 核查工作树和索引路径, 查看服务状态. 此命令可能启动服务. |
 | `logs --path`, `logs --jsonl`, `logs --json` | 查看[活动日志](PORTABLE.md#activity-logs)路径, 逐行读取最近 20 条事件或以 JSON 数组读取. |
 | `report --json` | 汇总最近 1000 条事件. `report` 和 `logs` 读取时均可用 `--limit N` 选择 1 到 1000 条, 服务停止后仍可用. |
-| `cache invalidate`, `cache rebuild` | 清空内存缓存. `rebuild` 还会运行一次只读 Git 状态查询. |
+| `cache invalidate`, `cache rebuild` | 取消当前重建并清空缓存. `rebuild` 直接排队重建, 使用仓库的文件检查设置和 `status.showUntrackedFiles`. 返回成功表示已排队, 可用 `stats --wait --full` 查看结果. |
 | `snapshot` | 当场执行只读 `git status --porcelain=v2 -z` 并输出原始字节. |
 | `index inspect --json`, `index plan` | 查看索引格式和扩展, 或用 `git diff-files` 列出可能变化的条目. 两者均不写索引. |
 | `index verify` | 将索引条目与 `git ls-files --stage -z` 逐项核对. |
@@ -107,6 +116,8 @@ just audit-trace $trace
 `verify` 按默认未跟踪模式对照磁盘, `verify --full` 使用 `-uall`. 磁盘对照绕过 FastGit, 同时关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`. 状态与磁盘对照不符时返回非零码. 集成版的 `--full` 还会单独运行保留当前 Git 配置且绕过 FastGit 的对照. 仅这份对照不一致时打印警告. 通过硬链接别名写入后怀疑 `core.fscache` 信息过期时, 可先用 `check` 核对单个文件.
 
 默认空闲 30 分钟后释放缓存和监控, 保留服务进程. 索引超过 4096 项时默认保留 2 小时. 服务启动前可用 `FASTGIT_IDLE_TIMEOUT_MS` 指定毫秒数, 0 表示禁用空闲释放. 工作树被移动, 删除或替换时服务会自行退出.
+
+后台进程的 Windows 当前目录位于工作树外. 收到根目录即将改名或删除的通知时, 服务会尝试中止扫描. 若工作树仍被占用, 可用 `git fastgit stop` 停止服务后重试.
 
 支持混合架构的 CPU 可设置 `FASTGIT_AFFINITY=efficiency` 让 Git 和新服务使用能效核. 独立版也可将该限制传给子进程. 修改后用 `git fastgit restart` 重启已有服务. 优先级, 继承和回退行为见[CPU 调度](PORTABLE.md#cpu-scheduling).
 

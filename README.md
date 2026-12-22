@@ -35,15 +35,17 @@ $git = (Resolve-Path .\cmd\git.exe).Path
 $repo = 'D:\Repos\Example'
 & $git --version
 & $git -C $repo --no-optional-locks status --short -uall
-& $git -C $repo fastgit stats --json
+& $git -C $repo fastgit stats --wait --full --json
 & $git -C $repo --no-optional-locks status --porcelain=v2 -uall
 & $git -C $repo fastgit stats --full --json
 ```
 
-The version string includes `(FastGit <version>)`. The first eligible
-query starts a daemon and builds a baseline. In a quiet worktree,
-`hits` should increase even though the second command changes the
-output format. A cold query may take several seconds on a large checkout.
+The version string includes `(FastGit <version>)`. On a cold cache,
+the first `status` can check the worktree while the daemon starts.
+After `status` exits, the daemon can rebuild the cache in the background.
+Only the example's `stats --wait` waits for that work. Compare
+`trackedHits` and `directoryHits` before and after the second query
+to see what Git reused across output formats.
 
 Run `git update` to see the installed FastGit version, the
 [latest release][releases] URL and manual upgrade instructions. It works
@@ -56,9 +58,9 @@ offline. The installer does not schedule automatic updates.
   `git ls-files --others --exclude-standard` can reuse Git's directory
   records. The cache never stores command output or exit codes.
 - **Each worktree has its own daemon.** It watches for changes and
-  invalidates affected records. Git checks the remaining paths, applies
-  ignore rules, attributes and content filters, and fills the cache
-  during the same invocation.
+  invalidates affected records. During a rebuild, Git continues with
+  its own checks. A read-only helper verifies files and directories
+  for later commands without replaying your command.
 - **Git owns staging.** Ordinary `status` can refresh verified file
   metadata. Use `--no-optional-locks` for read-only status.
 - **Concurrent writers can queue.** Ordinary `add`, `stage`, `rm` and
@@ -77,17 +79,21 @@ Run these commands at a worktree root with FastGit on your PATH.
 | `git fastgit stats` | Compare client and daemon versions without starting or restarting the daemon. |
 | `git fastgit stats --json` | Check hits, misses and the last monitoring gap. |
 | `git fastgit stats --full --json` | Inspect tracked, directory and index cache counters. |
-| `git fastgit logs` | See recent cache fills, slow requests and lock waits. |
-| `git fastgit report` | Summarize cache activity, monitoring gaps and lock waits. |
+| `git fastgit cache rebuild` | Clear the cache and queue a background scan using the repository's settings. |
+| `git fastgit stats --wait --full` | Wait for a current background rebuild and inspect its result. |
+| `git fastgit logs` | Inspect recent command samples, cache fills and lock waits. |
+| `git fastgit report` | Compare foreground timings and see why background rebuilds ran and how they ended. |
 | `git ls-files --others --exclude-standard` | List untracked files. |
 | `git fastgit verify --full` | Compare the index and status with Git. |
 | `git fastgit restart` | Reopen the service with the current environment. |
 | `git fastgit stop` | Release the worktree's cached data. |
 
-For a slow `status`, start with the [activity log][logs]. It survives
-daemon restarts. To measure cache reuse across repeated queries, compare
-the [counters](contrib/fastgit/PORTABLE.md#worktree-cache) in the same
-daemon process.
+For a slow `status`, run `git fastgit report` at the worktree root.
+Compare samples during a rebuild with the first reader offered data
+afterward. [Follow a rebuild][logs] by its ID to check what Git reused.
+The log survives daemon restarts. Ordinary fast hits are omitted, so
+use the [counters](contrib/fastgit/PORTABLE.md#read-the-counters) for
+overall activity in the same daemon process.
 If a file is missing, try `git check-ignore -v -- <path>` first. A full
 verification can take as long as a fresh disk scan.
 
@@ -130,4 +136,4 @@ The installer includes matching source and runtime notices under
 [upstream]: https://github.com/git-for-windows/git
 [releases]: https://github.com/jiangxiaoxu/FastGit/releases/latest
 [locks]: contrib/fastgit/PORTABLE.md#index-locks
-[logs]: contrib/fastgit/PORTABLE.md#activity-logs
+[logs]: contrib/fastgit/PORTABLE.md#follow-a-rebuild
