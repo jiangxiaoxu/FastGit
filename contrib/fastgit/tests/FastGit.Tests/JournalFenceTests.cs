@@ -122,6 +122,115 @@ public sealed partial class JournalFenceTests
     }
 
     [Theory]
+    [InlineData(666, 0, 228769, 206)]
+    [InlineData(666, 666, 228769, 80)]
+    [InlineData(670, 2, 517387, 207)]
+    [InlineData(2503, 0, 517389, 665)]
+    [InlineData(2546, 0, 517385, 676)]
+    [InlineData(2546, 0, 127, 40)]
+    [InlineData(2546, 0, 128, 41)]
+    [InlineData(2546, 0, 32768, 296)]
+    [InlineData(3840, 0, int.MaxValue, 1000)]
+    [InlineData(3844, 0, int.MaxValue, 1000)]
+    public void OnlyTheFirstUnresolvedParentSetCanExtendABusyRead(
+        int count, int outside, int clean, int limit)
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock, true, journalBytes: 40 * PageSize, cleanEntries: clean);
+        var locations = new DirectoryLocations();
+        var ids = new ParentId[count];
+        for (int i = 0; i < count; i++)
+        {
+            ids[i] = new((uint)i + 1, true);
+            if (i < outside) locations.RememberOutside(ids[i]);
+        }
+        locations.EndBatch();
+        for (int i = 0; i < 5; i++) Assert.True(budget.TryBeginPage());
+        clock.Milliseconds = 39;
+        budget.PlanParents(ids, locations, null);
+        Assert.Equal(limit, budget.LimitMs);
+        clock.Milliseconds = limit - 1;
+        locations.Clear();
+        budget.PlanParents(new ParentId[4096], locations, null);
+        Assert.False(budget.Expired);
+        clock.Milliseconds++;
+        Assert.True(budget.Expired);
+    }
+
+    [Theory]
+    [InlineData(DirectoryLocations.Limit - 1, 0)]
+    [InlineData(DirectoryLocations.Limit, 0)]
+    [InlineData(DirectoryLocations.Limit, 4)]
+    public void ParentResolutionKeepsTheHitsCountedBeforeRotation(int cached, int fresh)
+    {
+        var locations = new DirectoryLocations();
+        for (uint i = 1; i <= cached; i++) locations.RememberOutside(new(i, true));
+        locations.EndBatch();
+        var ids = new ParentId[fresh + DirectoryLocations.Limit / 2];
+        for (int i = 0; i < ids.Length; i++)
+            ids[i] = new((uint)(i < fresh ? cached + i + 1 : i - fresh + 1), true);
+
+        var budget = new ReadBudget(new TestClock(), true, cleanEntries: int.MaxValue);
+        budget.Extend(busy: true);
+        budget.PlanParents(ids, locations, null);
+        Assert.Equal(40 + fresh / 4, budget.LimitMs);
+        int lookups = 0;
+        foreach (var id in ids)
+        {
+            if (locations.IsOutside(id)) continue;
+            lookups++;
+            locations.RememberOutside(id);
+        }
+        locations.EndBatch();
+        Assert.Equal(fresh, lookups);
+        Assert.True(locations.IsOutside(ids[0], promote: false));
+        Assert.True(locations.IsOutside(ids[^1], promote: false));
+        Assert.InRange(locations.OutsideCount, ids.Length, DirectoryLocations.Limit);
+    }
+
+    [Theory]
+    [InlineData(false, true, 0, 12)]
+    [InlineData(true, false, 0, 12)]
+    [InlineData(true, true, 40, 40)]
+    public void AParentEstimateCannotRenewAProbeRaceOrExpiredRead(
+        bool fullRead, bool busy, int elapsed, int limit)
+    {
+        var clock = new TestClock();
+        var budget = new ReadBudget(clock, fullRead, cleanEntries: int.MaxValue);
+        budget.Extend(busy);
+        clock.Milliseconds = elapsed;
+        budget.PlanParents(new ParentId[4000], new(), null);
+        Assert.Equal(limit, budget.LimitMs);
+        clock.Milliseconds = limit;
+        Assert.True(budget.Expired);
+    }
+
+    [Fact]
+    public void ParentCostExcludesOnlyWritesThatStillMatchTheirPhysicalId()
+    {
+        var tracked = new TrackedCache(GitIndex.Parse(IndexFixture.Create(2, [IndexFixture.Entry("Dir/A")])));
+        var record = new byte[20];
+        WriteUInt128LittleEndian(record.AsSpan(4), 17);
+        Assert.True(tracked.Apply(record, []));
+        var writes = TrackedWrites.Capture(tracked,
+            Enumerable.Repeat(new PathChange("Dir/A", ChangeKind.Modified), 129).ToArray())!;
+        ParentId[] parents = [new(1, true) { FirstChild = 17, RuleWrite = true },
+            new(2, true), new(3, true), new(4, true)];
+        int Deadline()
+        {
+            var budget = new ReadBudget(new TestClock(), true, cleanEntries: 128);
+            budget.Extend(busy: true);
+            budget.PlanParents(parents, new(), writes);
+            return budget.LimitMs;
+        }
+
+        writes.Observe(parents[0], 17, 0x80000001, FileAttributes.Archive);
+        Assert.Equal(40, Deadline());
+        writes.Observe(parents[3], 17, 0x80010000, FileAttributes.Archive);
+        Assert.Equal(41, Deadline());
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(int.MaxValue)]
     public void ADirectoryDeletionRaceKeepsTheOriginalShortDeadline(int worktreeChanges)
@@ -1378,7 +1487,15 @@ public sealed partial class JournalFenceTests
                     Path.Combine(nested, "b"), Path.Combine(sibling, "ignored") })
                     Assert.Contains(FileIdentity.At(file)!.Value.Id, observed);
                 Assert.Null(candidate);
+                var read = Assert.IsType<ReadMetrics>(fence.LastRead);
+                Assert.True(read.Pages > 0);
+                Assert.True(read.Records >= read.Parents);
+                Assert.True(read.Lookups >= 2);
+                Assert.True(read.Lookups + read.OutsideHits >= read.Parents);
+                Assert.InRange(read.ResolveMs, 0, read.ElapsedMs);
+                Assert.Null(read.TimeoutStage);
                 Assert.Equal(new[] { "", "Src/Child" }, changed.Order(StringComparer.Ordinal));
+                AssertBoundaryTimeout(fence, read);
                 return;
             }
             Assert.Fail("Unable to resolve any continuous USN batch.");

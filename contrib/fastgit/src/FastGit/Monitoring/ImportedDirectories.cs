@@ -24,13 +24,13 @@ internal sealed partial class ImportedDirectories
     private Watermark start;
     private ReadBudget readBudget;
     private long batch;
-    private int bareCloses;
+    private int lateCloses;
     private bool rejected, incompleteJournal;
 
     internal void Begin()
     {
         source = null;
-        bareCloses = 0;
+        lateCloses = 0;
         rejected = incompleteJournal = false;
         records.Clear();
         locations.Clear();
@@ -54,7 +54,7 @@ internal sealed partial class ImportedDirectories
             rejected = incompleteJournal = true;
             return;
         }
-        if (reason == Close && (attributes & FileAttributes.Directory) == 0) bareCloses++;
+        if (MayNeedName(reason, attributes)) lateCloses++;
         records.Add(new(parent.Value, child, parent.Extended,
             reason, attributes));
     }

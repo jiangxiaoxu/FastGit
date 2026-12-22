@@ -180,6 +180,13 @@ public sealed partial class JournalFenceTests
         Assert.Null(Sample(reuse: true).CheckWrites(["a"], Live, checks: checks));
         Assert.Null(Sample(repeatCreate: true).CheckWrites(["a"], Live, checks: checks));
         Assert.Null(Sample(lateChild: true).CheckWrites(["a"], Live, checks: checks));
+        // Widening the local rescan must not waive the exterior proof.
+        var boundary = checks with { Parent = _ => true };
+        Assert.NotNull(Sample().CheckBoundaries(["a"], false, Live, boundary));
+        Assert.Null(Sample().CheckBoundaries(["a"], false, Live, boundary with { Outside = _ => false }));
+        foreach (var invalid in new[] { Sample(missing: true), Sample(conflict: true),
+            Sample(anchor: ".git"), Sample(reuse: true), Sample(repeatCreate: true), Sample(lateChild: true) })
+            Assert.Null(invalid.CheckBoundaries(["a"], false, Live, boundary));
         var duplicate = Sample();
         duplicate.Locate(new(7, true), null);
         Assert.Null(duplicate.CheckWrites(["a"], Live, checks: checks));

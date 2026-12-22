@@ -84,12 +84,14 @@ internal sealed partial class ImportedDirectories
             else changes.Add(item);
         }
         if (changes.Count < 2) return false;
-        var rows = new ReplacementRows(local, budget);
         var members = new HashSet<UInt128> { id };
-        if (changes[0].Kind is RenamedFrom or Removed &&
-            changes.Exists(p => p.Kind == Added) && changes.Exists(p => p.Kind == Removed))
+        // Expiring an archive is optional. Even when a rename follows a
+        // separate file creation, its last record is NewName | Close.
+        if (local is [{ Reason: OldName or ClosedDelete }, ..,
+            { Reason: ClosedCreation or ClosedDelete }])
             return CheckFileRotation(parent, id, local, changes, modified, members, budget, resolve, gone) &&
                 Isolated(members, budget, id) && confirm(members, budget) && !budget.Expired;
+        var rows = new ReplacementRows(local, budget);
         if (changes[1].Kind == Removed)
         {
             // Overwrite reports a removed staging name and a modified

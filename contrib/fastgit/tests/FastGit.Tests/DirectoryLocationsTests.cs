@@ -12,12 +12,71 @@ public sealed class DirectoryLocationsTests
     {
         var cache = new DirectoryLocations();
         cache.RememberOutside(First);
+        cache.EndBatch();
         Assert.False(cache.IsOutside(Second));
         Assert.False(cache.IsOutside(First with { Extended = false }));
         Assert.False(cache.IsOutside(First with { DeletedSubtree = true }));
         Assert.True(cache.IsOutside(First with { FirstChild = 42, Ambiguous = true }));
         cache.Clear();
         Assert.False(cache.IsOutside(First));
+    }
+
+    [Fact]
+    public void ADeferredProbeKeepsOnlyPreviouslyCommittedUnchangedExteriorIds()
+    {
+        var cache = new DirectoryLocations();
+        var fresh = new ParentId(11, true);
+        var local = new ParentId(12, true);
+        cache.RememberOutside(First);
+        cache.RememberOutside(Second);
+        cache.RememberLocal(local, "Code");
+        cache.EndBatch();
+        cache.Observe(Second, 0x80000200);
+        cache.RememberOutside(fresh);
+        cache.EndBatch(DrainOutcome.Deferred);
+
+        Assert.True(cache.IsOutside(First));
+        Assert.False(cache.IsOutside(Second));
+        Assert.False(cache.IsOutside(fresh));
+        Assert.False(cache.WasLocal(local));
+        cache.RememberOutside(fresh);
+        cache.EndBatch();
+        Assert.True(cache.IsOutside(fresh));
+        cache.EndBatch(DrainOutcome.Lost);
+        Assert.Equal(0, cache.OutsideCount);
+    }
+
+    [Fact]
+    public void EstimationAndDeferredReadsDoNotEvictTheOlderGeneration()
+    {
+        var cache = new DirectoryLocations();
+        for (uint i = 1; i <= DirectoryLocations.Limit; i++)
+            cache.RememberOutside(new(i, true));
+        cache.EndBatch();
+        Assert.True(cache.IsOutside(Second, promote: false));
+        Assert.Equal(DirectoryLocations.Limit, cache.OutsideCount);
+        Assert.True(cache.IsOutside(Second));
+        cache.RememberOutside(First);
+        cache.EndBatch(DrainOutcome.Deferred);
+        Assert.Equal(DirectoryLocations.Limit, cache.OutsideCount);
+        Assert.False(cache.IsOutside(First));
+    }
+
+    [Theory]
+    [InlineData(0x1000u)]
+    [InlineData(0x80002000u)]
+    [InlineData(0x100000u)]
+    [InlineData(0x80010000u)]
+    [InlineData(0x800u)]
+    public void ADeferredProbeCannotResurrectAnInvalidatedLocation(uint reason)
+    {
+        var cache = new DirectoryLocations();
+        cache.RememberOutside(First);
+        cache.EndBatch();
+        cache.Observe(new(4, true), reason);
+        cache.RememberOutside(Second);
+        cache.EndBatch(DrainOutcome.Deferred);
+        Assert.Equal(0, cache.OutsideCount);
     }
 
     [Theory]
@@ -28,6 +87,7 @@ public sealed class DirectoryLocationsTests
         var cache = new DirectoryLocations();
         cache.RememberOutside(First);
         cache.RememberOutside(Second);
+        cache.EndBatch();
         cache.Observe(First, reason);
         Assert.False(cache.IsOutside(First));
         Assert.True(cache.IsOutside(Second));
@@ -44,6 +104,7 @@ public sealed class DirectoryLocationsTests
         var cache = new DirectoryLocations();
         cache.RememberOutside(First);
         cache.RememberOutside(Second);
+        cache.EndBatch();
         cache.Observe(new(4, true), reason);
         Assert.Equal(0, cache.OutsideCount);
     }
@@ -54,10 +115,12 @@ public sealed class DirectoryLocationsTests
         var cache = new DirectoryLocations();
         cache.RememberOutside(First);
         cache.RememberOutside(Second);
+        cache.EndBatch();
         for (uint i = 0; i < DirectoryLocations.Limit * 2; i++)
         {
             cache.RememberOutside(new(4 + i, true));
             Assert.True(cache.IsOutside(First));
+            cache.EndBatch();
             Assert.InRange(cache.OutsideCount, 1, DirectoryLocations.Limit);
         }
         Assert.False(cache.IsOutside(Second));

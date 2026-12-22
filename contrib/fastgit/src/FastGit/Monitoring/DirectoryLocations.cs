@@ -8,6 +8,7 @@ internal sealed class DirectoryLocations
     private const int LocalGenerationBytes = 8 * 1024 * 1024;
     private HashSet<(UInt128 Id, bool Extended)> recent = [];
     private HashSet<(UInt128 Id, bool Extended)> older = [];
+    private List<(UInt128, bool)>? pendingOutside;
     private Dictionary<(UInt128, bool), string> local = [], previousLocal = [];
     private int localBytes;
     private Dictionary<(UInt128, bool), string>? removed;
@@ -48,22 +49,44 @@ internal sealed class DirectoryLocations
     internal bool WasLocal(JournalFence.ParentId id) =>
         local.ContainsKey(id.Key) || previousLocal.ContainsKey(id.Key);
 
-    internal void EndBatch() => removed?.Clear();
+    // Apply invalidations immediately. Stage both promotions and new
+    // exterior IDs so resolution sees the same hits as PlanParents and
+    // a deferred probe cannot evict committed evidence before replay.
+    internal void EndBatch(DrainOutcome outcome = DrainOutcome.Complete)
+    {
+        if (outcome == DrainOutcome.Lost) Clear();
+        else if (outcome == DrainOutcome.Deferred) ClearLocal();
+        else if (pendingOutside != null)
+            foreach (var key in pendingOutside) AddOutside(key);
+        pendingOutside?.Clear();
+        removed?.Clear();
+    }
 
     internal void Clear()
     {
         recent.Clear();
         older.Clear();
+        pendingOutside?.Clear();
+        ClearLocal();
+    }
+
+    private void ClearLocal()
+    {
         local.Clear();
         previousLocal.Clear();
         localBytes = 0;
-        EndBatch();
+        removed?.Clear();
     }
 
     internal void RememberOutside(JournalFence.ParentId parent)
     {
         if (parent.Value == 0 || parent.DeletedSubtree) return;
-        var key = (parent.Value, parent.Extended);
+        if ((pendingOutside ??= []).Count < Limit)
+            pendingOutside.Add(parent.Key);
+    }
+
+    private void AddOutside((UInt128, bool) key)
+    {
         if (recent.Count == Limit / 2)
         {
             older.Clear();
@@ -73,13 +96,13 @@ internal sealed class DirectoryLocations
         recent.Add(key);
     }
 
-    internal bool IsOutside(JournalFence.ParentId parent)
+    internal bool IsOutside(JournalFence.ParentId parent, bool promote = true)
     {
         if (parent.DeletedSubtree) return false;
         var key = (parent.Value, parent.Extended);
         if (recent.Contains(key)) return true;
         if (!older.Contains(key)) return false;
-        RememberOutside(parent);
+        if (promote) RememberOutside(parent);
         return true;
     }
 
@@ -94,6 +117,7 @@ internal sealed class DirectoryLocations
             Clear();
         else if ((reason & (create | delete)) != 0)
         {
+            pendingOutside?.Clear();
             var key = (child.Value, child.Extended);
             recent.Remove(key);
             older.Remove(key);

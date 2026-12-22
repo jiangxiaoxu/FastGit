@@ -4,16 +4,19 @@ namespace FastGit;
 
 internal sealed partial class ImportedDirectories
 {
-    // A batch of explicit CLOSE records may have no watch events at all.
-    // Estimate the lookup cost by distinct worktree file, not volume traffic.
+    // A close can arrive after the notification for the original open or
+    // rename. Count the potential lookups without trusting it as proof.
+    private static bool MayNeedName(uint reason, FileAttributes attributes) =>
+        (reason & ~NewName) == Close && (attributes & (FileAttributes.Directory | Special)) == 0;
+
     internal bool NeedsFullCloseRead(ReadBudget budget)
     {
-        if (bareCloses < 2 || rejected || incompleteJournal || budget.CanProbeImport(bareCloses))
+        if (lateCloses < 2 || incompleteJournal || budget.CanProbeImport(lateCloses))
             return false;
         HashSet<UInt128>? files = null;
         foreach (var entry in records)
         {
-            if (entry.Reason != Close || (entry.Attributes & (FileAttributes.Directory | Special)) != 0 ||
+            if (!MayNeedName(entry.Reason, entry.Attributes) ||
                 !locations.TryGetValue((entry.Parent, true), out var parent) || parent == null ||
                 parent.Length != 0 && !RepositoryLayout.OrdinaryPath(parent)) continue;
             if ((files ??= []).Add(entry.Child) && files.Count > 1 &&

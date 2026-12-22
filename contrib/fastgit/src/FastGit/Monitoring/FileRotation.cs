@@ -5,6 +5,8 @@ namespace FastGit;
 
 internal sealed partial class ImportedDirectories
 {
+    private const uint ClosedCreation = 0x80000102;
+
     // A set of open files can rotate together. Each archived name must
     // survive with its original ID. A new file must take each vacated
     // name, and only that ID can rotate from the same name next time.
@@ -66,7 +68,7 @@ internal sealed partial class ImportedDirectories
             foreach (var file in active)
                 if (!TakeDeletions() || !rows.Take(id, file.Child, 0x102)) return false;
             foreach (var file in active)
-                if (!TakeDeletions() || !rows.Take(id, file.Child, 0x80000102)) return false;
+                if (!TakeDeletions() || !rows.Take(id, file.Child, ClosedCreation)) return false;
             if (!TakeDeletions()) return false;
         } while (rows.Next.Reason == OldName);
 

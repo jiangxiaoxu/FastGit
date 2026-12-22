@@ -218,6 +218,40 @@ public sealed class LateWritesTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void DelayedRenameClosesDeferBeforeAProbeConsumesTheBatch(bool folded)
+    {
+        var clock = new Clock();
+        var batch = new ImportedDirectories();
+        for (uint i = 10; i < 22; i++)
+        {
+            batch.Record(A, i, 0x80002000, Regular);
+            batch.Record(B, i + 20, 0x80002000, Regular);
+        }
+        batch.Locate(A, "a");
+        batch.Locate(B, null);
+        if (folded) batch.Locate(C with { DeletedSubtree = true }, "b");
+        Assert.True(batch.NeedsFullCloseRead(new ReadBudget(clock)));
+        if (folded) return;
+
+        // Spend exactly one millisecond per physical lookup. The short
+        // probe cannot finish, while a fresh foreground read can.
+        ImportedDirectories.BoundaryPlan? Check(bool foreground)
+        {
+            var budget = new ReadBudget(clock, largeRead: foreground);
+            budget.Extend(busy: true);
+            return batch.CheckBoundaries(["a"], false, (file, _) =>
+            {
+                clock.Now++;
+                return $"a/{file.Child}";
+            }, new(_ => true, _ => true, _ => false, (_, _) => true), budget);
+        }
+        Assert.Null(Check(false));
+        Assert.NotNull(Check(true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void LastLookupCanStillVetoTheWholeBatch(bool timeout)
     {
         var clock = new Clock();

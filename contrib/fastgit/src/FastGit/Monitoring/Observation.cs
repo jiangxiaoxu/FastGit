@@ -3,7 +3,7 @@ namespace FastGit;
 internal sealed record ListingWrite(string Path, JournalFence.FileWrite File);
 
 internal sealed record GapContext(long? UsnStart = null, long? UsnEnd = null,
-    int? MixedParents = null, int? ClientPid = null);
+    int? MixedParents = null, int? ClientPid = null, JournalFence.ReadMetrics? Read = null);
 
 internal sealed record Changes(bool Index, bool Rules, List<PathChange> Paths,
     DrainResult Result = default)
@@ -16,6 +16,7 @@ internal sealed record Changes(bool Index, bool Rules, List<PathChange> Paths,
     public GapContext? GapContext { get; init; }
     public bool Any => Lost || Index || Rules || Paths.Count != 0;
     public ListingWrite? ListingWrite { get; init; }
+    public int ScopedParents { get; init; }
 }
 
 internal sealed class Observation : IDisposable
@@ -147,7 +148,7 @@ internal sealed class Observation : IDisposable
         void StageFile(UInt128 id) => (staged ??= []).Add(id);
         long? usnStart = journal?.NextUsn;
         GapContext? Context() => journal == null ? null :
-            new(usnStart, journal.BatchEnd, journal.MixedParents);
+            new(usnStart, journal.BatchEnd, journal.MixedParents, Read: journal.LastRead);
         var result = journal?.Drain(parents, out ambiguous, out deleted,
             out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes,
             clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0,
@@ -208,6 +209,11 @@ internal sealed class Observation : IDisposable
             if (events.Exists(item => item.Path.Equals(name, cmp))) index = true;
         }
 
+        if (gap == null && edits.UnmatchedTree is { } pending)
+        {
+            gap = GapReason.DeletedDirectory;
+            detail = pending;
+        }
         if (gap == null && edits.Rotation is { } rotation &&
             !rotation.Match(paths, parents, ref rules, edits))
         {
@@ -228,7 +234,12 @@ internal sealed class Observation : IDisposable
             rules |= journal!.LinksChanged;
         }
 
-        rules |= ignoreInputs.Changed(layout.Root, HasJournal ? RootIdentity.Volume : null, paths);
+        // A missing parent can still be recovered below. In that case
+        // assess touched rules only after adding the enclosing scopes.
+        bool deferRules = gap != null || parents.Count != 0 &&
+            edits.RuleWrite == null && edits.DataWrite == null;
+        if (!deferRules)
+            rules |= ignoreInputs.Changed(layout.Root, HasJournal ? RootIdentity.Volume : null, paths);
         if (rules && parents.Count == 1 && edits.RuleWrite is { } rule &&
             parents.Contains(rule.Parent) && ignoreInputs.Matches(layout.Root, RootIdentity.Volume, rule))
             parents.Remove(rule.Parent);
@@ -272,6 +283,8 @@ internal sealed class Observation : IDisposable
             else if (journal!.LinksChanged) rules = true;
         }
 
+        if (gap == null && deferRules)
+            rules |= ignoreInputs.Changed(layout.Root, HasJournal ? RootIdentity.Volume : null, paths);
         bool verifiedLinks = false;
         if (gap == null && deleted != null)
         {
@@ -306,6 +319,26 @@ internal sealed class Observation : IDisposable
             foreach (var parent in scopes) paths.Add(new(parent, ChangeKind.Removed));
             rules = true;
         }
+        // Only a mismatch between two complete sources can be scoped.
+        // Do not let a watch failure, a lost journal interval or a failed
+        // directory move proof enter this path. Retain every watch name.
+        if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
+            VolumeFormat == "ReFS" && edits.Rotation == null && !edits.UnsafeDirectory &&
+            edits.LinkParents == null && edits.ScopedDeletes == null &&
+            imports?.RecoverBoundaries(journal!, layout.Root, parents,
+                deleted != null || edits.UnmatchedTree != null) is { } boundary)
+        {
+            boundary.Apply(paths, ObserveFile);
+            // A different sibling can be the only notification for a
+            // change to a rule or nested repository. Keep the same relist
+            // obligation as the precise deletion path.
+            if (edits.StructuralParents != null)
+                rules |= RelistParents(paths, edits.StructuralParents);
+            rules |= ignoreInputs.Changed(layout.Root, RootIdentity.Volume, paths);
+            // A late close can stand for an earlier name. Force another
+            // index read and revisit every descendant, including rules.
+            return new(true, rules, paths) { ScopedParents = boundary.Scopes.Count };
+        }
         return new(index, rules, paths, gap is { } reason
             ? DrainResult.Lost(reason, detail) : DrainResult.Complete)
         {
@@ -339,7 +372,7 @@ internal sealed class Observation : IDisposable
         return false;
     }
 
-    private static bool IsMetadata(string path) =>
+    internal static bool IsMetadata(string path) =>
         path.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase);
 

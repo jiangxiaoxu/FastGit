@@ -40,13 +40,17 @@ internal sealed partial class ImportedDirectories
     // ParsePage folds deleted directories into surviving ancestors.
     // Rebuild only complete, exterior chains in reverse order. An ID
     // appearing after its deletion or under a different anchor is unsafe.
-    private HashSet<UInt128>? DeletedOutside(Func<UInt128, bool> outside, ReadBudget budget)
+    private HashSet<UInt128>? DeletedOutside(Func<UInt128, bool> outside, ReadBudget budget,
+        IReadOnlySet<UInt128>? covered = null)
     {
         if (collapsed is not { Count: > 0 }) return null;
         var exterior = new HashSet<UInt128>();
         foreach (var ((id, extended), name) in collapsed)
+        {
+            if (name != null && covered?.Contains(id) == true) continue;
             if (budget.Expired || !extended || name != null || !outside(id) ||
                 !exterior.Add(id)) return null;
+        }
 
         var removed = new Dictionary<UInt128, (UInt128 Parent, uint Last)>();
         for (int i = records.Count - 1; i >= 0; i--)
@@ -54,7 +58,8 @@ internal sealed partial class ImportedDirectories
             var entry = records[i];
             if (budget.Expired) return null;
             bool folded = exterior.Contains(entry.Parent);
-            if (!folded && !locations.ContainsKey((entry.Parent, true))) return null;
+            if (!folded && !locations.ContainsKey((entry.Parent, true)) &&
+                covered?.Contains(entry.Parent) != true) return null;
             if (folded && entry.Reason == ClosedDelete &&
                 entry.Attributes == FileAttributes.Directory)
             {
