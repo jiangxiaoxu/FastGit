@@ -688,6 +688,13 @@ discards the cache.
   `icase` or `exclude` can skip a whole clean common prefix after
   changes elsewhere. Git checks the record format and rechecks
   nested repositories before reuse.
+- Whole-tree and scoped `status --ignored=matching` can restore a clean
+  subtree from both sorted name arrays. A previously ignored directory can
+  open up after an index change. Revisit it, and require an ordinary
+  descendant or an explicit walk record before reusing other
+  subtrees. Inside a recursive call whose return value determines
+  whether Git folds a directory, keep the whole traversal native.
+  Do not record an empty result from that part of the walk.
 - With an active UNTR extension, only a `status` holding the optional
   index lock with Git's write policy enabled can consume changes from
   the forced-update view. Git saves path-bound UNTR node digests in
@@ -719,17 +726,25 @@ discards the cache.
   directories from the sorted index when Git needs a new walk. This
   includes an empty UNTR root after switching untracked modes while
   holding the optional index lock. Broad scoped reads and `ls-files`
-  listings can also prefetch. A common directory prefix or a list
-  of narrow patterns disables speculation. A single wildcard uses
-  Git's own early pruning. Full status and ReFS use at most four workers.
-  Other eligible walks use at most 16 workers, limited by CPU and
-  candidate count. A listing consumes exact-name pages directly at
-  `opendir` without changing how Git handles file stats or ignore files.
-  Git skips predictions for parents of tracked `.gitignore` files.
-  It accepts only complete,
-  exact-name listings that fit in one buffer and contain no
-  `.gitignore`. A temporary watch cancels unused predictions on any
-  change or error. Git chooses where to descend, reads the ignore
+  listings can also prefetch. This includes matching globs that did
+  not select any files during preload. A common directory prefix or
+  a list of narrow patterns disables speculation. A single wildcard
+  uses Git's own early pruning. Full status, ReFS and rebuild bypasses
+  use at most four workers. Other eligible walks use at most 16 workers,
+  limited by CPU and candidate count. During a rebuild, a matching glob
+  or listing can prefetch even without a ticket. As with a standalone
+  listing, it lends pages only to this walk's `opendir` calls. No daemon
+  view is restored or published.
+- Git skips predictions for parents of tracked `.gitignore` files.
+  It accepts only complete, exact-name listings that fit in one buffer
+  and contain no `.gitignore`. The worktree watch covers every page.
+  Guard up to 255 top-level branches with at least 64 predictions,
+  largest first. Arm a nonrecursive parent watch before these branch
+  watches to catch directory replacement. A worktree change disables
+  all speculative stat data. A listing can still use a page if both
+  its branch and the parent watch remain clear. An unguarded branch
+  loses all its predictions on that first change. A watch error never
+  authorizes reuse. Git chooses where to descend, reads the ignore
   rules and builds UNTR in its usual order.
 - An index-only `ls-files` can seed the service's index. When there
   is no watch, Git hands off the request and returns its own listing.
@@ -784,12 +799,16 @@ without advancing the journal.
 
 `Monitoring/LateLinks.cs` handles a local temporary file whose create,
 write and close precede link changes while another directory still has
-delayed writes. Verify the parent by ID and require either one current
-link under that parent or an explicit deletion and a confirmed missing
-ID. Recheck the journal suffix and input identities before using the
-plan. Revoke the affected file IDs and parent scopes, including pending
-fills, and retire directory views. Link counts cannot be inferred from
-the number of change records.
+delayed writes. Verify the parent by ID. Accept a single remaining name
+under that parent or an explicit deletion with a confirmed missing ID.
+For multiple live names, enumerate the complete set and reopen each
+name. Require the same file ID, volume, link count and physical parent
+and a matching creation notification for every ordinary name in the
+original batch. A name recovered from the journal cannot supply this
+notification. Recheck the journal suffix and input identities before
+using the plan. Revoke the affected file IDs and parent scopes,
+including pending fills, and retire directory views. Link counts
+cannot be inferred from the number of change records.
 
 `Monitoring/LateReplacements.cs` handles a same-directory file
 replacement or a temporary file created, written, closed and removed
@@ -1264,7 +1283,12 @@ include paths and arguments.
   `directory/prefetch_attempted` counts speculative enumerations.
   Subtract `directory/prefetch_unused` from `directory/prefetched` for
   the number of listings Git consumed. `directory/prefetch_changed`
-  marks a cancellation after a worktree change.
+  marks an observed change and reports the unused total, possibly zero.
+  `directory/prefetch_scopes` counts independent branch watches and
+  `directory/prefetch_scoped_used` counts pages used under their
+  protection after a change. Check `directory/prefetch_scope_failures`
+  and `directory/prefetch_scope_error` for unavailable branch guards,
+  and `directory/prefetch_watch_error` for a failed watch.
   `directory/prepare_us` includes `directory/prefetch_us` and
   `directory/untracked_verify_us`. `directory/encode_us` includes
   `directory/untracked_encode_us`. `directory/hooks_us` measures

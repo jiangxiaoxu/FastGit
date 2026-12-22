@@ -36,11 +36,13 @@ git fastgit stats --wait --full --json
 | 目录记录 | `git status -uall`, `git ls-files --others --exclude-standard` | Git 按路径范围和忽略规则等条件复用自己遍历得到的结构化记录. 局部变化时可复用未受影响的子树. |
 | 索引条目 | `git ls-files --stage`, `git show :README.md` | Git 可用前者建立索引缓存. 后者可从已有缓存查找单个路径的 mode 和对象 ID, 对象内容由 Git 读取. |
 
-`-uno` 跳过未跟踪文件, `-unormal` 可折叠新目录, `-uall` 列出其中的文件. 即使切换长短格式或使用 `--porcelain=v2 -z`, Git 每次都按当前参数生成结果. `-z` 输出以 NUL 分隔, 脚本应按二进制读取.
+`-uno` 跳过未跟踪文件, `-unormal` 可折叠新目录, `-uall` 列出其中的文件. `git status --porcelain=v1 -z --untracked-files=all --no-renames` 可以分别复用已跟踪文件和目录记录. Git 每次都按当前参数决定是否检测重命名并生成输出. `-z` 输出以 NUL 分隔, 脚本应按二进制读取.
 
 查询整棵工作树、显示未跟踪文件且不列出忽略项的 `status` 还能让后台进程准备目录记录. 启用 `core.fscache` 和并行预加载并关闭 `core.fsmonitor` 时, 后台进程可在遍历目录时沿用自己的 FSCache, 也可复用索引中有效的未跟踪缓存 (UNTR). 服务重新核对索引和监控记录后, 后续命令才能复用相符的数据.
 
 无锁 `status` 还可借用可写查询留下的完整有效记录, 切换到 `-uall` 时按需展开折叠目录. 重复查询同一组路径时, 即使使用 `:(icase)` 或 `:(exclude)`, `status` 和 `ls-files --others --exclude-standard` 也可跳过上次已遍历且未受影响的子树.
+
+`status --ignored=matching` 查询整棵工作树或重复使用同一组通配符时, Git 可以分别复用未跟踪项和忽略项. 首次查询或重建中没有可用目录视图时, 宽范围查询可并行预取目录. 例如一个输出目录正在写入时, Git 仍能读取其他独立监控且未变动的顶层目录下的预取结果. 需要重新判定折叠、忽略规则或目录身份时, 由 Git 重新检查.
 
 每个工作树有独立的服务. 即使 linked worktree 和主仓位于不同卷, FastGit 也能用工作树所在卷的 USN 日志和文件 ID 复用已跟踪文件的 stat 信息. 服务单独监控外置索引目录, 按 Git 实际打开的索引核对版本.
 

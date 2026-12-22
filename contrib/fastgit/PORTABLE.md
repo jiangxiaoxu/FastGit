@@ -217,6 +217,12 @@ normal cache service resumes.
   Normal and all-file walks can also reuse subtrees with the same
   case-insensitive or exclusion patterns, for example
   `git ls-files --others --exclude-standard -- Source ':(exclude)Source/tmp'`.
+  With `status --ignored=matching`, Git can reuse unaffected untracked
+  and ignored entries separately across whole-tree queries or repeated
+  queries with the same supported pathspec. It still
+  decides when to collapse a directory or reopen a previously ignored
+  one. Porcelain output, NUL separators and `--no-renames` leave both
+  tracked and directory reuse available.
   A whole-worktree `status` that shows untracked files and omits
   ignored files can ask the helper to prepare directory records too.
   With `core.fscache=true`, `core.fsmonitor=false` and parallel index
@@ -229,8 +235,11 @@ normal cache service resumes.
   require opening directories that the default view collapsed.
   With FSCache and index preload enabled, a cold `status` or
   `ls-files` listing can prefetch directory entries in parallel.
-  Narrow queries can skip prefetch. A worktree change stops
-  speculation and Git continues the walk.
+  A broad matching glob or an `ls-files` listing can also prefetch
+  during a rebuild. Those listings are private to the current walk.
+  Narrow queries can skip prefetch. After a change, only independently
+  watched, unchanged branches can still supply directory listings.
+  Git reads any other directories itself.
 - **Index entries.** An index listing such as `ls-files --stage` can
   load the index into the service. A later `git show :README.md`,
   `git cat-file -s :README.md` or `git rev-parse :README.md` can look up
@@ -673,7 +682,11 @@ Check `kind`, `command` and `reason` together.
 - For `gap`, `command=watch` indicates a loss of monitoring
   coverage. Check `gap` and `gapDetail` for the cause and `gapPhase` for
   the check that detected it. When available, `mixedParents` counts mixed
-  deletion parents. `usnStart` and `usnEnd` describe the journal range
+  deletion parents. For unmatched ReFS notifications, `late link`
+  details identify a failed history, parent, file identity or creation
+  notification check. A `late write` detail can also indicate an
+  incomplete capture, failed final checks or a time limit.
+  `usnStart` and `usnEnd` describe the journal range
   requested (exclusive end), updated to the range read before parent
   resolution. A journal reset can make these cursors incomparable.
   `usnReadMs` includes `usnResolveMs` spent resolving parents.
@@ -737,6 +750,11 @@ these times on a foreground, directory fill or rejection row.
 `untrackedCopied` counts encoded nodes whose verified records were
 reused. Subtract `prefetchUnused` from `prefetched` to see how many
 prefetched listings Git consumed. The report calls this `prefetchUsed`.
+`prefetchDetail` distinguishes a worktree change (`changed`), a change
+with independent branch watches (`scoped change`) and a failed watch
+(`watch error`). A change can leave all predictions usable or invalidate
+them all. Check the counts even when a detail is present. A missing
+detail on older versions says nothing about the cause of unused pages.
 For multiple walks, the foreground row counts visits across the command
 and describes the longest query by client time. The report's top-level
 median and P95 in each directory group measure the whole command.
