@@ -11,6 +11,7 @@ internal struct CommandActivity
 {
     internal ulong ElapsedNs, BeginNs, PublishNs;
     internal int TrackedHits, TrackedChecked, PreloadLstat, RefreshLstat, DirectoriesVisited, DirectoryHit;
+    internal FillTiming Directory;
 }
 
 // The front end can leave before the daemon has even opened its pipe.
@@ -25,6 +26,9 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     private static readonly string[] Triggers = ["", "cold start", "cold cache", "monitoring gap",
         "stat settings changed", "no clean entries", "manual", "idle timeout", "cache cleared",
         "snapshot expired"];
+
+    internal static string CommandName(int id) => (uint)id < Commands.Length ? Commands[id] : "other";
+    internal static bool IsCommand(string? name) => Commands.Contains(name);
 
     internal enum Phase : short { Slow, Bypass, Trigger, Recovery, Transition }
 
@@ -90,7 +94,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     internal static ForegroundSamples? Open(string name, bool create = false, Action<ActivityEntry>? log = null)
     {
         const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
-        string key = @"Local\" + name + ".samples-v1";
+        string key = @"Local\" + name + ".samples-v2";
         int size = HeaderBytes + Capacity * sizeof(Row);
         MemoryMappedFile? map = null;
         MemoryMappedViewAccessor? view = null;
@@ -193,8 +197,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             _ => null
         };
         if (reason == null) return null;
-        string command = (uint)row.Command < Commands.Length ? Commands[row.Command] : "other";
-        return new ActivityEntry("foreground", command, Ms(data.ElapsedNs), reason)
+        var entry = new ActivityEntry("foreground", CommandName(row.Command), Ms(data.ElapsedNs), reason)
         {
             TimeUtc = new(row.Finished, DateTimeKind.Utc), ClientPid = row.Pid,
             RebuildId = tag.Id > 0 ? tag.Id : null, TriggerPid = Count(tag.Owner) is > 0 ? tag.Owner : null,
@@ -205,6 +208,8 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             DirectoriesVisited = Count(data.DirectoriesVisited),
             DirectoryHit = data.DirectoryHit is 0 or 1 ? data.DirectoryHit == 1 : null
         };
+        entry.DirectoryWork(data.Directory, data.ElapsedNs);
+        return entry;
 
         static int? Count(int value) => value < 0 ? null : value;
         static double Ms(ulong ns) => Math.Round(ns / 1_000_000d, 3);

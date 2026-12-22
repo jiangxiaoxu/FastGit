@@ -121,12 +121,21 @@ internal static class LogCommand
 			!value.TryGetInt64(out long count) || count < 0)
 			return null;
 		if (name == "rebuildId") return count > 0 ? count : null;
+		if (name == "prefetchUnused") return count <= Counter(entry, "prefetched") ? count : null;
+		if (name == "untrackedCopied") return count <= Counter(entry, "untrackedEncoded") ? count : null;
 		return count <= int.MaxValue || name is "generation" or "queueDrops" or "sampleDrops" or
 			"usnStart" or "usnEnd" ? count : null;
 	}
 
-	internal static decimal? Milliseconds(JsonElement entry, string name) =>
+	internal static int? ExitCode(JsonElement entry, string name) =>
 		entry.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
+		value.TryGetInt32(out int code) ? code : null;
+
+	internal static decimal? Milliseconds(JsonElement entry, string name) =>
+		entry.TryGetProperty(name, out var value) ? Milliseconds(value) : null;
+
+	private static decimal? Milliseconds(JsonElement value) =>
+		value.ValueKind == JsonValueKind.Number &&
 		value.TryGetDecimal(out decimal ms) && ms is >= 0 and <= long.MaxValue ? ms : null;
 
 	// New writers balance both totals in hundredths of a millisecond.
@@ -142,20 +151,30 @@ internal static class LogCommand
 
 	// Older events pass unknown fields through JSON unchanged. Only recognized, valid
 	// diagnostics belong in the human-readable fill summary.
-	private static bool? ValidFillField(JsonProperty field) => field.Name switch
+	private static bool? ValidFillField(JsonElement entry, JsonProperty field)
 	{
-		"trackedMode" => field.Value.ValueKind == JsonValueKind.String &&
-			field.Value.GetString() is "serial" or "direct" or "fscache",
-		"directoryRestore" => field.Value.ValueKind == JsonValueKind.String &&
-			field.Value.GetString() is "cold" or "restored" or "partial" or "scope" or
-				"untracked" or "nested" or "invalid",
-		"preloaded" => field.Value.ValueKind is JsonValueKind.True or JsonValueKind.False,
-		"pathspecItems" or "trackedHits" or "trackedChecked" or "directoriesVisited" or
-			"directoriesReused" or "checksReused" or "prefetched" or "untrackedCandidates" or
-			"untrackedHits" or "untrackedNodes" => field.Value.ValueKind == JsonValueKind.Number &&
-				field.Value.TryGetInt32(out int value) && value >= 0,
-		_ => null
-	};
+		var value = field.Value;
+		string? Text() => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+		return field.Name switch
+		{
+			"trackedMode" => Text() is "serial" or "direct" or "fscache",
+			"directoryRestore" => ActivityEntry.SafeDirectoryRestore(Text()) != null,
+			"directoryQuery" => ActivityEntry.SafeDirectoryQuery(Text()) != null,
+			"directoryDisplay" => ActivityEntry.SafeDirectoryDisplay(Text()) != null,
+			"directoryFallback" => ActivityEntry.SafeDirectoryFallback(Text()) != null,
+			"pathspecKind" => ActivityEntry.SafePathspecKind(Text()) != null,
+			"preloaded" or "directoryPrefix" or "directoryWritable" or "directoryUntracked" =>
+				value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+			"directoryPrepareMs" or "directoryPrefetchMs" or "directoryWalkMs" or "directoryHooksMs" or
+				"directoryEncodeMs" or "untrackedVerifyMs" or "untrackedEncodeMs" => Milliseconds(value) != null,
+			"prefetchUnused" or "untrackedCopied" => Counter(entry, field.Name) != null,
+			"pathspecItems" or "trackedHits" or "trackedChecked" or "directoriesVisited" or
+				"directoriesReused" or "checksReused" or "prefetched" or "untrackedCandidates" or
+				"untrackedHits" or "untrackedNodes" or "untrackedVerified" or "untrackedEncoded" =>
+					value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int count) && count >= 0,
+			_ => null
+		};
+	}
 
 	private static bool ValidWatchField(JsonElement entry, JsonProperty field) => field.Name switch
 	{
@@ -167,37 +186,45 @@ internal static class LogCommand
 		_ => true
 	};
 
-	// Foreground and rebuild rows have a closed schema. Validate fields
+	// Foreground, rebuild and service rows have a closed schema. Validate fields
 	// independently so a bad optional measurement cannot hide a good one.
 	private static bool ValidField(JsonElement entry, string? kind, JsonProperty field)
 	{
-		bool rebuild = kind == "rebuild", foreground = kind == "foreground";
+		bool rebuild = kind == "rebuild", foreground = kind == "foreground", service = kind == "service";
 		bool sample = rebuild || foreground;
+		bool job = sample || service && entry.TryGetProperty("reason", out var reason) &&
+			reason.ValueKind == JsonValueKind.String && reason.ValueEquals("started");
 		string name = field.Name;
 		var value = field.Value;
 		string? Text() => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 		return name switch
 		{
-			"rebuildId" => (sample || kind is "cache" or "reject" or "gap" or "bypass") && Counter(entry, name) != null,
+			"rebuildId" => (job || kind is "cache" or "reject" or "gap" or "bypass") && Counter(entry, name) != null,
 			"workerPid" => (rebuild || kind is "cache" or "reject") && Counter(entry, name) > 0,
-			"triggerPid" => sample && Counter(entry, name) > 0,
+			"triggerPid" => job && Counter(entry, name) > 0,
 			"trigger" => sample && ActivityEntry.SafeTrigger(Text()) != null,
+			"triggerKind" => rebuild && ActivityEntry.SafeTriggerKind(Text()) != null,
+			"triggerPlan" => rebuild && ActivityEntry.SafeTriggerPlan(Text()) != null,
+			"triggerCommand" => rebuild && ActivityEntry.SafeTriggerCommand(Text()) != null,
+			"serviceDetail" => service && ActivityEntry.SafeServiceDetail(Text()) != null,
 			"rebuildDetail" => rebuild && ActivityEntry.SafeRebuildDetail(Text()) != null,
-			"startupMs" or "workerMs" or "validationMs" => rebuild && Milliseconds(entry, name) != null,
-			"cleanEntries" or "directoryViews" => rebuild && Counter(entry, name) != null,
+			"workerExitCode" or "ownerExitCode" => rebuild && ExitCode(entry, name) != null,
+			"startupMs" or "workerMs" or "validationMs" or "firstVerifiedMs" => rebuild && Milliseconds(value) != null,
+			"cleanEntries" or "directoryViews" or "progressBatches" => rebuild && Counter(entry, name) != null,
 			"cacheBeginMs" or "cachePublishMs" => foreground && Milliseconds(entry, name) != null,
 			"preloadLstat" or "refreshLstat" => foreground && Counter(entry, name) != null,
 			"directoryHit" => foreground && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
-			_ when !sample => ActivityEntry.IsSafeRenewalField(entry, field) &&
-				ValidWatchField(entry, field) && ValidFillField(field) != false &&
+			_ when !sample && !service => ActivityEntry.IsSafeRenewalField(entry, field) &&
+				ValidWatchField(entry, field) && ValidFillField(entry, field) != false &&
 				(!Counters.Contains(name) || Counter(entry, name) != null),
 			"kind" => true,
 			"timeUtc" => value.ValueKind == JsonValueKind.String && value.TryGetDateTime(out _),
 			"version" => Text() is { } version && Version.TryParse(version, out var parsed) &&
 				parsed.ToString() == version,
-			"command" => rebuild ? Text() == "watch" :
+			"command" => rebuild || service ? Text() == "watch" :
 				Text() is { } command && ActivityEntry.SafeCommand(command) == command,
-			"reason" => rebuild ? Text() is "queued" or "started" or "completed" or "failed" or "cancelled" :
+			"reason" => service ? Text() is "started" or "stopped" :
+				rebuild ? Text() is "queued" or "started" or "completed" or "failed" or "cancelled" :
 				Text() is "rebuild trigger" or "rebuild in progress" or "rebuild during command" or
 					"after rebuild" or "slow command",
 			"pid" => Counter(entry, name) > 0,
@@ -205,9 +232,9 @@ internal static class LogCommand
 			"elapsedMs" => Milliseconds(entry, name) != null,
 			"queueMs" => rebuild && Milliseconds(entry, name) != null,
 			"journal" => rebuild && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
-			"indexEntries" or "generation" or "queueDrops" or "sampleDrops" => Counter(entry, name) != null,
-			"trackedHits" or "trackedChecked" or "directoriesVisited" => foreground && Counter(entry, name) != null,
-			_ => false
+			"indexEntries" or "generation" => !service && Counter(entry, name) != null,
+			"queueDrops" or "sampleDrops" => Counter(entry, name) != null,
+			_ => foreground && name != "trackedMode" && ValidFillField(entry, field) == true
 		};
 	}
 
@@ -232,6 +259,7 @@ internal static class LogCommand
 	private static string SampleSummary(JsonElement entry, string kind)
 	{
 		string time = "-", elapsed = "-", command = "-", reason = "";
+		string? rebuildId = null;
 		var details = new StringBuilder();
 		foreach (var field in entry.EnumerateObject())
 		{
@@ -245,14 +273,15 @@ internal static class LogCommand
 				case "elapsedMs": elapsed = text; break;
 				case "command": command = text; break;
 				case "reason": reason = text; break;
-				case "kind" or "version" or "rebuildId": break;
+				case "rebuildId": rebuildId = text; break;
+				case "kind" or "version": break;
 				default:
 					details.Append("  ").Append(field.Name).Append('=').Append(text);
 					break;
 			}
 		}
 		string line = $"{time}  {elapsed,7} ms  {kind} {command}" + (reason.Length == 0 ? "" : $"  {reason}");
-		if (Counter(entry, "rebuildId") is { } id) line += $"  rebuildId={id}";
+		if (rebuildId != null) line += $"  rebuildId={rebuildId}";
 		else if (kind == "rebuild" || reason is "rebuild trigger" or "rebuild in progress" or
 			"rebuild during command" or "after rebuild")
 			line += "  rebuildId=?";
@@ -272,7 +301,7 @@ internal static class LogCommand
 		}
 
 		string kind = Field("kind");
-		if (kind is "rebuild" or "foreground") return SampleSummary(entry, kind);
+		if (kind is "rebuild" or "foreground" or "service") return SampleSummary(entry, kind);
 		string reason = Field("reason", "");
 		string? detail = ActivityEntry.SafeGapDetail(Field("gapDetail"));
 		string? renewal = ActivityEntry.SafeRenewalDetail(
@@ -305,7 +334,7 @@ internal static class LogCommand
 					$"  fastGitTransferMs={t.Transfer}  fastGitPublishMs={t.Publish}";
 			if (kind == "reject" || reason is "cold fill" or "partial fill")
 				foreach (var field in entry.EnumerateObject())
-					if (ValidFillField(field) == true)
+					if (ValidFillField(entry, field) == true)
 						line += $"  {field.Name}={field.Value}";
 		}
 		else if (kind == "gap")

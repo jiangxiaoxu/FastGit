@@ -32,6 +32,7 @@ struct fscache {
 	HANDLE prefetch_watch;
 	volatile LONG prefetch_stop;
 	size_t prefetch_remaining;
+	int standalone;
 	int collect_file_ids;
 	HANDLE parent;
 	const struct fsentry *parent_list;
@@ -524,9 +525,9 @@ static int compare_prefetch(void *unused UNUSED, const struct fsentry *a,
 	return strcmp(a->dirent.d_name, b->dirent.d_name);
 }
 
-struct fscache *fscache_begin_prefetch(void)
+struct fscache *fscache_begin_prefetch(int standalone)
 {
-	struct fscache *cache = fscache_getcache();
+	struct fscache *cache;
 	HANDLE watch = FindFirstChangeNotificationW(L".", TRUE,
 		FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
 		FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
@@ -535,6 +536,15 @@ struct fscache *fscache_begin_prefetch(void)
 
 	if (watch == INVALID_HANDLE_VALUE)
 		return NULL;
+	/* A listing-only reader normally uses the native lstat and opendir.
+	 * Do not enable a process-wide FSCache just to lend it enumerations. */
+	if (standalone) {
+		CALLOC_ARRAY(cache, 1);
+		cache->standalone = 1;
+		mem_pool_init(&cache->mem_pool, 0);
+	} else {
+		cache = fscache_getcache();
+	}
 	cache->prefetch_watch = watch;
 	hashmap_init(&cache->prefetched, (hashmap_cmp_fn)compare_prefetch, NULL, 0);
 	return cache;
@@ -625,7 +635,36 @@ size_t fscache_end_prefetch(struct fscache *cache)
 	cache->prefetch_stop = 0;
 	cache->prefetch_remaining = 0;
 	hashmap_clear(&cache->prefetched);
+	if (cache->standalone) {
+		if (cache->mem_pool.mp_block)
+			mem_pool_discard(&cache->mem_pool, 0);
+		free(cache);
+	}
 	return unused;
+}
+
+static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *directory)
+{
+	struct fsentry *list;
+
+	if (!cache->prefetch_watch)
+		return NULL;
+	/* Never hide a rename between directories by lending an older page. */
+	if (prefetch_stopped(cache)) {
+		if (cache->prefetch_stop == -1)
+			trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed",
+					   cache->prefetch_remaining);
+		else
+			trace2_data_intmax("fastgit", NULL, "directory/prefetch_watch_error",
+					   cache->prefetch_stop);
+		FindCloseChangeNotification(cache->prefetch_watch);
+		cache->prefetch_watch = NULL;
+		return NULL;
+	}
+	list = hashmap_remove_entry(&cache->prefetched, directory, ent, NULL);
+	if (list)
+		cache->prefetch_remaining--;
+	return list;
 }
 #endif
 
@@ -709,24 +748,7 @@ static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 
 	/* create the directory listing */
 #ifdef WITH_FASTGIT
-	if (cache->prefetch_watch) {
-		/* A rename between directories must not be hidden by a listing
-		 * obtained before Git reached its source or destination. */
-		if (!prefetch_stopped(cache)) {
-			fse = hashmap_remove_entry(&cache->prefetched, directory, ent, NULL);
-			if (fse)
-				cache->prefetch_remaining--;
-		} else {
-			if (cache->prefetch_stop == -1)
-				trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed",
-						   cache->prefetch_remaining);
-			else
-				trace2_data_intmax("fastgit", NULL, "directory/prefetch_watch_error",
-						   cache->prefetch_stop);
-			FindCloseChangeNotification(cache->prefetch_watch);
-			cache->prefetch_watch = NULL;
-		}
-	}
+	fse = take_prefetched(cache, directory);
 #endif
 	if (!fse)
 		fse = fsentry_create_list(cache, directory, &dir_not_found, 0);
@@ -1076,6 +1098,42 @@ static int fscache_closedir(DIR *base_dir)
 	return 0;
 }
 
+static DIR *open_list(struct fsentry *list)
+{
+	fscache_DIR *dir = xmalloc(sizeof(*dir));
+
+	dir->base_dir.preaddir = fscache_readdir;
+	dir->base_dir.pclosedir = fscache_closedir;
+	dir->pfsentry = list;
+	return (DIR *)dir;
+}
+
+#ifdef WITH_FASTGIT
+DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname)
+{
+	struct heap_fsentry key;
+	struct fsentry *list;
+	size_t len = strlen(dirname);
+	wchar_t path[MAX_LONG_PATH];
+
+	if (len && is_dir_sep(dirname[len - 1]))
+		len--;
+	if (!len || len >= MAX_LONG_PATH)
+		return NULL;
+	/* The key omits the trailing slash, but dirent_opendir checks the
+	 * actual spelling before appending its wildcard. Preserve its errors. */
+	if (xutftowcs_path_ex(path, dirname, MAX_LONG_PATH, -1, MAX_PATH - 2,
+			       are_long_paths_enabled()) < 0)
+		return NULL;
+	fsentry_init(&key.u.ent, NULL, dirname, len);
+	list = take_prefetched(cache, &key.u.ent);
+	if (!list)
+		return NULL;
+	fsentry_addref(list);
+	return open_list(list);
+}
+#endif
+
 /*
  * Opendir replacement, uses a directory listing from the cache if enabled,
  * otherwise calls original dirent implementation.
@@ -1084,7 +1142,6 @@ DIR *fscache_opendir(const char *dirname)
 {
 	struct heap_fsentry key;
 	struct fsentry *list;
-	fscache_DIR *dir;
 	int len;
 	struct fscache *cache = fscache_getcache();
 
@@ -1104,12 +1161,7 @@ DIR *fscache_opendir(const char *dirname)
 	if (!list)
 		return NULL;
 
-	/* alloc and return DIR structure */
-	dir = (fscache_DIR*) xmalloc(sizeof(fscache_DIR));
-	dir->base_dir.preaddir = fscache_readdir;
-	dir->base_dir.pclosedir = fscache_closedir;
-	dir->pfsentry = list;
-	return (DIR*) dir;
+	return open_list(list);
 }
 
 struct fscache *fscache_getcache(void)

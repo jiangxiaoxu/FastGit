@@ -52,6 +52,8 @@ struct fastgit_listing {
 	relative_stat_fn relative_stat;
 	HANDLE root;
 	volatile LONG by_name, unverified;
+	SRWLOCK progress_lock;
+	int progress_failed;
 	struct tracked_entry *entries;
 	size_t alloc;
 	unsigned int full_nr, next_pos;
@@ -61,7 +63,7 @@ struct fastgit_listing {
 };
 
 static struct repository *requested;
-static int status_requested;
+static int status_requested, status_walk;
 static struct {
 	struct index_state *index;
 	struct cache_entry **entries;
@@ -86,7 +88,7 @@ void fastgit_enable_preload(struct repository *repo)
 {
 	if (fastgit_active) {
 		requested = repo;
-		status_requested = 0;
+		status_requested = status_walk = 0;
 	}
 }
 
@@ -94,6 +96,7 @@ void fastgit_enable_status_preload(struct repository *repo, int untracked)
 {
 	fastgit_enable_preload(repo);
 	status_requested = fastgit_active ? untracked : 0;
+	status_walk = fastgit_active;
 	memset(&preloaded, 0, sizeof(preloaded));
 }
 
@@ -276,7 +279,7 @@ static int bit_set(const struct fastgit_listing *scan, unsigned int pos)
 	return scan->view.hit && (scan->view.data[pos / 8] & (1u << (pos % 8)));
 }
 
-static int clean_hit(struct fastgit_listing *scan, unsigned int pos,
+static int verified_hit(const struct fastgit_listing *scan, unsigned int pos,
 		     const struct cache_entry *ce)
 {
 	struct index_state *istate = scan->index;
@@ -287,13 +290,46 @@ static int clean_hit(struct fastgit_listing *scan, unsigned int pos,
 	    (notified.entries == istate->cache && pos < notified.nr &&
 	     (notified.bits[pos / 8] & (1u << (pos % 8)))))
 		return 0;
+	return 1;
+}
+
+static int clean_hit(struct fastgit_listing *scan, unsigned int pos,
+		     const struct cache_entry *ce)
+{
+	if (!verified_hit(scan, pos, ce))
+		return 0;
 	scan->hits++;
 	return 1;
 }
 
-static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fscache,
-					 int untracked)
+/* Git owns the pathspec check and each thread counts its own hits. */
+int fastgit_borrow_clean(const struct fastgit_listing *scan, unsigned int pos,
+			 const struct cache_entry *ce, struct fastgit_lookup *lookup)
 {
+	if (!regular_entry(ce) || !verified_hit(scan, pos, ce))
+		return 0;
+	if (scan->warm_fscache) {
+		unsigned int len = ce_namelen(ce);
+
+		/* Git's first lstat in a parent loads the whole directory.
+		 * Keep one such lookup in this thread or an untracked walk
+		 * would have to fetch each skipped directory serially. */
+		while (len && ce->name[len - 1] != '/')
+			len--;
+		if (!lookup->warm_parent || lookup->warm_len != len ||
+		    memcmp(lookup->warm_parent, ce->name, len)) {
+			lookup->warm_parent = ce->name;
+			lookup->warm_len = len;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fscache,
+					 int untracked, int preload)
+{
+	static const unsigned char no_ticket[16];
 	DECLARE_PROC_ADDR(kernel32.dll, BOOL, WINAPI, GetFileInformationByName,
 			  LPCWSTR, int, void *, ULONG);
 	int saved_errno = errno;
@@ -323,12 +359,21 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	    are_wsl_compatible_mode_bits_enabled() || cfg->apply_sparse_checkout ||
 	    (istate->cache_changed & (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) ||
 	    !INIT_PROC_ADDR(GetFileInformationByName) ||
-	    !fastgit_cache_begin(istate, FASTGIT_TRACKED, key, sizeof(key), &view))
+	    !fastgit_cache_begin(istate, FASTGIT_TRACKED, key, sizeof(key), &view,
+				 preload && !fastgit_rebuild_key))
 		goto native;
 	if (view.hit &&
 	    (!view.data || view.len != DIV_ROUND_UP((size_t)istate->cache_nr, 8))) {
 		fastgit_cache_release(&view);
 		goto native;
+	}
+	if (view.hit && !memcmp(view.token, no_ticket, sizeof(no_ticket))) {
+		/* A worker's verified subset is read-only. Keep the native
+		 * preload for all other slots and do not request a directory
+		 * view or publish from this command. */
+		fastgit_rebuild_bypass = 1;
+		fastgit_active = fastgit_lfs_preview = 0;
+		trace2_data_intmax("fastgit", istate->repo, "rebuild_partial", 1);
 	}
 	CALLOC_ARRAY(scan, 1);
 	scan->index = istate;
@@ -339,8 +384,10 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	scan->use_fscache = use_fscache && (!scan->view.hit || !cfg->ignore_case);
 	scan->warm_fscache = use_fscache && !scan->use_fscache;
 	/* No leading-path result from before the ticket can certify a file. */
-	flush_fscache();
-	invalidate_lstat_cache();
+	if (!fastgit_rebuild_bypass) {
+		flush_fscache();
+		invalidate_lstat_cache();
+	}
 	errno = saved_errno;
 	return scan;
 
@@ -503,7 +550,7 @@ static void append_entry(struct fastgit_listing *scan, const struct tracked_entr
 static struct fastgit_listing *begin_serial(struct index_state *istate,
 					   unsigned int pathspec_items, int untracked)
 {
-	serial = begin_scan(istate, 0, untracked);
+	serial = begin_scan(istate, 0, untracked, 0);
 	if (!serial)
 		return NULL;
 	serial->view.fill.mode = FASTGIT_TRACKED_SERIAL;
@@ -532,11 +579,12 @@ static void finish_traversal(struct fastgit_listing *scan, uint64_t fastgit_ns)
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload,
-					     unsigned int *pending)
+					     unsigned int *pending,
+					     struct fastgit_listing **borrowed)
 {
 	struct fastgit_listing *scan;
 	struct bitmap *matches = NULL;
-	int use_fscache, untracked = status_requested;
+	int use_fscache, untracked = status_requested, walk = status_walk;
 
 	if (direct == istate)
 		direct = NULL;
@@ -547,7 +595,7 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		(!fastgit_rebuild_key || fastgit_rebuild_key[8]) &&
 		core_fscache && is_fscache_enabled(".") &&
 		fsm_settings__get_mode(istate->repo) == FSMONITOR_MODE_DISABLED;
-	status_requested = 0;
+	status_requested = status_walk = 0;
 	if (!istate->cache_nr)
 		return NULL;
 
@@ -566,7 +614,18 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		 * have started any preload workers. */
 		scan = begin_serial(istate, pathspec ? pathspec->nr : 0, untracked);
 	} else {
-		scan = begin_scan(istate, use_fscache, untracked);
+		scan = begin_scan(istate, use_fscache, untracked, 1);
+	}
+	if (scan && fastgit_rebuild_bypass) {
+		*borrowed = scan;
+		if (fsm_settings__get_mode(istate->repo) <= FSMONITOR_MODE_DISABLED) {
+			direct = NULL;
+			/* A pathspec or ignored listing is local to this Git.
+			 * Its rebuild plan intentionally has no directory key. */
+			scan->warm_fscache = use_fscache ||
+				(walk && core_fscache && is_fscache_enabled("."));
+		}
+		scan = NULL;
 	}
 	if (!scan) {
 		if (use_fscache && !fastgit_rebuild_key)
@@ -634,6 +693,42 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 int fastgit_preload_uses_fscache(const struct fastgit_listing *scan)
 {
 	return scan->use_fscache;
+}
+
+/* Each worker thread reports only its own completed, contiguous range.
+ * Coalesce busy ranges up to one bounded frame. The final publication
+ * includes all records and uses the original observation window. */
+unsigned int fastgit_progress_step(const struct fastgit_listing *scan)
+{
+	if (!fastgit_rebuild_key || !scan || scan->view.hit)
+		return 0;
+	return min(128u * 1024, max(16u * 1024, scan->nr / 32));
+}
+
+unsigned int fastgit_progress_preload(struct fastgit_listing *scan, unsigned int start,
+				      unsigned int end)
+{
+	struct tracked_entry *batch;
+	unsigned int added = 0;
+	int saved_errno = errno;
+
+	if (!TryAcquireSRWLockExclusive(&scan->progress_lock))
+		return start;
+	if (!scan->progress_failed) {
+		if (end - start > 128u * 1024)
+			start = end - 128u * 1024;
+		ALLOC_ARRAY(batch, end - start);
+		for (unsigned int i = start; i < end; i++)
+			if (has_id(scan->entries + i))
+				batch[added++] = scan->entries[i];
+		if (added && !fastgit_rebuild_progress(&scan->view, batch,
+						    st_mult(added, sizeof(*batch))))
+			scan->progress_failed = 1;
+		free(batch);
+	}
+	ReleaseSRWLockExclusive(&scan->progress_lock);
+	errno = saved_errno;
+	return end;
 }
 
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
@@ -751,6 +846,9 @@ void fastgit_end_serial(struct index_state *istate)
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count)
 {
+	unsigned int step = fastgit_progress_step(scan);
+	unsigned int next = step ? offset + step : UINT_MAX;
+	unsigned int reported = offset;
 	struct cache_def cache = CACHE_DEF_INIT;
 	struct fastgit_lookup lookup = { 0 };
 	int checked = 0, local_fscache = 0;
@@ -760,6 +858,10 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 	if (count > scan->nr - offset)
 		count = scan->nr - offset;
 	for (unsigned int i = offset; i < offset + count; i++) {
+		if (i == next) {
+			reported = fastgit_progress_preload(scan, reported, i);
+			next += step;
+		}
 		/* Direct workers normally need no cache. Create a thread-local
 		 * one only when a pending name requires Git's spelling check. */
 		if (core_fscache && !local_fscache &&

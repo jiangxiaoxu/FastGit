@@ -1609,9 +1609,12 @@ struct repository *repo UNUSED)
 
 #ifdef WITH_FASTGIT
 	s.fastgit_index_lock = &index_lock;
-	if (s.show_untracked_files != SHOW_NO_UNTRACKED_FILES &&
-	    !s.pathspec.nr && s.show_ignored_mode == SHOW_NO_IGNORED)
-		fastgit_enable_status_preload(the_repository, s.show_untracked_files);
+	/* Preserve the foreground FSCache warmup for every untracked walk.
+	 * Only a plain whole-tree query can also request a directory rebuild. */
+	if (s.show_untracked_files != SHOW_NO_UNTRACKED_FILES)
+		fastgit_enable_status_preload(the_repository,
+			!s.pathspec.nr && s.show_ignored_mode == SHOW_NO_IGNORED ?
+			s.show_untracked_files : SHOW_NO_UNTRACKED_FILES);
 	else
 		fastgit_enable_preload(the_repository);
 #endif

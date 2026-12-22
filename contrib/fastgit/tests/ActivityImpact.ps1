@@ -138,6 +138,77 @@ try {
 		$sample.timed -or $null -ne $sample.maxMs -or $null -ne $sample.cacheBegin.p95Ms -or $g.sampleDrops -ne 4294967296) {
 		throw 'Unexpected handling of missing, duplicated or malformed observations.'
 	}
+
+	# The same PID and rebuild ID can appear in other versions. A fill is
+	# not an additional foreground sample, even if its query fields match.
+	@'
+{"version":"0.5.29","kind":"foreground","reason":"rebuild in progress","rebuildId":1,"command":"status","elapsedMs":600,"directoriesVisited":100}
+{"version":"0.5.30","kind":"gap","pid":4,"generation":1}
+{"version":"0.5.30","kind":"service","command":"watch","pid":4,"reason":"started","serviceDetail":"cold start","rebuildId":1}
+{"version":"0.5.30","kind":"service","command":"watch","pid":4,"reason":"started","serviceDetail":"cold start","rebuildId":3}
+{"version":"0.5.30","kind":"cache","command":"directory","pid":4,"generation":2,"workerPid":5,"reason":"cold fill","elapsedMs":10000,"directoryQuery":"status","directoryWalkMs":9999}
+{"version":"0.5.30","kind":"foreground","reason":"rebuild in progress","rebuildId":1,"command":"status","elapsedMs":501,"trackedHits":30,"trackedChecked":3,"preloadLstat":2,"refreshLstat":0,"directoryQuery":"status","directoryDisplay":"normal","directoryFallback":"dirty path","pathspecKind":"glob","directoryRestore":"partial","directoryWritable":true,"directoryPrefix":false,"directoryUntracked":true,"directoryWalkMs":100,"directoryPrepareMs":40,"untrackedVerifyMs":37.5,"directoryHooksMs":10,"directoryEncodeMs":50,"untrackedEncodeMs":45,"directoriesVisited":1,"directoriesReused":20,"untrackedVerified":70,"untrackedEncoded":75}
+{"version":"0.5.30","kind":"foreground","reason":"rebuild in progress","rebuildId":1,"command":"status","elapsedMs":701,"trackedHits":0,"trackedChecked":5,"directoryHit":true,"directoryQuery":"status","directoryDisplay":"normal","directoryFallback":"dirty path","pathspecKind":"glob","directoryRestore":"partial","directoryWritable":true,"directoryPrefix":false,"directoryUntracked":true,"directoryWalkMs":0,"directoryPrepareMs":-1,"directoryEncodeMs":"private","directoriesVisited":0,"directoriesReused":2,"untrackedVerified":2147483648}
+{"version":"0.5.30","kind":"foreground","reason":"slow command","command":"ls-files","elapsedMs":502,"directoryQuery":"ls-files","directoryFallback":"pathspec","pathspecKind":"exclude","directoryRestore":"scope","directoryDisplay":"private","directoryPrefix":"private","directoryUntracked":false}
+{"version":"0.5.30","kind":"foreground","reason":"slow command","command":"status","directoryQuery":"private","directoryWalkMs":1234}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"queued","rebuildId":1,"trigger":"cold start","triggerKind":"tracked","triggerCommand":"status","triggerPlan":"normal","progressBatches":0}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"queued","rebuildId":2,"triggerKind":"private","triggerCommand":"private","triggerPlan":"private","progressBatches":0,"workerExitCode":2147483648}
+'@ | Set-Content -LiteralPath $raw
+	$json = & $measure -Path $raw
+	$report = $json | ConvertFrom-Json
+	$old, $g = $report.groups
+	if ($json -match 'private' -or $report.skippedLines -or $old.foregroundDirectories.Count -or
+		$old.foreground[0].unlinked -ne 1 -or $g.foregroundDirectories.Count -ne 2 -or
+		$g.service[0].serviceDetail -ne 'cold start' -or $g.service[0].events -ne 2 -or
+		$g.service[0].withRebuildId -ne 2 -or $g.service[0].unlinked -ne 1 -or $g.rebuilds.queuedOnly -ne 1 -or
+		$g.nextFills -or $g.missingIdentity -or $g.workerFills -ne 1) {
+		throw 'Unexpected classification, service boundary or exposure of private labels.'
+	}
+	$hot, $bypass = $g.foregroundDirectories
+	if ($hot.samples -ne 2 -or $hot.medianMs -ne 601 -or $hot.p95Ms -ne 701 -or $hot.pathspecKind -ne 'glob' -or
+		$hot.directoryFallback -ne 'dirty path' -or $hot.directoryRestore -ne 'partial' -or
+		!$hot.directoryWritable -or $hot.directoryPrefix -ne $false -or !$hot.directoryUntracked -or
+		$hot.directoryWalk.timed -ne 2 -or $hot.directoryWalk.medianMs -ne 50 -or $hot.directoryWalk.p95Ms -ne 100 -or
+		$hot.directoryPrepare.timed -ne 1 -or $hot.directoryPrepare.maxMs -ne 40 -or $hot.untrackedVerify.medianMs -ne 37.5 -or
+		$hot.directoryHooks.p95Ms -ne 10 -or $hot.directoryEncode.p95Ms -ne 50 -or $hot.untrackedEncode.p95Ms -ne 45 -or
+		$hot.directoriesVisited -ne 1 -or $hot.directoriesReused -ne 22 -or $hot.untrackedVerified -ne 70 -or
+		$hot.untrackedEncoded -ne 75 -or $bypass.command -ne 'ls-files' -or $bypass.pathspecKind -ne 'exclude' -or
+		$bypass.directoryWalk.timed -or $null -ne $bypass.directoriesVisited -or $null -ne $bypass.directoryPrefix) {
+		throw 'Unexpected command and directory timing or work counts.'
+	}
+	$s = $g.foreground[0]
+	$done = $g.rebuilds.outcomes | Where-Object reason -EQ completed
+	$missing = $g.rebuilds.outcomes | Where-Object reason -EQ 'missing end'
+	if ($s.trackedSamples -ne 2 -or $s.trackedReused -ne 1 -or $s.reused -ne 2 -or $s.trackedHits -ne 30 -or
+		$s.trackedChecked -ne 8 -or $s.preloadLstat -ne 2 -or $s.refreshLstat -ne 0 -or $s.trigger -ne 'cold start' -or
+		$done.triggerKind -ne 'tracked' -or $done.triggerCommand -ne 'status' -or $done.triggerPlan -ne 'normal' -or
+		$done.progressBatches -ne 2 -or $done.firstVerified.timed -ne 1 -or $done.firstVerified.p95Ms -ne 180 -or
+		$done.ownerExitCode -ne -1 -or $done.workerExitCode -ne 0 -or $missing.progressBatches -ne 0 -or
+		$null -ne $missing.workerExitCode -or $missing.firstVerified.timed) {
+		throw 'Unexpected concurrent tracked reuse, progress or outcome attribution.'
+	}
+
+	@'
+{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryPrepareMs":10,"directoryPrefetchMs":2,"prefetched":10,"prefetchUnused":4,"untrackedEncoded":15,"untrackedCopied":9}
+{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryPrefetchMs":0,"prefetched":9,"prefetchUnused":0,"untrackedEncoded":0,"untrackedCopied":0}
+{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","prefetched":44,"prefetchUsed":1000,"untrackedEncoded":1,"untrackedCopied":2}
+{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","prefetched":7,"prefetchUnused":9,"untrackedCopied":3}
+{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryDisplay":"all","prefetched":4,"prefetchUsed":4,"untrackedEncoded":4}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"cancelled","rebuildId":1,"rebuildDetail":"index unavailable"}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"cancelled","rebuildId":2,"rebuildDetail":"ticket invalidated"}
+'@ | Set-Content -LiteralPath $raw
+	$g = (& $measure -Path $raw | ConvertFrom-Json).groups[0]
+	$hot, $old = $g.foregroundDirectories
+	if ($hot.directoryPrefetch.timed -ne 2 -or $hot.directoryPrefetch.medianMs -ne 1 -or
+		$hot.directoryPrepare.p95Ms -ne 10 -or $hot.prefetchUsed -ne 15 -or $hot.prefetchUnused -ne 4 -or
+		$hot.untrackedEncoded -ne 16 -or $hot.untrackedCopied -ne 9 -or
+		$null -ne $old.prefetchUsed -or $null -ne $old.prefetchUnused -or $null -ne $old.untrackedCopied -or
+		$g.rebuilds.outcomes.rebuildDetail -notcontains 'index unavailable' -or
+		$g.rebuilds.outcomes.rebuildDetail -notcontains 'ticket invalidated') {
+		throw 'Unexpected prefetch use, copied nodes or cancellation details.'
+	}
 } finally {
 	[IO.File]::Delete($events)
 	[IO.File]::Delete($raw)

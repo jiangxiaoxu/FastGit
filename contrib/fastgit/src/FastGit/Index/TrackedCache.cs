@@ -96,7 +96,8 @@ internal sealed class TrackedCache
 
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
         IReadOnlyList<PathChange>? concurrent = null,
-        ReadOnlySpan<byte> revoked = default, bool singleLink = true, bool win32Names = false)
+        ReadOnlySpan<byte> revoked = default, bool singleLink = true, bool win32Names = false,
+        bool progress = false)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
@@ -151,7 +152,9 @@ internal sealed class TrackedCache
             Clear(position);
         }
 
-        verified.EnsureCapacity(Math.Min(ids.Length, Count + data.Length / RecordSize));
+        // A full worker scan is already in flight. Grow the reverse map
+        // once, instead of reallocating it after every small preview.
+        verified.EnsureCapacity(progress ? ids.Length : Math.Min(ids.Length, Count + data.Length / RecordSize));
         HashSet<UInt128>? collisions = null;
         for (int i = 0; i < data.Length; i += RecordSize)
         {

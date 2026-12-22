@@ -759,6 +759,8 @@ function Test-ScopedRefresh([string]$Repo) {
 	}
 	$roots = '--', 'Source', 'Plugins'
 	$glob = '--', ':(glob)**/*.cpp'
+	$icase = '--', ':(icase,glob)sOuRcE/**/*.CpP'
+	$exclude = $roots + ':(exclude)Plugins'
 	$normal = $status + '-unormal'
 	$all = $status + '-uall'
 	$folded = $others + '--directory', '--no-empty-directory'
@@ -771,6 +773,10 @@ function Test-ScopedRefresh([string]$Repo) {
 		@{ Command = $others + $roots; Checks = $false }
 		@{ Command = $normal + $glob; Checks = $false }
 		@{ Command = $others + $glob; Checks = $false }
+		@{ Command = $normal + $icase; Checks = $false }
+		@{ Command = $others + $icase; Checks = $false }
+		@{ Command = $normal + $exclude; Checks = $true }
+		@{ Command = $others + $exclude; Checks = $false }
 		@{ Command = $others + '--', ':(top,glob)Source/**/*.cpp'; Checks = $false }
 		@{ Command = $others + '--', ':(literal)Source/'; Checks = $false }
 	)
@@ -826,6 +832,9 @@ function Test-ScopedRefresh([string]$Repo) {
 	Assert-Listing $command 'Source/Hotfix/\0'
 	[File]::Delete("$repo/Source/Hotfix/d1/visible")
 	Assert-Listing $command 'Source/Hotfix/\0'
+	# Plugins/ stays excluded while the new rule exposes a formerly ignored leaf.
+	Assert-Listing ($normal + $exclude) '\? Source/Hotfix/\0'
+	Assert-Listing ($others + $exclude) 'Source/Hotfix/d8/ignore\.tmp\0'
 	[File]::Delete("$repo/Source/Hotfix/d8/.gitignore")
 	$before = Read-Checked ($normal + $roots)
 

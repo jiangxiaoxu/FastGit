@@ -106,14 +106,18 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     }
 
     internal Ticket? Take(int pid, Guid token,
-        out HashSet<UInt128> changed, out List<PathChange> delta)
+        out HashSet<UInt128> changed, out List<PathChange> delta, bool progress = false)
     {
-        if (!Owns(pid, token) || !pending.Remove(token, out var item))
+        // A worker can report disjoint batches from several threads.
+        // Every one needs the whole history since the original Begin,
+        // including events preceding a different thread's first stat.
+        if (!Owns(pid, token) || !pending.TryGetValue(token, out var item))
         {
             changed = [];
             delta = [];
             return null;
         }
+        if (!progress) pending.Remove(token);
         int files = 0, paths = 0;
         for (var batch = item.From; batch != null; batch = batch.Next)
         {

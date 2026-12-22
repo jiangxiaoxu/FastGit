@@ -226,6 +226,106 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
+	public void ServiceAndRebuildEventsRetainSignedExitCodesAndMeasuredZeroes()
+	{
+		ActivityEntry[] events =
+		[
+			new("service", "watch", 0, "started") { ServiceDetail = "cold start", TriggerPid = 21, RebuildId = 1 },
+			new("rebuild", "watch", 12, "failed")
+			{
+				RebuildId = 1, TriggerKind = "tracked", TriggerPlan = "tracked only",
+				TriggerCommand = ForegroundSamples.CommandName(2), WorkerExitCode = -1073741819,
+				OwnerExitCode = 0, ProgressBatches = 2, FirstVerifiedMs = 0
+			},
+			new("service", "watch", 13, "stopped") { ServiceDetail = "retire" }
+		];
+		var lines = events.Select(e => JsonSerializer.Serialize(e, ActivityJson.Default.ActivityEntry)).ToArray();
+		Assert.Equal(string.Join('\n', lines) + "\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
+		var rows = LogCommand.Format(lines, LogFormat.Text).Utf8.TrimEnd().Split('\n');
+		Assert.Contains("service watch  started", rows[0]);
+		Assert.Contains("serviceDetail=cold start", rows[0]);
+		Assert.Contains("rebuildId=1", rows[0]);
+		Assert.Contains("triggerPid=21", rows[0]);
+		Assert.Contains("triggerKind=tracked", rows[1]);
+		Assert.Contains("triggerPlan=tracked only", rows[1]);
+		Assert.Contains("triggerCommand=ls-files", rows[1]);
+		Assert.Contains("workerExitCode=-1073741819", rows[1]);
+		Assert.Contains("ownerExitCode=0", rows[1]);
+		Assert.Contains("progressBatches=2", rows[1]);
+		Assert.Contains("firstVerifiedMs=0", rows[1]);
+		Assert.Contains("service watch  stopped", rows[2]);
+		Assert.Contains("serviceDetail=retire", rows[2]);
+		Assert.DoesNotContain("rebuildId", rows[2]);
+	}
+
+	[Fact]
+	public void PrefetchAndCopyCountsNeedAValidTotalOnTheSameRow()
+	{
+		string[] lines =
+		[
+			"""{"kind":"foreground","prefetchUnused":0,"untrackedCopied":4}""",
+			"""{"kind":"cache","reason":"partial fill","prefetched":2,"prefetchUnused":3,"untrackedEncoded":3,"untrackedCopied":4}""",
+			"""{"kind":"foreground","prefetched":2,"untrackedEncoded":3}""",
+			"""{"kind":"foreground","prefetchUnused":2,"untrackedCopied":3,"prefetched":2,"untrackedEncoded":3}"""
+		];
+		string[] expected =
+		[
+			"""{"kind":"foreground"}""",
+			"""{"kind":"cache","reason":"partial fill","prefetched":2,"untrackedEncoded":3}""",
+			lines[2], lines[3]
+		];
+		Assert.Equal(string.Join('\n', expected) + "\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
+		Assert.Equal(LogCommand.Format(expected, LogFormat.Text).Utf8, LogCommand.Format(lines, LogFormat.Text).Utf8);
+	}
+
+	[Theory]
+	[InlineData("index unavailable")]
+	[InlineData("ticket invalidated")]
+	public void CancelledRebuildsKeepTheInvalidationCause(string detail)
+	{
+		var entry = new ActivityEntry("rebuild", "watch", 12, "cancelled") { RebuildDetail = detail };
+		string line = JsonSerializer.Serialize(entry, ActivityJson.Default.ActivityEntry);
+		Assert.Contains($"rebuildDetail={detail}", LogCommand.Format([line], LogFormat.Text).Utf8);
+		Assert.Equal(line + "\n", LogCommand.Format([line], LogFormat.JsonLines).Utf8);
+		Assert.Null(ActivityEntry.SafeRebuildDetail(detail + " private"));
+	}
+
+	[Fact]
+	public void InvalidDirectoryAndLifecycleFieldsCannotLeakThroughAnyLogFormat()
+	{
+		const string query = """
+			{"kind":"foreground","command":"status","reason":"slow command","directoryQuery":"status",
+			 "directoryDisplay":"private","directoryFallback":"private","pathspecKind":"glob private",
+			 "directoryPrefix":1,"directoryWritable":"true","directoryUntracked":null,
+			 "directoryWalkMs":-1,"directoryPrepareMs":1e40,"directoryHooksMs":"private",
+			 "directoryEncodeMs":0,"directoryPrefetchMs":"private","untrackedVerifyMs":[],"untrackedEncodeMs":{},
+			 "untrackedVerified":-1,"untrackedEncoded":2147483648,"triggerKind":"tracked"}
+			""";
+		string[] lines =
+		[
+			query, query.Replace("foreground", "cache").Replace("slow command", "partial fill"),
+			"""
+			{"kind":"rebuild","triggerKind":"tracked private","triggerPlan":"all private","triggerCommand":"add",
+			 "workerExitCode":2147483648,"ownerExitCode":-2147483649,"firstVerifiedMs":-1,
+			 "progressBatches":0.5,"serviceDetail":"start"}
+			""",
+			"""
+			{"kind":"service","reason":"failed","command":"diff","serviceDetail":"start private",
+			 "rebuildId":1,"triggerCommand":"status","workerExitCode":0,"note":"private"}
+			"""
+		];
+		string[] expected =
+		[
+			"""{"kind":"foreground","command":"status","reason":"slow command","directoryQuery":"status","directoryEncodeMs":0}""",
+			"""{"kind":"cache","command":"status","reason":"partial fill","directoryQuery":"status","directoryEncodeMs":0}""",
+			"""{"kind":"rebuild"}""", """{"kind":"service"}"""
+		];
+		Assert.Equal(string.Join('\n', expected) + "\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
+		Assert.Equal($"[{string.Join(',', expected)}]\n", LogCommand.Format(lines, LogFormat.Json).Utf8);
+		Assert.Equal(LogCommand.Format(expected, LogFormat.Text).Utf8, LogCommand.Format(lines, LogFormat.Text).Utf8);
+	}
+
+	[Fact]
 	public void UntrustedSamplesLoseOnlyInvalidFieldsWithoutInventingLinksOrChecks()
 	{
 		string[] lines =

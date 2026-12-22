@@ -19,12 +19,87 @@ public sealed class RebuildTests
             Reports.Default.ServiceStats)!;
 
     [Fact]
+    public void IntermediateBatchesRetainEveryChangeFromTheOriginalTicket()
+    {
+        var fills = new CacheFills(historyBudget: 2048);
+        var token = fills.Begin(15, CacheKind.Tracked, "key", false);
+        fills.Observe(1u);
+        var first = new PathChange("one", ChangeKind.Modified);
+        var next = new PathChange("two", ChangeKind.Removed);
+        fills.Observe([first]);
+        Assert.Null(fills.Take(2, token, out _, out _, progress: true));
+        Assert.NotNull(fills.Take(15, token, out var ids, out var paths, progress: true));
+        Assert.True(ids.SetEquals([1u]));
+        Assert.Equal([first], paths);
+        fills.Observe(2u);
+        fills.Observe([next]);
+        Assert.NotNull(fills.Take(15, token, out ids, out paths, progress: true));
+        Assert.True(ids.SetEquals([1u, 2u]));
+        Assert.Equal([first, next], paths);
+        fills.Observe(3u);
+        Assert.NotNull(fills.Take(15, token, out ids, out paths));
+        Assert.True(ids.SetEquals([1u, 2u, 3u]));
+        Assert.Equal([first, next], paths);
+        Assert.Null(fills.Take(15, token, out _, out _, progress: true));
+
+        token = fills.Begin(15, CacheKind.Tracked, "key", false);
+        fills.Observe(1u);
+        Assert.NotNull(fills.Take(15, token, out _, out _, progress: true));
+        fills.Observe([new(new string('a', 1024), ChangeKind.Modified)]);
+        Assert.Null(fills.Take(15, token, out _, out _, progress: true));
+        Assert.Null(fills.Take(15, token, out _, out _));
+    }
+
+    [Fact]
+    public void ProgressRequiresTheWorkerAndNeverSuppliesAPublicationTicket() =>
+        RepositoryFixture.WithIndex((repo, view) =>
+        {
+            var query = Tracked(view) with { Command = 1 };
+            var encoded = CacheProtocol.Encode(query);
+            Assert.Equal((int)CacheKind.Tracked, System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(encoded));
+            Assert.Equal(0, query.Key[^1]);
+            var parsed = CacheProtocol.Decode(encoded);
+            Assert.Equal(1, parsed.Command);
+            Assert.Equal(query.Key, parsed.Key);
+            encoded[^1] = 10;
+            Assert.Throws<InvalidDataException>(() => CacheProtocol.Decode(encoded));
+            var batch = new CacheHeader((int)ServiceCommand.RebuildProgress, 20, Token: Guid.NewGuid());
+            Assert.True(batch.ValidRequest());
+            Assert.False((batch with { Token = default }).ValidRequest());
+            Assert.False((batch with { Extra = 1 }).ValidRequest());
+            Assert.False((batch with { Length = 0 }).ValidRequest());
+            Assert.False((batch with { Length = 19 }).ValidRequest());
+            Assert.False((batch with { Length = 5 * 1024 * 1024 }).ValidRequest());
+            var read = new CacheHeader((int)ServiceCommand.RebuildRead, encoded.Length);
+            Assert.True(read.ValidRequest());
+            Assert.False((read with { Token = batch.Token }).ValidRequest());
+            var bitmap = new CacheHeader(0, Length: 1, Hit: true, Sample: true);
+            Assert.False(bitmap.ValidReply(query));
+            Assert.True(bitmap.ValidReply(query, progress: true));
+            Assert.False((bitmap with { Sample = false }).ValidReply(query, progress: true));
+            Assert.False((bitmap with { Token = batch.Token }).ValidReply(query, progress: true));
+            Assert.False((bitmap with { Extra = 1 }).ValidReply(query, progress: true));
+            Assert.False((bitmap with { Length = 2 }).ValidReply(query, progress: true));
+            Assert.False(bitmap.ValidReply(view, progress: true));
+            Assert.Null(repo.BorrowProgress(1, query));
+            var regular = repo.Begin(1, query);
+            if (regular == null) return;
+            Assert.False(repo.Publish(1, regular.Token, new byte[20], [], progress: true));
+            using var incomplete = new MemoryStream(new byte[19]);
+            Assert.Throws<EndOfStreamException>(() => Service.ReceivePublish(repo, 1, incomplete,
+                batch with { Token = regular.Token }, default));
+            Assert.True(repo.Publish(1, regular.Token, new byte[20], []));
+            Assert.Null(repo.BorrowProgress(1, query));
+        });
+
+    [Fact]
     public void OneColdReaderSchedulesWorkAndAllOtherRequestsStayNative() =>
         RepositoryFixture.WithIndex((_, view) =>
         {
-            var tracked = Tracked(view);
+            var tracked = Tracked(view) with { Command = 1 };
             string name = Service.Id(view.Root, FileIdentity.At(view.Root)!.Value);
-            using var job = new Service.Rebuild(name);
+            var events = new List<ActivityEntry>();
+            using var job = new Service.Rebuild(name, log: events.Add);
             using var repo = new Repository(view.Root, rebuild: job);
             int owner = Environment.ProcessId;
             Assert.False(Service.Rebuild.Busy(name));
@@ -33,6 +108,14 @@ public sealed class RebuildTests
             Assert.False(job.Signal!.WaitOne(0));
             Assert.Null(job.Pid); // The caller still owns the foreground scan.
             Assert.True(Service.Rebuild.Busy(name));
+            Assert.False(Service.Rebuild.HasProgress(name));
+            Assert.Null(repo.BorrowProgress(owner + 1, tracked));
+            var queuedEvent = Assert.Single(events);
+            Assert.Equal("tracked", queuedEvent.TriggerKind);
+            Assert.Equal("status", queuedEvent.TriggerCommand);
+            Assert.Equal("all", queuedEvent.TriggerPlan);
+            Assert.Null(queuedEvent.OwnerExitCode);
+            Assert.Null(queuedEvent.WorkerExitCode);
             var seed = view with { Kind = CacheKind.Seed, Key = [] };
             var lookup = view with
             {
@@ -57,6 +140,8 @@ public sealed class RebuildTests
             Assert.False(job.Active);
             Assert.False(Service.Rebuild.Busy(name));
             Assert.Null(job.Signal);
+            Assert.Null(events[^1].FirstVerifiedMs);
+            Assert.Null(events[^1].ProgressBatches);
             Assert.Equal(1, job.Failed);
             Assert.Same(CacheReply.Rebuilding, repo.Begin(owner, tracked));
             Assert.Equal(2, job.Started);
@@ -142,7 +227,7 @@ public sealed class RebuildTests
             // A startup frame older than this process cannot hold the job.
             using var job = new Service.Rebuild(name, DateTime.UnixEpoch.ToFileTimeUtc(), events.Add);
             using var repo = new Repository(view.Root, rebuild: job);
-            var seed = view with { Kind = CacheKind.Seed, Key = [] };
+            var seed = view with { Kind = CacheKind.Seed, Key = [], Command = 2 };
             Assert.Same(CacheReply.Rebuilding, repo.Begin(Environment.ProcessId, seed));
             Assert.True(job.Signal!.WaitOne(0));
             if (replace)
@@ -154,7 +239,15 @@ public sealed class RebuildTests
             var done = Stats(repo, view);
             Assert.False(job.Active);
             Assert.False(Service.Rebuild.Busy(name));
-            Assert.All(events, e => Assert.Null(e.WorkerPid));
+            Assert.All(events, e =>
+            {
+                Assert.Null(e.WorkerPid);
+                Assert.Null(e.WorkerExitCode);
+                Assert.Null(e.OwnerExitCode);
+                Assert.Equal("seed", e.TriggerKind);
+                Assert.Equal("ls-files", e.TriggerCommand);
+                Assert.Equal("index only", e.TriggerPlan);
+            });
             Assert.Equal(["queued", "started", replace ? "failed" : "completed"], events.Select(e => e.Reason));
             Assert.Equal(0, done.CleanEntries + done.DirectoryViews);
             Assert.Equal(0, done.TrackedPublishes + done.DirectoryPublishes);

@@ -24,6 +24,65 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         UnauthorizedAccessException or NotSupportedException or InvalidDataException or
         ArgumentException or OverflowException;
 
+    private static string PrimaryKey(CacheRequest request)
+    {
+        // Keep the exact-name flag in byte 9. Direct Win32 and FSCache
+        // readers can share ASCII proofs, regardless of the rebuild plan.
+        Span<byte> primary = stackalloc byte[CacheProtocol.KeySize];
+        request.Key.AsSpan(0, primary.Length).CopyTo(primary);
+        if (request.Kind == CacheKind.Tracked) primary[8] = primary[10] = primary[11] = 0;
+        return Convert.ToHexString(primary);
+    }
+
+    // The only foreground operation allowed to read a worker's progress.
+    // It cannot attach a watch, reread an index, start a fill, or publish.
+    internal CacheReply? BorrowProgress(int pid, CacheRequest request)
+    {
+        if (pid <= 0 || request.Kind != CacheKind.Tracked || request.Root != root ||
+            rebuild is not { Active: true, Readable: true, Pid: int worker } job ||
+            watch is not { HasJournal: true } ||
+            layout == null || request.GitDir != layout.GitDir || request.CommonDir != layout.CommonDir ||
+            request.IndexPath != layout.IndexPath || version.Id.Volume != watch.RootIdentity.Volume ||
+            tracked is not { Count: > 0 } || statKey != PrimaryKey(request)) return null;
+        try
+        {
+            if (request.Version != version || checkIndex)
+            {
+                // A late reader alone is not evidence of a replacement.
+                // Confirm a new on-disk identity independently of Git.
+                if (!job.Published && FileIdentity.At(layout.IndexPath) is { } current && current != version.Id)
+                    job.RevokeTracked(this, "index unavailable");
+                return null;
+            }
+            // A short read must defer to the worker if a complete drain
+            // would be expensive. Never trust the event or an old snapshot.
+            bool drained = Drain(WatchRead.Lookup, pid);
+            if (!job.Published && !fills.Owns(worker, job.TrackedToken))
+            {
+                job.RevokeTracked(this, "ticket invalidated");
+                return null;
+            }
+            if (!drained) return null;
+            if (!CurrentIndex(layout))
+            {
+                if (!job.Published && !fills.Owns(worker, job.TrackedToken))
+                    job.RevokeTracked(this, "index unavailable");
+                return null;
+            }
+            if (!job.StableRoot()) return null;
+            if (request.Key[11] != 1) tracked.RequireGitSpelling();
+            if (tracked.Count == 0) return null;
+            trackedHits++;
+            return new(default, true, watch.VolumeFormat == "ReFS", tracked.Bitmap(), [], Job: job.Job);
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            Reset("cache read unavailable");
+            job.RevokeTracked(this, "ticket invalidated");
+            return null;
+        }
+    }
+
     public CacheReply? Begin(int pid, CacheRequest request, bool worker = false)
     {
         long start = Stopwatch.GetTimestamp();
@@ -79,15 +138,9 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 return new(default, existing, refs, [], []);
             }
 
-            // The source of a cold stat does not change Git's stat rules.
-            Span<byte> primary = stackalloc byte[CacheProtocol.KeySize];
-            request.Key.AsSpan(0, primary.Length).CopyTo(primary);
-            bool batch = request.Kind == CacheKind.Tracked && primary[8] == 1;
-            // Keep the exact-name flag in byte 9. Direct Win32 and
-            // FSCache readers can share the same bitmap for ASCII paths.
-            bool win32Names = request.Kind == CacheKind.Tracked && primary[11] == 1;
-            if (request.Kind == CacheKind.Tracked) primary[8] = primary[10] = primary[11] = 0;
-            string key = Convert.ToHexString(primary);
+            bool batch = request.Kind == CacheKind.Tracked && request.Key[8] == 1;
+            bool win32Names = request.Kind == CacheKind.Tracked && request.Key[11] == 1;
+            string key = PrimaryKey(request);
             byte[]? data;
             byte[] dirty = [];
             switch (request.Kind)
@@ -181,6 +234,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             }
             issued = Stopwatch.GetTimestamp();
             var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null, issued, win32Names);
+            if (worker && request.Kind == CacheKind.Tracked) rebuild!.TrackedToken = token;
             if (batch && data == null) StartPreload(token, pid, issued.Value);
             return new(token, data != null, refs, data ?? [], dirty,
                 Job: data == null ? default : rebuild?.TakeSample(request.Kind, key) ?? default);
@@ -229,15 +283,33 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
 
     internal void CancelFill(int pid, Guid token)
     {
-        if (fills.Cancel(pid, token)) preloads.Remove(token);
+        if (!fills.Cancel(pid, token)) return;
+        preloads.Remove(token);
+        if (rebuild?.TrackedToken == token) rebuild.WithdrawProgress();
     }
 
-    public bool Publish(int pid, Guid token, byte[] data, byte[] extra, FillTiming timing = default)
+    public bool Publish(int pid, Guid token, byte[] data, byte[] extra, FillTiming timing = default,
+        bool progress = false)
     {
         long publishing = Stopwatch.GetTimestamp();
         var pending = fills.Pending(pid, token);
         bool worker = rebuild?.Pid == pid;
         if (rebuild?.Active == true && !worker) return false;
+        // An external index on another volume would need a byte-for-byte
+        // read for every batch. Decline the preview, keep the full ticket.
+        if (progress)
+        {
+            if (!worker || rebuild!.Published || token == default || rebuild.TrackedToken != token)
+                return false;
+            if (pending == null)
+            {
+                rebuild.RevokeTracked(this, "ticket invalidated");
+                return false;
+            }
+            if (watch == null || version.Id.Volume != watch.RootIdentity.Volume ||
+                pending is not { Kind: CacheKind.Tracked, Hit: false } ||
+                extra.Length != 0 || data.Length is 0 or > CacheProtocol.ProgressLimit) return false;
+        }
         bool accepted = false;
         string source = "publish", reason = "stale fill";
         int? dropped = null;
@@ -249,7 +321,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             // Do not allow a concurrent Begin or a writer probe to consume
             // changes needed to verify this fill, including outside aliases.
             if (!Drain(WatchRead.Publish, pid) ||
-                fills.Take(pid, token, out var changed, out var delta) is not { } ticket)
+                fills.Take(pid, token, out var changed, out var delta, progress) is not { } ticket)
                 return false;
             source = Source(ticket.Kind);
             if (checkIndex ? !ReadIndex(layout, version, out _) : !CurrentIndex(layout))
@@ -263,8 +335,18 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
                     (extra.Length == 0 ? data.Length == 0 && (!worker || ticket.Hit) : !ticket.Hit) ||
-                    !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload, win32Names: ticket.Win32Names))
+                    !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload,
+                        win32Names: ticket.Win32Names, progress: progress))
                     return false;
+                if (worker && version.Id.Volume == watch!.RootIdentity.Volume)
+                    rebuild!.Verified(tracked.Count, final: !progress);
+                if (progress)
+                {
+                    // Intermediate batches authorize no directory handoff
+                    // and never count as a complete worker publication.
+                    accepted = true;
+                    return true;
+                }
                 if (ticket.Preload && preloads.TryGetValue(token, out var preload) &&
                     preload.Revoked == null) preload.Published = true;
                 if (worker) rebuild!.Published = true;
@@ -330,10 +412,16 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             if (!accepted)
             {
                 // An early rejection may not have reached Take.
-                if (pending != null) fills.Cancel(pid, token);
-                if (pending is { Preload: true } && preloads.TryGetValue(token, out var preload))
-                    preload.Revoked ??= "rejected";
+                if (!progress)
+                {
+                    if (pending != null) fills.Cancel(pid, token);
+                    if (rebuild?.TrackedToken == token) rebuild.WithdrawProgress();
+                    if (pending is { Preload: true } && preloads.TryGetValue(token, out var preload))
+                        preload.Revoked ??= "rejected";
+                }
                 Rejected(pid, source, reason, dropped, pending, publishing, timing);
+                if (progress && !fills.Owns(pid, token))
+                    rebuild!.RevokeTracked(this, reason == "index unavailable" ? reason : "ticket invalidated");
             }
         }
     }
@@ -362,6 +450,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     private void Reset(string reason, GapContext? gap = null, int? cleanBefore = null)
     {
         rebuild?.ClearSample();
+        rebuild?.WithdrawProgress();
         if (watch != null)
         {
             if (reason != "stopped")

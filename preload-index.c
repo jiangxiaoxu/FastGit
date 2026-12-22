@@ -49,7 +49,8 @@ struct thread_data {
 	int offset, nr;
 	int t2_nr_lstat;
 #ifdef WITH_FASTGIT
-	struct fastgit_listing *scan;
+	struct fastgit_listing *scan, *borrowed;
+	unsigned int borrowed_hits;
 	struct fastgit_lookup lookup;
 	uint64_t verify_ns, finished;
 #endif
@@ -67,6 +68,9 @@ static void *preload_thread(void *_data)
 	/* A rejected FSMN baseline still needs verification. Do that in
 	 * Git's preload workers instead of leaving every bit to refresh. */
 	int recheck = !p->scan && fastgit_direct_stat(index);
+	int step = fastgit_progress_step(p->scan);
+	int next = step ? p->nr - step : -1;
+	unsigned int reported = p->offset;
 
 	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
 		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
@@ -88,6 +92,15 @@ static void *preload_thread(void *_data)
 		struct stat st;
 #ifdef WITH_FASTGIT
 		unsigned char id[16];
+
+		if (nr == next) {
+			uint64_t start = getnanotime();
+
+			reported = fastgit_progress_preload(p->scan, reported,
+							    cep - index->cache - 1);
+			p->verify_ns += getnanotime() - start;
+			next -= step;
+		}
 #endif
 
 		if (ce_stage(ce))
@@ -115,6 +128,15 @@ static void *preload_thread(void *_data)
 		}
 		if (!ce_path_match(index, ce, &p->pathspec, NULL))
 			continue;
+#ifdef WITH_FASTGIT
+		if (p->borrowed && fastgit_borrow_clean(p->borrowed, cep - index->cache - 1,
+						      ce, &p->lookup)) {
+			ce_mark_uptodate(ce);
+			mark_fsmonitor_valid(index, ce);
+			p->borrowed_hits++;
+			continue;
+		}
+#endif
 		if (threaded_has_symlink_leading_path(&cache, ce->name, ce_namelen(ce)))
 			continue;
 		p->t2_nr_lstat++;
@@ -169,8 +191,9 @@ void preload_index(struct index_state *index,
 	int core_preload_index = 1;
 	unsigned int entries = index->cache_nr;
 #ifdef WITH_FASTGIT
-	struct fastgit_listing *scan;
+	struct fastgit_listing *scan, *borrowed = NULL;
 	unsigned int by_parent = 0;
+	unsigned int borrowed_hits = 0;
 	uint64_t last_finished = 0, verify_ns = 0;
 #endif
 
@@ -184,7 +207,8 @@ void preload_index(struct index_state *index,
 #ifdef WITH_FASTGIT
 	/* Even a serial foreground command can request a stat-only rebuild.
 	 * Never fall through to a second, unpublishable walk in the worker. */
-	scan = fastgit_begin_preload(index, pathspec, threads >= 2 || fastgit_rebuild_key, &entries);
+	scan = fastgit_begin_preload(index, pathspec, threads >= 2 || fastgit_rebuild_key,
+				     &entries, &borrowed);
 	if (fastgit_rebuild_key) {
 		if (!scan)
 			return;
@@ -243,6 +267,7 @@ void preload_index(struct index_state *index,
 		p->index = index;
 #ifdef WITH_FASTGIT
 		p->scan = scan;
+		p->borrowed = borrowed;
 #endif
 		if (pathspec)
 			copy_pathspec(&p->pathspec, pathspec);
@@ -263,6 +288,7 @@ void preload_index(struct index_state *index,
 		t2_sum_lstat += p->t2_nr_lstat;
 #ifdef WITH_FASTGIT
 		by_parent += p->lookup.by_name;
+		borrowed_hits += p->borrowed_hits;
 		/* Worker checks overlap. Charge only the checks on the last
 		 * worker to finish, preserving the wall time of the preload. */
 		if (p->finished > last_finished) {
@@ -277,6 +303,12 @@ void preload_index(struct index_state *index,
 		trace2_data_intmax("fastgit", index->repo, "tracked/by_parent", by_parent);
 	if (scan)
 		fastgit_end_preload(scan, t2_sum_lstat, verify_ns);
+	if (borrowed) {
+		fastgit_note_tracked(borrowed_hits, t2_sum_lstat);
+		trace2_data_intmax("fastgit", index->repo, "tracked/hits", borrowed_hits);
+		trace2_data_intmax("fastgit", index->repo, "tracked/checked", t2_sum_lstat);
+		fastgit_end_listing(borrowed);
+	}
 	fastgit_note_preload(t2_sum_lstat);
 #endif
 

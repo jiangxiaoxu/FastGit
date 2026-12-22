@@ -335,6 +335,12 @@ try {
 	}
 	$jobs = @($events | Where-Object kind -eq 'rebuild')
 	$samples = @($events | Where-Object kind -eq 'foreground')
+	$life = @($events | Where-Object { $_.kind -eq 'service' -and $_.pid -eq $hot.pid })
+	if (($life.reason -join ',') -ne 'started,stopped' -or
+		$life[0].serviceDetail -notin 'cold start', 'start' -or
+		$life[1].serviceDetail -ne 'stop' -or $life[1].elapsedMs -le 0) {
+		throw "Missing service lifetime for PID $($hot.pid). $life"
+	}
 	$ids = @{}
 	foreach ($generation in $owners.Keys) {
 		$owner = $owners[$generation]
@@ -342,13 +348,18 @@ try {
 		$sample = @($samples | Where-Object clientPid -eq $owner)
 		if (($phases.reason -join ',') -ne 'queued,started,completed' -or
 			$phases[0].rebuildId -le 0 -or $phases[0].pid -ne $hot.pid -or
+			$phases[0].triggerKind -ne 'tracked' -or $phases[0].triggerPlan -ne 'normal' -or
+			($phases[0].trigger -ne 'monitoring gap' -and $phases[0].triggerCommand -ne 'status') -or
 			$phases[1].workerPid -ne $phases[2].workerPid -or
+			$phases[2].workerExitCode -ne 0 -or $phases[2].progressBatches -ne 0 -or
 			$phases[2].generation -ne $generation -or
 			$phases[2].queueMs -ne $phases[1].elapsedMs -or
 			[math]::Abs($phases[2].queueMs + $phases[2].workerMs +
 				$phases[2].validationMs - $phases[2].elapsedMs) -gt 0.001 -or
 			$sample.Count -ne 1 -or $sample[0].reason -ne 'rebuild trigger' -or
 			$sample[0].command -ne 'status' -or $sample[0].triggerPid -ne $owner -or
+			$sample[0].directoryQuery -ne 'status' -or $sample[0].directoryFallback -ne 'rebuild' -or
+			$sample[0].directoryWalkMs -lt 0 -or $sample[0].directoryWalkMs -gt $sample[0].elapsedMs -or
 			$sample[0].cacheBeginMs -gt $sample[0].elapsedMs -or $sample[0].cachePublishMs -ne 0 -or
 			$sample[0].directoriesVisited -ne $triggers[$generation]['directories-visited'] -or
 			$sample[0].PSObject.Properties['trackedHits'] -or $sample[0].PSObject.Properties['trackedChecked']) {
@@ -367,6 +378,8 @@ try {
 		$values = $clients[$recoveredPid]
 		if ($reused.Count -ne 1 -or $reused[0].reason -ne 'after rebuild' -or
 			$reused[0].rebuildId -ne $ids[$hot.generation] -or !$reused[0].directoryHit -or
+			$reused[0].directoryRestore -ne 'restored' -or $reused[0].directoryPrepareMs -lt 0 -or
+			$reused[0].PSObject.Properties['directoryWalkMs'] -or
 			$reused[0].triggerPid -ne $owners[$hot.generation] -or
 			$reused[0].directoriesVisited -ne $values['directories-visited'] -or
 			($hot.journal -and ($reused[0].trackedHits -ne $values['tracked/hits'] -or
@@ -429,6 +442,14 @@ try {
 	$phases = 'gitMs', 'fastGitMs', 'fastGitClientMs', 'fastGitTransferMs', 'fastGitPublishMs'
 	$totals = @{}
 	foreach ($row in $fills) {
+		if ($row.command -eq 'directory' -and $row.directoryRestore -eq 'cold' -and
+			($row.directoryFallback -ne 'cold' -or $row.pathspecKind -ne 'none' -or
+				$row.directoryQuery -ne 'status' -or $row.directoryDisplay -ne 'normal' -or
+				$row.directoryWritable -or $row.directoryPrefix -or
+				[math]::Abs($row.directoryWalkMs - $row.gitMs) -gt 0.006 -or
+				$row.directoryPrepareMs + $row.directoryHooksMs + $row.directoryEncodeMs -gt $row.fastGitClientMs + 0.007)) {
+			throw "Invalid directory timing or query. $row"
+		}
 		$ms = @{}
 		foreach ($name in $phases + 'elapsedMs') {
 			if ($null -eq $row.$name -or $row.$name -lt 0) { throw "Invalid $name in $row" }
@@ -475,6 +496,10 @@ try {
 		$workerMs += [decimal]::Parse([string]$fill.elapsedMs, [Globalization.CultureInfo]::InvariantCulture)
 	}
 	if ($report.Stderr.Length -or $view.loggedEvents -ne $events.Count -or $view.timedFills -ne $fills.Count -or
+		$view.mixedVersions -or $view.versions.Count -ne 1 -or
+		($view.service.events | Measure-Object -Sum).Sum -ne $life.Count -or
+		($view.foregroundDirectories.samples | Measure-Object -Sum).Sum -ne
+			@($samples | Where-Object { $_.PSObject.Properties['directoryQuery'] }).Count -or
 		$view.workerFills -ne $workerFills.Count -or
 		[decimal]::Parse([string]$view.workerFillMs, [Globalization.CultureInfo]::InvariantCulture) -ne $workerMs -or
 		$view.rebuildEvents -ne $jobs.Count -or $view.foregroundEvents -ne $samples.Count -or
@@ -514,7 +539,7 @@ try {
 	}
 	# Normal differences never become command failures in the data log.
 	$errors = $events | Where-Object {
-		$_.kind -notin 'cache', 'gap', 'lock', 'invalidate', 'reject', 'bypass', 'rebuild', 'foreground' -or
+		$_.kind -notin 'cache', 'gap', 'lock', 'invalidate', 'reject', 'bypass', 'rebuild', 'foreground', 'service' -or
 			$_.reason -eq 'command failed' -or
 			($_.kind -eq 'foreground' -and $_.command -notin 'status', 'diff', 'update-index') -or
 			($_.kind -notin 'lock', 'foreground' -and $_.command -notin 'tracked', 'directory', 'index', 'watch', 'publish')

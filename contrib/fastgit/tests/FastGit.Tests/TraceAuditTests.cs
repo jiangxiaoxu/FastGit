@@ -87,6 +87,24 @@ public sealed class TraceAuditTests
     }
 
     [Fact]
+    public void RebuildProgressCountsOnlyActualTrackedReuse()
+    {
+        var result = TraceAudit.Read([
+            .. Start(), Data("rebuild_partial", 1), Data("tracked/hits", 9),
+            Data("tracked/checked", 7), Exit(),
+            .. Start("b"), Data("rebuild_partial", 1, sid: "b"), Exit("b")
+        ]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(2, result.Covered);
+        Assert.Equal(2, result.RebuildPartials);
+        Assert.Equal(0, result.RebuildBypasses);
+        Assert.Equal(1, result.TrackedBatches);
+        Assert.Equal(9, result.TrackedHits);
+        Assert.Equal(7, result.TrackedChecked);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), Data("rebuild_partial", 2), Exit()]).ExitCode);
+    }
+
+    [Fact]
     public void RebuildTransitionsCountCommandsAndPreserveEarlierReuse()
     {
         var result = TraceAudit.Read([

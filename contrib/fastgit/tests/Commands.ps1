@@ -130,16 +130,23 @@ function Get-FastGitTraceValue([string]$Path, [string]$Key) {
 function Assert-RebuildTrace([string]$Path) {
     $sid = $null
     $count = 0
+    $unexpected = $null
     foreach ($line in [IO.File]::ReadLines($Path)) {
         if (!$sid) { $sid = ($line | ConvertFrom-Json).sid }
         if (!$line.Contains('"fastgit"')) { continue }
         $event = $line | ConvertFrom-Json
         if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit') { continue }
+        # Native directory traversal now records its own fallback and hook
+        # time. Neither one claims a cache hit, a ticket or a publication.
+        if (($event.key -ceq 'directory/fallback' -and $event.value -eq 10) -or
+            ($event.key -ceq 'directory/hooks_us' -and [long]$event.value -ge 0)) { continue }
         if ($event.key -cne 'rebuild_bypass' -or $event.value -ne 1) {
-            throw "Unexpected FastGit data during native fallback in $Path. $line"
+            $unexpected ??= $line
+            continue
         }
         $count++
     }
+    if ($unexpected) { throw "Unexpected FastGit data during native fallback in $Path. $unexpected" }
     if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
 }
 

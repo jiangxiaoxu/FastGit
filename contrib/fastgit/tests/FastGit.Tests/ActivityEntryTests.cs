@@ -59,13 +59,17 @@ public sealed class ActivityEntryTests
     [InlineData("invalidate")]
     [InlineData("reject")]
     [InlineData("bypass")]
+    [InlineData("rebuild")]
+    [InlineData("service")]
     [InlineData("private-kind")]
     public void UntrustedNamesAndDetailsNeverReachTheLog(string kind)
     {
         var entry = new ActivityEntry(kind, "private-path", 1, "cold fill: private")
         {
             Gap = "USN parent open failed: 87 private",
-            GapDetail = "delete parent in scope: private"
+            GapDetail = "delete parent in scope: private",
+            TriggerKind = "tracked private", TriggerPlan = "private", TriggerCommand = "diff private",
+            ServiceDetail = "stop private"
         };
         string json = JsonSerializer.Serialize(entry, ActivityJson.Default.ActivityEntry);
         Assert.DoesNotContain("private", json);

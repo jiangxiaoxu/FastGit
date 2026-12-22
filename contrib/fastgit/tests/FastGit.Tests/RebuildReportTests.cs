@@ -8,6 +8,83 @@ public sealed class RebuildReportTests
 		JsonDocument.Parse(ActivityReport.Format(lines, lines.Length, true).Output);
 
 	[Fact]
+	public void SeparatesVersionsAndCountsOnlyObservedProgressAndTrackedReuse()
+	{
+		const string end = """
+			{"kind":"rebuild","version":"0.5.30","command":"watch","reason":"completed","rebuildId":1,
+			 "progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321}
+			""";
+		string[] lines =
+		[
+			"""
+			{"kind":"foreground","version":"0.5.29","command":"status","reason":"rebuild in progress",
+			 "rebuildId":1,"elapsedMs":601}
+			""",
+			"""{"kind":"service","command":"watch","version":"0.5.30","reason":"started","serviceDetail":"cold start","rebuildId":1}""",
+			"""{"kind":"service","command":"watch","version":"0.5.30","reason":"started","serviceDetail":"cold start","rebuildId":3}""",
+			"""
+			{"kind":"foreground","version":"0.5.30","command":"status","reason":"rebuild in progress",
+			 "rebuildId":1,"trackedHits":30,"trackedChecked":3,"preloadLstat":2,"refreshLstat":0}
+			""",
+			"""
+			{"kind":"foreground","version":"0.5.30","command":"status","reason":"rebuild in progress",
+			 "rebuildId":1,"trackedHits":0,"trackedChecked":5,"directoryHit":true}
+			""",
+			end, end,
+			"""
+			{"kind":"rebuild","version":"0.5.30","command":"watch","reason":"queued","rebuildId":1,
+			 "trigger":"cold start","triggerKind":"tracked","triggerCommand":"status","triggerPlan":"normal",
+			 "progressBatches":0}
+			""",
+			"""
+			{"kind":"rebuild","version":"0.5.30","command":"watch","reason":"queued","rebuildId":2,
+			 "triggerKind":"private","triggerCommand":"private","triggerPlan":"private",
+			 "progressBatches":0,"workerExitCode":2147483648}
+			"""
+		];
+		using var doc = Report(lines);
+		var root = doc.RootElement;
+		Assert.DoesNotContain("private", root.GetRawText());
+		var service = Assert.Single(root.GetProperty("service").EnumerateArray());
+		Assert.Equal("cold start", service.GetProperty("serviceDetail").GetString());
+		Assert.Equal(2, service.GetProperty("withRebuildId").GetInt32());
+		Assert.Equal(1, service.GetProperty("unlinked").GetInt32());
+		Assert.Equal(1, root.GetProperty("rebuilds").GetProperty("queuedOnly").GetInt32());
+		var samples = root.GetProperty("foreground");
+		Assert.Equal(2, samples.GetArrayLength());
+		Assert.Equal("0.5.29", samples[0].GetProperty("version").GetString());
+		Assert.Equal(1, samples[0].GetProperty("unlinked").GetInt32());
+		Assert.Equal(JsonValueKind.Null, samples[0].GetProperty("trackedHits").ValueKind);
+		var group = samples[1];
+		Assert.Equal("cold start", group.GetProperty("trigger").GetString());
+		Assert.Equal(2, group.GetProperty("trackedSamples").GetInt32());
+		Assert.Equal(1, group.GetProperty("trackedReused").GetInt32());
+		Assert.Equal(2, group.GetProperty("reused").GetInt32());
+		Assert.Equal(30, group.GetProperty("trackedHits").GetInt32());
+		Assert.Equal(8, group.GetProperty("trackedChecked").GetInt32());
+		Assert.Equal(2, group.GetProperty("preloadLstat").GetInt32());
+		Assert.Equal(0, group.GetProperty("refreshLstat").GetInt32());
+		var outcomes = root.GetProperty("rebuilds").GetProperty("outcomes");
+		Assert.Equal(2, outcomes.GetArrayLength());
+		Assert.Equal(0, outcomes[0].GetProperty("progressBatches").GetInt32());
+		Assert.Equal(JsonValueKind.Null, outcomes[0].GetProperty("workerExitCode").ValueKind);
+		var done = outcomes[1];
+		Assert.Equal("tracked", done.GetProperty("triggerKind").GetString());
+		Assert.Equal("status", done.GetProperty("triggerCommand").GetString());
+		Assert.Equal("normal", done.GetProperty("triggerPlan").GetString());
+		Assert.Equal(2, done.GetProperty("progressBatches").GetInt32());
+		Assert.Equal(1, done.GetProperty("firstVerified").GetProperty("timed").GetInt32());
+		Assert.Equal(180, done.GetProperty("firstVerified").GetProperty("p95Ms").GetDecimal());
+		Assert.Equal(0, done.GetProperty("workerExitCode").GetInt32());
+		Assert.Equal(-1, done.GetProperty("ownerExitCode").GetInt32());
+		var text = ActivityReport.Format(lines, 100, false).Utf8;
+		Assert.Contains("Tracked reuse 1/2 samples", text);
+		Assert.Contains("batches=2", text);
+		Assert.Contains("first verified P95=", text);
+		Assert.Contains("may still be running", text);
+	}
+
+	[Fact]
 	public void MatchesTasksByIdRegardlessOfOrderAndSeparatesForegroundTimeFromWorkerFills()
 	{
 		const string end = """

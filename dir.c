@@ -2353,6 +2353,14 @@ static int simplify_away(const char *path, int pathlen,
 	return 1;
 }
 
+#ifdef WITH_FASTGIT
+/* Predictions must obey Git's early pruning, including case folding. */
+int fastgit_may_visit(const char *path, int len, const struct pathspec *ps)
+{
+	return !simplify_away(path, len, ps);
+}
+#endif
+
 /*
  * This function tells us whether an excluded path matches a
  * list of "interesting" pathspecs. That is, whether a path matched
@@ -2981,7 +2989,12 @@ static int open_cached_dir(struct cached_dir *cdir,
 			return 0;
 	}
 	c_path = path->len ? path->buf : ".";
-	cdir->fdir = opendir(c_path);
+#ifdef WITH_FASTGIT
+	if (dir->internal.fastgit_listing_prefetch)
+		cdir->fdir = fscache_open_prefetched(dir->internal.fastgit_listing_prefetch, c_path);
+	if (!cdir->fdir)
+#endif
+		cdir->fdir = opendir(c_path);
 	if (!cdir->fdir) {
 #ifdef WITH_FASTGIT
 		if (dir->internal.fastgit)
@@ -3617,6 +3630,7 @@ int read_directory(struct dir_struct *dir, struct index_state *istate,
 	struct untracked_cache_dir *untracked;
 #ifdef WITH_FASTGIT
 	int restored;
+	struct fastgit_fill fallback = { 0 };
 #endif
 
 	trace2_region_enter("dir", "read_directory", istate->repo);
@@ -3636,7 +3650,7 @@ int read_directory(struct dir_struct *dir, struct index_state *istate,
 		 */
 		dir->untracked = NULL;
 #ifdef WITH_FASTGIT
-	restored = fastgit_load_directory(dir, istate, path, len, pathspec);
+	restored = fastgit_load_directory(dir, istate, path, len, pathspec, &fallback);
 	if (restored)
 		goto complete;
 	if (!dir->untracked)
@@ -3650,8 +3664,7 @@ int read_directory(struct dir_struct *dir, struct index_state *istate,
 #ifdef WITH_FASTGIT
 	fastgit_store_directory(dir);
 complete:
-	fastgit_note_directory(dir->internal.visited_directories, restored);
-	fastgit_clear_directory(dir);
+	fastgit_finish_directory(dir, restored, &fallback);
 #endif
 	emit_traversal_statistics(dir, istate->repo, path, len);
 

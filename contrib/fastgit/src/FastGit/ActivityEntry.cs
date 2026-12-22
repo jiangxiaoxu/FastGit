@@ -10,7 +10,7 @@ internal sealed class ActivityEntry(string kind, string command,
 {
     internal const int SlowMs = 500;
     public string Kind { get; } = kind is "cache" or "gap" or "lock" or
-        "invalidate" or "reject" or "bypass" or "rebuild" or "foreground" ? kind : "other";
+        "invalidate" or "reject" or "bypass" or "rebuild" or "foreground" or "service" ? kind : "other";
     public string Command { get; } = kind is "lock" or "foreground" ? SafeCommand(command) :
         IsDataCommand(command) ? command : "other";
     public double ElapsedMs { get; } = elapsedMs;
@@ -20,15 +20,33 @@ internal sealed class ActivityEntry(string kind, string command,
     public double? FastGitTransferMs { get; private set; }
     public double? FastGitPublishMs { get; private set; }
     public int? PathspecItems { get; private set; }
+    public string? PathspecKind { get; private set; }
     public string? TrackedMode { get; private set; }
     public int? TrackedHits { get; internal set; }
     public int? TrackedChecked { get; internal set; }
     public string? DirectoryRestore { get; private set; }
+    public string? DirectoryQuery { get; private set; }
+    public string? DirectoryDisplay { get; private set; }
+    public string? DirectoryFallback { get; private set; }
+    public bool? DirectoryPrefix { get; private set; }
+    public bool? DirectoryWritable { get; private set; }
+    public bool? DirectoryUntracked { get; private set; }
+    public double? DirectoryPrepareMs { get; private set; }
+    public double? DirectoryPrefetchMs { get; private set; }
+    public double? DirectoryWalkMs { get; private set; }
+    public double? DirectoryHooksMs { get; private set; }
+    public double? DirectoryEncodeMs { get; private set; }
+    public double? UntrackedVerifyMs { get; private set; }
+    public double? UntrackedEncodeMs { get; private set; }
+    public int? UntrackedVerified { get; private set; }
+    public int? UntrackedEncoded { get; private set; }
+    public int? UntrackedCopied { get; private set; }
     public int? DirectoriesVisited { get; internal set; }
     public int? DirectoriesReused { get; private set; }
     public int? ChecksReused { get; private set; }
     public bool? Preloaded { get; private set; }
     public int? Prefetched { get; private set; }
+    public int? PrefetchUnused { get; private set; }
     public int? UntrackedCandidates { get; private set; }
     public int? UntrackedHits { get; private set; }
     public int? UntrackedNodes { get; private set; }
@@ -42,8 +60,16 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? ClientPid { get; init; }
     public long? RebuildId { get; init; }
     public string? Trigger { get; init => field = SafeTrigger(value); }
+    public string? TriggerKind { get; init => field = SafeTriggerKind(value); }
+    public string? TriggerPlan { get; init => field = SafeTriggerPlan(value); }
+    public string? TriggerCommand { get; init => field = SafeTriggerCommand(value); }
     public int? TriggerPid { get; init; }
     public int? WorkerPid { get; init; }
+    public int? OwnerExitCode { get; init; }
+    public int? WorkerExitCode { get; init; }
+    public int? ProgressBatches { get; init; }
+    public double? FirstVerifiedMs { get; init; }
+    public string? ServiceDetail { get; init => field = SafeServiceDetail(value); }
     public string? RebuildDetail { get; init => field = SafeRebuildDetail(value); }
     public double? StartupMs { get; init; }
     public double? WorkerMs { get; init; }
@@ -93,13 +119,14 @@ internal sealed class ActivityEntry(string kind, string command,
 
     internal void FillTime(FillTiming timing, TimeSpan beforePublish)
     {
-        FillWork(timing);
         // The ticket spans the response to Begin, local work, the return trip
         // and the final validation. Keep transmit and scheduling delays out
         // of the measured Git walk. Unknown timings stay absent in the log.
-        if (timing.ClientNs == 0 || timing.GitNs > timing.ClientNs ||
-            beforePublish.Ticks < 0 || timing.ClientNs > (ulong)beforePublish.Ticks * 100)
-            return;
+        bool measured = timing.ClientNs != 0 && timing.GitNs <= timing.ClientNs &&
+            beforePublish.Ticks >= 0 && timing.ClientNs <= (ulong)beforePublish.Ticks * 100;
+        if (Command == "directory") DirectoryWork(timing, measured ? timing.ClientNs : null);
+        else if (Command == "tracked") TrackedWork(timing);
+        if (!measured) return;
 
         // Round boundaries once, then subtract in hundredths of a millisecond.
         // Both subtotals must still add up in the serialized event.
@@ -115,53 +142,116 @@ internal sealed class ActivityEntry(string kind, string command,
         FastGitPublishMs = (total - before) / 100d;
     }
 
-    private void FillWork(FillTiming work)
+    private void TrackedWork(in FillTiming work)
     {
         if (work.Checked < 0 || work.Reused < 0) return;
-        if (Command == "tracked")
+        TrackedMode = work.Mode switch
         {
-            TrackedMode = work.Mode switch
-            {
-                FillMode.Serial => "serial",
-                FillMode.Direct => "direct",
-                FillMode.FsCache => "fscache",
-                _ => null
-            };
-            if (TrackedMode == null) return;
-            TrackedHits = work.Reused;
-            TrackedChecked = work.Checked;
-        }
-        else if (Command == "directory")
-        {
-            DirectoryRestore = work.Mode switch
-            {
-                FillMode.Cold => "cold",
-                FillMode.Restored => "restored",
-                FillMode.Partial => "partial",
-                FillMode.Scope => "scope",
-                FillMode.Untracked => "untracked",
-                FillMode.Nested => "nested",
-                FillMode.Invalid => "invalid",
-                _ => null
-            };
-            if (DirectoryRestore == null) return;
-            DirectoriesVisited = work.Checked;
-            DirectoriesReused = work.Reused;
-            if (work.ReusedChecks >= 0 && work.ReusedChecks <= work.Reused)
-                ChecksReused = work.ReusedChecks;
-            Preloaded = work.Flags.HasFlag(FillFlags.Preloaded);
-            if (work.Flags.HasFlag(FillFlags.Prefetch) && work.Prefetched >= 0)
-                Prefetched = work.Prefetched;
-            if (work.Flags.HasFlag(FillFlags.Untracked))
-            {
-                if (work.UntrackedCandidates >= 0) UntrackedCandidates = work.UntrackedCandidates;
-                if (work.UntrackedHits >= 0) UntrackedHits = work.UntrackedHits;
-                if (work.Flags.HasFlag(FillFlags.NativeUntracked) && work.UntrackedNodes >= 0)
-                    UntrackedNodes = work.UntrackedNodes;
-            }
-        }
-        else return;
+            FillMode.Serial => "serial",
+            FillMode.Direct => "direct",
+            FillMode.FsCache => "fscache",
+            _ => null
+        };
+        if (TrackedMode == null) return;
+        TrackedHits = work.Reused;
+        TrackedChecked = work.Checked;
         if (work.PathspecItems >= 0) PathspecItems = work.PathspecItems;
+    }
+
+    // A foreground row retains the counters from the entire command. Its
+    // directory query may have bypassed the cache before any timed work.
+    internal void DirectoryWork(in FillTiming work, ulong? limitNs)
+    {
+        var query = work.Query;
+        var flags = work.Flags;
+        if (query.HasFlag(FillQuery.Present) && (uint)query < 2 * (uint)FillQuery.Killed)
+        {
+            DirectoryQuery = query.HasFlag(FillQuery.Listing) ? "ls-files" : "status";
+            DirectoryDisplay = query.HasFlag(FillQuery.Killed) ? "killed" :
+                query.HasFlag(FillQuery.Matching) ? "matching" :
+                query.HasFlag(FillQuery.Ignored) ? "ignored" :
+                query.HasFlag(FillQuery.Collapsed) ? "normal" : "all";
+            DirectoryPrefix = query.HasFlag(FillQuery.Prefix);
+            DirectoryWritable = query.HasFlag(FillQuery.Writable);
+            DirectoryUntracked = query.HasFlag(FillQuery.HasUntracked);
+            if ((uint)work.Fallback - 1 < FallbackNames.Length)
+                DirectoryFallback = FallbackNames[(int)work.Fallback - 1];
+            if (work.PathspecItems >= 0)
+            {
+                PathspecItems = work.PathspecItems;
+                PathspecKind = work.PathspecItems == 0 ? "none" :
+                    query.HasFlag(FillQuery.Exotic) ? "other" :
+                    query.HasFlag(FillQuery.Exclude) ? "exclude" :
+                    query.HasFlag(FillQuery.ICase) ? "icase" :
+                    query.HasFlag(FillQuery.Glob) ? "glob" :
+                    query.HasFlag(FillQuery.Literal) ? "literal" : "plain";
+            }
+            DirectoryStages(work, limitNs);
+            if ((flags & (FillFlags.Prepare | FillFlags.Walk)) == 0) return;
+        }
+        else if (query != default || Kind == "foreground") return;
+
+        DirectoryRestore = work.Mode switch
+        {
+            FillMode.Cold => "cold",
+            FillMode.Restored => "restored",
+            FillMode.Partial => "partial",
+            FillMode.Scope => "scope",
+            FillMode.Untracked => "untracked",
+            FillMode.Nested => "nested",
+            FillMode.Invalid => "invalid",
+            _ => null
+        };
+        if (DirectoryRestore == null) return;
+        if (query == default && work.PathspecItems >= 0) PathspecItems = work.PathspecItems;
+        if (Kind != "foreground" && work.Checked >= 0) DirectoriesVisited = work.Checked;
+        if (work.Reused >= 0) DirectoriesReused = work.Reused;
+        if (work.ReusedChecks >= 0 && work.ReusedChecks <= work.Reused)
+            ChecksReused = work.ReusedChecks;
+        Preloaded = flags.HasFlag(FillFlags.Preloaded);
+        if (flags.HasFlag(FillFlags.Prefetch) && work.Prefetched >= 0)
+        {
+            Prefetched = work.Prefetched;
+            if (work.PrefetchUnused >= 0 && work.PrefetchUnused <= work.Prefetched)
+                PrefetchUnused = work.PrefetchUnused;
+        }
+        if (flags.HasFlag(FillFlags.Untracked))
+        {
+            if (work.UntrackedCandidates >= 0) UntrackedCandidates = work.UntrackedCandidates;
+            if (work.UntrackedHits >= 0) UntrackedHits = work.UntrackedHits;
+            if (flags.HasFlag(FillFlags.NativeUntracked) && work.UntrackedNodes >= 0)
+                UntrackedNodes = work.UntrackedNodes;
+        }
+    }
+
+    private void DirectoryStages(in FillTiming work, ulong? limitNs)
+    {
+        var flags = work.Flags;
+        double? Stage(FillFlags stage, ulong ns, ulong? parent = null) =>
+            flags.HasFlag(stage) && ns <= limitNs && (parent == null || ns <= parent)
+                ? Math.Round(ns / 1_000_000d, 3) : null;
+
+        DirectoryPrepareMs = Stage(FillFlags.Prepare, work.PrepareNs);
+        DirectoryWalkMs = Stage(FillFlags.Walk, work.GitNs);
+        DirectoryHooksMs = Stage(FillFlags.Hooks, work.HooksNs);
+        DirectoryEncodeMs = Stage(FillFlags.Encode, work.EncodeNs);
+
+        // A nested stage is part of its parent, but may have completed
+        // even if the enclosing operation was later abandoned.
+        DirectoryPrefetchMs = Stage(FillFlags.Prefetch, work.PrefetchNs,
+            flags.HasFlag(FillFlags.Prepare) ? work.PrepareNs : null);
+        UntrackedVerifyMs = Stage(FillFlags.Verify, work.VerifyNs,
+            flags.HasFlag(FillFlags.Prepare) ? work.PrepareNs : null);
+        UntrackedEncodeMs = Stage(FillFlags.Write, work.WriteNs,
+            flags.HasFlag(FillFlags.Encode) ? work.EncodeNs : null);
+        if (flags.HasFlag(FillFlags.Verify) && work.VerifiedNodes >= 0)
+            UntrackedVerified = work.VerifiedNodes;
+        if (flags.HasFlag(FillFlags.Write) && work.EncodedNodes >= 0)
+        {
+            UntrackedEncoded = work.EncodedNodes;
+            if (work.UntrackedCopied >= 0 && work.UntrackedCopied <= work.EncodedNodes)
+                UntrackedCopied = work.UntrackedCopied;
+        }
     }
 
     internal static bool IsDataCommand(string? command) =>
@@ -207,6 +297,40 @@ internal sealed class ActivityEntry(string kind, string command,
     internal static string? SafeTimeoutStage(string? value) =>
         value is "pages" or "parents" or "history" or "boundaries" ? value : null;
 
+    internal static string? SafeDirectoryQuery(string? value) =>
+        value is "status" or "ls-files" ? value : null;
+
+    internal static string? SafeDirectoryDisplay(string? value) =>
+        value is "normal" or "all" or "ignored" or "matching" or "killed" ? value : null;
+
+    internal static string? SafePathspecKind(string? value) =>
+        value is "none" or "plain" or "literal" or "glob" or "icase" or "exclude" or "other" ? value : null;
+
+    internal static string? SafeDirectoryRestore(string? value) => value is
+        "cold" or "restored" or "partial" or "scope" or "untracked" or "nested" or "invalid" ? value : null;
+
+    // In FillFallback order. Zero means that no fallback was observed.
+    private static readonly string[] FallbackNames =
+    [
+        "cold", "dirty path", "display flags", "pathspec", "prefix", "borrowed", "untracked",
+        "nested", "invalid", "rebuild", "unavailable", "unsafe", "unsupported"
+    ];
+
+    internal static string? SafeDirectoryFallback(string? value) =>
+        FallbackNames.Contains(value) ? value : null;
+
+    internal static string? SafeServiceDetail(string? value) =>
+        value is "cold start" or "start" or "stop" or "detached" or "retire" or "error" ? value : null;
+
+    internal static string? SafeTriggerKind(string? value) =>
+        value is "tracked" or "seed" or "manual" ? value : null;
+
+    internal static string? SafeTriggerPlan(string? value) =>
+        value is "tracked only" or "normal" or "all" or "index only" or "configured" ? value : null;
+
+    internal static string? SafeTriggerCommand(string? value) =>
+        ForegroundSamples.IsCommand(value) ? value : null;
+
     internal static string? SafeTrigger(string? value) => value is
         "cold start" or "cold cache" or "monitoring gap" or "stat settings changed" or
         "no clean entries" or "manual" or "idle timeout" or "cache cleared" or "snapshot expired"
@@ -216,7 +340,8 @@ internal sealed class ActivityEntry(string kind, string command,
         "ready" or "index only" or "empty" or "directory only" or
         "stop" or "invalidate" or "superseded" or "root changed" or "worker timeout" or
         "owner timeout" or "launch" or "worker failed" or "no publication" or
-        "validation" or "installation changed" or "error" ? value : null;
+        "validation" or "installation changed" or "index unavailable" or "ticket invalidated" or
+        "error" ? value : null;
 
     internal static string? SafePreloadDetail(string? value) => value is
         "unknown" or "client" or "generation" or "expired" or "pending" or "rules" or
@@ -298,7 +423,7 @@ internal sealed class ActivityEntry(string kind, string command,
             return $"USN parent open failed: {code}";
         return reason switch
         {
-            "queued" or "started" or "completed" or "failed" or "cancelled" or
+            "queued" or "started" or "stopped" or "completed" or "failed" or "cancelled" or
             "rebuild trigger" or "rebuild in progress" or "rebuild during command" or
             "after rebuild" or "slow command" or
             "activity queue full" or

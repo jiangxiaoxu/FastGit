@@ -370,6 +370,8 @@ struct dir_struct {
 		unsigned visited_directories;
 #ifdef WITH_FASTGIT
 		struct fastgit_directory *fastgit;
+		struct fscache *fastgit_listing_prefetch;
+		unsigned int fastgit_query;
 		int fastgit_reopened;
 		int fastgit_read_error;
 		int fastgit_use_untracked, fastgit_native_untracked;
@@ -387,12 +389,16 @@ int is_nested_repository(const char *dirname);
 
 #ifdef WITH_FASTGIT
 struct lock_file;
+struct fastgit_fill;
 void fastgit_enable_directory(struct dir_struct *dir, struct index_state *istate,
 			      struct lock_file *status_lock);
 void fastgit_clear_directory(struct dir_struct *dir);
 int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
-			   const char *path, int len, const struct pathspec *pathspec);
+			   const char *path, int len, const struct pathspec *pathspec,
+			   struct fastgit_fill *fallback);
+void fastgit_finish_directory(struct dir_struct *dir, int restored, struct fastgit_fill *fallback);
 int fastgit_directory_refreshing(struct dir_struct *dir);
+int fastgit_may_visit(const char *path, int len, const struct pathspec *ps);
 int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 			  struct untracked_cache_dir *untracked,
 			  enum path_treatment *check);

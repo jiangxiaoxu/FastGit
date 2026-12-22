@@ -42,7 +42,47 @@ enum fastgit_fill_flags {
 	FASTGIT_FILL_PRELOADED = 1,
 	FASTGIT_FILL_PREFETCH = 2,
 	FASTGIT_FILL_UNTRACKED = 4,
-	FASTGIT_FILL_NATIVE_UNTRACKED = 8
+	FASTGIT_FILL_NATIVE_UNTRACKED = 8,
+	FASTGIT_FILL_PREPARE = 16,
+	FASTGIT_FILL_WALK = 32,
+	FASTGIT_FILL_HOOKS = 64,
+	FASTGIT_FILL_ENCODE = 128,
+	FASTGIT_FILL_VERIFY = 256,
+	FASTGIT_FILL_WRITE = 512
+};
+
+/* Categories only. No pattern, path or key crosses the logging boundary. */
+enum fastgit_query {
+	FASTGIT_QUERY_PRESENT = 1,
+	FASTGIT_QUERY_LISTING = 2,
+	FASTGIT_QUERY_WRITABLE = 4,
+	FASTGIT_QUERY_UNTRACKED = 8,
+	FASTGIT_QUERY_IGNORED = 16,
+	FASTGIT_QUERY_MATCHING = 32,
+	FASTGIT_QUERY_COLLAPSED = 64,
+	FASTGIT_QUERY_PREFIX = 128,
+	FASTGIT_QUERY_EXOTIC = 256,
+	FASTGIT_QUERY_EXCLUDE = 512,
+	FASTGIT_QUERY_ICASE = 1024,
+	FASTGIT_QUERY_GLOB = 2048,
+	FASTGIT_QUERY_LITERAL = 4096,
+	FASTGIT_QUERY_KILLED = 8192
+};
+
+enum fastgit_fallback {
+	FASTGIT_FALLBACK_COLD = 1,
+	FASTGIT_FALLBACK_DIRTY,
+	FASTGIT_FALLBACK_DISPLAY,
+	FASTGIT_FALLBACK_PATHSPEC,
+	FASTGIT_FALLBACK_PREFIX,
+	FASTGIT_FALLBACK_BORROWED,
+	FASTGIT_FALLBACK_UNTRACKED,
+	FASTGIT_FALLBACK_NESTED,
+	FASTGIT_FALLBACK_INVALID,
+	FASTGIT_FALLBACK_REBUILD,
+	FASTGIT_FALLBACK_UNAVAILABLE,
+	FASTGIT_FALLBACK_UNSAFE,
+	FASTGIT_FALLBACK_UNSUPPORTED
 };
 
 struct fastgit_fill {
@@ -50,6 +90,10 @@ struct fastgit_fill {
 	uint32_t mode, flags, pathspec_items;
 	uint32_t checked, reused, reused_checks;
 	uint32_t prefetched, untracked_candidates, untracked_hits, untracked_nodes;
+	uint32_t query, fallback, verified_nodes, encoded_nodes;
+	uint64_t prepare_ns, verify_ns, hooks_ns, encode_ns, write_ns;
+	uint32_t prefetch_unused, untracked_copied;
+	uint64_t prefetch_ns;
 };
 
 /* Borrowed until fastgit_cache_release(). A miss can still carry a
@@ -76,9 +120,11 @@ void fastgit_end_index(void);
 int fastgit_verify_index(const struct index_state *istate, int fd);
 int fastgit_cache_enabled(struct index_state *istate);
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
-			const unsigned char *key, size_t key_len, struct fastgit_view *view);
+			const unsigned char *key, size_t key_len, struct fastgit_view *view,
+			int allow_progress);
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len);
+int fastgit_rebuild_progress(const struct fastgit_view *view, const void *data, size_t len);
 void fastgit_cache_release(struct fastgit_view *view);
 void fastgit_seed_index(struct index_state *istate);
 int fastgit_lookup_index(struct repository *repo, const char *name,
@@ -95,7 +141,7 @@ extern void (*fastgit_command_exit)(void);
 void fastgit_note_tracked(unsigned int hits, unsigned int checked);
 void fastgit_note_preload(unsigned int nr_lstat);
 void fastgit_note_refresh(unsigned int nr_lstat);
-void fastgit_note_directory(unsigned int visited, int restored);
+void fastgit_note_directory(unsigned int visited, int restored, const struct fastgit_fill *fill);
 int fastgit_rebuild(struct repository *repo);
 int fastgit_runtime_path(wchar_t *path, DWORD capacity, const wchar_t *suffix);
 int fastgit_index_parent_id(const char *path, int len, FILE_ID_INFO *id, int *legacy);

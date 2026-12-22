@@ -45,7 +45,8 @@ struct fscache_path {
 };
 
 struct fscache_batch;
-struct fscache *fscache_begin_prefetch(void);
+struct fscache *fscache_begin_prefetch(int standalone);
+DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
 				      const struct fscache_path *paths, size_t nr);
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,

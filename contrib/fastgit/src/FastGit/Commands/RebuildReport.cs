@@ -4,46 +4,67 @@ namespace FastGit;
 
 internal sealed record ActivityTiming(int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs);
 
-internal sealed record ForegroundGroup(string Reason, string Command, string? Trigger,
+internal sealed record ForegroundGroup(string Version, string Reason, string Command, string? Trigger,
 	int Samples, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
 	int Slow, int Over10s, int ReuseSamples, int Reused, int Unlinked,
+	int TrackedSamples, int TrackedReused, long? TrackedHits, long? TrackedChecked,
+	long? PreloadLstat, long? RefreshLstat,
 	ActivityTiming CacheBegin, ActivityTiming CachePublish);
 
-internal sealed record RebuildOutcome(string? Trigger, string Reason, string? RebuildDetail,
+internal sealed record RebuildOutcome(string Version, string? Trigger, string Reason, string? RebuildDetail,
+	string? TriggerKind, string? TriggerPlan, string? TriggerCommand, int? WorkerExitCode, int? OwnerExitCode,
 	int Tasks, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
-	ActivityTiming Startup, ActivityTiming Queue, ActivityTiming Worker, ActivityTiming Validation);
+	ActivityTiming Startup, ActivityTiming Queue, ActivityTiming Worker, ActivityTiming Validation,
+	long? ProgressBatches, ActivityTiming FirstVerified);
 
 internal sealed record RebuildReport(int Tasks, int Queued, int Started, int Completed,
 	int Failed, int Cancelled, int MissingQueue, int MissingStart, int MissingEnd,
-	int ConflictingEnds, int UnlinkedEvents, RebuildOutcome[] Outcomes);
+	int QueuedOnly, int ConflictingEnds, int UnlinkedEvents, RebuildOutcome[] Outcomes);
 
 internal sealed partial class ActivityReport
 {
-	private sealed record Sample(long Id, string Reason, string Command, string? Trigger,
-		decimal? Elapsed, bool? Reused, decimal? Begin, decimal? Publish);
+	private sealed record Sample(string Version, long Id, string Reason, string Command, string? Trigger,
+		decimal? Elapsed, bool? Reused, decimal? Begin, decimal? Publish,
+		long? Hits, long? Checked, long? Preload, long? Refresh);
 
 	// Events can arrive out of order. Count a task once even when a stage
 	// repeats, and don't pick a winner between conflicting terminal records.
-	private sealed class Job
+	private sealed class Job(string version)
 	{
+		public readonly string Version = version;
 		public bool Queued, Started;
-		public string? Trigger, End, Detail;
-		public decimal? Elapsed, Startup, Queue, Worker, Validation;
+		public string? Trigger, Kind, Plan, Command, End, Detail;
+		public int? WorkerExitCode, OwnerExitCode;
+		public long? ProgressBatches;
+		public decimal? Elapsed, Startup, Queue, Worker, Validation, FirstVerified;
 
-		public void Observe(string reason, string? trigger, string? detail, decimal? elapsed, JsonElement entry)
+		public void Observe(string reason, string? trigger, string? kind, string? plan, string? command,
+			string? detail, decimal? elapsed, JsonElement entry)
 		{
+			static string? Merge(string? old, string? value) =>
+				old == null || old == value ? value : value == null ? old : "other";
+
 			// Startup and queue time can be repeated on every later stage.
 			// Each task contributes at most one value to each distribution.
 			Startup ??= LogCommand.Milliseconds(entry, "startupMs");
 			Queue ??= LogCommand.Milliseconds(entry, "queueMs");
 			Worker ??= LogCommand.Milliseconds(entry, "workerMs");
 			Validation ??= LogCommand.Milliseconds(entry, "validationMs");
-			if (trigger != null)
-				Trigger = Trigger == null || Trigger == trigger ? trigger : "other";
+			FirstVerified ??= LogCommand.Milliseconds(entry, "firstVerifiedMs");
+			if (LogCommand.Counter(entry, "progressBatches") is { } batches)
+				ProgressBatches = Math.Max(ProgressBatches ?? 0, batches);
+			Trigger = Merge(Trigger, trigger);
+			Kind = Merge(Kind, kind);
+			Plan = Merge(Plan, plan);
+			Command = Merge(Command, command);
+			int? worker = LogCommand.ExitCode(entry, "workerExitCode");
+			int? owner = LogCommand.ExitCode(entry, "ownerExitCode");
 			if (reason == "queued") Queued = true;
 			else if (reason == "started") Started = true;
 			else if (End != null && (End != reason ||
 				Detail != null && detail != null && Detail != detail ||
+				WorkerExitCode != null && worker != null && WorkerExitCode != worker ||
+				OwnerExitCode != null && owner != null && OwnerExitCode != owner ||
 				Elapsed != null && elapsed != null && Elapsed != elapsed))
 			{
 				End = "conflicting ends";
@@ -56,17 +77,23 @@ internal sealed partial class ActivityReport
 				Detail ??= detail;
 				Elapsed ??= elapsed;
 			}
+			if (End == "conflicting ends") WorkerExitCode = OwnerExitCode = null;
+			else
+			{
+				WorkerExitCode ??= worker;
+				OwnerExitCode ??= owner;
+			}
 		}
 	}
 
 	private readonly List<Sample> samples = [];
-	private readonly Dictionary<long, Job> jobs = [];
+	private readonly Dictionary<(string Version, long Id), Job> jobs = [];
 	private int unlinkedEvents;
 	public decimal SampleDrops { get; private set; }
 	public int ForegroundEvents => samples.Count;
 	public int RebuildEvents { get; private set; }
 
-	private void AddRebuildActivity(JsonElement entry, string kind, string? command)
+	private void AddRebuildActivity(JsonElement entry, string kind, string? command, string version)
 	{
 		long id = LogCommand.Counter(entry, "rebuildId") ?? 0;
 		string? reason = Text(entry, "reason");
@@ -80,12 +107,19 @@ internal sealed partial class ActivityReport
 			bool? directory = entry.TryGetProperty("directoryHit", out var hit) &&
 				hit.ValueKind is JsonValueKind.True or JsonValueKind.False ? hit.GetBoolean() : null;
 			bool? reused = hits == null && directory == null ? null : hits > 0 || directory == true;
-			samples.Add(new(id, reason, ActivityEntry.SafeCommand(command ?? ""), trigger, elapsed, reused,
-				LogCommand.Milliseconds(entry, "cacheBeginMs"), LogCommand.Milliseconds(entry, "cachePublishMs")));
+			string name = ActivityEntry.SafeCommand(command ?? "");
+			AddDirectory(entry, version, name, elapsed);
+			samples.Add(new(version, id, reason, name, trigger, elapsed, reused,
+				LogCommand.Milliseconds(entry, "cacheBeginMs"), LogCommand.Milliseconds(entry, "cachePublishMs"),
+				hits, LogCommand.Counter(entry, "trackedChecked"),
+				LogCommand.Counter(entry, "preloadLstat"), LogCommand.Counter(entry, "refreshLstat")));
 			return;
 		}
 
 		string? detail = ActivityEntry.SafeRebuildDetail(Text(entry, "rebuildDetail"));
+		string? triggerKind = ActivityEntry.SafeTriggerKind(Text(entry, "triggerKind"));
+		string? plan = ActivityEntry.SafeTriggerPlan(Text(entry, "triggerPlan"));
+		string? source = ActivityEntry.SafeTriggerCommand(Text(entry, "triggerCommand"));
 		RebuildEvents++;
 		if (id <= 0 || command != "watch" ||
 			reason is not ("queued" or "started" or "completed" or "failed" or "cancelled"))
@@ -93,8 +127,17 @@ internal sealed partial class ActivityReport
 			unlinkedEvents++;
 			return;
 		}
-		if (!jobs.TryGetValue(id, out var job)) jobs.Add(id, job = new());
-		job.Observe(reason, trigger, detail, elapsed, entry);
+		var key = (version, id);
+		if (!jobs.TryGetValue(key, out var job)) jobs.Add(key, job = new(version));
+		job.Observe(reason, trigger, triggerKind, plan, source, detail, elapsed, entry);
+	}
+
+	private static long? Total(IEnumerable<long?> values)
+	{
+		long? total = null;
+		foreach (long? value in values)
+			if (value.HasValue) total = (total ?? 0) + value.Value;
+		return total;
 	}
 
 	// Only measured durations contribute. The median averages the middle
@@ -107,19 +150,22 @@ internal sealed partial class ActivityReport
 		return new(n, (sorted[(n - 1) / 2] + sorted[n / 2]) / 2, sorted[n - 1 - n / 20], sorted[^1]);
 	}
 
-	// Join only within this worktree's selected log window, never by PID,
+	// Join only within a version in this worktree's selected window, never by PID,
 	// row order, or the time at which a foreground command exited.
 	public ForegroundGroup[] Foreground => samples.GroupBy(s =>
-		(s.Reason, s.Command, Trigger: s.Trigger ?? jobs.GetValueOrDefault(s.Id)?.Trigger))
+		(s.Version, s.Reason, s.Command, Trigger: s.Trigger ?? jobs.GetValueOrDefault((s.Version, s.Id))?.Trigger))
 		.Select(g =>
 		{
 			var t = Timing(g.Select(s => s.Elapsed));
 			int unlinked = g.Key.Reason is "slow command" or "other"
-				? 0 : g.Count(s => !jobs.ContainsKey(s.Id));
-			return new ForegroundGroup(g.Key.Reason, g.Key.Command, g.Key.Trigger,
+				? 0 : g.Count(s => !jobs.ContainsKey((s.Version, s.Id)));
+			return new ForegroundGroup(g.Key.Version, g.Key.Reason, g.Key.Command, g.Key.Trigger,
 				g.Count(), t.Timed, t.MedianMs, t.P95Ms, t.MaxMs,
 				g.Count(s => s.Elapsed >= ActivityEntry.SlowMs), g.Count(s => s.Elapsed >= 10000),
 				g.Count(s => s.Reused.HasValue), g.Count(s => s.Reused == true), unlinked,
+				g.Count(s => s.Hits.HasValue), g.Count(s => s.Hits > 0),
+				Total(g.Select(s => s.Hits)), Total(g.Select(s => s.Checked)),
+				Total(g.Select(s => s.Preload)), Total(g.Select(s => s.Refresh)),
 				Timing(g.Select(s => s.Begin)), Timing(g.Select(s => s.Publish)));
 		})
 		.OrderBy(g => g.Reason switch
@@ -128,37 +174,48 @@ internal sealed partial class ActivityReport
 			"after rebuild" => 3, "slow command" => 4, _ => 5
 		})
 		.ThenBy(g => g.Command, StringComparer.Ordinal)
-		.ThenBy(g => g.Trigger, StringComparer.Ordinal).ToArray();
+		.ThenBy(g => g.Trigger, StringComparer.Ordinal)
+		.ThenBy(g => g.Version, StringComparer.Ordinal).ToArray();
 
 	public RebuildReport Rebuilds
 	{
 		get
 		{
 			var tasks = jobs.Values;
-			var outcomes = tasks.GroupBy(j => (j.Trigger, Reason: j.End ?? "missing end", j.Detail))
+			var outcomes = tasks.GroupBy(j => (j.Version, j.Trigger, Reason: j.End ?? "missing end", j.Detail,
+				j.Kind, j.Plan, j.Command, j.WorkerExitCode, j.OwnerExitCode))
 				.Select(g =>
 				{
 					var t = Timing(g.Select(j => j.Elapsed));
-					return new RebuildOutcome(g.Key.Trigger, g.Key.Reason, g.Key.Detail,
+					var k = g.Key;
+					return new RebuildOutcome(k.Version, k.Trigger, k.Reason, k.Detail,
+						k.Kind, k.Plan, k.Command, k.WorkerExitCode, k.OwnerExitCode,
 						g.Count(), t.Timed, t.MedianMs, t.P95Ms, t.MaxMs,
 						Timing(g.Select(j => j.Startup)), Timing(g.Select(j => j.Queue)),
-						Timing(g.Select(j => j.Worker)), Timing(g.Select(j => j.Validation)));
+						Timing(g.Select(j => j.Worker)), Timing(g.Select(j => j.Validation)),
+						Total(g.Select(j => j.ProgressBatches)), Timing(g.Select(j => j.FirstVerified)));
 				})
 				.OrderBy(g => g.Trigger, StringComparer.Ordinal)
 				.ThenBy(g => g.Reason, StringComparer.Ordinal)
-				.ThenBy(g => g.RebuildDetail, StringComparer.Ordinal).ToArray();
+				.ThenBy(g => g.RebuildDetail, StringComparer.Ordinal)
+				.ThenBy(g => g.Version, StringComparer.Ordinal)
+				.ThenBy(g => g.TriggerKind, StringComparer.Ordinal)
+				.ThenBy(g => g.TriggerPlan, StringComparer.Ordinal)
+				.ThenBy(g => g.TriggerCommand, StringComparer.Ordinal)
+				.ThenBy(g => g.WorkerExitCode).ThenBy(g => g.OwnerExitCode).ToArray();
 			int queued = tasks.Count(j => j.Queued), started = tasks.Count(j => j.Started);
 			return new(tasks.Count, queued, started, tasks.Count(j => j.End == "completed"),
 				tasks.Count(j => j.End == "failed"), tasks.Count(j => j.End == "cancelled"),
 				tasks.Count - queued, tasks.Count - started, tasks.Count(j => j.End == null),
+				tasks.Count(j => j.Queued && !j.Started && j.End == null),
 				tasks.Count(j => j.End == "conflicting ends"), unlinkedEvents, outcomes);
 		}
 	}
 
+	private static string Ms(decimal? ms) => ms?.ToString("F2") ?? "-";
+
 	private void AddRebuildSummary(List<string> lines)
 	{
-		static string Ms(decimal? ms) => ms?.ToString("F2") ?? "-";
-
 		if (ForegroundEvents > 0)
 		{
 			lines.Add($"Foreground Git samples: {ForegroundEvents} (ms, slow >= {ActivityEntry.SlowMs} ms)");
@@ -170,10 +227,14 @@ internal sealed partial class ActivityReport
 				lines.Add($"{measured,11}  {Ms(g.MedianMs),8}  {Ms(g.P95Ms),8}  {Ms(g.MaxMs),8}" +
 					$"  {Ms(g.CacheBegin.P95Ms),8}  {Ms(g.CachePublish.P95Ms),10}" +
 					$"  {reuse,12}  {g.Command} / {g.Reason}" +
-					(g.Trigger == null ? "" : $" / {g.Trigger}"));
+					(g.Trigger == null ? "" : $" / {g.Trigger}") + VersionLabel(g.Version));
 				if (g.Slow > 0 || g.Unlinked > 0)
 					lines.Add($"             Slow {g.Slow}   >=10s {g.Over10s}   unlinked {g.Unlinked}");
+				if (g.TrackedSamples > 0 || g.TrackedChecked != null)
+					lines.Add($"             Tracked reuse {g.TrackedReused}/{g.TrackedSamples} samples" +
+						$"   hits {g.TrackedHits?.ToString() ?? "-"}   checked {g.TrackedChecked?.ToString() ?? "-"}");
 			}
+			AddDirectorySummary(lines);
 		}
 		if (RebuildEvents == 0) return;
 		var r = Rebuilds;
@@ -182,12 +243,20 @@ internal sealed partial class ActivityReport
 			$"   failed {r.Failed}   cancelled {r.Cancelled}");
 		if (r.MissingQueue + r.MissingStart + r.MissingEnd + r.ConflictingEnds + r.UnlinkedEvents > 0)
 			lines.Add($"Missing in window: queued {r.MissingQueue}   started {r.MissingStart}   end {r.MissingEnd}" +
-				$"   conflicting ends {r.ConflictingEnds}   unlinked events {r.UnlinkedEvents}");
+				$"   conflicting ends {r.ConflictingEnds}   unlinked events {r.UnlinkedEvents}" +
+				(r.QueuedOnly == 0 ? "" : $"   queued only {r.QueuedOnly}"));
 		if (r.Tasks == 0) return;
 		lines.Add("Tasks  Timed    Median       P95       Max  Outcome / Trigger (queue to end, ms)");
 		foreach (var g in r.Outcomes)
 			lines.Add($"{g.Tasks,5}  {g.Timed,5}  {Ms(g.MedianMs),8}  {Ms(g.P95Ms),8}  {Ms(g.MaxMs),8}" +
 				$"  {g.Reason}" + (g.RebuildDetail == null ? "" : $" ({g.RebuildDetail})") +
-				(g.Trigger == null ? "" : $" / {g.Trigger}"));
+				(g.Trigger == null ? "" : $" / {g.Trigger}") + VersionLabel(g.Version) +
+				(g.TriggerKind == null ? "" : $"  {g.TriggerKind}") +
+				(g.TriggerCommand == null ? "" : $"  {g.TriggerCommand}") +
+				(g.TriggerPlan == null ? "" : $"  plan={g.TriggerPlan}") +
+				(g.ProgressBatches == null ? "" : $"  batches={g.ProgressBatches}") +
+				(g.FirstVerified.Timed == 0 ? "" : $"  first verified P95={Ms(g.FirstVerified.P95Ms)} ms") +
+				(g.WorkerExitCode == null ? "" : $"  worker exit={g.WorkerExitCode}") +
+				(g.OwnerExitCode == null ? "" : $"  owner exit={g.OwnerExitCode}"));
 	}
 }

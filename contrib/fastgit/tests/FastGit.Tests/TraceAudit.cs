@@ -13,6 +13,7 @@ public sealed class TraceAudit
     public int Covered { get; private set; }
     public int RebuildBypasses { get; private set; }
     public int RebuildTransitions { get; private set; }
+    public int RebuildPartials { get; private set; }
     public int Nonzero { get; private set; }
     public int Incomplete { get; private set; }
     public int Malformed { get; private set; }
@@ -49,7 +50,7 @@ public sealed class TraceAudit
         public readonly Dictionary<string, Pending> Pairs = new();
         public readonly Dictionary<(string, int), Walk> Walks = new();
         public int Start, TrackedBatches, DirectoryBatches;
-        public bool Partial, RebuildBypass, RebuildTransition;
+        public bool Partial, RebuildBypass, RebuildTransition, RebuildPartial;
         public long Hits, Checked, Full, Reused;
         public int Writes, Prints;
         public string Command = "";
@@ -174,7 +175,7 @@ public sealed class TraceAudit
         if (kind != "data" || category is not ("fastgit" or "read_directory")) return;
         if (category == "read_directory" &&
             field is not ("directories-visited" or "paths-visited")) return;
-        if (category == "fastgit" && field is not ("rebuild_bypass" or "rebuild_transition"
+        if (category == "fastgit" && field is not ("rebuild_bypass" or "rebuild_transition" or "rebuild_partial"
             or "tracked/hits" or "tracked/checked"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
             or "directory/reused" or "directory/checks")) return;
@@ -213,6 +214,13 @@ public sealed class TraceAudit
         {
             Check(n == 1, "Invalid rebuild transition");
             sample.RebuildTransition |= n == 1;
+            return;
+        }
+        if (field == "rebuild_partial")
+        {
+            // Receiving verified positions does not imply a pathspec matched any.
+            Check(n == 1, "Invalid partial rebuild reply");
+            sample.RebuildPartial |= n == 1;
             return;
         }
         Check(n >= 0, "Negative counter");
@@ -284,7 +292,8 @@ public sealed class TraceAudit
         if (code != 0) Nonzero++;
         if (sample.RebuildBypass) RebuildBypasses++;
         if (sample.RebuildTransition) RebuildTransitions++;
-        if (sample.RebuildBypass || sample.RebuildTransition ||
+        if (sample.RebuildPartial) RebuildPartials++;
+        if (sample.RebuildBypass || sample.RebuildTransition || sample.RebuildPartial ||
             sample.TrackedBatches != 0 || sample.DirectoryBatches != 0) Covered++;
         TrackedBatches += sample.TrackedBatches;
         DirectoryBatches += sample.DirectoryBatches;

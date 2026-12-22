@@ -26,6 +26,8 @@ internal readonly record struct IndexVersion(FileIdentity Id, long ChangeTime,
 internal sealed record CacheRequest(string Root, string GitDir, string CommonDir,
     string IndexPath, IndexVersion Version, CacheKind Kind, byte[] Key)
 {
+    // An allowlisted command number is diagnostic only, never a cache key.
+    internal int Command { get; init; }
     // A status can present its previous tracked ticket after the walk
     // keys. The ticket lives for one handoff and never identifies a view.
     internal bool DirectoryPair => Kind == CacheKind.Directory &&
@@ -37,28 +39,51 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
 internal sealed record CacheReply(Guid Token, bool Hit, bool Refs, byte[] Data,
     byte[] Dirty, int Code = 0, ForegroundSamples.Tag Job = default)
 {
-    internal bool Sample => Job.Phase == ForegroundSamples.Phase.Recovery;
+    internal bool Sample => Job.Phase == ForegroundSamples.Phase.Recovery ||
+        Hit && Job is { Id: > 0, Phase: ForegroundSamples.Phase.Bypass };
     // A negative reply never authorizes data reuse or a publication.
     internal static readonly CacheReply Rebuilding = new(default, false, false, [], [], CacheHeader.Rebuilding);
     internal static readonly CacheReply IndexOnly = new(default, false, false, [], [], CacheHeader.IndexOnly);
 }
 
-// Same layout as struct fastgit_fill in compat/win32/fastgit.h. Only
-// Publish sends this prefix. No client clock or count can authorize reuse.
+// Same layout as struct fastgit_fill in compat/win32/fastgit.h. Publish and
+// foreground samples share it. No client clock or count can authorize reuse.
 internal enum FillMode
 {
     Serial = 1, Direct, FsCache, Cold, Restored, Partial, Scope, Untracked, Nested, Invalid
 }
 
 [Flags]
-internal enum FillFlags { Preloaded = 1, Prefetch = 2, Untracked = 4, NativeUntracked = 8 }
+internal enum FillFlags
+{
+    Preloaded = 1, Prefetch = 2, Untracked = 4, NativeUntracked = 8,
+    Prepare = 16, Walk = 32, Hooks = 64, Encode = 128, Verify = 256, Write = 512
+}
+
+[Flags]
+internal enum FillQuery
+{
+    Present = 1, Listing = 2, Writable = 4, HasUntracked = 8, Ignored = 16,
+    Matching = 32, Collapsed = 64, Prefix = 128, Exotic = 256, Exclude = 512,
+    ICase = 1024, Glob = 2048, Literal = 4096, Killed = 8192
+}
+
+internal enum FillFallback
+{
+    Cold = 1, DirtyPath, DisplayFlags, Pathspec, Prefix, Borrowed, Untracked,
+    Nested, Invalid, Rebuild, Unavailable, Unsafe, Unsupported
+}
 
 internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
     FillMode Mode = default, FillFlags Flags = default, int PathspecItems = 0,
     int Checked = 0, int Reused = 0, int ReusedChecks = 0, int Prefetched = 0,
-    int UntrackedCandidates = 0, int UntrackedHits = 0, int UntrackedNodes = 0)
+    int UntrackedCandidates = 0, int UntrackedHits = 0, int UntrackedNodes = 0,
+    FillQuery Query = default, FillFallback Fallback = default,
+    int VerifiedNodes = 0, int EncodedNodes = 0, ulong PrepareNs = 0,
+    ulong VerifyNs = 0, ulong HooksNs = 0, ulong EncodeNs = 0, ulong WriteNs = 0,
+    int PrefetchUnused = 0, int UntrackedCopied = 0, ulong PrefetchNs = 0)
 {
-    internal const int Size = 56;
+    internal const int Size = 128;
 
     internal void Write(Span<byte> bytes)
     {
@@ -74,6 +99,18 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
         WriteInt32LittleEndian(bytes[44..], UntrackedCandidates);
         WriteInt32LittleEndian(bytes[48..], UntrackedHits);
         WriteInt32LittleEndian(bytes[52..], UntrackedNodes);
+        WriteInt32LittleEndian(bytes[56..], (int)Query);
+        WriteInt32LittleEndian(bytes[60..], (int)Fallback);
+        WriteInt32LittleEndian(bytes[64..], VerifiedNodes);
+        WriteInt32LittleEndian(bytes[68..], EncodedNodes);
+        WriteUInt64LittleEndian(bytes[72..], PrepareNs);
+        WriteUInt64LittleEndian(bytes[80..], VerifyNs);
+        WriteUInt64LittleEndian(bytes[88..], HooksNs);
+        WriteUInt64LittleEndian(bytes[96..], EncodeNs);
+        WriteUInt64LittleEndian(bytes[104..], WriteNs);
+        WriteInt32LittleEndian(bytes[112..], PrefetchUnused);
+        WriteInt32LittleEndian(bytes[116..], UntrackedCopied);
+        WriteUInt64LittleEndian(bytes[120..], PrefetchNs);
     }
 
     internal static FillTiming Read(ReadOnlySpan<byte> bytes) =>
@@ -82,7 +119,13 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
             ReadInt32LittleEndian(bytes[24..]), ReadInt32LittleEndian(bytes[28..]),
             ReadInt32LittleEndian(bytes[32..]), ReadInt32LittleEndian(bytes[36..]),
             ReadInt32LittleEndian(bytes[40..]), ReadInt32LittleEndian(bytes[44..]),
-            ReadInt32LittleEndian(bytes[48..]), ReadInt32LittleEndian(bytes[52..]));
+            ReadInt32LittleEndian(bytes[48..]), ReadInt32LittleEndian(bytes[52..]),
+            (FillQuery)ReadInt32LittleEndian(bytes[56..]), (FillFallback)ReadInt32LittleEndian(bytes[60..]),
+            ReadInt32LittleEndian(bytes[64..]), ReadInt32LittleEndian(bytes[68..]),
+            ReadUInt64LittleEndian(bytes[72..]), ReadUInt64LittleEndian(bytes[80..]),
+            ReadUInt64LittleEndian(bytes[88..]), ReadUInt64LittleEndian(bytes[96..]),
+            ReadUInt64LittleEndian(bytes[104..]), ReadInt32LittleEndian(bytes[112..]),
+            ReadInt32LittleEndian(bytes[116..]), ReadUInt64LittleEndian(bytes[120..]));
 }
 
 // No user command line crosses this pipe. Publish has two independently
@@ -90,7 +133,7 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
 internal enum ServiceCommand
 {
     Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
-    LfsClean, LfsLookup, RebuildBegin, Rebuild
+    LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
@@ -122,9 +165,11 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
 
     internal bool ValidRequest() => !Hit && !Refs && !Sample && ((ServiceCommand)Code switch
     {
-        ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.Writer =>
+        ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.RebuildRead or ServiceCommand.Writer =>
             Token == default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.RequestLimit,
+        ServiceCommand.RebuildProgress => Token != default && Extra == 0 &&
+            Length is > 0 and <= CacheProtocol.ProgressLimit && Length % 20 == 0,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
         ServiceCommand.LfsClean => Extra == 0 &&
@@ -138,8 +183,14 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
         _ => false
     });
 
-    internal bool ValidReply(CacheRequest request)
+    internal bool ValidReply(CacheRequest request, bool progress = false)
     {
+        // Only a separate progress probe can receive a read-only bitmap.
+        // Every ordinary tracked hit retains its publication ticket.
+        if (progress)
+            return request.Kind == CacheKind.Tracked && Code == 0 && Token == default && Hit && Sample &&
+                Extra == 0 && Length is > 0 and <= CacheProtocol.DataLimit &&
+                Length == (request.Version.Entries + 7L) / 8;
         if (Code == Rebuilding) return this == new CacheHeader(Rebuilding);
         if (Code == IndexOnly) return request.Kind == CacheKind.Tracked && this == new CacheHeader(IndexOnly);
         if (Sample && (!Hit || request.Kind is not (CacheKind.Tracked or CacheKind.Directory))) return false;
@@ -166,6 +217,7 @@ internal static class CacheProtocol
 {
     internal const int RequestLimit = 256 * 1024;
     internal const int DataLimit = 64 * 1024 * 1024;
+    internal const int ProgressLimit = 4 * 1024 * 1024;
     internal const int ExtraLimit = 4 * 1024 * 1024;
     internal const int DirtyLimit = 16 * 1024 * 1024;
     internal const int KeySize = SHA256.HashSizeInBytes;
@@ -215,6 +267,10 @@ internal static class CacheProtocol
         WriteUInt128LittleEndian(data[72..], version.DigestHigh);
         int count = Utf8.GetBytes(paths, bytes.AsSpan(Prefix));
         request.Key.CopyTo(bytes, Prefix + count);
+        // A running v3 daemon must still decode Begin before replying
+        // Retire on a build mismatch. Use the last reserved stat byte on
+        // the wire only, never in the stat key or worker's rebuild plan.
+        if (request.Kind == CacheKind.Tracked) bytes[^1] = (byte)request.Command;
         return bytes;
     }
 
@@ -227,6 +283,11 @@ internal static class CacheProtocol
         bytes = bytes[Prefix..];
         var request = new CacheRequest(NextPath(ref bytes), NextPath(ref bytes),
             NextPath(ref bytes), NextPath(ref bytes), version, kind, bytes.ToArray());
+        if (kind == CacheKind.Tracked && request.Key.Length == KeySize)
+        {
+            request = request with { Command = request.Key[^1] };
+            request.Key[^1] = 0;
+        }
         Validate(request);
         return request;
 
@@ -244,12 +305,12 @@ internal static class CacheProtocol
     {
         var version = request.Version;
         var key = request.Key;
-        if (!Absolute(request.Root) || !Absolute(request.GitDir) ||
+        if ((uint)request.Command > 9 || !Absolute(request.Root) || !Absolute(request.GitDir) ||
             !Absolute(request.CommonDir) || !Absolute(request.IndexPath) ||
             version.HashLength is not (20 or 32) || version.Length < 0 ||
             version.Entries < -1 || (request.Kind switch
             {
-                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize,
+                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize || key[^1] != 0,
                 CacheKind.Directory => version.Entries < 0 ||
                     key.Length is not (KeySize or DirectoryPairSize) && request.PreloadToken == default,
                 CacheKind.Seed => key.Length != 0 || version.Entries < 0,

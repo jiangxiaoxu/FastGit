@@ -40,6 +40,7 @@ struct fastgit_command_activity {
 	uint64_t elapsed_ns, begin_ns, publish_ns;
 	int32_t tracked_hits, tracked_checked, preload_lstat, refresh_lstat;
 	int32_t directories_visited, directory_hit;
+	struct fastgit_fill directory;
 };
 
 typedef void (__cdecl *activity_fn)(const char *, const struct fastgit_command_activity *);
@@ -91,6 +92,7 @@ char *fastgit_dirty_paths = no_writer_hints;
 static DWORD command_thread;
 static HMODULE command_client;
 static const char *command_name;
+static unsigned int command_id;
 static int sample_requested;
 static struct fastgit_command_activity activity = {
 	.tracked_hits = -1, .tracked_checked = -1,
@@ -123,10 +125,16 @@ void fastgit_note_refresh(unsigned int nr_lstat)
 	add_activity_count(&activity.refresh_lstat, nr_lstat);
 }
 
-void fastgit_note_directory(unsigned int visited, int restored)
+void fastgit_note_directory(unsigned int visited, int restored, const struct fastgit_fill *fill)
 {
+	if (!fastgit_command_exit)
+		return;
+	/* A command can perform several walks. The counts accumulate, but a
+	 * query description must belong to one walk. Keep the longest one. */
+	if (fill && fill->client_ns >= activity.directory.client_ns)
+		activity.directory = *fill;
 	add_activity_count(&activity.directories_visited, visited);
-	if (fastgit_command_exit && (restored || visited))
+	if (restored || visited)
 		activity.directory_hit = restored || activity.directory_hit == 1;
 }
 
@@ -135,14 +143,14 @@ static void finish_activity(void)
 	int saved_errno = errno;
 	DWORD error = GetLastError();
 
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 48);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 176);
 	if (GetCurrentThreadId() != command_thread)
 		return;
 	fastgit_command_exit = NULL;
 	activity.elapsed_ns = getnanotime() - fastgit_command_start;
 	if (sample_requested || activity.elapsed_ns >= 500000000) {
 		activity_fn report = (activity_fn)(FARVOIDPROC)
-			GetProcAddress(command_client, "fastgit_command_activity_v1");
+			GetProcAddress(command_client, "fastgit_command_activity_v2");
 
 		if (report)
 			report(command_name, &activity);
@@ -334,23 +342,27 @@ HANDLE fastgit_index_owner(const char *path)
 
 static const char *candidate_name(const char *cmd)
 {
-	/* Include the index writers gated by FastGit's IndexLock.MayWrite. */
+	/* The first nine IDs match ForegroundSamples.Commands. The remaining
+	 * index writers are gated by FastGit's IndexLock.MayWrite. */
 	static const char * const commands[] = {
-		"status", "ls-files", "diff", "diff-files", "diff-index",
-		"update-index", "fastgit", "add", "stage", "rm", "mv", "apply",
+		"status", "ls-files", "diff", "diff-index", "diff-files",
+		"update-index", "show", "rev-parse", "cat-file",
+		"fastgit", "add", "stage", "rm", "mv", "apply",
 		"stash", "restore", "reset", "commit", "checkout", "switch",
 		"read-tree", "merge", "rebase", "cherry-pick", "revert",
 		"pull", "am", "checkout-index", "sparse-checkout", "write-tree",
 		"merge-recursive", "merge-recursive-ours", "merge-recursive-theirs",
-		"merge-subtree", "rev-parse", "cat-file", "show"
+		"merge-subtree"
 	};
 
 	/* Match handle_builtin() before Git strips the executable suffix. */
 	for (size_t i = 0; i < ARRAY_SIZE(commands); i++) {
 		const char *tail;
 		if (skip_prefix(cmd, commands[i], &tail) &&
-		    (!*tail || !strcmp(tail, STRIP_EXTENSION)))
+		    (!*tail || !strcmp(tail, STRIP_EXTENSION))) {
+			command_id = i < 9 ? i + 1 : 0;
 			return commands[i];
+		}
 	}
 	return NULL;
 }
@@ -439,12 +451,12 @@ static void bind_cache(HMODULE module)
 	index_digest = (digest_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_index_digest_v1");
 	cache_publish = (publish_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_cache_publish_v3");
+		GetProcAddress(module, "fastgit_cache_publish_v4");
 	cache_free = (free_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_cache_free_v1");
 	if (cache_publish && cache_free && index_digest)
 		cache_begin = (begin_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_begin_v3");
+			GetProcAddress(module, "fastgit_cache_begin_v4");
 }
 
 /* No command dispatch, refresh_index(), worktree diff, or optional lock.
@@ -748,7 +760,7 @@ static void bypass_rebuild(struct repository *repo, int partial)
 
 static int read_view(struct repository *repo, const struct index_version *v,
 		     enum fastgit_cache_kind kind, const void *key, size_t key_len,
-		     struct fastgit_view *view)
+		     struct fastgit_view *view, int allow_progress)
 {
 	const char *root = repo_get_work_tree(repo);
 	const char *git_dir, *common_dir, *index_file;
@@ -769,7 +781,8 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	index_file = repo_get_index_file(repo);
 	start = getnanotime();
 	result = cache_begin(root, git_dir, common_dir, index_file, v,
-			     kind | (fastgit_rebuild_key ? 0x100 : 0),
+			     kind | (fastgit_rebuild_key ? 0x100 : command_id << 16) |
+			     (allow_progress ? 0x200 : 0),
 			     key, key_len, &reply);
 	if (command_client) {
 		activity.begin_ns += getnanotime() - start;
@@ -809,7 +822,8 @@ done:
 }
 
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
-			const unsigned char *key, size_t key_len, struct fastgit_view *view)
+			const unsigned char *key, size_t key_len, struct fastgit_view *view,
+			int allow_progress)
 {
 	const char *phase = kind == FASTGIT_TRACKED ? "tracked-begin" : "directory-begin";
 	int ok;
@@ -819,7 +833,7 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	     istate->cache_nr != (unsigned int)version.entries))
 		return 0;
 	trace2_region_enter("fastgit", phase, istate->repo);
-	ok = read_view(istate->repo, &version, kind, key, key_len, view);
+	ok = read_view(istate->repo, &version, kind, key, key_len, view, allow_progress);
 	trace2_region_leave("fastgit", phase, istate->repo);
 	if (!ok)
 		return 0;
@@ -830,6 +844,18 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	return 1;
 }
 
+/* A worker checkpoint never consumes the original publication ticket.
+ * It does not change the foreground counters or the final worker result. */
+int fastgit_rebuild_progress(const struct fastgit_view *view, const void *data, size_t len)
+{
+	int saved_errno = errno;
+	int ok = fastgit_rebuild_key && len <= INT_MAX &&
+		cache_publish(view->root, view->token, data, len, NULL, 0, NULL) == 1;
+
+	errno = saved_errno;
+	return ok;
+}
+
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len)
 {
@@ -838,7 +864,7 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 	struct fastgit_fill *fill = &view->fill;
 	int accepted;
 
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_fill) == 56);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_fill) == 128);
 	fill->client_ns = getnanotime() - view->client_start;
 	trace2_region_enter("fastgit", phase, NULL);
 	accepted = 0;
@@ -883,7 +909,7 @@ void fastgit_seed_index(struct index_state *istate)
 	struct fastgit_view view;
 
 	if (fastgit_cache_enabled(istate) &&
-	    read_view(istate->repo, &version, FASTGIT_SEED, NULL, 0, &view))
+	    read_view(istate->repo, &version, FASTGIT_SEED, NULL, 0, &view, 0))
 		fastgit_cache_release(&view);
 }
 
@@ -912,7 +938,7 @@ int fastgit_lookup_index(struct repository *repo, const char *name,
 		goto close_file;
 	strbuf_addch(&key, stage);
 	strbuf_addstr(&key, path);
-	if (read_view(repo, &current, FASTGIT_LOOKUP, key.buf, key.len, &view)) {
+	if (read_view(repo, &current, FASTGIT_LOOKUP, key.buf, key.len, &view, 0)) {
 		if (view.hit && view.len == sizeof(uint32_t) + repo->hash_algo->rawsz) {
 			uint32_t value;
 

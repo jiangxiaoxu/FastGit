@@ -1,0 +1,117 @@
+using System.Text.Json;
+
+namespace FastGit;
+
+internal sealed record DirectoryGroup(string Version, string Command, string DirectoryQuery,
+	string? DirectoryDisplay, string? DirectoryRestore, string? DirectoryFallback, string? PathspecKind,
+	bool? DirectoryPrefix, bool? DirectoryWritable, bool? DirectoryUntracked,
+	int Samples, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
+	ActivityTiming DirectoryWalk, ActivityTiming DirectoryPrepare, ActivityTiming DirectoryPrefetch, ActivityTiming UntrackedVerify,
+	ActivityTiming DirectoryHooks, ActivityTiming DirectoryEncode, ActivityTiming UntrackedEncode,
+	long? DirectoriesVisited, long? DirectoriesReused, long? UntrackedVerified, long? UntrackedEncoded,
+	long? UntrackedCopied, long? PrefetchUsed, long? PrefetchUnused);
+
+internal sealed partial class ActivityReport
+{
+	private sealed record DirectorySample(string Version, string Command, string Query, string? Display,
+		string? Restore, string? Fallback, string? Pathspec, bool? Prefix, bool? Writable, bool? Untracked,
+		decimal? Elapsed, decimal? Walk, decimal? Prepare, decimal? Prefetch, decimal? Verify, decimal? Hooks,
+		decimal? Encode, decimal? Write, long? Visited, long? Reused, long? Verified, long? Encoded,
+		long? Copied, long? PrefetchUsed, long? PrefetchUnused);
+
+	private readonly List<DirectorySample> directories = [];
+
+	// Only the foreground record ties the whole command to a measured query.
+	// A cache fill can belong to a worker or overlap this same sample.
+	private void AddDirectory(JsonElement entry, string version, string command, decimal? elapsed)
+	{
+		string? query = ActivityEntry.SafeDirectoryQuery(Text(entry, "directoryQuery"));
+		if (query == null) return;
+		bool? Flag(string name) => entry.TryGetProperty(name, out var flag) &&
+			flag.ValueKind is JsonValueKind.True or JsonValueKind.False ? flag.GetBoolean() : null;
+		// Counter validates the subset against its total in this row. An
+		// older prefetched count alone cannot establish how many were used.
+		long? unused = LogCommand.Counter(entry, "prefetchUnused");
+		directories.Add(new(version, command, query,
+			ActivityEntry.SafeDirectoryDisplay(Text(entry, "directoryDisplay")),
+			ActivityEntry.SafeDirectoryRestore(Text(entry, "directoryRestore")),
+			ActivityEntry.SafeDirectoryFallback(Text(entry, "directoryFallback")),
+			ActivityEntry.SafePathspecKind(Text(entry, "pathspecKind")),
+			Flag("directoryPrefix"), Flag("directoryWritable"), Flag("directoryUntracked"), elapsed,
+			LogCommand.Milliseconds(entry, "directoryWalkMs"), LogCommand.Milliseconds(entry, "directoryPrepareMs"),
+			LogCommand.Milliseconds(entry, "directoryPrefetchMs"),
+			LogCommand.Milliseconds(entry, "untrackedVerifyMs"), LogCommand.Milliseconds(entry, "directoryHooksMs"),
+			LogCommand.Milliseconds(entry, "directoryEncodeMs"), LogCommand.Milliseconds(entry, "untrackedEncodeMs"),
+			LogCommand.Counter(entry, "directoriesVisited"), LogCommand.Counter(entry, "directoriesReused"),
+			LogCommand.Counter(entry, "untrackedVerified"), LogCommand.Counter(entry, "untrackedEncoded"),
+			LogCommand.Counter(entry, "untrackedCopied"), LogCommand.Counter(entry, "prefetched") - unused, unused));
+	}
+
+	public DirectoryGroup[] ForegroundDirectories => directories.GroupBy(d =>
+		(d.Version, d.Command, d.Query, d.Display, d.Restore, d.Fallback, d.Pathspec, d.Prefix, d.Writable, d.Untracked))
+		.Select(g =>
+		{
+			var k = g.Key;
+			var t = Timing(g.Select(d => d.Elapsed));
+			return new DirectoryGroup(k.Version, k.Command, k.Query, k.Display, k.Restore, k.Fallback,
+				k.Pathspec, k.Prefix, k.Writable, k.Untracked, g.Count(), t.Timed, t.MedianMs, t.P95Ms, t.MaxMs,
+				Timing(g.Select(d => d.Walk)), Timing(g.Select(d => d.Prepare)),
+				Timing(g.Select(d => d.Prefetch)), Timing(g.Select(d => d.Verify)),
+				Timing(g.Select(d => d.Hooks)), Timing(g.Select(d => d.Encode)), Timing(g.Select(d => d.Write)),
+				Total(g.Select(d => d.Visited)), Total(g.Select(d => d.Reused)),
+				Total(g.Select(d => d.Verified)), Total(g.Select(d => d.Encoded)),
+				Total(g.Select(d => d.Copied)), Total(g.Select(d => d.PrefetchUsed)), Total(g.Select(d => d.PrefetchUnused)));
+		})
+		.OrderByDescending(g => g.P95Ms).ThenByDescending(g => g.Samples)
+		.ThenBy(g => g.Command, StringComparer.Ordinal).ThenBy(g => g.Version, StringComparer.Ordinal)
+		.ThenBy(g => g.DirectoryFallback, StringComparer.Ordinal)
+		.ThenBy(g => g.PathspecKind, StringComparer.Ordinal)
+		.ThenBy(g => g.DirectoryQuery, StringComparer.Ordinal)
+		.ThenBy(g => g.DirectoryDisplay, StringComparer.Ordinal)
+		.ThenBy(g => g.DirectoryRestore, StringComparer.Ordinal)
+		.ThenBy(g => g.DirectoryPrefix).ThenBy(g => g.DirectoryWritable).ThenBy(g => g.DirectoryUntracked).ToArray();
+
+	private void AddDirectorySummary(List<string> lines)
+	{
+		if (directories.Count == 0) return;
+		static string Flag(bool? flag, string yes, string no) => flag == true ? yes : flag == false ? no : "?";
+		lines.Add($"Foreground directory queries: {directories.Count} (command ms, stage P95 ms, recorded counts)");
+		lines.Add("Timed/Total    Median       P95  Command / Query / Display / Pathspec / Restore / Fallback");
+		foreach (var g in ForegroundDirectories)
+		{
+			string measured = $"{g.Timed}/{g.Samples}";
+			lines.Add($"{measured,11}  {Ms(g.MedianMs),8}  {Ms(g.P95Ms),8}  {g.Command} / {g.DirectoryQuery}" +
+				$" / {g.DirectoryDisplay ?? "-"} / {g.PathspecKind ?? "-"} / {g.DirectoryRestore ?? "-"}" +
+				$" / {g.DirectoryFallback ?? "-"}  {Flag(g.DirectoryPrefix, "prefix", "root")}" +
+				$" {Flag(g.DirectoryWritable, "rw", "ro")} {Flag(g.DirectoryUntracked, "UNTR", "no UNTR")}" +
+				VersionLabel(g.Version));
+			List<string> details = [];
+			void Stage(string name, ActivityTiming t)
+			{
+				if (t.Timed > 0)
+					details.Add($"{name} {Ms(t.P95Ms)}" + (t.Timed < g.Samples ? $" (n={t.Timed})" : ""));
+			}
+			void WriteDetails()
+			{
+				if (details.Count > 0) lines.Add("             " + string.Join("  ", details));
+				details.Clear();
+			}
+			Stage("walk", g.DirectoryWalk);
+			Stage("prepare", g.DirectoryPrepare);
+			Stage("hooks", g.DirectoryHooks);
+			Stage("encode", g.DirectoryEncode);
+			WriteDetails();
+			Stage("prefetch (within prepare)", g.DirectoryPrefetch);
+			Stage("UNTR verify (within prepare)", g.UntrackedVerify);
+			Stage("UNTR encode (within encode)", g.UntrackedEncode);
+			WriteDetails();
+			if (g.DirectoriesVisited != null) details.Add($"visited {g.DirectoriesVisited}");
+			if (g.DirectoriesReused != null) details.Add($"reused {g.DirectoriesReused}");
+			if (g.UntrackedVerified != null) details.Add($"verified {g.UntrackedVerified}");
+			if (g.UntrackedEncoded != null) details.Add($"encoded {g.UntrackedEncoded}");
+			if (g.UntrackedCopied != null) details.Add($"copied {g.UntrackedCopied}");
+			if (g.PrefetchUsed is { } used) details.Add($"prefetch used {used}/{used + g.PrefetchUnused}");
+			WriteDetails();
+		}
+	}
+}

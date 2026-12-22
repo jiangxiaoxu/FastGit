@@ -8,11 +8,24 @@ internal sealed record ReportReason(string Field, string Reason,
 internal sealed record EventReason(string Kind, string Command, string Reason,
 	string? GapDetail, int Events);
 
+internal sealed record ServiceEvent(string Version, string Reason, string? ServiceDetail,
+	int Events, int WithRebuildId, int Unlinked);
+
 internal sealed partial class ActivityReport(int limit)
 {
 	public int Limit { get; } = limit;
 	public int LoggedEvents { get; private set; }
 	public bool AtLimit => LoggedEvents == Limit;
+	private readonly HashSet<string> versions = [];
+	public string[] Versions => versions.Order(StringComparer.Ordinal).ToArray();
+	public bool MixedVersions => versions.Count > 1;
+	private readonly List<(string Version, string Reason, string? Detail, long Id)> service = [];
+	public ServiceEvent[] Service => service.GroupBy(e => (e.Version, e.Reason, e.Detail))
+		.Select(g => new ServiceEvent(g.Key.Version, g.Key.Reason, g.Key.Detail, g.Count(),
+			g.Count(e => e.Id > 0), g.Count(e => e.Id > 0 && !jobs.ContainsKey((e.Version, e.Id)))))
+		.OrderBy(e => e.Version, StringComparer.Ordinal)
+		.ThenBy(e => e.Reason, StringComparer.Ordinal)
+		.ThenBy(e => e.ServiceDetail, StringComparer.Ordinal).ToArray();
 	public int CacheEvents { get; private set; }
 	public int InvalidationEvents { get; private set; }
 	public int RejectedEvents { get; private set; }
@@ -72,8 +85,17 @@ internal sealed partial class ActivityReport(int limit)
 	{
 		string? kind = Text(entry, "kind");
 		string? command = Text(entry, "command");
+		string version = Text(entry, "version") is { } text && Version.TryParse(text, out var parsed) &&
+			parsed.ToString() == text ? text : "unknown";
 		if (kind is "foreground" or "rebuild")
-			AddRebuildActivity(entry, kind, command);
+			AddRebuildActivity(entry, kind, command, version);
+		else if (kind == "service")
+		{
+			string? reason = Text(entry, "reason");
+			if (command == "watch" && reason is "started" or "stopped")
+				service.Add((version, reason, ActivityEntry.SafeServiceDetail(Text(entry, "serviceDetail")),
+					reason == "started" ? LogCommand.Counter(entry, "rebuildId") ?? 0 : 0));
+		}
 		else if (kind is "lock" or "invalidate" or "reject" or "bypass" ||
 			kind is "cache" or "gap" && ActivityEntry.IsDataCommand(command))
 		{
@@ -119,6 +141,7 @@ internal sealed partial class ActivityReport(int limit)
 		}
 		QueueDrops += LogCommand.Counter(entry, "queueDrops") ?? 0;
 		SampleDrops += LogCommand.Counter(entry, "sampleDrops") ?? 0;
+		versions.Add(version);
 		LoggedEvents++;
 	}
 
@@ -190,8 +213,18 @@ internal sealed partial class ActivityReport(int limit)
 		[
 			$"Recent worktree events: {LoggedEvents}{capped}. Normal fast hits are omitted."
 		];
+		if (MixedVersions)
+			lines.Add($"Mixed versions: {string.Join(", ", Versions)}. Cache and legacy totals span versions.");
 		if (QueueDrops > 0) lines.Add($"Reported queue drops: {QueueDrops}");
 		if (SampleDrops > 0) lines.Add($"Reported sample drops: {SampleDrops}");
+		if (service.Count > 0)
+		{
+			lines.Add("Service events in window (a service may still be running or its stop may be missing)");
+			foreach (var e in Service)
+				lines.Add($"  {e.Events,4}  {e.Reason}" +
+					(e.ServiceDetail == null ? "" : $" ({e.ServiceDetail})") + VersionLabel(e.Version) +
+					(e.WithRebuildId == 0 ? "" : $"   no matching rebuild {e.Unlinked}/{e.WithRebuildId}"));
+		}
 		AddRebuildSummary(lines);
 		if (events.Count > 0)
 		{
@@ -230,4 +263,6 @@ internal sealed partial class ActivityReport(int limit)
 		}
 		return string.Join('\n', lines);
 	}
+
+	private string VersionLabel(string version) => MixedVersions ? $"  [{version}]" : "";
 }

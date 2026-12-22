@@ -241,6 +241,19 @@ function Test-UntrackedTransitions {
     Assert-UntrackedStatus 'Racy UNTR' -Racy
     Assert-UntrackedStatus 'Settled UNTR' -Hot
 
+    # A changed root needs a fresh record. Compare Git's exact serialized
+    # UNTR after carrying forward the skipped children of the same root.
+    Write-FixtureFile root-only.txt new
+    [IO.Directory]::SetLastWriteTimeUtc($repo, $baseTime.AddMinutes(10))
+    Assert-UntrackedStatus 'Root-only UNTR change'
+    if ($bundled -and (Get-FastGitTraceValue $trace 'directory/untracked_verified') -gt 1 -and
+        (Get-FastGitTraceValue $trace 'directory/untracked_copied') -lt 1) {
+        throw 'Expected previously verified child records to survive a root-only change'
+    }
+    [IO.File]::Delete("$repo/root-only.txt")
+    [IO.Directory]::SetLastWriteTimeUtc($repo, $baseTime.AddMinutes(11))
+    Assert-UntrackedStatus 'Remove root-only change'
+
     # The first lock-free normal read can borrow the clean writable view.
     $reader = @('--no-optional-locks') + $command
     if ($bundled) { $beforeRead = Get-Stats }

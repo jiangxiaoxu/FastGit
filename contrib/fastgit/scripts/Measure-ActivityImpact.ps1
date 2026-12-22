@@ -20,14 +20,36 @@ $commands = 'status','ls-files','diff','diff-index','diff-files','update-index',
 	'check-attr','lock','show','cat-file','rev-parse'
 $triggers = 'cold start','cold cache','monitoring gap','stat settings changed','no clean entries',
 	'manual','idle timeout','cache cleared','snapshot expired'
+$triggerLabels = @{
+	trigger = $triggers
+	triggerKind = 'tracked','seed','manual'
+	triggerPlan = 'tracked only','normal','all','index only','configured'
+	triggerCommand = 'status','ls-files','diff','diff-index','diff-files','update-index','show','rev-parse','cat-file','other'
+}
+$directoryLabels = [ordered]@{
+	directoryDisplay = 'normal','all','ignored','matching','killed'
+	directoryRestore = 'cold','restored','partial','scope','untracked','nested','invalid'
+	directoryFallback = 'cold','dirty path','display flags','pathspec','prefix','borrowed','untracked',
+		'nested','invalid','rebuild','unavailable','unsafe','unsupported'
+	pathspecKind = 'none','plain','literal','glob','icase','exclude','other'
+}
+$directoryPhases = 'directoryWalk','directoryPrepare','directoryPrefetch','untrackedVerify',
+	'directoryHooks','directoryEncode','untrackedEncode'
+$directoryCounts = 'directoriesVisited','directoriesReused','untrackedVerified','untrackedEncoded','untrackedCopied','prefetchUnused'
+$trackedCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat'
 $details = 'ready','index only','empty','directory only','stop','invalidate','superseded','root changed',
-	'worker timeout','owner timeout','launch','worker failed','no publication','validation','installation changed','error'
+	'worker timeout','owner timeout','launch','worker failed','no publication','validation','installation changed',
+	'index unavailable','ticket invalidated','error'
 $rebuildReasons = 'queued','started','completed','failed','cancelled'
 $linkedReasons = 'rebuild trigger','rebuild in progress','rebuild during command','after rebuild'
 $foregroundReasons = $linkedReasons + @('slow command','other')
 
 function Get-ActivityLabel($value, $allowed) {
 	if ($value -is [string] -and $allowed.Contains($value)) { return $value }
+}
+
+function Get-ActivityCounter($value) {
+	if ($value -is [long] -and $value -ge 0 -and $value -le [int]::MaxValue) { return $value }
 }
 
 function Get-ActivityTime($value) {
@@ -47,12 +69,25 @@ function Add-RebuildEvent($summary, $event, $id) {
 		return
 	}
 	$task = $summary.tasks[$id] ??= @{}
-	$trigger = Get-ActivityLabel $event.trigger $triggers
-	if ($trigger) {
-		$task.trigger = if ($task.trigger -and $task.trigger -ne $trigger) { 'other' } else { $trigger }
+	foreach ($field in $triggerLabels.Keys) {
+		$value = Get-ActivityLabel $event[$field] $triggerLabels[$field]
+		if ($value) {
+			$task[$field] = if ($task[$field] -and $task[$field] -ne $value) { 'other' } else { $value }
+		}
 	}
-	foreach ($field in 'startupMs','queueMs','workerMs','validationMs') {
+	foreach ($field in 'startupMs','queueMs','workerMs','validationMs','firstVerifiedMs') {
 		$task[$field] ??= Get-ActivityTime $event[$field]
+	}
+	$batches = Get-ActivityCounter $event.progressBatches
+	if ($null -ne $batches -and $batches -gt $task.progressBatches) { $task.progressBatches = $batches }
+	$conflict = $false
+	foreach ($field in 'workerExitCode','ownerExitCode') {
+		$code = $event[$field]
+		if ($code -is [long] -and $code -ge [int]::MinValue -and $code -le [int]::MaxValue) {
+			if ($task.reason -eq 'conflicting ends') { continue }
+			$task[$field] ??= $code
+			if ($task[$field] -ne $code) { $conflict = $true }
+		}
 	}
 	if ($reason -in 'queued','started') {
 		$task[$reason] = $true
@@ -60,16 +95,48 @@ function Add-RebuildEvent($summary, $event, $id) {
 	}
 	$detail = Get-ActivityLabel $event.rebuildDetail $details
 	$elapsed = Get-ActivityTime $event.elapsedMs
-	if (($task.reason -and $task.reason -ne $reason) -or
+	if (($task.reason -and ($task.reason -ne $reason -or $conflict)) -or
 		($task.rebuildDetail -and $detail -and $task.rebuildDetail -ne $detail) -or
 		($null -ne $task.elapsedMs -and $null -ne $elapsed -and $task.elapsedMs -ne $elapsed)) {
 		$task.reason = 'conflicting ends'
 		$task.rebuildDetail = $task.elapsedMs = $null
+		$task.workerExitCode = $task.ownerExitCode = $null
 	} else {
 		$task.reason = $reason
 		$task.rebuildDetail ??= $detail
 		$task.elapsedMs ??= $elapsed
 	}
+}
+
+function Add-ForegroundDirectory($group, $event, $sample) {
+	# Only the foreground row ties the query to the entire command.
+	# A fill can be a worker event or an overlapping part of this sample.
+	$query = Get-ActivityLabel $event.directoryQuery 'status','ls-files'
+	if (!$query) { return }
+	$labels = [ordered]@{ version = $group.version; command = $sample.command; directoryQuery = $query }
+	foreach ($field in $directoryLabels.Keys) {
+		$labels[$field] = Get-ActivityLabel $event[$field] $directoryLabels[$field]
+	}
+	foreach ($field in 'directoryPrefix','directoryWritable','directoryUntracked') {
+		$labels[$field] = if ($event[$field] -is [bool]) { $event[$field] }
+	}
+	$key = $labels.Values -join '/'
+	$bucket = $group.foregroundDirectories[$key] ??= $labels + [ordered]@{
+		samples = 0; rows = [Collections.Generic.List[object]]::new()
+	}
+	$row = @{ elapsedMs = $sample.elapsedMs }
+	foreach ($phase in $directoryPhases) { $row["${phase}Ms"] = Get-ActivityTime $event["${phase}Ms"] }
+	foreach ($field in $directoryCounts) { $row[$field] = Get-ActivityCounter $event[$field] }
+	# Subsets must have a measured, matching total in the same row.
+	if ($null -eq $row.untrackedEncoded -or $row.untrackedCopied -gt $row.untrackedEncoded) {
+		$row.untrackedCopied = $null
+	}
+	$prefetched = Get-ActivityCounter $event.prefetched
+	if ($null -ne $prefetched -and $null -ne $row.prefetchUnused -and $row.prefetchUnused -le $prefetched) {
+		$row.prefetchUsed = $prefetched - $row.prefetchUnused
+	} else { $row.prefetchUnused = $null }
+	$bucket.rows.Add($row)
+	$bucket.samples++
 }
 
 function Measure-ActivityTime($rows, $field) {
@@ -87,12 +154,19 @@ function Measure-ActivityTime($rows, $field) {
 	}
 }
 
-function Complete-ActivityBuckets($buckets, $phases) {
+function Complete-ActivityBuckets($buckets, $phases, $counts) {
 	foreach ($bucket in $buckets.Values) {
 		$rows = $bucket.rows
 		$bucket.Remove('rows')
 		$bucket += Measure-ActivityTime $rows elapsedMs
 		foreach ($phase in $phases) { $bucket[$phase] = Measure-ActivityTime $rows "${phase}Ms" }
+		foreach ($field in $counts) {
+			$total = $null
+			foreach ($row in $rows) {
+				if ($null -ne $row[$field]) { $total += $row[$field] }
+			}
+			$bucket[$field] = $total
+		}
 		[pscustomobject]$bucket
 	}
 }
@@ -101,14 +175,27 @@ function Complete-ActivityGroup($group) {
 	# Git exits and the daemon can log out of order. Only join by a positive
 	# rebuild ID within this worktree/version, never by proximity or PID.
 	$r = $group.rebuilds
+	foreach ($s in $group.service.Values) {
+		$s.withRebuildId = $s.ids.Count
+		foreach ($id in $s.ids) {
+			if (!$r.tasks.ContainsKey($id)) { $s.unlinked++ }
+		}
+		$s.Remove('ids')
+	}
+	$group.service = @($group.service.Values | ForEach-Object { [pscustomobject]$_ } | Sort-Object reason,serviceDetail)
+	$group.foregroundDirectories = @(Complete-ActivityBuckets $group.foregroundDirectories $directoryPhases ($directoryCounts + 'prefetchUsed') |
+		Sort-Object @{ Expression = 'p95Ms'; Descending = $true }, @{ Expression = 'samples'; Descending = $true },
+			command,directoryFallback,pathspecKind,directoryQuery,directoryDisplay,directoryRestore,
+			directoryPrefix,directoryWritable,directoryUntracked)
 	$buckets = @{}
 	foreach ($sample in $group.foreground) {
 		$task = $r.tasks[$sample.id]
 		$trigger = $sample.trigger ?? $task.trigger
 		$key = "$($sample.reason)/$($sample.command)/$trigger"
 		$b = $buckets[$key] ??= [ordered]@{
-			reason = $sample.reason; command = $sample.command; trigger = $trigger
+			version = $group.version; reason = $sample.reason; command = $sample.command; trigger = $trigger
 			samples = 0; slow = 0; over10s = 0; reused = 0; reuseSamples = 0; unlinked = 0
+			trackedSamples = 0; trackedReused = 0
 			rows = [Collections.Generic.List[object]]::new()
 		}
 		$b.rows.Add($sample)
@@ -117,9 +204,11 @@ function Complete-ActivityGroup($group) {
 		if ($sample.elapsedMs -ge 10000) { $b.over10s++ }
 		if ($sample.reused) { $b.reused++ }
 		if ($sample.reuseObserved) { $b.reuseSamples++ }
+		if ($null -ne $sample.trackedHits) { $b.trackedSamples++ }
+		if ($sample.trackedHits -gt 0) { $b.trackedReused++ }
 		if (!$task -and $sample.reason -in $linkedReasons) { $b.unlinked++ }
 	}
-	$group.foreground = @(Complete-ActivityBuckets $buckets cacheBegin,cachePublish |
+	$group.foreground = @(Complete-ActivityBuckets $buckets cacheBegin,cachePublish $trackedCounts |
 		Sort-Object { $foregroundReasons.IndexOf($_.reason) },command,trigger)
 
 	$buckets = @{}
@@ -128,20 +217,29 @@ function Complete-ActivityGroup($group) {
 		if ($task.started) { $r.started++ } else { $r.missingStart++ }
 		$reason = $task.reason ?? 'missing end'
 		switch ($reason) {
-			'missing end' { $r.missingEnd++ }
+			'missing end' {
+				$r.missingEnd++
+				if ($task.queued -and !$task.started) { $r.queuedOnly++ }
+			}
 			'conflicting ends' { $r.conflictingEnds++ }
 			default { $r[$reason]++ }
 		}
-		$key = "$($task.trigger)/$reason/$($task.rebuildDetail)"
-		$b = $buckets[$key] ??= [ordered]@{
+		$labels = [ordered]@{
+			version = $group.version
 			trigger = $task.trigger; reason = $reason; rebuildDetail = $task.rebuildDetail
+			triggerKind = $task.triggerKind; triggerPlan = $task.triggerPlan; triggerCommand = $task.triggerCommand
+			workerExitCode = $task.workerExitCode; ownerExitCode = $task.ownerExitCode
+		}
+		$key = $labels.Values -join '/'
+		$b = $buckets[$key] ??= $labels + [ordered]@{
 			tasks = 0; rows = [Collections.Generic.List[object]]::new()
 		}
 		$b.rows.Add($task)
 		$b.tasks++
 	}
 	$r.tasks = $r.tasks.Count
-	$r.outcomes = @(Complete-ActivityBuckets $buckets startup,queue,worker,validation | Sort-Object trigger,reason,rebuildDetail)
+	$r.outcomes = @(Complete-ActivityBuckets $buckets startup,queue,worker,validation,firstVerified progressBatches |
+		Sort-Object trigger,reason,rebuildDetail,triggerKind,triggerPlan,triggerCommand,workerExitCode,ownerExitCode)
 }
 
 try {
@@ -152,7 +250,7 @@ try {
 		if ($e -isnot [System.Collections.IDictionary] -or
 			$e.version -isnot [string] -or $e.version -notmatch '\A[0-9]{1,5}(\.[0-9]{1,5}){2}\z' -or
 			($e.Contains('file') -and ($e.file -isnot [string] -or $e.file -notmatch '\A[0-9a-fA-F]{8,64}\z')) -or
-			$e.kind -isnot [string] -or $e.kind -cnotin 'cache','gap','invalidate','reject','bypass','lock','foreground','rebuild') {
+			$e.kind -isnot [string] -or $e.kind -cnotin 'cache','gap','invalidate','reject','bypass','lock','foreground','rebuild','service') {
 			$skipped++
 			$runs.Clear()
 			continue
@@ -170,9 +268,10 @@ try {
 				nextFills = 0; nextSlowFills = 0; nextSlowGenerations = 0; unmatchedUsnNextSlowFills = 0
 				workerFills = 0; workerFillMs = 0D; slowWorkerFills = 0; foregroundEvents = 0; rebuildEvents = 0
 				foreground = [Collections.Generic.List[object]]::new()
+				foregroundDirectories = @{}; service = @{}
 				rebuilds = [ordered]@{
 					tasks = @{}; queued = 0; started = 0; completed = 0; failed = 0; cancelled = 0
-					missingQueue = 0; missingStart = 0; missingEnd = 0; conflictingEnds = 0; unlinkedEvents = 0
+					missingQueue = 0; missingStart = 0; missingEnd = 0; queuedOnly = 0; conflictingEnds = 0; unlinkedEvents = 0
 				}
 			}
 		}
@@ -188,6 +287,21 @@ try {
 				$e.reason -is [string] -and $e.reason -ceq 'activity queue full') { continue }
 		}
 		$id = if ($e.rebuildId -is [long] -and $e.rebuildId -gt 0) { $e.rebuildId } else { 0 }
+		if ($e.kind -eq 'service') {
+			# A service boundary also breaks the gap sequence if the PID is recycled.
+			$runs.Remove($file)
+			$reason = Get-ActivityLabel $e.reason 'started','stopped'
+			if ($reason -and $e.command -is [string] -and $e.command -ceq 'watch') {
+				$detail = Get-ActivityLabel $e.serviceDetail 'cold start','start','stop','detached','retire','error'
+				$s = $g.service["$reason/$detail"] ??= [ordered]@{
+					version = $g.version; reason = $reason; serviceDetail = $detail; events = 0
+					ids = [Collections.Generic.List[long]]::new(); unlinked = 0
+				}
+				if ($reason -eq 'started' -and $id) { $s.ids.Add($id) }
+				$s.events++
+			}
+			continue
+		}
 		if ($e.kind -eq 'rebuild') {
 			$g.rebuildEvents++
 			Add-RebuildEvent $g.rebuilds $e $id
@@ -195,18 +309,20 @@ try {
 		}
 		if ($e.kind -eq 'foreground') {
 			$g.foregroundEvents++
-			$tracked = $e.trackedHits -is [long] -and $e.trackedHits -ge 0 -and $e.trackedHits -le [int]::MaxValue
 			$directory = $e.directoryHit -is [bool]
-			$g.foreground.Add(@{
+			$sample = @{
 				id = $id; trigger = Get-ActivityLabel $e.trigger $triggers
 				command = (Get-ActivityLabel $e.command $commands) ?? 'other'
 				reason = (Get-ActivityLabel $e.reason $foregroundReasons) ?? 'other'
 				elapsedMs = Get-ActivityTime $e.elapsedMs
 				cacheBeginMs = Get-ActivityTime $e.cacheBeginMs
 				cachePublishMs = Get-ActivityTime $e.cachePublishMs
-				reuseObserved = $tracked -or $directory
-				reused = ($tracked -and $e.trackedHits -gt 0) -or ($directory -and $e.directoryHit)
-			})
+			}
+			foreach ($field in $trackedCounts) { $sample[$field] = Get-ActivityCounter $e[$field] }
+			$sample.reuseObserved = $null -ne $sample.trackedHits -or $directory
+			$sample.reused = $sample.trackedHits -gt 0 -or ($directory -and $e.directoryHit)
+			$g.foreground.Add($sample)
+			Add-ForegroundDirectory $g $e $sample
 			continue
 		}
 		# Keep just the current and preceding generation in input order.
@@ -274,6 +390,6 @@ try {
 
 [ordered]@{
 	slowMs = $SlowMs; largeEntries = $LargeEntries; skippedLines = $skipped
-	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time only (slow >=500 ms), with cache calls included. Reused requires tracked hits or a directory hit. Rebuild time excludes startup. Missing events describe this input only. Logs cannot establish causation or hit rate.'
+	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. Reused requires tracked hits or a directory hit. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. Counts sum recorded values only. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
 	groups = @($groups.Values | Sort-Object -Property @{ Expression = 'nextSlowFills'; Descending = $true }, file, version)
 } | ConvertTo-Json -Depth 8

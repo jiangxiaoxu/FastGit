@@ -12,6 +12,8 @@ internal static partial class Service
     internal sealed class Rebuild : IDisposable
     {
         private readonly EventWaitHandle ready;
+        private readonly string progressName;
+        private EventWaitHandle? progress;
         private readonly Action<ActivityEntry>? log;
         private readonly ForegroundSamples? samples;
         private string? root;
@@ -22,6 +24,11 @@ internal static partial class Service
         private long initialReadAt;
         private long started, deadline, workerAt, validationAt;
         private double? startupMs;
+        private double? firstVerifiedMs;
+        private int? ownerExitCode;
+        private int progressBatches;
+        private string? revoked;
+        private string? triggerKind, triggerPlan, triggerCommand;
         private int triggerPid, moving;
         private bool sampleTracked;
         internal string? SampleDirectory { get; set; }
@@ -34,6 +41,7 @@ internal static partial class Service
             this.initialReadAt = initialReadAt;
             this.log = log;
             this.samples = samples;
+            progressName = ProgressName(name);
             ready = new(initialReadAt == 0, EventResetMode.ManualReset, ReadyName(name));
             if (initialReadAt == 0) ready.Set();
         }
@@ -48,6 +56,8 @@ internal static partial class Service
         internal double? LastMs { get; private set; }
         internal bool Published { get; set; }
         internal bool IndexOnly { get; set; }
+        internal Guid TrackedToken { get; set; }
+        internal bool Readable => progress != null;
         internal bool Expired => Active && Environment.TickCount64 >= deadline;
         internal long? ActiveId => Active ? Id : null;
         private long Id { get; set; }
@@ -69,6 +79,7 @@ internal static partial class Service
         }
 
         private static string ReadyName(string name) => @"Local\" + name + ".ready";
+        private static string ProgressName(string name) => @"Local\" + name + ".tracked";
 
         internal static EventWaitHandle Reserve(string name, out bool created) =>
             new(false, EventResetMode.ManualReset, ReadyName(name), out created);
@@ -79,6 +90,50 @@ internal static partial class Service
         {
             if (!EventWaitHandle.TryOpenExisting(ReadyName(name), out var signal)) return false;
             using (signal) return !signal.WaitOne(0);
+        }
+
+        // This event is only a hint to try a non-blocking read. The
+        // service verifies the worker, root, journal and index again.
+        internal static bool HasProgress(string name)
+        {
+            if (!EventWaitHandle.TryOpenExisting(ProgressName(name), out var signal)) return false;
+            using (signal) return signal.WaitOne(0);
+        }
+
+        internal bool StableRoot() => root != null && Volatile.Read(ref moving) == 0 &&
+            FileIdentity.VersionAt(root, directory: true) == rootVersion;
+
+        internal void Verified(int clean, bool final)
+        {
+            if (!final) progressBatches++;
+            if (clean == 0 || !StableRoot())
+            {
+                WithdrawProgress();
+                return;
+            }
+            if (progress != null) return;
+            progress = new(false, EventResetMode.ManualReset, progressName);
+            firstVerifiedMs ??= Elapsed(Stopwatch.GetTimestamp());
+            progress.Set();
+        }
+
+        internal void WithdrawProgress()
+        {
+            progress?.Reset();
+            progress?.Dispose();
+            progress = null;
+        }
+
+        // Only an irrevocably lost original tracked fill warrants killing
+        // the helper. A declined preview or broken pipe is not such proof.
+        // Discard its evidence immediately and let the normal process-exit
+        // notification finish the job, without waiting on the reader's pipe.
+        internal void RevokeTracked(Repository repository, string detail)
+        {
+            if (worker == null || TrackedToken == default || Published || revoked != null) return;
+            revoked = detail;
+            repository.RejectRebuild();
+            StopWorker(worker, 0);
         }
 
         internal static bool InProgress(byte[] stats)
@@ -128,6 +183,16 @@ internal static partial class Service
             startupMs = initialReadAt == 0 ? null : Math.Max(0, Math.Round((now - issued).TotalMilliseconds, 2));
             Id = Math.Max(Id + 1, ForegroundSamples.IdAt(issued));
             triggerPid = pid;
+            triggerKind = query == null ? "manual" : query.Kind == CacheKind.Seed ? "seed" : "tracked";
+            triggerPlan = query == null ? "configured" : query.Kind == CacheKind.Seed ? "index only" :
+                query.Key[10] switch { 0 => "tracked only", 1 => "normal", 2 => "all", _ => null };
+            // A gap can reuse an earlier reader's plan without that
+            // reader being the process which observed the gap.
+            triggerCommand = query == null || cause == "monitoring gap" ? null :
+                query.Kind == CacheKind.Seed ? "ls-files" : ForegroundSamples.CommandName(query.Command);
+            firstVerifiedMs = null;
+            ownerExitCode = null;
+            progressBatches = 0;
             ClearSample();
             moving = 0;
             workerAt = validationAt = 0;
@@ -155,6 +220,7 @@ internal static partial class Service
 
         internal bool Accepts(int pid, CacheRequest query)
         {
+            if (revoked != null) return false;
             // No IPC caller owns an index-only job. Only the daemon can
             // supply the actual queued request, never a decoded copy.
             if (query.Kind == CacheKind.Seed)
@@ -166,7 +232,7 @@ internal static partial class Service
             return request is { } expected && query.GitDir == expected.GitDir &&
                 query.CommonDir == expected.CommonDir && query.IndexPath == expected.IndexPath &&
                 query.Version.HashLength == expected.Version.HashLength &&
-                (query.Kind == CacheKind.Tracked && !Published && !IndexOnly &&
+                (query.Kind == CacheKind.Tracked && TrackedToken == default && !Published && !IndexOnly &&
                     query.Key.AsSpan().SequenceEqual(expected.Key) ||
                  query.Kind == CacheKind.Directory && (Published || IndexOnly) && expected.Key[10] != 0);
         }
@@ -212,6 +278,11 @@ internal static partial class Service
             if (root == null) return;
             try
             {
+                if (revoked != null)
+                {
+                    Release(revoked);
+                    return;
+                }
                 if (Expired)
                 {
                     Finish(repository, worker == null ? "owner timeout" : "worker timeout");
@@ -219,6 +290,7 @@ internal static partial class Service
                 }
                 if (worker == null)
                 {
+                    ownerExitCode = (Signal as ProcessExit)?.ExitCode;
                     if (request is { Kind: CacheKind.Seed } seed)
                     {
                         // ls-files --stage does not ask for worktree
@@ -322,6 +394,10 @@ internal static partial class Service
             {
                 RebuildId = Id, Trigger = trigger, TriggerPid = triggerPid > 0 ? triggerPid : null,
                 WorkerPid = Pid, RebuildDetail = detail, StartupMs = startupMs,
+                TriggerKind = triggerKind, TriggerPlan = triggerPlan, TriggerCommand = triggerCommand,
+                OwnerExitCode = ownerExitCode, WorkerExitCode = done ? WorkerExitCode() : null,
+                ProgressBatches = done && worker != null ? progressBatches : null,
+                FirstVerifiedMs = firstVerifiedMs,
                 QueueMs = phase == "queued" ? null : queue,
                 WorkerMs = done && workerAt != 0 ? Math.Round(before - queue, 2) : null,
                 ValidationMs = validationAt != 0 ? Math.Round(elapsed - before, 2) : null,
@@ -330,8 +406,17 @@ internal static partial class Service
             });
         }
 
+        private int? WorkerExitCode()
+        {
+            try { return worker is { HasExited: true } ? worker.ExitCode : null; }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
+            { return null; }
+        }
+
         private void Release(string? failure, Repository? repository = null, bool stopping = false)
         {
+            WithdrawProgress();
+            if (worker == null) ownerExitCode ??= (Signal as ProcessExit)?.ExitCode;
             Signal?.Dispose();
             Signal = null;
             rootLease?.Dispose();
@@ -357,13 +442,16 @@ internal static partial class Service
             {
                 ClearSample();
                 Failed++;
-                bool cancelled = failure is "stop" or "invalidate" or "superseded" or "root changed";
+                bool cancelled = failure is "stop" or "invalidate" or "superseded" or "root changed"
+                    or "index unavailable" or "ticket invalidated";
                 Record(cancelled ? "cancelled" : "failed", LastMs.Value, failure);
             }
             worker?.Dispose();
             worker = null;
             root = null;
             request = null;
+            TrackedToken = default;
+            revoked = null;
             Published = IndexOnly = false;
             // On shutdown an explicit waiter observes process exit. A
             // readiness wakeup could otherwise reconnect to a dead pipe.
@@ -380,10 +468,14 @@ internal static partial class Service
     private sealed class ProcessExit : WaitHandle
     {
         internal bool Matches { get; }
+        internal int? ExitCode => Matches && WaitOne(0) &&
+            GetExitCodeProcess(SafeWaitHandle, out int code) != 0 ? code : null;
         internal ProcessExit(int pid, long issuedAt = 0)
         {
             const int synchronize = 0x100000, query = 0x1000;
-            SafeWaitHandle = OpenForWait(synchronize | (issuedAt == 0 ? 0 : query), 0, pid);
+            SafeWaitHandle = OpenForWait(synchronize | query, 0, pid);
+            if (SafeWaitHandle.IsInvalid && issuedAt == 0)
+                SafeWaitHandle = OpenForWait(synchronize, 0, pid);
             // A cold Git may already have exited while the runtime copy
             // was prepared. Never wait on a process that reused its PID.
             Matches = !SafeWaitHandle.IsInvalid && (issuedAt == 0 ||
@@ -391,6 +483,9 @@ internal static partial class Service
         }
         internal ProcessExit(Process process) => SafeWaitHandle = new(process.Handle, ownsHandle: false);
     }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int GetExitCodeProcess(SafeWaitHandle process, out int code);
 
     [LibraryImport("kernel32.dll")]
     private static partial int GetProcessTimes(SafeWaitHandle process, out long created, out long exited,

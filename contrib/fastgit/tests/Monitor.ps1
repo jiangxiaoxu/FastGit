@@ -181,6 +181,43 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             throw "Expected $step directory reuse without prefetch"
         }
     }
+    if (!$Shared) {
+        # The listing has no tracked preload. Lend only the exact directory
+        # pages Git chooses to open, keeping .gitignore on its normal path.
+        # An extra exclusion gives the listing a distinct key from the
+        # all-files status that has already populated this directory view.
+        $listing = '-c', 'core.fscache=true', 'ls-files', '-o', '--exclude-standard', '-z', '-x', '*.tmp'
+        $broad = $query + '--', ':(icase)aSSeTs*'
+        foreach ($command in $listing, $broad, ($listing + '--', ':(icase)assets/models/group-1/*')) {
+            $expected = Invoke-Native $command
+            [IO.File]::WriteAllText($trace, '')
+            $actual = Invoke-Program $client $command -Environment @{ GIT_TRACE2_EVENT = $trace }
+            Assert-ProgramEqual $actual $expected "prefetch for $command"
+            $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
+            if ($command[-1] -eq ':(icase)assets/models/group-1/*') {
+                if ($null -ne $attempted) { throw 'A narrow pathspec triggered broad prefetch' }
+            } else {
+                $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
+                $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
+                if ($attempted -ne 514 -or $null -eq $unused -or $ready - $unused -lt 512 -or
+                    $null -eq (Get-FastGitTraceValue $trace 'directory/prefetch_us')) {
+                    throw "Unexpected prefetch for $command. Tried $attempted, ready $ready, unused $unused"
+                }
+            }
+        }
+        # ls-files itself does not parse either preload option. Invalid
+        # values can disable speculation, never change its exit status.
+        $options = @('-c', 'core.preloadindex=bogus') + $listing + '-x', '*.skip'
+        Assert-ProgramEqual (Invoke-Program $client $options) (Invoke-Native $options) 'listing preload option'
+        $options = $listing + '-x', '*.disabled'
+        $settings = @{ GIT_TEST_FSCACHE = 'bogus' }
+        $expected = Invoke-Program $Git $options -Environment $settings
+        Assert-ProgramEqual (Invoke-Program $client $options -Environment $settings) $expected 'listing FSCache option'
+        if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+            ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
+            throw 'Directory queries changed the index'
+        }
+    }
     if (!$Shared -and [IO.DriveInfo]::new($repo).DriveFormat -eq 'ReFS') {
         Test-DistributedCloses $repo $tracked
         if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
@@ -427,6 +464,27 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
         throw "Unexpected writer preload counts after 513 edits. $checks"
     }
     Write-Host 'Distributed edits preserved clean siblings and staged all 513 changes.'
+
+    # dirent_opendir checks the trailing slash as part of the path.
+    # A prefetched directory key lacks that slash. Preserve the builtin's
+    # warning and output at the last character before MAX_PATH - 2.
+    $len = 257 - [IO.Path]::GetFullPath($repo).Length - 1
+    if ($len -in 1..255) {
+        $name = 'p' * $len
+        $null = [IO.Directory]::CreateDirectory("$repo/$name")
+        [IO.File]::WriteAllText("$repo/$name/t", 'base')
+        [IO.File]::WriteAllText("$repo/$name/u", 'untracked')
+        $null = Invoke-Native @('-c', 'core.longpaths=true', '-c', 'core.fsmonitor=false', 'add', '--', "$name/t")
+        $listing = '-c', 'core.fscache=true', '-c', 'core.fsmonitor=false', '-c', 'core.longpaths=false',
+            'ls-files', '-oz', '--exclude-standard', '-x', '*.boundary'
+        $expected = Invoke-Native $listing
+        $stamp = [IO.File]::ReadAllBytes($index)
+        $actual = Invoke-Program $client $listing
+        Assert-ProgramEqual $actual $expected 'directory listing at the long path boundary'
+        if (![Linq.Enumerable]::SequenceEqual($stamp, [IO.File]::ReadAllBytes($index))) {
+            throw 'Long path listing changed the index'
+        }
+    }
 }
 
 try {

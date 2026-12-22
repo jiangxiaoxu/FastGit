@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace FastGit;
@@ -14,7 +15,7 @@ public sealed class FillTimingTests
         bytes.Fill(0xa5);
         timing.Write(bytes);
         Assert.Equal(timing, FillTiming.Read(bytes));
-        Assert.Equal(56, FillTiming.Size);
+        Assert.Equal(128, FillTiming.Size);
         Assert.True(bytes[FillTiming.Size..].IndexOfAnyExcept((byte)0xa5) < 0);
 
         var row = new ActivityEntry("cache", "tracked", 48_443.54, "cold fill");
@@ -38,7 +39,7 @@ public sealed class FillTimingTests
         ReadOnlySpan<int> words = [4, 13, 0, 32, 0, 0, 0, 27, 22, 24];
         Span<byte> bytes = stackalloc byte[FillTiming.Size];
         new FillTiming(1_000_000, 800_000).Write(bytes);
-        System.Runtime.InteropServices.MemoryMarshal.AsBytes(words).CopyTo(bytes[16..]);
+        MemoryMarshal.AsBytes(words).CopyTo(bytes[16..]);
         var timing = FillTiming.Read(bytes);
         Assert.Equal(new FillTiming(1_000_000, 800_000, FillMode.Cold,
             FillFlags.Preloaded | FillFlags.Untracked | FillFlags.NativeUntracked,
@@ -53,7 +54,134 @@ public sealed class FillTimingTests
         Assert.Equal(22, json.GetProperty("untrackedHits").GetInt32());
         Assert.Equal(24, json.GetProperty("untrackedNodes").GetInt32());
         Assert.False(json.TryGetProperty("prefetched", out _));
+        Assert.False(json.TryGetProperty("prefetchUnused", out _));
+        Assert.False(json.TryGetProperty("directoryPrefetchMs", out _));
+        Assert.False(json.TryGetProperty("untrackedCopied", out _));
         Assert.False(json.TryGetProperty("trackedChecked", out _));
+        Assert.False(json.TryGetProperty("directoryQuery", out _));
+        Assert.False(json.TryGetProperty("directoryWalkMs", out _));
+    }
+
+    [Fact]
+    public void DirectoryPhasesShareOneLayoutAcrossPublishAndForeground()
+    {
+        // Native order, with explicit zero timings and values longer than 4s.
+        ReadOnlySpan<ulong> times = [12_000_000_000, 1_234_567_890];
+        ReadOnlySpan<int> counts = [6, 1010, 2, 3, 7, 4, 14, 0, 0, 0, 1741, 2, 13, 15];
+        ReadOnlySpan<ulong> stages = [5_000_000_000, 4_987_654_321, 0, 350_001, 0];
+        ReadOnlySpan<int> unusedAndCopied = [3, 11];
+        ReadOnlySpan<ulong> prefetch = [9_654_321];
+        Span<byte> bytes = stackalloc byte[FillTiming.Size];
+        MemoryMarshal.AsBytes(times).CopyTo(bytes);
+        MemoryMarshal.AsBytes(counts).CopyTo(bytes[16..]);
+        MemoryMarshal.AsBytes(stages).CopyTo(bytes[72..]);
+        MemoryMarshal.AsBytes(unusedAndCopied).CopyTo(bytes[112..]);
+        MemoryMarshal.AsBytes(prefetch).CopyTo(bytes[120..]);
+        var timing = new FillTiming(times[0], times[1], FillMode.Partial,
+            FillFlags.Prepare | FillFlags.Walk | FillFlags.Hooks | FillFlags.Encode |
+            FillFlags.Verify | FillFlags.Write | FillFlags.Prefetch, 2, 3, 7, 4, Prefetched: 14,
+            Query: FillQuery.Present | FillQuery.Writable | FillQuery.HasUntracked |
+                FillQuery.Collapsed | FillQuery.Prefix | FillQuery.Exclude | FillQuery.ICase,
+            Fallback: FillFallback.DirtyPath, VerifiedNodes: 13, EncodedNodes: 15,
+            PrepareNs: stages[0], VerifyNs: stages[1], EncodeNs: stages[3],
+            PrefetchUnused: 3, UntrackedCopied: 11, PrefetchNs: prefetch[0]);
+        Assert.Equal(timing, FillTiming.Read(bytes));
+        Assert.Equal(timing, MemoryMarshal.Read<FillTiming>(bytes));
+        Span<byte> encoded = stackalloc byte[FillTiming.Size];
+        timing.Write(encoded);
+        Assert.True(bytes.SequenceEqual(encoded));
+
+        var row = new ActivityEntry("cache", "directory", 12_002, "partial fill");
+        row.FillTime(timing, TimeSpan.FromSeconds(12));
+        Assert.Equal("status", row.DirectoryQuery);
+        Assert.Equal("normal", row.DirectoryDisplay);
+        Assert.Equal("dirty path", row.DirectoryFallback);
+        Assert.Equal("exclude", row.PathspecKind);
+        Assert.True(row.DirectoryPrefix);
+        Assert.True(row.DirectoryWritable);
+        Assert.True(row.DirectoryUntracked);
+        Assert.Equal(5_000, row.DirectoryPrepareMs);
+        Assert.Equal(9.654, row.DirectoryPrefetchMs);
+        Assert.Equal(14, row.Prefetched);
+        Assert.Equal(3, row.PrefetchUnused);
+        Assert.Equal(4_987.654, row.UntrackedVerifyMs);
+        Assert.Equal(13, row.UntrackedVerified);
+        Assert.Equal(1_234.568, row.DirectoryWalkMs);
+        Assert.Equal(0, row.DirectoryHooksMs);
+        Assert.Equal(0.35, row.DirectoryEncodeMs);
+        Assert.Equal(0, row.UntrackedEncodeMs);
+        Assert.Equal(15, row.UntrackedEncoded);
+        Assert.Equal(11, row.UntrackedCopied);
+        var line = JsonSerializer.Serialize(row, ActivityJson.Default.ActivityEntry);
+        var text = LogCommand.Format([line], LogFormat.Text).Utf8;
+        Assert.Contains("directoryFallback=dirty path", text);
+        Assert.Contains("directoryHooksMs=0", text);
+        Assert.Contains("directoryPrefetchMs=9.654", text);
+        Assert.Contains("prefetchUnused=3", text);
+        Assert.Contains("untrackedCopied=11", text);
+        Assert.Contains("untrackedVerifyMs=4987.654", text);
+        Assert.Equal(line + "\n", LogCommand.Format([line], LogFormat.JsonLines).Utf8);
+    }
+
+    [Fact]
+    public void UnmeasuredOrInconsistentStagesDoNotInventWork()
+    {
+        var work = new FillTiming(1_000_000, 0, FillMode.Restored,
+            FillFlags.Prepare | FillFlags.Verify | FillFlags.Hooks | FillFlags.Prefetch | FillFlags.Write,
+            PathspecItems: -1, Query: FillQuery.Present, Fallback: (FillFallback)99,
+            VerifiedNodes: -1, EncodedNodes: -1, PrepareNs: 1_000, VerifyNs: 1_001,
+            HooksNs: ulong.MaxValue, WriteNs: ulong.MaxValue, PrefetchUnused: 1, PrefetchNs: 1_001);
+        var row = new ActivityEntry("cache", "directory", 2, "partial fill");
+        row.FillTime(work, TimeSpan.FromMilliseconds(1));
+        Assert.Equal("restored", row.DirectoryRestore);
+        Assert.Equal(0.001, row.DirectoryPrepareMs);
+        Assert.Null(row.DirectoryFallback);
+        Assert.Null(row.PathspecKind);
+        Assert.Null(row.PathspecItems);
+        Assert.Null(row.DirectoryWalkMs);
+        Assert.Null(row.DirectoryHooksMs);
+        Assert.Null(row.DirectoryPrefetchMs);
+        Assert.Equal(0, row.Prefetched);
+        Assert.Null(row.PrefetchUnused);
+        Assert.Null(row.DirectoryEncodeMs);
+        Assert.Null(row.UntrackedVerifyMs);
+        Assert.Null(row.UntrackedVerified);
+        Assert.Null(row.UntrackedEncodeMs);
+        Assert.Null(row.UntrackedEncoded);
+        Assert.Null(row.UntrackedCopied);
+        foreach (var query in new[] { FillQuery.Glob, (FillQuery)0x4001 })
+        {
+            row = new ActivityEntry("cache", "directory", 2, "partial fill");
+            row.FillTime(work with { Query = query }, TimeSpan.FromMilliseconds(1));
+            Assert.Null(row.DirectoryQuery);
+            Assert.Null(row.DirectoryPrepareMs);
+            Assert.NotNull(row.FastGitMs);
+        }
+    }
+
+    [Fact]
+    public void NativeWalkAndAbandonedPublicationKeepOnlyCompletedPhases()
+    {
+        var native = new ActivityEntry("foreground", "status", 50, "rebuild in progress");
+        native.DirectoryWork(new(10_000_000, 9_000_000,
+            Flags: FillFlags.Walk | FillFlags.Hooks, Query: FillQuery.Present | FillQuery.Collapsed,
+            Fallback: FillFallback.Rebuild, HooksNs: 1_000_000), 50_000_000);
+        Assert.Equal("rebuild", native.DirectoryFallback);
+        Assert.Equal(9, native.DirectoryWalkMs);
+        Assert.Equal(1, native.DirectoryHooksMs);
+        Assert.Null(native.DirectoryRestore);
+        Assert.Null(native.DirectoryPrepareMs);
+        Assert.Null(native.DirectoriesReused);
+
+        var abandoned = new ActivityEntry("foreground", "status", 501, "slow command");
+        abandoned.DirectoryWork(new(20_000_000, 5_000_000, FillMode.Cold,
+            FillFlags.Prepare | FillFlags.Walk | FillFlags.Write,
+            Query: FillQuery.Present | FillQuery.HasUntracked | FillQuery.Writable,
+            EncodedNodes: 10, WriteNs: 2_000_000), 501_000_000);
+        Assert.Equal(2, abandoned.UntrackedEncodeMs);
+        Assert.Equal(10, abandoned.UntrackedEncoded);
+        Assert.Equal(0, abandoned.UntrackedCopied);
+        Assert.Null(abandoned.DirectoryEncodeMs);
     }
 
     [Fact]
