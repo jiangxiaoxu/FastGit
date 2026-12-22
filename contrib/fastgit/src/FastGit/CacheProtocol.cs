@@ -35,22 +35,54 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
         ? new Guid(Key.AsSpan(^16)) : default;
 }
 internal sealed record CacheReply(Guid Token, bool Hit, bool Refs, byte[] Data,
-    byte[] Dirty);
-
-// Publish-only diagnostic prefix. Durations, never timestamps from another
-// process. Timing data cannot change whether a cache record is accepted.
-internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs)
+    byte[] Dirty, int Code = 0, ForegroundSamples.Tag Job = default)
 {
-    internal const int Size = 16;
+    internal bool Sample => Job.Phase == ForegroundSamples.Phase.Recovery;
+    // A negative reply never authorizes data reuse or a publication.
+    internal static readonly CacheReply Rebuilding = new(default, false, false, [], [], CacheHeader.Rebuilding);
+    internal static readonly CacheReply IndexOnly = new(default, false, false, [], [], CacheHeader.IndexOnly);
+}
+
+// Same layout as struct fastgit_fill in compat/win32/fastgit.h. Only
+// Publish sends this prefix. No client clock or count can authorize reuse.
+internal enum FillMode
+{
+    Serial = 1, Direct, FsCache, Cold, Restored, Partial, Scope, Untracked, Nested, Invalid
+}
+
+[Flags]
+internal enum FillFlags { Preloaded = 1, Prefetch = 2, Untracked = 4, NativeUntracked = 8 }
+
+internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
+    FillMode Mode = default, FillFlags Flags = default, int PathspecItems = 0,
+    int Checked = 0, int Reused = 0, int ReusedChecks = 0, int Prefetched = 0,
+    int UntrackedCandidates = 0, int UntrackedHits = 0, int UntrackedNodes = 0)
+{
+    internal const int Size = 56;
 
     internal void Write(Span<byte> bytes)
     {
         WriteUInt64LittleEndian(bytes, ClientNs);
         WriteUInt64LittleEndian(bytes[8..], GitNs);
+        WriteInt32LittleEndian(bytes[16..], (int)Mode);
+        WriteInt32LittleEndian(bytes[20..], (int)Flags);
+        WriteInt32LittleEndian(bytes[24..], PathspecItems);
+        WriteInt32LittleEndian(bytes[28..], Checked);
+        WriteInt32LittleEndian(bytes[32..], Reused);
+        WriteInt32LittleEndian(bytes[36..], ReusedChecks);
+        WriteInt32LittleEndian(bytes[40..], Prefetched);
+        WriteInt32LittleEndian(bytes[44..], UntrackedCandidates);
+        WriteInt32LittleEndian(bytes[48..], UntrackedHits);
+        WriteInt32LittleEndian(bytes[52..], UntrackedNodes);
     }
 
     internal static FillTiming Read(ReadOnlySpan<byte> bytes) =>
-        new(ReadUInt64LittleEndian(bytes), ReadUInt64LittleEndian(bytes[8..]));
+        new(ReadUInt64LittleEndian(bytes), ReadUInt64LittleEndian(bytes[8..]),
+            (FillMode)ReadInt32LittleEndian(bytes[16..]), (FillFlags)ReadInt32LittleEndian(bytes[20..]),
+            ReadInt32LittleEndian(bytes[24..]), ReadInt32LittleEndian(bytes[28..]),
+            ReadInt32LittleEndian(bytes[32..]), ReadInt32LittleEndian(bytes[36..]),
+            ReadInt32LittleEndian(bytes[40..]), ReadInt32LittleEndian(bytes[44..]),
+            ReadInt32LittleEndian(bytes[48..]), ReadInt32LittleEndian(bytes[52..]));
 }
 
 // No user command line crosses this pipe. Publish has two independently
@@ -58,36 +90,40 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs)
 internal enum ServiceCommand
 {
     Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
-    LfsClean, LfsLookup
+    LfsClean, LfsLookup, RebuildBegin, Rebuild
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
-    int Extra = 0, Guid Token = default, bool Hit = false, bool Refs = false)
+    int Extra = 0, Guid Token = default, bool Hit = false, bool Refs = false, bool Sample = false)
 {
     internal const int Size = 32;
     internal const int BuildSize = 32;
+    internal const int Rebuilding = -5;
+    internal const int IndexOnly = -6;
+    internal bool Tagged => Code == Rebuilding || Sample;
 
     internal void Write(Span<byte> bytes)
     {
         WriteInt32LittleEndian(bytes, Code);
         WriteInt32LittleEndian(bytes[4..], Length);
         WriteInt32LittleEndian(bytes[8..], Extra);
-        WriteInt32LittleEndian(bytes[12..], (Hit ? 1 : 0) | (Refs ? 2 : 0));
+        WriteInt32LittleEndian(bytes[12..], (Hit ? 1 : 0) | (Refs ? 2 : 0) | (Sample ? 4 : 0));
         Token.TryWriteBytes(bytes[16..]);
     }
 
     internal static CacheHeader Read(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length < Size || ReadUInt32LittleEndian(bytes[12..]) > 3)
+        if (bytes.Length < Size || ReadUInt32LittleEndian(bytes[12..]) is > 7 or 4 or 6)
             throw new InvalidDataException("invalid cache header.");
         return new(ReadInt32LittleEndian(bytes), ReadInt32LittleEndian(bytes[4..]),
             ReadInt32LittleEndian(bytes[8..]), new Guid(bytes[16..Size]),
-            (bytes[12] & 1) != 0, (bytes[12] & 2) != 0);
+            (bytes[12] & 1) != 0, (bytes[12] & 2) != 0, (bytes[12] & 4) != 0);
     }
 
-    internal bool ValidRequest() => !Hit && !Refs && ((ServiceCommand)Code switch
+    internal bool ValidRequest() => !Hit && !Refs && !Sample && ((ServiceCommand)Code switch
     {
-        ServiceCommand.Begin or ServiceCommand.Writer => Token == default && Extra == 0 &&
+        ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.Writer =>
+            Token == default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.RequestLimit,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
@@ -98,12 +134,15 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length is > 32 and <= CacheProtocol.RequestLimit,
         ServiceCommand.Start or ServiceCommand.Stop or
             ServiceCommand.Stats or ServiceCommand.Doctor or ServiceCommand.DoctorJson or
-            ServiceCommand.Invalidate => Length == 0 && Extra == 0 && Token == default,
+            ServiceCommand.Invalidate or ServiceCommand.Rebuild => Length == 0 && Extra == 0 && Token == default,
         _ => false
     });
 
     internal bool ValidReply(CacheRequest request)
     {
+        if (Code == Rebuilding) return this == new CacheHeader(Rebuilding);
+        if (Code == IndexOnly) return request.Kind == CacheKind.Tracked && this == new CacheHeader(IndexOnly);
+        if (Sample && (!Hit || request.Kind is not (CacheKind.Tracked or CacheKind.Directory))) return false;
         if (Code != 0 || (uint)Length > CacheProtocol.DataLimit ||
             (uint)Extra > CacheProtocol.DirtyLimit || !Hit && (Length != 0 || Extra != 0))
             return false;

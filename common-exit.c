@@ -1,5 +1,12 @@
 #include "git-compat-util.h"
 #include "trace2.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+
+uint64_t fastgit_command_start;
+/* Only a foreground Git that actually queried its cache sets this hook. */
+void (*fastgit_command_exit)(void);
+#endif
 
 static void check_bug_if_BUG(void)
 {
@@ -28,6 +35,10 @@ int common_exit(const char *file, int line, int code)
 
 	check_bug_if_BUG();
 	trace2_cmd_exit_fl(file, line, code);
+#ifdef WITH_FASTGIT
+	if (fastgit_command_exit)
+		fastgit_command_exit();
+#endif
 
 	return code;
 }

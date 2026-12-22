@@ -46,6 +46,13 @@ function Invoke-Checked([string[]]$Command, [hashtable]$Variables) {
             $_.category -eq 'status' -and $_.label -eq 'print'
         })
         if ($prints.Count -ne 1) { throw "Git did not render $Command exactly once" }
+        if ($bundled -and ($events | Where-Object {
+            $_.sid -ceq $calls[0].sid -and $_.event -ceq 'data' -and
+            $_.category -ceq 'fastgit' -and $_.key -ceq 'rebuild_bypass'
+        })) {
+            Assert-RebuildTrace $trace
+            $null = Get-Stats -Wait
+        }
     } elseif ($name -eq 'update-index') {
         $writes = @($events | Where-Object {
             $_.sid -eq $calls[0].sid -and $_.event -eq 'data' -and $_.key -eq 'write/cache_nr'

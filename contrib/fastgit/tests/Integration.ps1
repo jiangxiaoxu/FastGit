@@ -91,7 +91,7 @@ function Assert-DataReuse([hashtable[]]$Environments = @(@{}),
     $hits = if ($IndexOnly) { 'indexHits' } else { 'directoryHits' }
     Invoke-MonitoredTrial {
         Assert-Parity $query
-        if ($bundled) { $before = Get-Stats }
+        if ($bundled) { $before = Get-Stats -Wait }
         foreach ($settings in $Environments) {
             if (!$bundled -and !$settings.Count) { continue }
             Assert-Parity $query -Environment $settings
@@ -348,7 +348,7 @@ try {
     $null = Invoke-Program $git @('init', '-q', '-b', 'main', $child)
     Invoke-MonitoredTrial {
         Assert-Parity $readOnly -Pattern '\? nested repository/\0'
-        if ($bundled) { $before = Get-Stats }
+        if ($bundled) { $before = Get-Stats -Wait }
         Assert-Parity $others -Pattern '^nested repository/\0$'
         Assert-Parity @('ls-files', '--others', '--exclude-standard')
         Assert-Parity $readOnly
@@ -429,7 +429,7 @@ try {
         if ($bundled) {
             Assert-Parity $scope
             Assert-Parity $filesChanged
-            $before = Get-Stats
+            $before = Get-Stats -Wait
         }
         Assert-Parity $scope
         Assert-Parity $filesChanged

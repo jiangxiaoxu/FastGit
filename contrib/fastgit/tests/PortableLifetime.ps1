@@ -27,10 +27,8 @@ function Get-TestWorktree([string]$Name) {
 	$path
 }
 
-function Get-WorktreeStats([string]$Path) {
-	$stats = 'fastgit', 'stats', '--full', '--json'
-	$result = Invoke-Program $git $stats $Path $isolated
-	[Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+function Get-WorktreeStats([string]$Path, [switch]$Wait) {
+	Get-Stats $Path $git -Environment $isolated -Wait:$Wait
 }
 
 function Write-VolumeStats([string]$Step, $Stats) {
@@ -70,7 +68,8 @@ function Get-ActiveDaemon([string]$Path, [string]$Marker, $Result) {
 		Stderr = [byte[]]@()
 	}
 	Assert-ProgramEqual $Result $expected "first status in $Path"
-	$stats = Get-WorktreeStats $Path
+	$stats = Get-WorktreeStats $Path -Wait
+	Assert-InitialRebuild $stats
 	if (!$stats.running -or !$stats.watching -or $stats.root -ne $Path -or
 		!$stats.baselineStarts -or $stats.indexEntries -ne 1 -or
 		!$stats.directoryMisses -or ($stats.journal -and !$stats.cleanEntries)) {
@@ -106,7 +105,7 @@ function Test-IdleEviction([string]$Path, [int]$DaemonId, [int]$TimeoutMs) {
 		if ($refs -and $Options -contains 'status' -and !(Get-WorktreeStats $Path).journal) {
 			# An idle daemon also reports no journal. Check the new
 			# watch before expecting either reuse or disk-only reads.
-			$cold = & $sample
+			$cold = Wait-ReadRebuild (& $sample)
 			$stats = & $sample
 			if (!$stats.journal -and ($stats.cleanEntries -or $stats.directoryViews -or
 				$stats.directoryMisses -le $cold.directoryMisses -or
@@ -287,7 +286,7 @@ try {
 			}
 			$r = Invoke-Program $git $query $repo $isolated
 			Assert-ProgramEqual $r $result "busy volume $round"
-			$now = Get-WorktreeStats $repo
+			$now = Get-WorktreeStats $repo -Wait
 			Write-VolumeStats "after round $round" $now
 			if (!$now.watching -or $now.pid -ne $initial.pid -or $now.indexEntries -ne 1) {
 				throw 'Lost monitoring under volume load'

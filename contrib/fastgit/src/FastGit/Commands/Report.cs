@@ -8,7 +8,7 @@ internal sealed record ReportReason(string Field, string Reason,
 internal sealed record EventReason(string Kind, string Command, string Reason,
 	string? GapDetail, int Events);
 
-internal sealed class ActivityReport(int limit)
+internal sealed partial class ActivityReport(int limit)
 {
 	public int Limit { get; } = limit;
 	public int LoggedEvents { get; private set; }
@@ -21,6 +21,8 @@ internal sealed class ActivityReport(int limit)
 	public int LockEvents { get; private set; }
 	public decimal CacheMs { get; private set; }
 	public int TimedFills { get; private set; }
+	public int WorkerFills { get; private set; }
+	public decimal WorkerFillMs { get; private set; }
 	public decimal GitMs { get; private set; }
 	public decimal FastGitMs { get; private set; }
 	public decimal FastGitClientMs { get; private set; }
@@ -70,7 +72,9 @@ internal sealed class ActivityReport(int limit)
 	{
 		string? kind = Text(entry, "kind");
 		string? command = Text(entry, "command");
-		if (kind is "lock" or "invalidate" or "reject" or "bypass" ||
+		if (kind is "foreground" or "rebuild")
+			AddRebuildActivity(entry, kind, command);
+		else if (kind is "lock" or "invalidate" or "reject" or "bypass" ||
 			kind is "cache" or "gap" && ActivityEntry.IsDataCommand(command))
 		{
 			string name = kind == "lock" ? ActivityEntry.SafeCommand(command ?? "") :
@@ -86,6 +90,11 @@ internal sealed class ActivityReport(int limit)
 				CacheEvents++;
 				decimal? elapsed = LogCommand.Milliseconds(entry, "elapsedMs");
 				CacheMs += elapsed ?? 0;
+				if (reason is "cold fill" or "partial fill" && LogCommand.Counter(entry, "workerPid") > 0)
+				{
+					WorkerFills++;
+					WorkerFillMs += elapsed ?? 0;
+				}
 				if (name is "tracked" or "directory" && reason is "cold fill" or "partial fill" &&
 					LogCommand.ReadFillTiming(entry, elapsed) is { } t)
 				{
@@ -109,6 +118,7 @@ internal sealed class ActivityReport(int limit)
 			LoggedRecoveredDeletes += LogCommand.RecoveredDeletes(entry);
 		}
 		QueueDrops += LogCommand.Counter(entry, "queueDrops") ?? 0;
+		SampleDrops += LogCommand.Counter(entry, "sampleDrops") ?? 0;
 		LoggedEvents++;
 	}
 
@@ -181,10 +191,14 @@ internal sealed class ActivityReport(int limit)
 			$"Recent worktree events: {LoggedEvents}{capped}. Normal fast hits are omitted."
 		];
 		if (QueueDrops > 0) lines.Add($"Reported queue drops: {QueueDrops}");
+		if (SampleDrops > 0) lines.Add($"Reported sample drops: {SampleDrops}");
+		AddRebuildSummary(lines);
 		if (events.Count > 0)
 		{
 			lines.Add($"Cache events {CacheEvents} ({CacheMs:F2} ms)   monitoring gaps {GapEvents}" +
 				$"   lock events {LockEvents}");
+			if (WorkerFills > 0)
+				lines.Add($"  Background fills in this total {WorkerFills} ({WorkerFillMs:F2} ms), separate from foreground Git time.");
 			if (TimedFills > 0)
 				lines.Add($"Timed fills {TimedFills}   Git {GitMs:F2} ms   FastGit {FastGitMs:F2} ms" +
 					$" (client {FastGitClientMs:F2} ms, transfer {FastGitTransferMs:F2} ms," +

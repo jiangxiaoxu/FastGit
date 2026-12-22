@@ -6,7 +6,7 @@ namespace FastGit;
 // A plain read oplock leaves an open handle that can prevent a replace
 // by rename. Read-handle also notifies us when a name operation needs
 // that handle closed. Its completion must never wait for the IPC loop.
-internal sealed unsafe partial class LfsReadLease : IDisposable
+internal sealed unsafe partial class ReadLease : IDisposable
 {
     // All three buffers belong to the kernel until the event signals.
     private struct Request
@@ -16,35 +16,45 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
         public ushort Length;
         public uint Level;
         public uint Flags;
-        public fixed byte Output[24];
+        public ushort OutputVersion, OutputLength;
+        public uint OldLevel, NewLevel, OutputFlags, Access, Share;
     }
 
     private readonly Request[] _request = GC.AllocateArray<Request>(1, pinned: true);
     private readonly ManualResetEvent _ready = new(false);
     private readonly SafeFileHandle _file;
+    private readonly Action? _onMove;
     private readonly Lock _gate = new();
     private RegisteredWaitHandle? _wait;
 
-    private LfsReadLease(string path)
+    private ReadLease(string path, Action? onMove)
     {
-        const int readAttributes = 0x80, overlapped = 0x40000000;
+        const int readAttributes = 0x80, overlapped = 0x40000000, directory = 0x02000000;
+        _onMove = onMove;
         _file = CreateFileW(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
-            0, FileMode.Open, overlapped, 0);
+            0, FileMode.Open, overlapped | (onMove == null ? 0 : directory), 0);
     }
 
-    internal static LfsReadLease? TryOpen(string fullPath, FileIdentity id, long length)
+    internal static ReadLease? TryOpen(string fullPath, FileIdentity id, long length) =>
+        TryOpen(fullPath, id, length, null);
+
+    internal static ReadLease? TryWatchRoot(string root, FileIdentity id, Action onMove) =>
+        TryOpen(root, id, null, onMove);
+
+    private static ReadLease? TryOpen(string fullPath, FileIdentity id, long? length, Action? onMove)
     {
-        LfsReadLease? lease = null;
+        ReadLease? lease = null;
         try
         {
-            lease = new(fullPath);
+            lease = new(fullPath, onMove);
             if (!lease._file.IsInvalid && FileIdentity.Read(lease._file) == id &&
-                RandomAccess.GetLength(lease._file) == length && lease.Arm() && lease.Valid)
+                (length == null || RandomAccess.GetLength(lease._file) == length) &&
+                lease.Arm() && lease.Valid)
                 return lease;
         }
         catch (Exception)
         {
-            // Unverifiable files always take the ordinary clean path.
+            // A lease is optional. It never replaces normal identity checks.
         }
         lease?.Dispose();
         return null;
@@ -62,11 +72,11 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
             request->Level = 3; // OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE
             request->Flags = 1; // REQUEST_OPLOCK_INPUT_FLAG_REQUEST
             var wait = ThreadPool.UnsafeRegisterWaitForSingleObject(_ready, static (state, _) =>
-                ((LfsReadLease)state!).Complete(), this, Timeout.Infinite, executeOnlyOnce: true);
+                ((ReadLease)state!).Complete(), this, Timeout.Infinite, executeOnlyOnce: true);
             try
             {
                 if (DeviceIoControl(_file, requestOplock, &request->Version, request->Length,
-                    request->Output, 24, 0, &request->Operation) != 0 ||
+                    &request->OutputVersion, 24, 0, &request->Operation) != 0 ||
                     Marshal.GetLastPInvokeError() != ioPending) return false;
                 _wait = wait;
                 return true;
@@ -98,8 +108,24 @@ internal sealed unsafe partial class LfsReadLease : IDisposable
         {
             wait = _wait;
             _wait = null;
-            _file.Dispose(); // Closing acknowledges a rename or delete break.
-            _ready.Dispose();
+            try
+            {
+                // Directory RH -> R precedes a rename or deletion. Stop
+                // scanning children before acknowledging it. An ordinary
+                // edit breaks to None and must not cancel the worker.
+                if (_onMove != null && !_file.IsClosed)
+                {
+                    fixed (Request* request = _request)
+                        if (GetOverlappedResult(_file, &request->Operation, out int size, 0) != 0 &&
+                            size >= 16 && request->NewLevel == 1 && (request->OutputFlags & 1) != 0)
+                            _onMove();
+                }
+            }
+            finally
+            {
+                _file.Dispose(); // Acknowledge the break independently of IPC.
+                _ready.Dispose();
+            }
         }
         // The Windows thread pool keeps a reference to the event even
         // after a one-shot callback. Release it without waiting for GC.

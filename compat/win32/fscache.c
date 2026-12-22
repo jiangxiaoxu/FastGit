@@ -7,6 +7,7 @@
 #include "../../trace.h"
 #ifdef WITH_FASTGIT
 #include "../../trace2.h"
+#include "fastgit.h"
 #endif
 #include "config.h"
 #include "../../mem-pool.h"
@@ -340,7 +341,13 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 
 	/* handle CWD */
 	if (!wlen) {
-		wlen = GetCurrentDirectoryW(ARRAY_SIZE(pattern), pattern);
+#ifdef WITH_FASTGIT
+		if (fastgit_rebuild_root) {
+			wcscpy(pattern, fastgit_rebuild_root);
+			wlen = wcslen(pattern);
+		} else
+#endif
+			wlen = GetCurrentDirectoryW(ARRAY_SIZE(pattern), pattern);
 		if (!wlen || wlen >= (ssize_t)ARRAY_SIZE(pattern)) {
 			errno = wlen ? ENAMETOOLONG : err_win_to_posix(GetLastError());
 			return NULL;
@@ -475,9 +482,11 @@ retry:
 	}
 
 #ifdef WITH_FASTGIT
-	/* The next tracked entries usually share this exact parent. Borrow
-	 * its handle for leaf lookups only until the next enumeration. */
-	if (info == FILE_ID_EXTD_CLASS) {
+	/* The next tracked entries usually share this exact parent. A
+	 * background scan must not keep a child open between lookups:
+	 * Windows can deny a rename of the entire worktree while it is open.
+	 * The worker still queries relative to the shared root handle. */
+	if (info == FILE_ID_EXTD_CLASS && !fastgit_rebuild_key) {
 		release_parent(cache);
 		cache->parent = h;
 		cache->parent_list = list;

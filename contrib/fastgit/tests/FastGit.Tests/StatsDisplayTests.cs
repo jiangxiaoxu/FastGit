@@ -24,6 +24,42 @@ public sealed class StatsDisplayTests
         Assert.DoesNotContain("Idle cache", Display(old, "--full").Utf8);
         Assert.DoesNotContain("Index cache", Display(old, "--full").Utf8);
         Assert.DoesNotContain("USN scope", Display(old, "--full").Utf8);
+        Assert.DoesNotContain("Rebuild", Display(old, "--wait", "--full").Utf8);
+    }
+
+    [Fact]
+    public void RebuildDiagnosticsOnlyAppearInFullStats()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"rebuilding":true,"rebuildPid":78,
+             "rebuildsStarted":4,"rebuildsCompleted":2,"rebuildsFailed":1,
+             "rebuildBypasses":8,"lastRebuildMs":12.5}
+            """;
+        string full = Display(payload, "--full").Utf8;
+        Assert.Contains($"in progress   PID 78   last {12.5:F2} ms", full);
+        Assert.Contains("started 4   completed 2   failed 1   bypasses 8", full);
+        Assert.DoesNotContain("Rebuild", Display(payload).Utf8);
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        using var details = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        foreach (string key in new[] { "rebuilding", "rebuildPid", "rebuildsStarted",
+            "rebuildsCompleted", "rebuildsFailed", "rebuildBypasses", "lastRebuildMs" })
+        {
+            Assert.False(summary.RootElement.TryGetProperty(key, out _));
+            Assert.True(details.RootElement.TryGetProperty(key, out _));
+        }
+    }
+
+    [Fact]
+    public void IdleStatsDoNotInventAWorkerOrDuration()
+    {
+        const string payload = """
+            {"running":true,"pid":42,"rebuilding":false,"rebuildPid":null,
+             "lastRebuildMs":null,"rebuildsStarted":0,"rebuildsCompleted":0,
+             "rebuildsFailed":0,"rebuildBypasses":0}
+            """;
+        string full = Display(payload, "--wait", "--full").Utf8;
+        Assert.Matches(@"Rebuild +idle\n", full);
+        Assert.Contains("started 0   completed 0   failed 0   bypasses 0", full);
     }
 
     [Fact]

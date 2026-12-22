@@ -50,7 +50,7 @@ static int check_removed(const struct cache_entry *ce, struct stat *st,
 
 #ifdef WITH_FASTGIT
 	if (ce_option & CE_MATCH_IGNORE_FSMONITOR)
-		stat_err = mingw_lstat(ce->name, st);
+		stat_err = fastgit_recheck_lstat(ce->name, st);
 	else
 #endif
 	if (!(ce->ce_flags & CE_FSMONITOR_VALID))

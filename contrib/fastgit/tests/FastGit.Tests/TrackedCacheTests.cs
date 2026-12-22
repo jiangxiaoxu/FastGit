@@ -29,6 +29,59 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
+    public void Win32NamesCannotCertifyGitSpellingOrNarrowAWriter()
+    {
+        var cache = new TrackedCache(Index("a", "file-É", "资料/asset"));
+        Assert.True(cache.Apply(Records((0, 1), (1, 2), (2, 3)), [], win32Names: true));
+        Assert.Equal(3, cache.Count);
+        var direct = cache.Bitmap();
+        Assert.Equal(new[] { "file-É", "资料/asset" }, cache.UnverifiedPaths());
+        Assert.Equal((UInt128)0, cache.VerifiedId("file-É"));
+        cache.Transition(Index("a", "b", "file-É", "资料/asset"), ["b"]);
+        Assert.Equal(new byte[] { 13 }, cache.Bitmap());
+        Assert.Equal(new[] { "b", "file-É", "资料/asset" }, cache.UnverifiedPaths());
+        Assert.Equal(2, cache.RequireGitSpelling());
+        Assert.Equal(new byte[] { 7 }, direct);
+        Assert.Equal(new byte[] { 1 }, cache.Bitmap());
+        Assert.Equal(1, cache.Count);
+
+        // A real check can now upgrade just one of the names.
+        Assert.True(cache.Apply(Records((2, 2)), []));
+        Assert.Equal(0, cache.RequireGitSpelling());
+        Assert.Equal((UInt128)2, cache.VerifiedId("file-É"));
+        Assert.Equal(new[] { "b", "资料/asset" }, cache.UnverifiedPaths());
+        Assert.Equal(new byte[] { 5 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void AShortLeafNeedsSpellingEvidenceEvenWhenTheNameUsesOnlyAscii()
+    {
+        var cache = new TrackedCache(Index("A/FILE~1.TXT", "A/LONGDI~1/file", "A/keep", "SHORT~12", "long~tmp"));
+        Assert.True(cache.Apply(Records((0, 1), (1, 2), (2, 3), (3, 4), (4, 5)), [], win32Names: true));
+        Assert.Equal(new byte[] { 29 }, cache.Bitmap());
+        Assert.Equal(new[] { "A/FILE~1.TXT", "A/LONGDI~1/file", "SHORT~12" }, cache.UnverifiedPaths());
+        Assert.Equal(2, cache.RequireGitSpelling());
+        Assert.Equal(new byte[] { 20 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((0, 1), (3, 4)), []));
+        Assert.Equal(0, cache.RequireGitSpelling());
+        Assert.Equal(new byte[] { 29 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void DenseRevocationAndRechecksKeepTheRightSpellingProofs()
+    {
+        var cache = new TrackedCache(Index("a", "b", "c", "d", "É", "一", "二", "四"));
+        Assert.True(cache.Apply(Records((0, 1), (1, 2), (2, 3), (3, 4),
+            (4, 5), (5, 6), (6, 7), (7, 8)), [], win32Names: true));
+        Assert.True(cache.Apply([], [], revoked: [0x3e]));
+        Assert.True(cache.Apply(Records((4, 5), (5, 6), (6, 7)), []));
+        Assert.Equal(1, cache.RequireGitSpelling());
+        Assert.Equal(new byte[] { 0x71 }, cache.Bitmap());
+        Assert.Equal(4, cache.Count);
+        Assert.Equal(new[] { "b", "c", "d", "四" }, cache.UnverifiedPaths());
+    }
+
+    [Fact]
     public void ReplacesAndRevokesOnlyTheReportedPositions()
     {
         var cache = new TrackedCache(Index("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"));
@@ -324,6 +377,7 @@ public sealed class TrackedCacheTests
         locations.RememberLocal(parent, "Late");
         locations.RememberLocal(legacy, "Other");
         locations.RememberOutside(outside);
+        locations.EndBatch();
         bool Check(JournalFence.ParentId id, uint reason = 0x80000002, uint child = 2,
             FileAttributes attributes = FileAttributes.Archive) =>
             writes.NeedsCloseCheck(id, child, reason, attributes, locations);
@@ -338,6 +392,8 @@ public sealed class TrackedCacheTests
         Assert.False(Check(legacy));
         Assert.True(Check(parent));
         Assert.True(Check(parent, 0x80000000));
+        Assert.True(Check(parent, 0x80002000));
+        Assert.False(Check(parent, 0x2000));
         Assert.True(Check(parent, 0x80008001));
 
         locations.Observe(parent, 0x80000200);

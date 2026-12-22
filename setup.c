@@ -23,6 +23,9 @@
 #include "trace.h"
 #include "trace2.h"
 #include "worktree.h"
+#ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
+#endif
 
 enum allowed_bare_repo {
 	ALLOWED_BARE_REPO_EXPLICIT = 0,
@@ -1243,6 +1246,15 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 	} else if (discovery->format.work_tree) { /* #6, #14 */
 		if (is_absolute_path(discovery->format.work_tree)) {
 			repo_discovery_set_worktree(discovery, discovery->format.work_tree);
+#ifdef WITH_FASTGIT
+		} else if (fastgit_rebuild_root) {
+			/* Resolve relative core.worktree from the gitdir without
+			 * making either directory the worker's process cwd. */
+			char *path = xstrfmt("%s/%s", gitdirenv, discovery->format.work_tree);
+
+			repo_discovery_set_worktree(discovery, path);
+			free(path);
+#endif
 		} else {
 			char *core_worktree;
 			if (chdir(gitdirenv))

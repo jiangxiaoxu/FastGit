@@ -1,0 +1,221 @@
+using System.Text.Json;
+
+namespace FastGit;
+
+public sealed class RebuildReportTests
+{
+	private static JsonDocument Report(string[] lines) =>
+		JsonDocument.Parse(ActivityReport.Format(lines, lines.Length, true).Output);
+
+	[Fact]
+	public void MatchesTasksByIdRegardlessOfOrderAndSeparatesForegroundTimeFromWorkerFills()
+	{
+		const string end = """
+			{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":1780000000000000,
+			 "rebuildDetail":"ready","elapsedMs":2910.54,"startupMs":80,
+			 "queueMs":40,"workerMs":2870,"validationMs":0.54}
+			""";
+		string[] lines =
+		[
+			"""
+			{"kind":"foreground","reason":"after rebuild","command":"status","elapsedMs":20,
+			 "rebuildId":1780000000000000,"trackedHits":1,"directoryHit":true}
+			""",
+			end,
+			"""
+			{"kind":"cache","command":"tracked","reason":"cold fill","workerPid":42,
+			 "rebuildId":1780000000000000,"elapsedMs":2700}
+			""",
+			"""
+			{"kind":"foreground","reason":"rebuild trigger","command":"status","elapsedMs":87.43,
+			 "rebuildId":1780000000000000,"cacheBeginMs":2,"cachePublishMs":0,"sampleDrops":3,
+			 "context":"shared","treeMs":4,"recoveredDeletes":1}
+			""",
+			"""
+			{"kind":"foreground","reason":"rebuild in progress","command":"diff","elapsedMs":21,
+			 "rebuildId":1780000000000000,"directoryHit":true}
+			""",
+			"""
+			{"kind":"foreground","reason":"slow command","command":"show","elapsedMs":500}
+			""",
+			"""
+			{"kind":"rebuild","command":"watch","reason":"started","rebuildId":1780000000000000,
+			 "elapsedMs":40,"workerPid":42}
+			""",
+			"""
+			{"kind":"rebuild","command":"watch","reason":"queued","rebuildId":1780000000000000,
+			 "trigger":"monitoring gap","elapsedMs":0,"queueDrops":1,"sampleDrops":2}
+			""",
+			end
+		];
+		using var doc = Report(lines);
+		var report = doc.RootElement;
+		Assert.Equal(lines.Length, report.GetProperty("loggedEvents").GetInt32());
+		Assert.Equal(1, report.GetProperty("queueDrops").GetInt32());
+		Assert.Equal(5, report.GetProperty("sampleDrops").GetInt32());
+		Assert.Equal(0, report.GetProperty("statusScans").GetInt32());
+		Assert.Equal(0, report.GetProperty("loggedRecoveredDeletes").GetInt32());
+		Assert.Equal(2700, report.GetProperty("cacheMs").GetInt32());
+		Assert.Equal(1, report.GetProperty("workerFills").GetInt32());
+		Assert.Equal(2700, report.GetProperty("workerFillMs").GetInt32());
+		Assert.Single(report.GetProperty("eventReasons").EnumerateArray());
+		Assert.Equal(4, report.GetProperty("foregroundEvents").GetInt32());
+		var groups = report.GetProperty("foreground");
+		Assert.Equal(4, groups.GetArrayLength());
+		Assert.All(groups.EnumerateArray(), g => Assert.Equal(0, g.GetProperty("unlinked").GetInt32()));
+		Assert.Equal("rebuild trigger", groups[0].GetProperty("reason").GetString());
+		Assert.Equal("monitoring gap", groups[0].GetProperty("trigger").GetString());
+		Assert.Equal(87.43m, groups[0].GetProperty("maxMs").GetDecimal());
+		Assert.Equal(2, groups[0].GetProperty("cacheBegin").GetProperty("p95Ms").GetInt32());
+		Assert.Equal(0, groups[0].GetProperty("cachePublish").GetProperty("medianMs").GetInt32());
+		Assert.Equal(0, groups[1].GetProperty("cacheBegin").GetProperty("timed").GetInt32());
+		Assert.Equal("rebuild in progress", groups[1].GetProperty("reason").GetString());
+		Assert.Equal(1, groups[1].GetProperty("reused").GetInt32());
+		Assert.Equal("after rebuild", groups[2].GetProperty("reason").GetString());
+		Assert.Equal(1, groups[2].GetProperty("reuseSamples").GetInt32());
+		Assert.Equal(1, groups[2].GetProperty("reused").GetInt32());
+		Assert.Equal("show", groups[3].GetProperty("command").GetString());
+		Assert.Equal(1, groups[3].GetProperty("slow").GetInt32());
+		Assert.Equal(4, report.GetProperty("rebuildEvents").GetInt32());
+		var jobs = report.GetProperty("rebuilds");
+		foreach (string field in new[] { "tasks", "queued", "started", "completed" })
+			Assert.Equal(1, jobs.GetProperty(field).GetInt32());
+		var outcome = Assert.Single(jobs.GetProperty("outcomes").EnumerateArray());
+		Assert.Equal("ready", outcome.GetProperty("rebuildDetail").GetString());
+		Assert.Equal(1, outcome.GetProperty("timed").GetInt32());
+		Assert.Equal(2910.54m, outcome.GetProperty("medianMs").GetDecimal());
+		Assert.Equal(1, outcome.GetProperty("startup").GetProperty("timed").GetInt32());
+		Assert.Equal(80, outcome.GetProperty("startup").GetProperty("medianMs").GetInt32());
+		Assert.Equal(40, outcome.GetProperty("queue").GetProperty("p95Ms").GetInt32());
+		Assert.Equal(2870, outcome.GetProperty("worker").GetProperty("maxMs").GetInt32());
+		Assert.Equal(0.54m, outcome.GetProperty("validation").GetProperty("medianMs").GetDecimal());
+		var text = ActivityReport.Format(lines, lines.Length, false).Utf8;
+		Assert.Contains("Reported sample drops: 5", text);
+		Assert.Contains("Foreground Git samples: 4", text);
+		Assert.Contains("status / rebuild trigger / monitoring gap", text);
+		Assert.Contains("Background rebuilds in window: 1   events 4", text);
+		Assert.Contains("Background fills in this total 1", text);
+		Assert.Contains("Slow 1   >=10s 0   unlinked 0", text);
+		Assert.Contains("completed (ready) / monitoring gap", text);
+	}
+
+	[Fact]
+	public void UsesOnlyMeasuredSamplesForPercentilesAndSlowThresholds()
+	{
+		string Row(string ms) => $$"""
+			{"kind":"foreground","reason":"after rebuild","command":"status","trigger":"cold cache",
+			 "rebuildId":77,"elapsedMs":{{ms}},"trackedChecked":12,"trackedHits":0,"directoryHit":false}
+			""";
+		string[] lines = [
+			.. Enumerable.Range(0, 18).Select(i => Row(i.ToString())),
+			Row("500"), Row("10000"), Row("null"), Row("1e300"), Row("-1"), Row("\"10\"")
+		];
+		using var doc = Report(lines);
+		var group = Assert.Single(doc.RootElement.GetProperty("foreground").EnumerateArray());
+		Assert.Equal(lines.Length, group.GetProperty("samples").GetInt32());
+		Assert.Equal(lines.Length, group.GetProperty("unlinked").GetInt32());
+		Assert.Equal(20, group.GetProperty("timed").GetInt32());
+		Assert.Equal(9.5m, group.GetProperty("medianMs").GetDecimal());
+		Assert.Equal(500, group.GetProperty("p95Ms").GetInt32());
+		Assert.Equal(10000, group.GetProperty("maxMs").GetInt32());
+		Assert.Equal(2, group.GetProperty("slow").GetInt32());
+		Assert.Equal(1, group.GetProperty("over10s").GetInt32());
+		Assert.Equal(lines.Length, group.GetProperty("reuseSamples").GetInt32());
+		Assert.Equal(0, group.GetProperty("reused").GetInt32());
+		Assert.Equal(0, doc.RootElement.GetProperty("rebuilds").GetProperty("tasks").GetInt32());
+		Assert.Contains("Slow 2   >=10s 1   unlinked 24", ActivityReport.Format(lines, lines.Length, false).Utf8);
+	}
+
+	[Fact]
+	public void ReportsMissingAndConflictingStagesWithoutInferringTaskState()
+	{
+		string Job(int id, string reason, string? detail = null) => $$"""
+			{"kind":"rebuild","command":"watch","rebuildId":{{id}},"reason":"{{reason}}",
+			 "trigger":"cold start","rebuildDetail":"{{detail}}","elapsedMs":5}
+			""";
+		string[] lines =
+		[
+			Job(1, "queued"), Job(1, "queued"), Job(2, "cancelled", "stop"),
+			Job(3, "started"), Job(3, "failed", "worker timeout"),
+			Job(4, "completed", "index only"), Job(5, "completed", "empty"),
+			Job(6, "completed", "directory only"), Job(7, "completed", "ready"),
+			Job(7, "failed", "validation"), Job(7, "completed", "ready")
+		];
+		using var doc = Report(lines);
+		Assert.True(doc.RootElement.GetProperty("atLimit").GetBoolean());
+		var jobs = doc.RootElement.GetProperty("rebuilds");
+		Assert.Equal(7, jobs.GetProperty("tasks").GetInt32());
+		Assert.Equal(3, jobs.GetProperty("completed").GetInt32());
+		Assert.Equal(1, jobs.GetProperty("failed").GetInt32());
+		Assert.Equal(1, jobs.GetProperty("cancelled").GetInt32());
+		Assert.Equal(6, jobs.GetProperty("missingQueue").GetInt32());
+		Assert.Equal(6, jobs.GetProperty("missingStart").GetInt32());
+		Assert.Equal(1, jobs.GetProperty("missingEnd").GetInt32());
+		Assert.Equal(1, jobs.GetProperty("conflictingEnds").GetInt32());
+		var outcomes = jobs.GetProperty("outcomes");
+		foreach (string reason in new[] { "missing end", "conflicting ends" })
+		{
+			var item = Assert.Single(outcomes.EnumerateArray(), o => o.GetProperty("reason").GetString() == reason);
+			Assert.Equal(0, item.GetProperty("timed").GetInt32());
+			Assert.Equal(JsonValueKind.Null, item.GetProperty("medianMs").ValueKind);
+		}
+		var text = ActivityReport.Format(lines, lines.Length, false).Utf8;
+		Assert.Contains("Missing in window: queued 6   started 6   end 1", text);
+		foreach (string detail in new[] { "index only", "empty", "directory only", "stop", "worker timeout" })
+			Assert.Contains($"({detail})", text);
+		Assert.DoesNotContain("ready", text);
+	}
+
+	[Fact]
+	public void RejectsBrokenIdsAndUnsafeFieldsWithoutPartialUpdates()
+	{
+		string[] lines =
+		[
+			"""
+			{"kind":"foreground","reason":"rebuild trigger","command":"private","trigger":"\u001bprivate",
+			 "rebuildId":0,"directoryHit":"true","trackedHits":2147483648,"sampleDrops":9223372036854775807}
+			""",
+			"""
+			{"kind":"foreground","reason":"private","command":"private","elapsedMs":-2,
+			 "rebuildId":"10","trackedHits":"1","sampleDrops":1}
+			""",
+			"""{"kind":"foreground","reason":"after rebuild","trigger":"\ud800","sampleDrops":42}""",
+			"""{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":11,"rebuildDetail":"\ud800"}""",
+			"""{"kind":"rebuild","command":"watch","reason":"queued","rebuildId":9223372036854775808}""",
+			"""{"kind":"rebuild","command":"watch","reason":"private","rebuildId":10,"sampleDrops":-1}""",
+			"""{"kind":"rebuild","command":"watch","reason":"failed","rebuildId":-1,"sampleDrops":"2"}""",
+			"""
+			{"kind":"rebuild","command":"watch","reason":"completed","trigger":"private",
+			 "rebuildId":10,"rebuildDetail":"ready: private","elapsedMs":1e300}
+			"""
+		];
+		foreach (bool json in new[] { true, false })
+		{
+			var text = ActivityReport.Format(lines, 100, json).Utf8;
+			Assert.DoesNotContain("private", text);
+			Assert.DoesNotContain('\u001b', text);
+			Assert.Contains("other", text);
+		}
+		using var doc = Report(lines);
+		var report = doc.RootElement;
+		Assert.Equal(6, report.GetProperty("loggedEvents").GetInt32());
+		Assert.Equal(9223372036854775808m, report.GetProperty("sampleDrops").GetDecimal());
+		Assert.Equal(2, report.GetProperty("foregroundEvents").GetInt32());
+		Assert.Equal(4, report.GetProperty("rebuildEvents").GetInt32());
+		var groups = report.GetProperty("foreground");
+		Assert.Equal(1, groups[0].GetProperty("unlinked").GetInt32());
+		Assert.All(groups.EnumerateArray(), g =>
+		{
+			Assert.Equal(0, g.GetProperty("timed").GetInt32());
+			Assert.Equal(0, g.GetProperty("reuseSamples").GetInt32());
+			Assert.Equal(0, g.GetProperty("reused").GetInt32());
+			Assert.Equal(JsonValueKind.Null, g.GetProperty("maxMs").ValueKind);
+		});
+		var jobs = report.GetProperty("rebuilds");
+		Assert.Equal(3, jobs.GetProperty("unlinkedEvents").GetInt32());
+		var outcome = Assert.Single(jobs.GetProperty("outcomes").EnumerateArray());
+		Assert.Equal(JsonValueKind.Null, outcome.GetProperty("trigger").ValueKind);
+		Assert.Equal(JsonValueKind.Null, outcome.GetProperty("rebuildDetail").ValueKind);
+		Assert.Equal(JsonValueKind.Null, outcome.GetProperty("p95Ms").ValueKind);
+	}
+}

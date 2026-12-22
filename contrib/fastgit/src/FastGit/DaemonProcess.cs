@@ -39,7 +39,7 @@ internal static unsafe partial class DaemonProcess
             ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
     }
 
-    public static bool Start(ProcessStartInfo start)
+    public static bool Start(ProcessStartInfo start, EventWaitHandle? starting = null, SafeHandle? inbox = null)
     {
         var command = new StringBuilder($"\"{start.FileName}\"");
         foreach (string arg in start.ArgumentList)
@@ -74,9 +74,21 @@ internal static unsafe partial class DaemonProcess
                 flags, block,
                 start.WorkingDirectory, &startup, out var info) == 0)
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
-            CloseHandle(info.Thread);
-            CloseHandle(info.Process);
-            return true;
+            try
+            {
+                // The initiating Git can exit before the daemon opens
+                // its readiness event. Pin that event to the new process's
+                // lifetime, without inheriting any other caller handles.
+                // The extra reference carries no access rights.
+                if (inbox != null) DuplicateHandle(-1, inbox, info.Process, out _, 0, 0, 0);
+                return starting == null || DuplicateHandle(-1, starting.SafeWaitHandle,
+                    info.Process, out _, 0, 0, 0) != 0;
+            }
+            finally
+            {
+                CloseHandle(info.Thread);
+                CloseHandle(info.Process);
+            }
         }
     }
 
@@ -105,4 +117,8 @@ internal static unsafe partial class DaemonProcess
 
     [LibraryImport("kernel32.dll")]
     private static partial int CloseHandle(nint handle);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int DuplicateHandle(nint source, SafeHandle handle,
+        nint target, out nint copy, uint access, int inherit, int options);
 }

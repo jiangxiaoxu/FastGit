@@ -6,21 +6,12 @@ namespace FastGit;
 
 internal static partial class Service
 {
-    private static readonly Lazy<string[]> LfsBuild = new(() =>
-    {
-        string[] hashes = File.ReadAllLines(Git.BuildFile);
-        if (hashes.Length != 4 || hashes.Any(hash =>
-            hash.Length != 64 || !hash.All(char.IsAsciiHexDigit)))
-            throw new IOException("Invalid FastGit build fingerprint.");
-        return hashes;
-    }, LazyThreadSafetyMode.PublicationOnly);
-
     internal static int LfsClean(string root, string path, Span<byte> record, bool allowFill,
         string? mediaPath)
     {
         Guid ticket = new(record[32..48]);
         if (!allowFill && ticket != default || (ticket == default) != (mediaPath == null)) return 0;
-        _ = LfsBuild.Value;
+        _ = ReleaseHashes.Value;
         var reply = Exchange(root, allowFill ? ServiceCommand.LfsClean : ServiceCommand.LfsLookup,
             LfsCleanCache.Encode(path, record, mediaPath), default, out _, ticket);
         if (reply == null) return 0;
@@ -40,14 +31,14 @@ internal static partial class Service
     // that both peers include in the normal build handshake.
     private static bool LfsServer(int pid) => IsImage(pid, Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "FastGit", "runtime", LfsBuild.Value[2], "fastgit-daemon.exe"));
+        "FastGit", "runtime", ReleaseHashes.Value[2], "fastgit-daemon.exe"));
 
     private static string LfsImage => Path.Combine(Git.InstallRoot!, @"ucrt64\bin\git-lfs.exe");
 
     private static bool VerifyLfsImage()
     {
         using var image = File.OpenRead(LfsImage);
-        return Convert.ToHexString(SHA256.HashData(image)) == LfsBuild.Value[3];
+        return Convert.ToHexString(SHA256.HashData(image)) == ReleaseHashes.Value[3];
     }
 
     // The service has a single consumer. Keep a successful volume and image

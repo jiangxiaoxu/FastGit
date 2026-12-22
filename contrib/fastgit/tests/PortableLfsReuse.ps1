@@ -80,6 +80,16 @@ try {
 	}
 	$preview = 'diff', '--no-color', '--no-ext-diff', '--full-index', '--patch',
 		'--ignore-cr-at-eol', '--unified=4', '--'
+	# A preview that triggers a worktree rebuild cannot obtain a clean
+	# lease. It must still produce the correct pointer through Git LFS.
+	$trace = "$sandbox/cold.jsonl".Replace('\', '/')
+	$cold = Invoke-Program $Exe ($preview + $names[0]) $repo ($traced + @{ GIT_TRACE2_EVENT = $trace })
+	Assert-RebuildTrace $trace
+	Assert-CleanTrace ([Encoding]::UTF8.GetString($cold.Stderr)) 'cached|reused' $files[0].Size 0
+	if (![Encoding]::UTF8.GetString($cold.Stdout).Contains("+oid sha256:$($files[0].Oid)")) {
+		throw 'The native cold preview returned the wrong LFS pointer'
+	}
+	Assert-InitialRebuild (Get-Stats $repo $Exe -Wait -Environment $isolated)
 	$diff = Invoke-Program $Exe ($preview + $names) $repo $traced
 	$log = [Encoding]::UTF8.GetString($diff.Stderr)
 	$patch = [Encoding]::UTF8.GetString($diff.Stdout)

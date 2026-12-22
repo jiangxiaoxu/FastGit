@@ -24,6 +24,13 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long TrackedHits { get; init; }
     public long TrackedMisses { get; init; }
     public long TrackedPublishes { get; init; }
+    public bool? Rebuilding { get; init; }
+    public int? RebuildPid { get; init; }
+    public long? RebuildsStarted { get; init; }
+    public long? RebuildsCompleted { get; init; }
+    public long? RebuildsFailed { get; init; }
+    public long? RebuildBypasses { get; init; }
+    public double? LastRebuildMs { get; init; }
     public long DirectoryHits { get; init; }
     public long DirectoryMisses { get; init; }
     public long DirectoryRefreshes { get; init; }
@@ -82,13 +89,24 @@ internal sealed partial class Repository
     private int peakBatchBytes, peakQueueBytes;
     private string? lastGap, lastGapPhase, lastGapDetail, lastInvalidation;
 
+    internal (long Generation, int Entries, int Clean, int Views, bool Journal) RebuildState =>
+        (generation, index?.Entries.Length ?? 0, tracked?.Count ?? 0, directories.Count, watch?.HasJournal ?? false);
+
     internal Result Execute(Route route)
     {
         if (route.Args is ["start"])
             return Result.Text($"FastGit running (PID {Environment.ProcessId}).");
-        if (route.Args is ["cache", "invalidate"])
+        if (route.Args is ["cache", "invalidate" or "rebuild"])
         {
+            rebuild?.Cancel(route.Args[1] == "rebuild" ? "superseded" : "invalidate");
+            lastTracked = null;
             Reset("cache cleared");
+            if (route.Args[1] == "rebuild")
+            {
+                if (rebuild == null) return Result.Failure("no background service.");
+                rebuild.Queue(root);
+                return Result.Text("Background rebuild queued.");
+            }
             return Result.Text("Cache cleared.");
         }
         return route.Args is ["stats" or "status" or "doctor", ..]
@@ -104,12 +122,14 @@ internal sealed partial class Repository
     };
 
     private void Record(int pid, CacheKind kind, TimeSpan elapsed, string reason,
-        FillTiming timing = default, TimeSpan beforePublish = default)
+        FillTiming timing = default, TimeSpan beforePublish = default, int? coldInFlight = null)
     {
         if (log == null) return;
         var entry = new ActivityEntry("cache", Source(kind), Math.Round(elapsed.TotalMilliseconds, 2), reason)
         {
-            ClientPid = pid, IndexEntries = index?.Entries.Length,
+            ClientPid = pid, IndexEntries = index?.Entries.Length, ColdInFlight = coldInFlight,
+            RebuildId = RequestJob(pid),
+            WorkerPid = rebuild?.Pid == pid ? pid : null,
             Journal = watch?.HasJournal, Generation = generation
         };
         if (reason == "slow request") entry.RequestTime();
@@ -117,15 +137,27 @@ internal sealed partial class Repository
         log(entry);
     }
 
+    // A foreground Publish can itself discover a gap. Its rejected
+    // ticket belongs to the transition, but never to the helper PID.
+    private long? RequestJob(int pid) => rebuild is { Active: true } &&
+        (rebuild.Pid == pid || rebuild.Job.Owner == pid) ? rebuild.ActiveId : null;
+
     private void Invalidation(string source, string reason, int entries, int dropped,
-        int? paths = null, int? dirty = null, GapContext? gap = null) =>
+        int? paths = null, int? dirty = null, GapContext? gap = null, int? scopedParents = null) =>
         log?.Invoke(new ActivityEntry(gap != null ? "gap" : "invalidate", source, 0, reason)
         {
             Journal = watch?.HasJournal, Generation = generation, ChangedPaths = paths,
             InvalidatedEntries = entries, DirtyViews = dirty, DroppedViews = dropped,
+            ScopedParents = scopedParents,
+            RebuildId = gap != null ? rebuild?.ActiveId : null,
             Gap = gap != null ? lastGap : null, GapDetail = gap != null ? lastGapDetail : null,
             GapPhase = gap != null ? lastGapPhase : null, ClientPid = gap?.ClientPid,
             MixedParents = gap?.MixedParents, UsnStart = gap?.UsnStart, UsnEnd = gap?.UsnEnd,
+            UsnReadMs = gap?.Read?.ElapsedMs, UsnResolveMs = gap?.Read?.ResolveMs,
+            UsnPages = gap?.Read?.Pages, UsnRecords = gap?.Read?.Records,
+            UsnParents = gap?.Read?.Parents, UsnLookups = gap?.Read?.Lookups,
+            UsnOutsideHits = gap?.Read?.OutsideHits, UsnBudgetMs = gap?.Read?.BudgetMs,
+            UsnTimeoutStage = gap?.Read?.TimeoutStage?.ToString().ToLowerInvariant(),
             Gaps = gap != null ? 1 : null
         });
 
@@ -136,13 +168,16 @@ internal sealed partial class Repository
     private Bypass bypassed;
     private (string? Source, string? Reason) lastRejection;
 
-    private void BypassOnce(Bypass flag, string source, string reason, int? pid = null)
+    private void BypassOnce(Bypass flag, string source, string reason, int? pid = null,
+        string? preloadDetail = null)
     {
         if ((bypassed & flag) != 0) return;
         bypassed |= flag;
         log?.Invoke(new ActivityEntry("bypass", source, 0, reason)
         {
-            ClientPid = pid, Journal = watch?.HasJournal, Generation = generation
+            ClientPid = pid, Journal = watch?.HasJournal, Generation = generation,
+            RebuildId = rebuild?.ActiveId,
+            PreloadDetail = preloadDetail
         });
     }
 
@@ -156,7 +191,10 @@ internal sealed partial class Repository
         double ms = pending == null ? 0 : Stopwatch.GetElapsedTime(pending.Start).TotalMilliseconds;
         var entry = new ActivityEntry("reject", source, Math.Round(ms, 2), reason)
         {
-            ClientPid = pid, Journal = watch?.HasJournal, Generation = generation, DroppedViews = dropped
+            ClientPid = pid, Journal = watch?.HasJournal, Generation = generation, DroppedViews = dropped,
+            RebuildId = RequestJob(pid),
+            WorkerPid = rebuild?.Pid == pid ? pid : null,
+            ColdInFlight = pending?.ColdInFlight
         };
         if (pending != null)
             entry.FillTime(timing, Stopwatch.GetElapsedTime(pending.Start, publishing));
@@ -198,15 +236,22 @@ internal sealed partial class Repository
             IdleTimeoutMs = this.IdleTimeoutMs,
             IdleEvictions = idleEvictions,
             IndexEntries = index?.Entries.Length ?? 0,
-            CleanEntries = tracked?.Count ?? 0,
+            CleanEntries = rebuild?.Active == true ? 0 : tracked?.Count ?? 0,
             TrackedHits = trackedHits,
             TrackedMisses = trackedMisses,
             TrackedPublishes = trackedPublishes,
+            Rebuilding = rebuild?.Active ?? false,
+            RebuildPid = rebuild?.Pid,
+            RebuildsStarted = rebuild?.Started ?? 0,
+            RebuildsCompleted = rebuild?.Completed ?? 0,
+            RebuildsFailed = rebuild?.Failed ?? 0,
+            RebuildBypasses = rebuild?.Bypasses ?? 0,
+            LastRebuildMs = rebuild?.LastMs,
             DirectoryHits = directoryHits,
             DirectoryMisses = directoryMisses,
             DirectoryRefreshes = directoryRefreshes,
             DirectoryPublishes = directoryPublishes,
-            DirectoryViews = directories.Count,
+            DirectoryViews = rebuild?.Active == true ? 0 : directories.Count,
             DirectoryBytes = directories.Bytes,
             IndexHits = indexHits,
             IndexMisses = indexMisses,

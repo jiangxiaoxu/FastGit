@@ -11,6 +11,8 @@ public sealed class TraceAudit
 {
     public int Commands { get; private set; }
     public int Covered { get; private set; }
+    public int RebuildBypasses { get; private set; }
+    public int RebuildTransitions { get; private set; }
     public int Nonzero { get; private set; }
     public int Incomplete { get; private set; }
     public int Malformed { get; private set; }
@@ -47,7 +49,7 @@ public sealed class TraceAudit
         public readonly Dictionary<string, Pending> Pairs = new();
         public readonly Dictionary<(string, int), Walk> Walks = new();
         public int Start, TrackedBatches, DirectoryBatches;
-        public bool Partial;
+        public bool Partial, RebuildBypass, RebuildTransition;
         public long Hits, Checked, Full, Reused;
         public int Writes, Prints;
         public string Command = "";
@@ -77,7 +79,7 @@ public sealed class TraceAudit
         }
         audit.active.Clear();
         if (audit.Covered == 0)
-            audit.FirstProblem ??= "No complete FastGit tracked or directory counters";
+            audit.FirstProblem ??= "No complete FastGit counters or rebuild markers";
         return audit;
     }
 
@@ -172,11 +174,18 @@ public sealed class TraceAudit
         if (kind != "data" || category is not ("fastgit" or "read_directory")) return;
         if (category == "read_directory" &&
             field is not ("directories-visited" or "paths-visited")) return;
-        if (category == "fastgit" && field is not ("tracked/hits" or "tracked/checked"
+        if (category == "fastgit" && field is not ("rebuild_bypass" or "rebuild_transition"
+            or "tracked/hits" or "tracked/checked"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
             or "directory/reused" or "directory/checks")) return;
-        bool subtree = field is "directory/reused" or "directory/checks";
-        if (depth <= 0 || thread.Length == 0 || (subtree ? item.TryGetProperty("repo", out _) : repo <= 0))
+        bool invalidRepo = field switch
+        {
+            "directory/reused" or "directory/checks" => item.TryGetProperty("repo", out _),
+            // A later Begin includes the repo, while Publish omits it.
+            "rebuild_transition" => repo <= 0 && item.TryGetProperty("repo", out _),
+            _ => repo <= 0
+        };
+        if (depth <= 0 || thread.Length == 0 || invalidRepo)
         {
             sample.Partial = true;
             return;
@@ -193,6 +202,19 @@ public sealed class TraceAudit
     private void Counter(Sample sample, string thread, int repo, int depth,
         string field, long n, Pending? prior)
     {
+        if (field == "rebuild_bypass")
+        {
+            // A command-level fallback is observable without a cache batch.
+            Check(n == 1, "Invalid rebuild bypass");
+            sample.RebuildBypass |= n == 1;
+            return;
+        }
+        if (field == "rebuild_transition")
+        {
+            Check(n == 1, "Invalid rebuild transition");
+            sample.RebuildTransition |= n == 1;
+            return;
+        }
         Check(n >= 0, "Negative counter");
         // Subtree counters omit repo. Attribute them to their enclosing
         // walk, but still require the hit and traversal data to match it.
@@ -260,7 +282,10 @@ public sealed class TraceAudit
         }
         Commands++;
         if (code != 0) Nonzero++;
-        if (sample.TrackedBatches != 0 || sample.DirectoryBatches != 0) Covered++;
+        if (sample.RebuildBypass) RebuildBypasses++;
+        if (sample.RebuildTransition) RebuildTransitions++;
+        if (sample.RebuildBypass || sample.RebuildTransition ||
+            sample.TrackedBatches != 0 || sample.DirectoryBatches != 0) Covered++;
         TrackedBatches += sample.TrackedBatches;
         DirectoryBatches += sample.DirectoryBatches;
         TrackedHits += sample.Hits;

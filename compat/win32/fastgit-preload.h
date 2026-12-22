@@ -24,6 +24,7 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 			 uint64_t verify_ns);
 void fastgit_charge_listing(struct index_state *istate, uint64_t fastgit_ns);
+int fastgit_native_preload(const struct index_state *istate);
 int fastgit_take_preload_fscache(struct index_state *istate, unsigned char token[16]);
 
 #endif

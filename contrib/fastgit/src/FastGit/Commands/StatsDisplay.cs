@@ -155,6 +155,14 @@ internal static class StatsDisplay
                     $"   entries {s.IndexEntries:N0}");
                 Line("Publishes", $"rejected {s.RejectedPublishes:N0}");
             }
+            if (s.Rebuilding is { } rebuilding)
+                Line("Rebuild", (rebuilding ? "in progress" : "idle") +
+                    (s.RebuildPid is > 0 ? $"   PID {s.RebuildPid}" : "") +
+                    (s.LastRebuildMs is { } elapsed ? $"   last {elapsed:F2} ms" : ""));
+            if (s.RebuildsStarted is { } started && s.RebuildsCompleted is { } completed &&
+                s.RebuildsFailed is { } failed && s.RebuildBypasses is { } bypasses)
+                Line("Rebuilds", $"started {started:N0}   completed {completed:N0}" +
+                    $"   failed {failed:N0}   bypasses {bypasses:N0}");
             lines.Add("");
             Line("Watch history", $"generation {s.Generation:N0}   starts {s.BaselineStarts:N0}");
             if (s.DeferredProbes is { } deferred)

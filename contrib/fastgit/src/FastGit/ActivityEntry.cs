@@ -10,8 +10,8 @@ internal sealed class ActivityEntry(string kind, string command,
 {
     internal const int SlowMs = 500;
     public string Kind { get; } = kind is "cache" or "gap" or "lock" or
-        "invalidate" or "reject" or "bypass" ? kind : "other";
-    public string Command { get; } = kind == "lock" ? SafeCommand(command) :
+        "invalidate" or "reject" or "bypass" or "rebuild" or "foreground" ? kind : "other";
+    public string Command { get; } = kind is "lock" or "foreground" ? SafeCommand(command) :
         IsDataCommand(command) ? command : "other";
     public double ElapsedMs { get; } = elapsedMs;
     public double? GitMs { get; private set; }
@@ -19,20 +19,61 @@ internal sealed class ActivityEntry(string kind, string command,
     public double? FastGitClientMs { get; private set; }
     public double? FastGitTransferMs { get; private set; }
     public double? FastGitPublishMs { get; private set; }
+    public int? PathspecItems { get; private set; }
+    public string? TrackedMode { get; private set; }
+    public int? TrackedHits { get; internal set; }
+    public int? TrackedChecked { get; internal set; }
+    public string? DirectoryRestore { get; private set; }
+    public int? DirectoriesVisited { get; internal set; }
+    public int? DirectoriesReused { get; private set; }
+    public int? ChecksReused { get; private set; }
+    public bool? Preloaded { get; private set; }
+    public int? Prefetched { get; private set; }
+    public int? UntrackedCandidates { get; private set; }
+    public int? UntrackedHits { get; private set; }
+    public int? UntrackedNodes { get; private set; }
     public string Reason { get; } = SafeReason(reason) ?? "other";
-    public DateTime TimeUtc { get; } = DateTime.UtcNow;
+    public DateTime TimeUtc { get; init; } = DateTime.UtcNow;
     public int Pid { get; } = Environment.ProcessId;
     public string Version =>
         typeof(Program).Assembly.GetName().Version!.ToString(3);
 
     // Multiple data requests can originate in the same Git process.
     public int? ClientPid { get; init; }
+    public long? RebuildId { get; init; }
+    public string? Trigger { get; init => field = SafeTrigger(value); }
+    public int? TriggerPid { get; init; }
+    public int? WorkerPid { get; init; }
+    public string? RebuildDetail { get; init => field = SafeRebuildDetail(value); }
+    public double? StartupMs { get; init; }
+    public double? WorkerMs { get; init; }
+    public double? ValidationMs { get; init; }
+    public int? CleanEntries { get; init; }
+    public int? DirectoryViews { get; init; }
+    public double? CacheBeginMs { get; init; }
+    public double? CachePublishMs { get; init; }
+    public int? PreloadLstat { get; init; }
+    public int? RefreshLstat { get; init; }
+    public bool? DirectoryHit { get; init; }
+    public long? SampleDrops { get; internal set; }
     public string? Gap { get; init => field = SafeReason(value); }
     public string? GapDetail { get; init => field = SafeGapDetail(value); }
     public string? GapPhase { get; init; }
     public int? MixedParents { get; init; }
+    public int? ScopedParents { get; init; }
     public long? UsnStart { get; init; }
     public long? UsnEnd { get; init; }
+    public double? UsnReadMs { get; init; }
+    public double? UsnResolveMs { get; init; }
+    public int? UsnPages { get; init; }
+    public int? UsnRecords { get; init; }
+    public int? UsnParents { get; init; }
+    public int? UsnLookups { get; init; }
+    public int? UsnOutsideHits { get; init; }
+    public int? UsnBudgetMs { get; init; }
+    public string? UsnTimeoutStage { get; init => field = SafeTimeoutStage(value); }
+    public int? ColdInFlight { get; init; }
+    public string? PreloadDetail { get; init => field = SafePreloadDetail(value); }
     public double? QueueMs { get; init; }
     public int? IndexEntries { get; init; }
     public long? Gaps { get; init; }
@@ -52,6 +93,7 @@ internal sealed class ActivityEntry(string kind, string command,
 
     internal void FillTime(FillTiming timing, TimeSpan beforePublish)
     {
+        FillWork(timing);
         // The ticket spans the response to Begin, local work, the return trip
         // and the final validation. Keep transmit and scheduling delays out
         // of the measured Git walk. Unknown timings stay absent in the log.
@@ -73,6 +115,55 @@ internal sealed class ActivityEntry(string kind, string command,
         FastGitPublishMs = (total - before) / 100d;
     }
 
+    private void FillWork(FillTiming work)
+    {
+        if (work.Checked < 0 || work.Reused < 0) return;
+        if (Command == "tracked")
+        {
+            TrackedMode = work.Mode switch
+            {
+                FillMode.Serial => "serial",
+                FillMode.Direct => "direct",
+                FillMode.FsCache => "fscache",
+                _ => null
+            };
+            if (TrackedMode == null) return;
+            TrackedHits = work.Reused;
+            TrackedChecked = work.Checked;
+        }
+        else if (Command == "directory")
+        {
+            DirectoryRestore = work.Mode switch
+            {
+                FillMode.Cold => "cold",
+                FillMode.Restored => "restored",
+                FillMode.Partial => "partial",
+                FillMode.Scope => "scope",
+                FillMode.Untracked => "untracked",
+                FillMode.Nested => "nested",
+                FillMode.Invalid => "invalid",
+                _ => null
+            };
+            if (DirectoryRestore == null) return;
+            DirectoriesVisited = work.Checked;
+            DirectoriesReused = work.Reused;
+            if (work.ReusedChecks >= 0 && work.ReusedChecks <= work.Reused)
+                ChecksReused = work.ReusedChecks;
+            Preloaded = work.Flags.HasFlag(FillFlags.Preloaded);
+            if (work.Flags.HasFlag(FillFlags.Prefetch) && work.Prefetched >= 0)
+                Prefetched = work.Prefetched;
+            if (work.Flags.HasFlag(FillFlags.Untracked))
+            {
+                if (work.UntrackedCandidates >= 0) UntrackedCandidates = work.UntrackedCandidates;
+                if (work.UntrackedHits >= 0) UntrackedHits = work.UntrackedHits;
+                if (work.Flags.HasFlag(FillFlags.NativeUntracked) && work.UntrackedNodes >= 0)
+                    UntrackedNodes = work.UntrackedNodes;
+            }
+        }
+        else return;
+        if (work.PathspecItems >= 0) PathspecItems = work.PathspecItems;
+    }
+
     internal static bool IsDataCommand(string? command) =>
         command is "tracked" or "directory" or "index" or "watch" or "publish";
 
@@ -88,20 +179,20 @@ internal sealed class ActivityEntry(string kind, string command,
         }.Save(root);
     }
 
-    internal void Save(string root, FileIdentity? rootId = null)
+    internal bool Save(string root, FileIdentity? rootId = null)
     {
         try
         {
             byte[] line = JsonSerializer.SerializeToUtf8Bytes(this,
                 ActivityJson.Default.ActivityEntry);
-            ActivityLog.Append(root, line, rootId);
+            return ActivityLog.Append(root, line, rootId);
         }
-        catch (Exception) { } // Do not disturb the original request.
+        catch (Exception) { return false; } // Do not disturb the original request.
     }
 
     internal static string SafeCommand(string command) => command switch
     {
-        "status" or "ls-files" or "diff" or "diff-index" or
+        "status" or "ls-files" or "diff" or "diff-index" or "cat-file" or "rev-parse" or "show" or
         "diff-files" or "update-index" or "add" or "stage" or "rm" or
         "mv" or "commit" or "checkout" or "switch" or "merge" or
         "reset" or "read-tree" or "restore" or "cherry-pick" or
@@ -112,6 +203,24 @@ internal sealed class ActivityEntry(string kind, string command,
             => command,
         _ => "other"
     };
+
+    internal static string? SafeTimeoutStage(string? value) =>
+        value is "pages" or "parents" or "history" or "boundaries" ? value : null;
+
+    internal static string? SafeTrigger(string? value) => value is
+        "cold start" or "cold cache" or "monitoring gap" or "stat settings changed" or
+        "no clean entries" or "manual" or "idle timeout" or "cache cleared" or "snapshot expired"
+            ? value : null;
+
+    internal static string? SafeRebuildDetail(string? value) => value is
+        "ready" or "index only" or "empty" or "directory only" or
+        "stop" or "invalidate" or "superseded" or "root changed" or "worker timeout" or
+        "owner timeout" or "launch" or "worker failed" or "no publication" or
+        "validation" or "installation changed" or "error" ? value : null;
+
+    internal static string? SafePreloadDetail(string? value) => value is
+        "unknown" or "client" or "generation" or "expired" or "pending" or "rules" or
+        "index" or "reset" or "settings" or "rejected" or "worktree" ? value : null;
 
     internal static string? SafeGapDetail(string? detail) => detail switch
     {
@@ -189,6 +298,10 @@ internal sealed class ActivityEntry(string kind, string command,
             return $"USN parent open failed: {code}";
         return reason switch
         {
+            "queued" or "started" or "completed" or "failed" or "cancelled" or
+            "rebuild trigger" or "rebuild in progress" or "rebuild during command" or
+            "after rebuild" or "slow command" or
+            "activity queue full" or
             "cold fill" or "partial fill" or "stale fill" or "slow request" or
             "worktree change" or "index update" or "stat settings changed" or
             "tracked data rejected" or "directory data rejected" or "preload rejected" or
@@ -216,7 +329,7 @@ internal sealed class ActivityEntry(string kind, string command,
             "watcher batch limit" or "invalid notification" or
             "snapshot expired" or
             "snapshot renewal unavailable" or "cache cleared" or "idle timeout" or
-            "background notification read failed" or "pending path budget" or
+            "background notification read failed" or "background rebuild failed" or "pending path budget" or
             "multiple worktree links" or "unresolved worktree link" or
             "worktree links changed" or
             "modified path budget" or

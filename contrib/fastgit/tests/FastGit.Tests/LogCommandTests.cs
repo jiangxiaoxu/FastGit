@@ -163,6 +163,113 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
+	public void RebuildAndForegroundLogsKeepRolesTimingsAndMeasuredWorkTogether()
+	{
+		string[] lines =
+		[
+			"""
+			{"kind":"gap","command":"watch","clientPid":21,"rebuildId":1789000000000012}
+			""",
+			"""
+			{"kind":"rebuild","command":"watch","reason":"queued","elapsedMs":0,"pid":42,
+			 "rebuildId":1789000000000012,"trigger":"monitoring gap","triggerPid":21,"startupMs":18.75}
+			""",
+			"""
+			{"kind":"foreground","command":"status","reason":"rebuild trigger","elapsedMs":81.5,
+			 "timeUtc":"2026-12-14T00:00:00Z","version":"0.5.29","pid":42,"clientPid":21,
+			 "rebuildId":1789000000000012,"trigger":"monitoring gap","indexEntries":60000,
+			 "cacheBeginMs":1.25,"cachePublishMs":0,"preloadLstat":53000,"refreshLstat":17,
+			 "directoriesVisited":321,"directoryHit":false,"sampleDrops":4294967296}
+			""",
+			"""
+			{"kind":"cache","command":"tracked","reason":"cold fill","elapsedMs":225,"pid":42,"workerPid":32,
+			 "rebuildId":1789000000000012,"trackedHits":0,"trackedChecked":60000}
+			""",
+			"""
+			{"kind":"reject","command":"directory","reason":"stale fill","elapsedMs":14,
+			 "rebuildId":1789000000000012,"workerPid":32,"directoriesVisited":312}
+			""",
+			"""
+			{"kind":"rebuild","command":"watch","reason":"completed","elapsedMs":250,
+			 "rebuildId":1789000000000012,"workerPid":32,"queueMs":0,"workerMs":245,"validationMs":5,
+			 "cleanEntries":59993,"directoryViews":0,"journal":true,"rebuildDetail":"ready",
+			 "generation":4294967297,"queueDrops":0}
+			""",
+			"""
+			{"kind":"foreground","command":"ls-files","reason":"after rebuild","elapsedMs":10,
+			 "rebuildId":1789000000000012,"clientPid":77,"triggerPid":21,"trackedHits":59993,"trackedChecked":7}
+			""",
+			"""
+			{"kind":"bypass","command":"tracked","reason":"journal unavailable","rebuildId":1789000000000012}
+			"""
+		];
+		var rows = LogCommand.Format(lines, LogFormat.Text).Utf8.TrimEnd().Split('\n');
+		Assert.Equal(lines.Length, rows.Length);
+		Assert.All(rows, row => Assert.Contains("rebuildId=1789000000000012", row));
+		Assert.Contains("clientPid=21", rows[0]);
+		Assert.Contains("trigger=monitoring gap  triggerPid=21  startupMs=18.75", rows[1]);
+		Assert.Equal("2026-12-14T00:00:00Z     81.5 ms  foreground status  rebuild trigger" +
+			"  rebuildId=1789000000000012  pid=42  clientPid=21  trigger=monitoring gap  indexEntries=60000" +
+			"  cacheBeginMs=1.25  cachePublishMs=0  preloadLstat=53000  refreshLstat=17" +
+			"  directoriesVisited=321  directoryHit=false  sampleDrops=4294967296", rows[2]);
+		Assert.EndsWith("pid=42  workerPid=32  trackedHits=0  trackedChecked=60000", rows[3]);
+		Assert.EndsWith("workerPid=32  directoriesVisited=312", rows[4]);
+		Assert.EndsWith("workerPid=32  queueMs=0  workerMs=245  validationMs=5" +
+			"  cleanEntries=59993  directoryViews=0  journal=true  rebuildDetail=ready" +
+			"  generation=4294967297  queueDrops=0", rows[5]);
+		Assert.EndsWith("clientPid=77  triggerPid=21  trackedHits=59993  trackedChecked=7", rows[6]);
+		using var expected = JsonDocument.Parse($"[{string.Join(',', lines)}]");
+		using var json = JsonDocument.Parse(LogCommand.Format(lines, LogFormat.Json).Output);
+		Assert.True(JsonElement.DeepEquals(expected.RootElement, json.RootElement));
+		Assert.Equal(string.Concat(json.RootElement.EnumerateArray().Select(row => row.GetRawText() + "\n")),
+			LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
+	}
+
+	[Fact]
+	public void UntrustedSamplesLoseOnlyInvalidFieldsWithoutInventingLinksOrChecks()
+	{
+		string[] lines =
+		[
+			"""
+			{"kind":"foreground","reason":"rebuild in progress","command":"status private","pid":-1,
+			 "elapsedMs":"private","timeUtc":"private","version":"private","clientPid":2147483648,
+			 "rebuildId":0,"trigger":"manual private","preloadLstat":-1,"refreshLstat":0.5,
+			 "cacheBeginMs":-1,"cachePublishMs":"private","trackedHits":null,"trackedChecked":0,
+			 "directoryHit":"true","directoriesVisited":"private","sampleDrops":9223372036854775808}
+			""",
+			"""
+			{"kind":"rebuild","command":"status","reason":"after rebuild","rebuildId":-1,
+			 "triggerPid":0,"workerPid":"private","startupMs":-1,"queueMs":false,
+			 "workerMs":1e40,"validationMs":[],"cleanEntries":-1,"directoryViews":2147483648,
+			 "journal":"private","rebuildDetail":"ready private","indexEntries":0}
+			""",
+			"""
+			{"kind":"foreground","command":"diff","reason":"slow command","workerPid":1,
+			 "rebuildDetail":"ready","triggerPid":-2,"note":"private","elapsedMs":501}
+			""",
+			"""{"kind":"cache","rebuildId":9223372036854775808,"workerPid":0,"trigger":"private"}""",
+			"""{"kind":"gap","rebuildId":"private","sampleDrops":-1}""",
+			"""{"kind":"lock","queueMs":0,"olderField":"kept"}""",
+			"""{"kind":"bypass","command":"watch","reason":"activity queue full","sampleDrops":4294967299}"""
+		];
+		string[] projected =
+		[
+			"""{"kind":"foreground","reason":"rebuild in progress","trackedChecked":0}""",
+			"""{"kind":"rebuild","indexEntries":0}""",
+			"""{"kind":"foreground","command":"diff","reason":"slow command","elapsedMs":501}""",
+			"""{"kind":"cache"}""", """{"kind":"gap"}""", lines[^2], lines[^1]
+		];
+		Assert.Equal($"[{string.Join(',', projected)}]\n", LogCommand.Format(lines, LogFormat.Json).Utf8);
+		Assert.Equal(string.Join('\n', projected) + "\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
+		var rows = LogCommand.Format(lines, LogFormat.Text).Utf8.TrimEnd().Split('\n');
+		Assert.Equal("-        - ms  foreground -  rebuild in progress  rebuildId=?  trackedChecked=0", rows[0]);
+		Assert.Equal("-        - ms  rebuild -  rebuildId=?  indexEntries=0", rows[1]);
+		Assert.EndsWith("501 ms  foreground diff  slow command", rows[2]);
+		Assert.All(rows[3..^1], row => Assert.DoesNotContain("=", row));
+		Assert.EndsWith("bypass watch  activity queue full  sampleDrops=4294967299", rows[^1]);
+	}
+
+	[Fact]
 	public void HumanOutputShowsTimingsWithoutTerminalControls()
 	{
 		string[] lines =
@@ -207,6 +314,34 @@ public sealed class LogCommandTests
 		Assert.DoesNotContain("private", text);
 		Assert.DoesNotContain("mixedParents=-", text);
 		Assert.Null(ActivityEntry.SafeGapDetail(detail + ": private"));
+	}
+
+	[Fact]
+	public void BoundaryAndFillDiagnosticsAcceptOnlyTypedCountersAndKnownValues()
+	{
+		string[] rows =
+		[
+			"""{"kind":"gap","usnReadMs":31.52,"usnResolveMs":28,"usnPages":2,"usnRecords":331,"usnParents":5,"usnLookups":3,"usnOutsideHits":2,"usnBudgetMs":12,"usnTimeoutStage":"parents"}""",
+			"""{"kind":"gap","usnReadMs":53.25,"usnBudgetMs":53,"usnTimeoutStage":"boundaries"}""",
+			"""{"kind":"invalidate","scopedParents":5}""",
+			"""{"kind":"bypass","preloadDetail":"worktree"}""",
+			"""{"kind":"cache","coldInFlight":0}""",
+			"""{"kind":"gap","usnReadMs":"private","usnTimeoutStage":"private","usnLookups":-1,"usnBudgetMs":0.5}""",
+			"""{"kind":"bypass","coldInFlight":"private","preloadDetail":"private","scopedParents":-1}"""
+		];
+		string text = LogCommand.Format(rows, LogFormat.Text).Utf8;
+		foreach (string pair in new[] { "usnReadMs=31.52", "usnPages=2", "usnRecords=331",
+			"usnParents=5", "usnLookups=3", "usnOutsideHits=2", "usnBudgetMs=12",
+			"usnTimeoutStage=parents", "usnTimeoutStage=boundaries", "preloadDetail=worktree",
+			"coldInFlight=0", "scopedParents=5" })
+			Assert.Contains(pair, text);
+		foreach (var format in new[] { LogFormat.JsonLines, LogFormat.Json, LogFormat.Text })
+		{
+			string rendered = LogCommand.Format(rows, format).Utf8;
+			Assert.DoesNotContain("private", rendered);
+			Assert.DoesNotContain("-1", rendered);
+			Assert.DoesNotContain("0.5", rendered);
+		}
 	}
 
 	[Fact]

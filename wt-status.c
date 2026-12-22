@@ -13,6 +13,7 @@
 #include "hash.h"
 #include "hex.h"
 #include "object-name.h"
+#include "parse.h"
 #include "path.h"
 #include "revision.h"
 #include "diffcore.h"
@@ -139,6 +140,33 @@ static void status_printf_more(struct wt_status *s, const char *color,
 	va_start(ap, fmt);
 	status_vprintf(s, 0, color, fmt, ap, NULL);
 	va_end(ap);
+}
+
+enum untracked_status_type wt_status_parse_untracked(const char *u)
+{
+	/*
+	 * Please update $__git_untracked_file_modes in
+	 * git-completion.bash when you add new options
+	 */
+	switch (git_parse_maybe_bool(u)) {
+	case 0:
+		u = "no";
+		break;
+	case 1:
+		u = "normal";
+		break;
+	default:
+		break;
+	}
+
+	if (!strcmp(u, "no"))
+		return SHOW_NO_UNTRACKED_FILES;
+	else if (!strcmp(u, "normal"))
+		return SHOW_NORMAL_UNTRACKED_FILES;
+	else if (!strcmp(u, "all"))
+		return SHOW_ALL_UNTRACKED_FILES;
+	else
+		return SHOW_UNTRACKED_FILES_ERROR;
 }
 
 void wt_status_prepare(struct repository *r, struct wt_status *s)

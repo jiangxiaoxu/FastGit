@@ -954,6 +954,8 @@ int cmd_main(int argc, const char **argv)
 	int inherited_config = !!getenv(CONFIG_DATA_ENVIRONMENT);
 
 	fastgit_initialize();
+	if (argc == 2 && !strcmp(argv[1], "--fastgit-rebuild"))
+		return fastgit_rebuild(the_repository);
 #endif
 
 	cmd = argv[0];

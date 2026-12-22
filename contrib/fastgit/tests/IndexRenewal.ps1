@@ -44,7 +44,7 @@ function Read-IndexView([string[]]$Command, $Expected, [switch]$Write, [switch]$
         (!$Write -and (!$equal -or $mtime -ne [IO.File]::GetLastWriteTimeUtc($index)))) {
         throw "Expected one native builtin, write=$Write for $Command"
     }
-    $stats = Get-Stats
+    $stats = Get-Stats -Wait:(!$Reuse)
     if ($stats.overflows) {
         if ($stats.lastGap -notin 'USN missing parent', 'USN time limit',
             'USN parent limit', 'USN parent open failed: 5',

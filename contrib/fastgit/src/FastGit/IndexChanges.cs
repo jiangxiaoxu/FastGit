@@ -15,6 +15,7 @@ internal sealed partial class Repository
         BypassOnce(Bypass.Index, "index", "index unavailable");
         checkIndex = true;
         fills.Clear();
+        RevokePreloads("index");
         return false;
     }
 
@@ -120,9 +121,11 @@ internal sealed partial class Repository
                 int clean = tracked?.Count ?? 0, views = directories.Count, dirty = 0;
                 indexTransitions++;
                 generation++;
+                emptyBaseline = false;
                 lastRejection = default;
                 lastInvalidation = "index update";
                 fills.Clear();
+                RevokePreloads("generation");
                 tracked?.Transition(next, changed!);
                 if (directories.Count != 0 && changed!.Count != 0)
                 {

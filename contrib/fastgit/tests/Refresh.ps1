@@ -33,7 +33,7 @@ function Write-FixtureFile([string]$Name, [string]$Content, [int]$Minute = 0) {
 }
 
 function Invoke-RefreshGit([string[]]$Arguments, [int]$ExitCode, [int]$Writes, [hashtable]$Environment = @{},
-    [switch]$DirectoryHit, [int]$MaxVisits) {
+    [switch]$DirectoryHit, [switch]$AfterRebuild, [int]$MaxVisits) {
     [IO.File]::WriteAllText($trace, '')
     $envs = $settings + $Environment + @{ GIT_TRACE2_EVENT = $trace }
     if ($bundled) { $before = Get-Stats }
@@ -49,14 +49,25 @@ function Invoke-RefreshGit([string[]]$Arguments, [int]$ExitCode, [int]$Writes, [
         throw "Expected $Writes Git index writes for $Arguments, found $($written.Count)"
     }
     if ($bundled) {
-        $after = Get-Stats
+        $after = Wait-ReadRebuild (Get-Stats)
         if (!$after.running -or $before.pid -ne $after.pid) { throw "Daemon restarted during $Arguments" }
+        if (!$after.journal -and ($after.cleanEntries -or
+            $null -ne (Get-FastGitTraceValue $trace 'tracked/checked') -or
+            $null -ne (Get-FastGitTraceValue $trace 'tracked/hits'))) {
+            throw "Unexpected tracked data without USN for $Arguments"
+        }
         if ($command -eq 'status' -and $after.writerChecks -ne $before.writerChecks) {
             throw "Optional status requested writer hints for $Arguments"
         }
         if ($before.journal -and $after.journal -and $before.overflows -eq $after.overflows) {
             if ($DirectoryHit -and (Get-FastGitTraceValue $trace 'directory/hit') -ne 1) {
                 throw "Expected a hot directory read for $Arguments"
+            }
+            if ($AfterRebuild -and ((Get-FastGitTraceValue $trace 'directory/published') -ne 1 -or
+                ($after.directoryMisses -eq $before.directoryMisses -and
+                    ($after.directoryRefreshes -ne $before.directoryRefreshes + 1 -or
+                     (Get-FastGitTraceValue $trace 'directory/reused') -lt 1)))) {
+                throw "Expected the first writable walk to fill or refresh the UNTR view for $Arguments"
             }
             if ($MaxVisits) {
                 $visits = @($events | Where-Object {
@@ -124,8 +135,10 @@ function Test-CleanRefresh {
     Assert-NoWrite $refresh
     if ($bundled) {
         $cold = Get-Stats
-        if (!$cold.watching -or (Get-FastGitTraceValue $trace 'tracked/checked') -ne 1 -or
-            ($cold.journal -and ($cold.trackedMisses -ne 1 -or $cold.cleanEntries -ne 1))) {
+        Assert-InitialRebuild $cold $trace
+        if (!$cold.journal) { Assert-RebuildTrace $trace }
+        if ($cold.trackedMisses -ne 1 -or $cold.rebuildsCompleted -ne 1 -or
+            ($cold.journal -and ($cold.cleanEntries -ne 1 -or $cold.trackedPublishes -ne 1))) {
             throw "Expected one cold stat check during refresh. $cold"
         }
     }
@@ -137,6 +150,11 @@ function Test-CleanRefresh {
             (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1 -or
             (Get-FastGitTraceValue $trace 'tracked/checked') -ne 0)) {
             throw "Expected Git to reuse the clean stat on the second refresh. $hot"
+        }
+        if (!$cold.journal -and ($hot.trackedMisses -ne $cold.trackedMisses + 1 -or $hot.trackedHits -or
+            $hot.rebuildsStarted -ne $cold.rebuildsStarted -or
+            $null -ne (Get-FastGitTraceValue $trace 'rebuild_bypass'))) {
+            throw "Expected native refresh without a second rebuild when USN is unavailable. $hot"
         }
     }
     $flags = @('ls-files', '-v', '--', 'refresh.txt')
@@ -204,11 +222,16 @@ function Test-UntrackedTransitions {
             ($Racy -and [IO.File]::GetLastWriteTimeUtc($reference.GIT_INDEX_FILE) -eq $stamp)) {
             throw "Unexpected stock UNTR transition for $Context"
         }
-        $actual = Invoke-RefreshGit $command 0 ([int](!$Hot)) -DirectoryHit:$Hot -MaxVisits $MaxVisits
+        # After a gap or a change of stat policy the previous command ran
+        # natively. Its worker cannot publish the writable UNTR key.
+        $rebuilt = $Hot -and $bundled -and (Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1
+        $actual = Invoke-RefreshGit $command 0 ([int](!$Hot)) -DirectoryHit:($Hot -and !$rebuilt) `
+            -AfterRebuild:$rebuilt -MaxVisits $MaxVisits
         Assert-ProgramEqual $actual $expected $Context
         if (!$updated.Equals((Get-UntrackedCache))) { throw "UNTR differs for $Context" }
     }
 
+    if ($bundled) { $initialRebuilds = (Get-Stats).rebuildsStarted }
     Assert-UntrackedStatus 'Initial UNTR'
     Assert-UntrackedStatus 'Warm UNTR' -Hot
     # Restoring the same bytes with a racy timestamp still requires a write.
@@ -232,8 +255,11 @@ function Test-UntrackedTransitions {
             } | ForEach-Object { [int]$_.value })
             $hit = Get-FastGitTraceValue $trace 'directory/hit'
             $borrowed = Get-FastGitTraceValue $trace 'directory/borrowed'
-            if ($hit -ne 1 -or $borrowed -ne 1 -or $visits.Count -ne 1 -or $visits[0] -ne 0) {
-                throw "Expected a borrowed directory hit. Hit [$hit], borrowed [$borrowed], visits [$visits]"
+            # A worker started during the preceding transitions may have
+            # supplied a clean read-only view, which has priority.
+            if ($hit -ne 1 -or $visits.Count -ne 1 -or $visits[0] -ne 0 -or
+                ($beforeRead.rebuildsStarted -eq $initialRebuilds -and $borrowed -ne 1)) {
+                throw "Expected a clean directory hit. Hit [$hit], borrowed [$borrowed], visits [$visits]"
             }
         }
     }

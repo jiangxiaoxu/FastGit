@@ -7,7 +7,7 @@ namespace FastGit;
 internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
 {
     internal sealed record Ticket(int Pid, CacheKind Kind, string Key, bool Hit, long Start,
-        bool Preload);
+        bool Preload, int ColdInFlight, bool Win32Names);
 
     // Each reader holds the first batch it needs. Once a reader goes away,
     // its private prefix can be collected without copying the remaining log.
@@ -19,34 +19,50 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         internal Batch? Next;
     }
 
-    private const int Capacity = 128;
-    private const int LifetimeMs = 180_000;
+    internal const int Capacity = 128;
+    internal const int LifetimeMs = 180_000;
     private readonly Dictionary<Guid, (Ticket Ticket, Batch From)> pending = [];
     private Batch? tail;
     private long oldest, end;
 
     internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false,
-        long? started = null)
+        long? started = null, bool win32Names = false)
     {
         long now = started ?? Stopwatch.GetTimestamp();
+        int cold = 0;
         // Complete hits never need to return their ticket. A stream of
         // them should not evict a cold fill still walking a large tree.
         foreach (var (token, item) in pending)
             if (Stopwatch.GetElapsedTime(item.Ticket.Start, now).TotalMilliseconds > LifetimeMs)
                 pending.Remove(token);
+            else if (!item.Ticket.Hit && item.Ticket.Kind == kind && item.Ticket.Key == key)
+                cold++;
         if (pending.Count == Capacity)
             pending.Remove(pending.MinBy(pair => (!pair.Value.Ticket.Hit, pair.Value.Ticket.Start)).Key);
         if (pending.Count == 0) Clear();
         if (tail == null) tail = new(end);
         else if (tail.Offset != end) tail = tail.Next = new(end);
         var id = Guid.NewGuid();
-        pending.Add(id, (new(pid, kind, key, hit, now, preload), tail));
+        pending.Add(id, (new(pid, kind, key, hit, now, preload, cold, win32Names), tail));
         return id;
     }
 
-    internal Ticket? Pending(int pid, Guid token) =>
-        pending.TryGetValue(token, out var item) && item.Ticket.Pid == pid &&
-        Stopwatch.GetElapsedTime(item.Ticket.Start).TotalMilliseconds <= LifetimeMs ? item.Ticket : null;
+    internal bool Cancel(int pid, Guid token)
+    {
+        if (!pending.TryGetValue(token, out var item) || item.Ticket.Pid != pid) return false;
+        pending.Remove(token);
+        if (pending.Count == 0) Clear();
+        return true;
+    }
+
+    internal Ticket? Pending(int pid, Guid token)
+    {
+        if (!pending.TryGetValue(token, out var item) || item.Ticket.Pid != pid) return null;
+        if (Stopwatch.GetElapsedTime(item.Ticket.Start).TotalMilliseconds <= LifetimeMs)
+            return item.Ticket;
+        Cancel(pid, token);
+        return null;
+    }
 
     internal bool Owns(int pid, Guid token) => Pending(pid, token) != null;
 

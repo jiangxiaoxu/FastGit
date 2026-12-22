@@ -45,15 +45,29 @@ function Read-Status([string]$Context, $Before, [int]$Unlinks = -1, [string]$Cha
 	if ($text -cnotmatch $pattern) {
 		throw "Unexpected Git status for $Context. [$text]"
 	}
-	$after = Get-Stats
+	$after = Wait-ReadRebuild (Get-Stats)
 	if (!$after.running -or !$after.watching -or (!$Before -and !$after.journal) -or
 		($Before -and ($after.pid -ne $Before.pid -or
 			$after.directoryHits + $after.directoryMisses -ne
 				$Before.directoryHits + $Before.directoryMisses + 1))) {
 		throw "$Context lost monitoring. $($after | ConvertTo-Json -Compress)"
 	}
-	if ($Change -in 'M', 'D' -and (Get-FastGitTraceValue $trace 'tracked/checked') -lt 1) {
-		throw "$Context did not recheck the changed tracked file"
+	if ($Change -in 'M', 'D') {
+		if ((Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1) {
+			Assert-RebuildTrace $trace
+			if ($after.overflows -le $Before.overflows -or
+				$after.rebuildsCompleted -ne $Before.rebuildsCompleted + 1 -or
+				$after.cleanEntries -ge $after.indexEntries) {
+				throw "$Context failed to rebuild after a gap with a changed tracked file"
+			}
+		} elseif (!$after.journal) {
+			if ($after.cleanEntries -or $null -ne (Get-FastGitTraceValue $trace 'tracked/checked') -or
+				$null -ne (Get-FastGitTraceValue $trace 'tracked/hits')) {
+				throw "$Context returned tracked data without USN"
+			}
+		} elseif ((Get-FastGitTraceValue $trace 'tracked/checked') -lt 1) {
+			throw "$Context did not recheck the changed tracked file"
+		}
 	}
 	if ($Unlinks -ge 0 -and (!$after.journal -or
 		$after.trackedHits -ne $Before.trackedHits + 1 -or

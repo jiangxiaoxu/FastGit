@@ -5,6 +5,7 @@
 #include "../../ewah/ewok.h"
 #include "../../fsmonitor.h"
 #include "../../preload-index.h"
+#include "../../pretty.h"
 #include "../../read-cache.h"
 #include "../../repository.h"
 #include "../../revision.h"
@@ -55,7 +56,7 @@ struct fastgit_listing {
 	size_t alloc;
 	unsigned int full_nr, next_pos;
 	unsigned int nr, hits, checked;
-	int ticket, filtered, use_fscache, warm_fscache;
+	int filtered, use_fscache, warm_fscache;
 	struct cache_def leading;
 };
 
@@ -64,6 +65,7 @@ static int status_requested;
 static struct {
 	struct index_state *index;
 	struct cache_entry **entries;
+	struct cache_entry **native_entries;
 	unsigned char token[16];
 } preloaded;
 static const struct index_state *direct;
@@ -88,11 +90,18 @@ void fastgit_enable_preload(struct repository *repo)
 	}
 }
 
-void fastgit_enable_status_preload(struct repository *repo)
+void fastgit_enable_status_preload(struct repository *repo, int untracked)
 {
 	fastgit_enable_preload(repo);
-	status_requested = fastgit_active;
+	status_requested = fastgit_active ? untracked : 0;
 	memset(&preloaded, 0, sizeof(preloaded));
+}
+
+/* A fallback can use Git's own merged FSCache locally. This is never
+ * a ticket for publishing directory records from an earlier preload. */
+int fastgit_native_preload(const struct index_state *istate)
+{
+	return istate->cache && istate->cache == preloaded.native_entries;
 }
 
 /* Only a successful tracked publication can extend its observation
@@ -216,6 +225,22 @@ int fastgit_direct_stat(const struct index_state *istate)
 	return istate && istate == direct && istate->cache == direct_entries;
 }
 
+/* Win32 also resolves short aliases, which a directory listing does
+ * not expose as a separate entry. Let Git verify those spellings. */
+static int needs_spelling_check(const char *path)
+{
+	return has_non_ascii(path) || strchr(path, '~');
+}
+
+int fastgit_recheck_lstat(const char *path, struct stat *st)
+{
+	/* Ignore a stale FSMN bit without losing Git's spelling check.
+	 * Opening the old name directly can find its case-only replacement. */
+	if (core_fscache && (!repo_ignore_case(the_repository) || needs_spelling_check(path)))
+		return lstat(path, st);
+	return mingw_lstat(path, st);
+}
+
 /* A clean filter can change another file before Git reaches its entry. */
 void fastgit_before_filter(void)
 {
@@ -266,7 +291,8 @@ static int clean_hit(struct fastgit_listing *scan, unsigned int pos,
 	return 1;
 }
 
-static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fscache)
+static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fscache,
+					 int untracked)
 {
 	DECLARE_PROC_ADDR(kernel32.dll, BOOL, WINAPI, GetFileInformationByName,
 			  LPCWSTR, int, void *, ULONG);
@@ -278,32 +304,38 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 		!!cfg->ignore_case, !!cfg->has_symlinks, !!are_long_paths_enabled(),
 		!!are_wsl_compatible_mode_bits_enabled(), !!use_fscache,
 		/* An insensitive Win32 lookup cannot prove an exact FSCache name. */
-		use_fscache && !cfg->ignore_case
+		use_fscache && !cfg->ignore_case,
+		/* Rebuild plan, then the spelling rules of the caller. */
+		untracked, cfg->ignore_case && !core_fscache
 	};
 	struct fastgit_listing *scan;
+	struct fastgit_view view;
 
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct file_stat_by_name) == 104);
 	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct file_stat_by_name, id) == 88);
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct tracked_entry) == 20);
+	/* No ticket means Git owns the entire preload, including its thread
+	 * count and FSCache. A directory request may still succeed on NTFS. */
+	/* A direct Win32 stat can open a differently cased name that Git's
+	 * FSCache reports missing. Only its exact-name preload can certify
+	 * this configuration, including when a worker enables FSCache later. */
+	if ((!cfg->ignore_case && core_fscache && !use_fscache) ||
+	    are_wsl_compatible_mode_bits_enabled() || cfg->apply_sparse_checkout ||
+	    (istate->cache_changed & (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) ||
+	    !INIT_PROC_ADDR(GetFileInformationByName) ||
+	    !fastgit_cache_begin(istate, FASTGIT_TRACKED, key, sizeof(key), &view))
+		goto native;
+	if (view.hit &&
+	    (!view.data || view.len != DIV_ROUND_UP((size_t)istate->cache_nr, 8))) {
+		fastgit_cache_release(&view);
+		goto native;
+	}
 	CALLOC_ARRAY(scan, 1);
 	scan->index = istate;
 	scan->full_nr = istate->cache_nr;
 	strbuf_init(&scan->leading.path, 0);
-	/* Keep the native path for WSL mode bits and transformed indexes. */
-	if (!are_wsl_compatible_mode_bits_enabled() && !cfg->apply_sparse_checkout &&
-	    !(istate->cache_changed & (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) &&
-	    INIT_PROC_ADDR(GetFileInformationByName)) {
-		scan->stat_by_name = GetFileInformationByName;
-		scan->ticket = fastgit_cache_begin(istate, FASTGIT_TRACKED, key,
-						  sizeof(key), &scan->view);
-		if (scan->ticket && scan->view.hit &&
-		    (!scan->view.data || scan->view.len != DIV_ROUND_UP((size_t)istate->cache_nr, 8))) {
-			fastgit_cache_release(&scan->view);
-			scan->ticket = 0;
-		}
-	}
-	if (!scan->ticket)
-		scan->view.hit = 0;
+	scan->view = view;
+	scan->stat_by_name = GetFileInformationByName;
 	scan->use_fscache = use_fscache && (!scan->view.hit || !cfg->ignore_case);
 	scan->warm_fscache = use_fscache && !scan->use_fscache;
 	/* No leading-path result from before the ticket can certify a file. */
@@ -311,6 +343,14 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 	invalidate_lstat_cache();
 	errno = saved_errno;
 	return scan;
+
+native:
+	/* Never trust stale FSMonitor valid bits in refresh, diff or ls-files.
+	 * Otherwise Git can also keep using its own lstat implementation. */
+	direct = fsm_settings__get_mode(istate->repo) > FSMONITOR_MODE_DISABLED ? istate : NULL;
+	direct_entries = istate->cache;
+	errno = saved_errno;
+	return NULL;
 }
 
 static int has_id(const struct tracked_entry *entry)
@@ -323,7 +363,15 @@ static int use_stat(const struct fastgit_listing *scan, const char *path,
 		    struct file_stat_by_name *info, struct stat *st, unsigned char *id)
 {
 	if ((info->attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-	    info->links != 1 || (scan->ticket && info->volume != scan->view.volume))
+	    info->links != 1 || info->volume != scan->view.volume)
+		return 0;
+
+	/* A raw Win32 match on an ambiguous name is only reusable by
+	 * raw readers. To share with FSCache, also prove that Git can
+	 * find this spelling. Preload already supplied the exact ID. */
+	if (core_fscache && !scan->use_fscache && needs_spelling_check(path) &&
+	    repo_ignore_case(scan->index->repo) &&
+	    (!is_fscache_enabled(path) || lstat(path, st)))
 		return 0;
 
 	/* Match mingw_lstat, including creation time as ctime. */
@@ -334,8 +382,7 @@ static int use_stat(const struct fastgit_listing *scan, const char *path,
 	filetime_to_timespec(&info->accessed, &st->st_atim);
 	filetime_to_timespec(&info->written, &st->st_mtim);
 	filetime_to_timespec(&info->created, &st->st_ctim);
-	if (scan->ticket)
-		memcpy(id, info->id, sizeof(info->id));
+	memcpy(id, info->id, sizeof(info->id));
 	return 1;
 }
 
@@ -344,7 +391,7 @@ static int query_by_name(const struct fastgit_listing *scan, const char *path,
 {
 	wchar_t name[MAX_LONG_PATH];
 
-	return scan->ticket && xutftowcs_long_path(name, path) >= 0 &&
+	return xutftowcs_long_path(name, path) >= 0 &&
 		scan->stat_by_name(name, 3, info, sizeof(*info));
 }
 
@@ -355,7 +402,7 @@ static int read_stat(const struct fastgit_listing *scan, const char *path,
 
 	if (query_by_name(scan, path, &info) && use_stat(scan, path, &info, st, id))
 		return 0;
-	return mingw_lstat(path, st);
+	return fastgit_recheck_lstat(path, st);
 }
 
 static void prepare_relative_stat(struct fastgit_listing *scan)
@@ -367,7 +414,8 @@ static void prepare_relative_stat(struct fastgit_listing *scan)
 
 	if (scan->nr > 1 && scan->stat_by_name && repo_protect_ntfs(scan->index->repo) &&
 	    INIT_PROC_ADDR(NtQueryInformationByName)) {
-		scan->root = CreateFileW(L".", FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+		scan->root = CreateFileW(fastgit_rebuild_root ? fastgit_rebuild_root : L".",
+					 FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
 					 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 					 NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 		if (scan->root != INVALID_HANDLE_VALUE)
@@ -391,7 +439,14 @@ static int query_relative(const struct fastgit_listing *scan,
 
 	if (!scan->relative_stat || lookup->unsupported)
 		return 0;
-	len = xutftowcs_path(buf, ce->name);
+	/* This name stays relative to an open directory handle. Apply
+	 * the same MAX_PATH test as the foreground's Win32 lookup. */
+	if (fastgit_rebuild_root) {
+		len = xutftowcs(buf, ce->name, ARRAY_SIZE(buf));
+		if (len <= 0 || wcslen(fastgit_rebuild_root) + 1 + len >= MAX_PATH)
+			return 0;
+	} else
+		len = xutftowcs_path(buf, ce->name);
 	/* Leave long paths and Win32 name translation to the regular path. */
 	if (len <= 0 || is_dir_sep(buf[0]) || buf[1] == L':' ||
 	    !verify_path(ce->name, ce->ce_mode))
@@ -445,11 +500,15 @@ static void append_entry(struct fastgit_listing *scan, const struct tracked_entr
 	scan->entries[scan->nr++] = *entry;
 }
 
-static struct fastgit_listing *begin_serial(struct index_state *istate)
+static struct fastgit_listing *begin_serial(struct index_state *istate,
+					   unsigned int pathspec_items, int untracked)
 {
-	serial = begin_scan(istate, 0);
-	if (serial->ticket)
-		serial->git_start = getnanotime();
+	serial = begin_scan(istate, 0, untracked);
+	if (!serial)
+		return NULL;
+	serial->view.fill.mode = FASTGIT_TRACKED_SERIAL;
+	serial->view.fill.pathspec_items = pathspec_items;
+	serial->git_start = getnanotime();
 	return serial;
 }
 
@@ -466,7 +525,7 @@ static void finish_traversal(struct fastgit_listing *scan, uint64_t fastgit_ns)
 		uint64_t elapsed = getnanotime() - scan->git_start;
 
 		if (elapsed > fastgit_ns)
-			scan->view.git_ns = elapsed - fastgit_ns;
+			scan->view.fill.git_ns = elapsed - fastgit_ns;
 	}
 }
 
@@ -477,14 +536,15 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 {
 	struct fastgit_listing *scan;
 	struct bitmap *matches = NULL;
-	int use_fscache;
+	int use_fscache, untracked = status_requested;
 
 	if (direct == istate)
 		direct = NULL;
 	if (!requested || requested != istate->repo || requested->index != istate)
 		return NULL;
 	requested = NULL;
-	use_fscache = status_requested && preload && (!pathspec || !pathspec->nr) &&
+	use_fscache = untracked && preload && (!pathspec || !pathspec->nr) &&
+		(!fastgit_rebuild_key || fastgit_rebuild_key[8]) &&
 		core_fscache && is_fscache_enabled(".") &&
 		fsm_settings__get_mode(istate->repo) == FSMONITOR_MODE_DISABLED;
 	status_requested = 0;
@@ -496,30 +556,36 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 	refresh_fsmonitor(istate);
 	/* Attribute lookups can diagnose invalid rules. Leave their number
 	 * and order, including --quiet early exits, to the native traversal. */
-	if (pathspec && (pathspec->magic & PATHSPEC_ATTR))
+	if (pathspec && (pathspec->magic & PATHSPEC_ATTR)) {
+		if (fsm_settings__get_mode(istate->repo) <= FSMONITOR_MODE_DISABLED)
+			direct = NULL;
 		return NULL;
+	}
+	if (!preload) {
+		/* Preserve Git's ordering and early exits when it would not
+		 * have started any preload workers. */
+		scan = begin_serial(istate, pathspec ? pathspec->nr : 0, untracked);
+	} else {
+		scan = begin_scan(istate, use_fscache, untracked);
+	}
+	if (!scan) {
+		if (use_fscache && !fastgit_rebuild_key)
+			preloaded.native_entries = istate->cache;
+		return NULL;
+	}
 	if (literal.revs && pathspec == &literal.revs->diffopt.pathspec &&
 	    fastgit_direct_stat(istate)) {
 		literal.nr = istate->cache_nr;
 		literal.matches = matches = fastgit_literal_matches(istate, pathspec);
 	}
-	if (!preload) {
-		/* Preserve Git's ordering and early exits when it would not
-		 * have started any preload workers. */
-		begin_serial(istate);
+	if (!preload)
 		return NULL;
-	}
-	scan = begin_scan(istate, use_fscache);
+	scan->view.fill.mode = scan->use_fscache ? FASTGIT_TRACKED_FSCACHE : FASTGIT_TRACKED_DIRECT;
+	scan->view.fill.pathspec_items = pathspec ? pathspec->nr : 0;
 	if (scan->use_fscache) {
 		/* Native workers own disjoint index slots. Refresh and diff
 		 * can keep using their merged FSCache as in ordinary Git. */
 		direct = NULL;
-		if (!scan->ticket) {
-			/* Let Git preload without collecting IDs. The directory
-			 * cache may still have independent coverage on NTFS. */
-			fastgit_end_listing(scan);
-			return NULL;
-		}
 		scan->nr = scan->alloc = istate->cache_nr;
 		CALLOC_ARRAY(scan->entries, scan->nr);
 		prepare_relative_stat(scan);
@@ -611,7 +677,7 @@ static int check_entry(struct fastgit_listing *scan, struct cache_def *cache,
 	} else {
 		if (threaded_has_symlink_leading_path(cache, ce->name, ce_namelen(ce)))
 			return 0;
-		err = relative ? mingw_lstat(ce->name, &st) :
+		err = relative ? fastgit_recheck_lstat(ce->name, &st) :
 			read_stat(scan, ce->name, &st, entry->id);
 		/* A directory can still list a name too long for a direct lookup.
 		 * Keep direct refresh for missing paths and dirty single links. */
@@ -665,8 +731,6 @@ void fastgit_check_serial(struct index_state *istate, const struct cache_entry *
 		uint64_t start;
 
 		serial->checked++;
-		if (!serial->ticket)
-			return;
 		start = getnanotime();
 		entry = (struct tracked_entry){ .pos = pos };
 		check_entry(serial, &serial->leading, &entry, NULL);
@@ -689,14 +753,25 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 {
 	struct cache_def cache = CACHE_DEF_INIT;
 	struct fastgit_lookup lookup = { 0 };
-	int checked = 0;
+	int checked = 0, local_fscache = 0;
 
 	if (offset >= scan->nr)
 		return 0;
 	if (count > scan->nr - offset)
 		count = scan->nr - offset;
-	for (unsigned int i = offset; i < offset + count; i++)
+	for (unsigned int i = offset; i < offset + count; i++) {
+		/* Direct workers normally need no cache. Create a thread-local
+		 * one only when a pending name requires Git's spelling check. */
+		if (core_fscache && !local_fscache &&
+		    needs_spelling_check(scan->index->cache[scan->entries[i].pos]->name) &&
+		    !is_fscache_enabled(".")) {
+			enable_fscache(0);
+			local_fscache = 1;
+		}
 		checked += check_entry(scan, &cache, scan->entries + i, &lookup);
+	}
+	if (local_fscache)
+		disable_fscache();
 	if (lookup.by_name)
 		InterlockedExchangeAdd(&scan->by_name, lookup.by_name);
 	cache_def_clear(&cache);
@@ -746,7 +821,8 @@ struct fastgit_listing *fastgit_begin_listing(struct index_state *istate)
 	if (!fastgit_active || istate != the_repository->index || !istate->cache_nr)
 		return NULL;
 	refresh_fsmonitor(istate);
-	return begin_serial(istate);
+	/* ls-files selects its entries itself. The scope is unknown here. */
+	return begin_serial(istate, UINT_MAX, 0);
 }
 
 int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
@@ -757,7 +833,7 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 	int clean, saved_errno;
 	uint64_t start;
 
-	if (!scan) {
+	if (!scan || fastgit_rebuild_bypass) {
 		*stat_err = lstat(path, st);
 		return 0;
 	}
@@ -768,7 +844,7 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 	if (clean_hit(scan, pos, ce))
 		return 1;
 	scan->checked++;
-	start = scan->ticket ? getnanotime() : 0;
+	start = getnanotime();
 	*stat_err = read_stat(scan, path, st, entry.id);
 	clean = match_entry(scan, ce, &entry, st, *stat_err);
 	saved_errno = errno;
@@ -779,8 +855,7 @@ int fastgit_listing_clean(struct fastgit_listing *scan, unsigned int pos,
 		memset(entry.id, 0, sizeof(entry.id));
 	if (has_id(&entry) || bit_set(scan, pos))
 		append_entry(scan, &entry);
-	if (start)
-		scan->fastgit_ns += getnanotime() - start;
+	scan->fastgit_ns += getnanotime() - start;
 	errno = saved_errno;
 	return clean;
 }
@@ -884,13 +959,19 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 		finish_traversal(scan, scan->fastgit_ns);
 		serial = NULL;
 	}
-	trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
-	trace2_data_intmax("fastgit", scan->index->repo, "tracked/checked", scan->checked);
-	if (scan->ticket) {
+	if (!fastgit_rebuild_bypass) {
 		unsigned char *bits = NULL;
-		unsigned int revoked = fit_frame(scan, &bits);
+		unsigned int revoked;
 
-		if (scan->nr || revoked) {
+		fastgit_note_tracked(scan->hits, scan->checked);
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/checked", scan->checked);
+		scan->view.fill.reused = scan->hits;
+		scan->view.fill.checked = scan->checked;
+		revoked = fit_frame(scan, &bits);
+		/* A completed cold scan can legitimately certify no paths,
+		 * for example when the only entry is modified or hard-linked. */
+		if (scan->nr || revoked || (fastgit_rebuild_key && !scan->view.hit)) {
 			size_t len = st_mult(scan->nr, sizeof(*scan->entries));
 			size_t extra = bits ? scan->view.len : 0;
 			int ok = fastgit_cache_publish(&scan->view,
@@ -908,8 +989,8 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 		}
 		if (bits != notified.bits)
 			free(bits);
-		fastgit_cache_release(&scan->view);
 	}
+	fastgit_cache_release(&scan->view);
 	cache_def_clear(&scan->leading);
 	free(scan->entries);
 	free(scan);

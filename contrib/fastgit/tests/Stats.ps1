@@ -23,10 +23,12 @@ $summaryKeys = 'running', 'clientVersion', 'daemonVersion', 'pid', 'root',
 $cacheKeys = 'indexEntries', 'cleanEntries', 'trackedHits', 'trackedMisses',
 	'trackedPublishes', 'directoryHits', 'directoryMisses', 'directoryRefreshes',
 	'directoryPublishes', 'directoryViews', 'directoryBytes', 'indexHits',
-	'indexMisses', 'rejectedPublishes', 'matchedWriteParents', 'deferredProbes'
+	'indexMisses', 'rejectedPublishes', 'matchedWriteParents', 'deferredProbes',
+	'rebuildsStarted', 'rebuildsCompleted', 'rebuildsFailed', 'rebuildBypasses'
 
 function Read-Stats {
-	$result = Invoke-Program $client (@('fastgit') + $args)
+	$timeout = if ($args -contains '--wait') { 370000 } else { 30000 }
+	$result = Invoke-Program $client (@('fastgit') + $args) -TimeoutMs $timeout
 	if ($result.Stderr.Length) { throw [Text.Encoding]::UTF8.GetString($result.Stderr) }
 	$text = [Text.Encoding]::UTF8.GetString($result.Stdout)
 	if ($args -notcontains '--json') { return $text }
@@ -47,7 +49,8 @@ function Test-Stopped {
 	if ($text -notmatch "^FastGit\s+$label\s+daemon\s+stopped\b") {
 		throw "Unexpected stopped message: $text"
 	}
-	foreach ($view in (Read-Stats stats --json), (Read-Stats status --full --json)) {
+	foreach ($view in (Read-Stats stats --json), (Read-Stats status --full --json),
+		(Read-Stats stats --wait --full --json)) {
 		if ($view.running -or $view.PSObject.Properties.Name.Count -ne 3) {
 			throw "Expected only the client version and stopped state: $view"
 		}
@@ -69,8 +72,16 @@ function Test-Running([bool]$Watching) {
 			throw "Invalid data counter $key in $before"
 		}
 	}
+	if ($before.rebuilding -isnot [bool] -or $before.rebuilding -or $before.rebuildPid -or $before.rebuildsFailed -or
+		$before.rebuildsStarted -ne $before.rebuildsCompleted -or
+		$before.rebuildBypasses -ne $before.rebuildsStarted -or
+		($before.rebuildsCompleted -and ($null -eq $before.lastRebuildMs -or $before.lastRebuildMs -lt 0)) -or
+		($Watching -and $before.journal -and !$before.rebuildsCompleted)) {
+		throw "Unexpected rebuild state after the planned reads. $before"
+	}
 	foreach ($old in 'forwarded', 'fullScans', 'gitCalls', 'indexWrites', 'cachedReplies',
-		'renewalBlocker', 'candidateLimit', 'lastFallback') {
+		'renewalBlocker', 'candidateLimit', 'lastFallback', 'coldFillResumes', 'coldFillResumeHits',
+		'directoryFillResumes', 'directoryFillResumeHits') {
 		if ($old -in $before.PSObject.Properties.Name) { throw "Obsolete counter $old" }
 	}
 	Assert-CacheCounters $before
@@ -93,7 +104,7 @@ function Test-Running([bool]$Watching) {
 	if ($text.Contains($before.git) -or !$full.Contains($before.git)) {
 		throw "Expected Git path only in the detailed output: $full"
 	}
-	foreach ($key in 'Tracked', 'Directory data', 'Index cache', 'Watch history', 'Publishes') {
+	foreach ($key in 'Tracked', 'Directory data', 'Index cache', 'Watch history', 'Publishes', 'Rebuilds') {
 		if ($text.Contains($key) -or !$full.Contains($key)) {
 			throw "Expected $key only in detailed stats. $full"
 		}
@@ -104,13 +115,17 @@ function Test-Running([bool]$Watching) {
 		throw "Missing cache data after native status. $full"
 	}
 
-	$after = Read-Stats status --json --full
+	if ($text -match '(?m)^Rebuild\s' -or $full -notmatch '(?m)^Rebuild\s+idle\b') {
+		throw "Expected an idle rebuild only in the detailed output. $full"
+	}
+	$after = Read-Stats status --json --wait --full
 	foreach ($view in $summary, $alias, $after) {
 		foreach ($key in 'pid', 'watching', 'hits', 'misses', 'overflows') {
 			if ($view.$key -ne $before.$key) { throw "Query changed $key in $view" }
 		}
 	}
-	foreach ($key in $cacheKeys + @('baselineStarts', 'generation', 'indexTransitions')) {
+	foreach ($key in $cacheKeys + @('baselineStarts', 'generation', 'indexTransitions',
+		'rebuilding', 'rebuildPid', 'lastRebuildMs')) {
 		if ($after.$key -ne $before.$key) { throw "Query changed $key in $after" }
 	}
 }
@@ -120,6 +135,9 @@ $repo = Join-Path $sandbox 'FastGit stats with a long path and spaces 工作树'
 try {
 	[void][IO.Directory]::CreateDirectory($repo)
 	$null = Invoke-Program $Git @('init', '-q', '-b', 'main')
+	# Both the foreground command and the private worker must resolve
+	# this relative to the gitdir, even with a different process cwd.
+	[IO.File]::AppendAllText("$repo/.git/config", "[core]`nworktree=..`n[status]`nshowUntrackedFiles=all`n")
 	[IO.File]::WriteAllText("$repo/file", 'tracked')
 	[IO.File]::SetLastWriteTimeUtc("$repo/file", [DateTime]::UnixEpoch.AddYears(50))
 	$null = Invoke-Program $Git @('add', '--', 'file')
@@ -129,12 +147,12 @@ try {
 
 	foreach ($command in 'stats', 'status') {
 		$help = Read-Stats $command --help
-		if (!$help.Contains("$command [--full] [--json]")) {
+		if (!$help.Contains("$command [--full] [--json] [--wait]")) {
 			throw "Missing stats options in $help"
 		}
 	}
 	foreach ($invalid in @('stats', '--full', '--full'), @('status', '--json', '--json'),
-		@('stats', '--unknown'), @('status', '--short')) {
+		@('stats', '--wait', '--wait'), @('stats', '--unknown'), @('status', '--short')) {
 		$bad = Invoke-Program $client (@('fastgit') + $invalid) -ExpectedExit 2
 		if ($bad.Stdout.Length -or !$bad.Stderr.Length) { throw "Bad error for $invalid" }
 	}
@@ -152,7 +170,17 @@ try {
 		[IO.File]::WriteAllText($trace, '')
 		$got = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
 		Assert-ProgramEqual $got $want 'native status with passive stats'
-		Read-Stats stats --full --json
+		if ((Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1) {
+			$finished = Read-Stats stats --wait --full --json
+			Assert-RebuildTrace $trace
+			if (!$finished.running -or $finished.pid -ne $daemonId -or $finished.rebuilding -or
+				!$finished.rebuildsCompleted -or $finished.rebuildsFailed) {
+				throw "The explicit wait did not finish the original rebuild. $finished"
+			}
+			$finished
+		} else {
+			Read-Stats stats --full --json
+		}
 	}
 	if (!$hot.directoryHits -or (Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
 		($hot.journal -and (!$hot.trackedHits -or
@@ -160,6 +188,21 @@ try {
 		throw "Native status did not reuse the published data. $hot"
 	}
 	Test-Running $true
+	$bytes = [IO.File]::ReadAllBytes("$repo/.git/index")
+	$mtime = [IO.File]::GetLastWriteTimeUtc("$repo/.git/index")
+	[IO.File]::WriteAllText($trace, '')
+	$queued = Invoke-Program $client @('fastgit', 'cache', 'rebuild') -Environment @{ GIT_TRACE2_EVENT = $trace }
+	$done = Read-Stats stats --wait --full --json
+	if ($queued.Stderr.Length -or [Text.Encoding]::UTF8.GetString($queued.Stdout).Trim() -cne 'Background rebuild queued.' -or
+		$done.pid -ne $daemonId -or $done.rebuilding -or $done.rebuildsFailed -or
+		$done.rebuildsCompleted -ne $hot.rebuildsCompleted + 1 -or
+		$done.rebuildBypasses -ne $hot.rebuildBypasses -or
+		($done.journal -and ($done.cleanEntries -ne 1 -or $done.directoryViews -ne 1)) -or
+		[IO.File]::ReadAllText($trace) -match '"name":"status"' -or
+		$mtime -ne [IO.File]::GetLastWriteTimeUtc("$repo/.git/index") -or
+		![Linq.Enumerable]::SequenceEqual($bytes, [IO.File]::ReadAllBytes("$repo/.git/index"))) {
+		throw "Expected a single read-only background rebuild without a foreground status. $done"
+	}
 	$null = Invoke-Program $client @('fastgit', 'stop')
 	Test-Stopped
 	Write-Host "FastGit $version passive stats and status passed."

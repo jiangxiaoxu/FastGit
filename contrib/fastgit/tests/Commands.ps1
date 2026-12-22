@@ -125,6 +125,71 @@ function Get-FastGitTraceValue([string]$Path, [string]$Key) {
     $value
 }
 
+# A full rebuild runs in a different Git process, without the caller's
+# trace. The original command must not claim any work done by that process.
+function Assert-RebuildTrace([string]$Path) {
+    $sid = $null
+    $count = 0
+    foreach ($line in [IO.File]::ReadLines($Path)) {
+        if (!$sid) { $sid = ($line | ConvertFrom-Json).sid }
+        if (!$line.Contains('"fastgit"')) { continue }
+        $event = $line | ConvertFrom-Json
+        if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit') { continue }
+        if ($event.key -cne 'rebuild_bypass' -or $event.value -ne 1) {
+            throw "Unexpected FastGit data during native fallback in $Path. $line"
+        }
+        $count++
+    }
+    if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
+}
+
+function Assert-InitialRebuild($Stats, [string]$Trace) {
+    if (!$Stats.running -or !$Stats.watching -or $Stats.rebuilding -or $Stats.rebuildPid -or
+        $Stats.rebuildsFailed -or ($Stats.journal -and ($Stats.rebuildsStarted -ne 1 -or
+            $Stats.rebuildsCompleted -ne 1 -or $Stats.rebuildBypasses -ne 1 -or
+            $null -eq $Stats.lastRebuildMs -or $Stats.lastRebuildMs -lt 0))) {
+        throw "Unexpected first rebuild. $($Stats | ConvertTo-Json -Compress)"
+    }
+    if ($Stats.journal -and $Trace) { Assert-RebuildTrace $Trace }
+}
+
+# Read only after stopping the original daemon so all queued events are on disk.
+function Assert-RebuildPreload($Stats, [string]$Trace, [int]$Entries, [switch]$TrackedOnly) {
+    $reader = [IO.File]::OpenText($Trace)
+    try { $sid = ($reader.ReadLine() | ConvertFrom-Json).sid }
+    finally { $reader.Dispose() }
+    if ($sid -notmatch '-P([0-9a-f]{8})$') { throw "Missing Git PID in $Trace" }
+    $foreground = [Convert]::ToInt32($Matches[1], 16)
+    $result = Invoke-Program $Exe @('self', 'logs', '--json') $Stats.root
+    $events = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+    $fills = @($events | Where-Object {
+        $_.kind -eq 'cache' -and $_.reason -eq 'cold fill' -and
+        $_.pid -eq $Stats.pid -and $_.generation -eq $Stats.generation -and
+        (!$TrackedOnly -or $_.command -eq 'tracked')
+    })
+    $expected = if ($TrackedOnly) { 1 } else { 2 }
+    if ($fills.Count -ne $expected -or $fills[0].command -ne 'tracked' -or
+        $fills[0].clientPid -le 0 -or $fills[0].clientPid -in $foreground, $Stats.pid -or
+        $fills[0].trackedMode -ne 'fscache' -or $fills[0].trackedHits -ne 0 -or
+        $fills[0].trackedChecked -ne $Entries) {
+        throw "Expected one background FSCache preload for $Entries entries. $($fills | ConvertTo-Json -Compress)"
+    }
+    if (!$TrackedOnly -and ($fills[1].command -ne 'directory' -or
+        $fills[0].clientPid -ne $fills[1].clientPid -or
+        !$fills[1].preloaded -or $fills[1].PSObject.Properties['prefetched'])) {
+        throw "Expected one shared FSCache preload for $Entries entries. $($fills | ConvertTo-Json -Compress)"
+    }
+    foreach ($row in $fills) {
+        # A shared directory walk may spend less than 0.005 ms outside
+        # Git. Its client component then rounds to 0 in the JSON log.
+        if ($row.indexEntries -ne $Entries -or !$row.journal -or $row.pathspecItems -ne 0 -or
+            $row.fastGitClientMs -lt 0 -or ($Entries -ge 1000 -and ($row.gitMs -le 0 -or
+                ($row.command -eq 'tracked' -and $row.fastGitClientMs -eq 0)))) {
+            throw "Unexpected traversal or client timing on a shared preload. $row"
+        }
+    }
+}
+
 function Test-JournalFallback($Before, $After) {
     $Before.running -and $After.running -and $Before.pid -eq $After.pid -and
         $Before.journal -and !$After.journal -and $After.watching -and
@@ -178,15 +243,30 @@ function Invoke-MonitoredTrial([scriptblock]$Trial) {
 	}
 }
 
+# A passive sample may see the worker queued or running. Finish just that
+# rebuild before comparing the next planned read against the cold counters.
+function Wait-ReadRebuild($Stats) {
+    if (!$Stats.PSObject.Properties['rebuilding'] -or !$Stats.rebuilding) { return $Stats }
+    $done = Get-Stats $Stats.root $Stats.git -Wait
+    if (!$done.running -or $done.root -ne $Stats.root -or $done.pid -ne $Stats.pid -or
+        $done.startedAt -ne $Stats.startedAt -or $done.rebuildsStarted -ne $Stats.rebuildsStarted -or
+        $done.rebuildsCompleted -ne $Stats.rebuildsCompleted + 1 -or
+        $done.rebuildsFailed -ne $Stats.rebuildsFailed) {
+        throw "Expected the same daemon to finish one rebuild. $(@($Stats, $done) | ConvertTo-Json -Compress)"
+    }
+    $done
+}
+
 # Check reuse of actual data. A status can hit the directory cache with
 # no certifiable tracked entries, or on a volume with no usable journal.
 function Get-HotReadStats([scriptblock]$Sample) {
     $cold = & $Sample
     if (!$cold.running) { throw "No daemon after $Sample" }
+    $cold = Wait-ReadRebuild $cold
     $hot = & $Sample
     if ((Test-ReadReset $cold $hot -DeferredDelete) -or (Test-JournalFallback $cold $hot)) {
         Write-Host "Checking reuse after $($hot.lastGap)"
-        $cold = $hot
+        $cold = Wait-ReadRebuild $hot
         $hot = & $Sample
     }
     if (!$hot.running -or !$hot.watching -or $hot.pid -ne $cold.pid -or
@@ -239,7 +319,8 @@ function Assert-CacheCounters($Stats) {
 
 # Benchmarks can target older builds where --json already returned all counters.
 $statsQueries = @{}
-function Get-Stats([string]$Directory = $repo, [string]$Program = $Exe) {
+function Get-Stats([string]$Directory = $repo, [string]$Program = $Exe, [switch]$Wait,
+    [hashtable]$Environment = @{}) {
     if (!$statsQueries.ContainsKey($Program)) {
         $command = if ([IO.Path]::GetFileName($Program) -eq 'git.exe') { 'fastgit' } else { 'self' }
         $query = $command, 'stats'
@@ -250,8 +331,18 @@ function Get-Stats([string]$Directory = $repo, [string]$Program = $Exe) {
         }
         $statsQueries[$Program] = $query + '--json'
     }
-    $result = Invoke-Program $Program $statsQueries[$Program] $Directory
+    $query = $statsQueries[$Program]
+    if ($Wait) {
+        $query = $query[0], 'stats', '--wait', '--full', '--json'
+        # The service allows three minutes each for the owner and worker.
+        $result = Invoke-Program $Program $query $Directory $Environment -TimeoutMs 370000
+    } else {
+        $result = Invoke-Program $Program $query $Directory $Environment
+    }
     $stats = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+    if ($Wait -and $stats.running -and ($stats.rebuilding -isnot [bool] -or $stats.rebuilding)) {
+        throw "Daemon returned before finishing the rebuild in $Directory"
+    }
     if ($stats.running -and $stats.PSObject.Properties['directoryRefreshes'] -and
         $stats.PSObject.Properties['indexTransitions']) {
         Assert-CacheCounters $stats

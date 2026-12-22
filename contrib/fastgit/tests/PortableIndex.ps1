@@ -176,6 +176,7 @@ function Test-WorktreePaths {
 		$utf8.GetString($got.Stdout)
 	}
 	$null = Read-Scope
+	$null = Get-Stats -Wait
 	$null = Read-Scope -Paths @('a', $literal) -Hot
 
 	$null = Invoke-Program $git @('-c', 'user.name=Test', '-c',

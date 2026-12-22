@@ -36,7 +36,7 @@ function Read-View([string]$Context, $Before, [string]$Pattern, [switch]$Hit, [s
 	if ($text -cnotmatch $Pattern) {
 		throw "Unexpected Git output for $Context. [$text]"
 	}
-	$after = Get-Stats
+	$after = Wait-ReadRebuild (Get-Stats)
 	if (!$after.running -or !$after.watching -or !$after.journal -or
 		($Before -and ($after.pid -ne $Before.pid -or
 			$after.directoryHits + $after.directoryMisses -ne
@@ -45,9 +45,16 @@ function Read-View([string]$Context, $Before, [string]$Pattern, [switch]$Hit, [s
 				$Before.trackedHits + $Before.trackedMisses + [int](!$Others)))) {
 		throw "$Context lost journal monitoring. $($after | ConvertTo-Json -Compress)"
 	}
-	if (!$Others -and $text.StartsWith('1 ') -and
-		(Get-FastGitTraceValue $trace 'tracked/checked') -lt 1) {
-		throw "$Context did not recheck the changed tracked file"
+	if (!$Others -and $text.StartsWith('1 ')) {
+		if ((Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1) {
+			Assert-RebuildTrace $trace
+			if ($Hit -or !$after.rebuildsCompleted -or $after.rebuildsFailed -or
+				$after.cleanEntries -ge $after.indexEntries) {
+				throw "$Context failed to rebuild with a dirty tracked file"
+			}
+		} elseif ((Get-FastGitTraceValue $trace 'tracked/checked') -lt 1) {
+			throw "$Context did not recheck the changed tracked file"
+		}
 	}
 	if ($Hit -and ($after.directoryHits -ne $Before.directoryHits + 1 -or
 		$after.overflows -ne $Before.overflows -or $after.baselineStarts -ne $Before.baselineStarts -or

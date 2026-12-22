@@ -91,8 +91,8 @@ public sealed partial class CrossVolumeTests
             File.Copy(view.IndexPath, path);
             string marker = Path.Combine(view.Root, ".git");
             var id = FileIdentity.At(marker);
-            Assert.Equal("", repo.WriterHints(view.IndexPath)?.Utf8);
-            Assert.Null(repo.WriterHints(path));
+            Assert.Equal("", repo.WriterHints(view.IndexPath, Environment.ProcessId)?.Utf8);
+            Assert.Null(repo.WriterHints(path, Environment.ProcessId));
             File.WriteAllText(marker, $"gitdir: {git}\n");
             Assert.True(repo.WatchSignals![0].WaitOne(TimeSpan.FromSeconds(3)));
             Assert.Equal(id, FileIdentity.At(marker));
@@ -106,8 +106,8 @@ public sealed partial class CrossVolumeTests
             var cold = repo.Begin(5, next)!;
             Assert.False(cold.Hit);
             Assert.True(repo.Publish(5, cold.Token, records, []));
-            Assert.Equal("", repo.WriterHints(path)?.Utf8);
-            Assert.Null(repo.WriterHints(view.IndexPath));
+            Assert.Equal("", repo.WriterHints(path, Environment.ProcessId)?.Utf8);
+            Assert.Null(repo.WriterHints(view.IndexPath, Environment.ProcessId));
         });
 
     [Fact]
@@ -142,10 +142,10 @@ public sealed partial class CrossVolumeTests
             }
             else
             {
-                Assert.Equal("", repo.WriterHints(path)?.Utf8);
+                Assert.Equal("", repo.WriterHints(path, Environment.ProcessId)?.Utf8);
                 File.WriteAllBytes(path, next);
                 File.SetLastWriteTimeUtc(path, DateTime.FromFileTimeUtc(view.Version.LastWrite));
-                Assert.Equal("/\0", repo.WriterHints(path)?.Utf8);
+                Assert.Equal("/\0", repo.WriterHints(path, Environment.ProcessId)?.Utf8);
             }
             Assert.False(repo.Publish(2, pending, records, []));
             Assert.Null(repo.Begin(4, lookup));

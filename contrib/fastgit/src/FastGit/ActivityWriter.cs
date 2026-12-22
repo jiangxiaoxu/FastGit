@@ -8,7 +8,7 @@ internal sealed class ActivityWriter : IDisposable
 {
     private readonly Channel<ActivityEntry> queue;
     private readonly Task worker;
-    private long drops;
+    private long drops, sampleDrops;
 
     internal ActivityWriter(Action<ActivityEntry> save, int capacity = 128)
     {
@@ -24,7 +24,13 @@ internal sealed class ActivityWriter : IDisposable
     internal void Enqueue(ActivityEntry entry)
     {
         // TryWrite reports a full queue without waiting for the consumer.
-        if (!queue.Writer.TryWrite(entry)) Interlocked.Increment(ref drops);
+        if (!queue.Writer.TryWrite(entry)) RecordLoss(entry, 1);
+    }
+
+    private void RecordLoss(ActivityEntry entry, long lost)
+    {
+        Interlocked.Add(ref drops, lost);
+        if (entry.SampleDrops is > 0) Interlocked.Add(ref sampleDrops, entry.SampleDrops.Value);
     }
 
     private async Task Drain(Action<ActivityEntry> save)
@@ -32,9 +38,16 @@ internal sealed class ActivityWriter : IDisposable
         await foreach (var entry in queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             long skipped = Interlocked.Exchange(ref drops, 0);
-            if (skipped != 0) entry.QueueDrops = skipped;
+            entry.QueueDrops = skipped == 0 ? null : skipped;
+            long samples = Interlocked.Exchange(ref sampleDrops, 0);
+            if (samples > 0) entry.SampleDrops = (entry.SampleDrops ?? 0) + samples;
             try { save(entry); }
-            catch (Exception) { } // A failed diagnostic must not stop the next one.
+            catch (Exception)
+            {
+                // The failed line never reported its drops. Keep those, the
+                // line itself and any new drops since we started writing.
+                RecordLoss(entry, skipped + 1);
+            }
         }
     }
 

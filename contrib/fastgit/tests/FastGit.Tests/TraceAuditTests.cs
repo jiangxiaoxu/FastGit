@@ -62,6 +62,87 @@ public sealed class TraceAuditTests
     }
 
     [Fact]
+    public void RebuildBypassCountsCommandsWithoutInventingCacheBatches()
+    {
+        var result = TraceAudit.Read([
+            .. Start(), Data("rebuild_bypass", 1), Data("rebuild_bypass", 1, thread: "worker"),
+            Region("region_enter", "status", "print"), Region("region_leave", "status", "print"), Exit(),
+            .. Start("b", "add"), Data("rebuild_bypass", 1, sid: "b"),
+            Data("write/cache_nr", 7, 2, "index", sid: "b"), Exit("b")
+        ]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(2, result.Covered);
+        Assert.Equal(2, result.RebuildBypasses);
+        Assert.Equal(0, result.RebuildTransitions);
+        Assert.Equal(0, result.TrackedBatches);
+        Assert.Equal(0, result.DirectoryBatches);
+        Assert.Equal(0, result.TrackedHits);
+        Assert.Equal(0, result.TrackedChecked);
+        Assert.Equal(0, result.DirectoryHits);
+        Assert.Equal(0, result.DirectoryReused);
+        Assert.Equal(1, result.StatusPrintedOnce);
+        Assert.Equal(0, result.StatusWrites);
+        Assert.Equal(1, result.AddWrites);
+        Assert.Equal(1, result.IndexWrites);
+    }
+
+    [Fact]
+    public void RebuildTransitionsCountCommandsAndPreserveEarlierReuse()
+    {
+        var result = TraceAudit.Read([
+            .. Start(), Data("tracked/hits", 3), Data("tracked/checked", 1),
+            Region("region_enter"), Data("directory/reused", 2, 2, repo: null),
+            Data("directory/checks", 1, 2, repo: null),
+            Data("rebuild_transition", 1, 3, repo: null), Region("region_leave"), Exit(),
+            .. Start("b"), Data("rebuild_transition", 1, sid: "b"),
+            Data("rebuild_transition", 1, sid: "b", thread: "worker"), Exit("b", 1)
+        ]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(2, result.Covered);
+        Assert.Equal(2, result.RebuildTransitions);
+        Assert.Equal(0, result.RebuildBypasses);
+        Assert.Equal(1, result.Nonzero);
+        Assert.Equal(1, result.TrackedBatches);
+        Assert.Equal(3, result.TrackedHits);
+        Assert.Equal(1, result.TrackedChecked);
+        Assert.Equal(1, result.DirectoryBatches);
+        Assert.Equal(2, result.DirectoryReused);
+    }
+
+    [Fact]
+    public void RebuildMarkersRequireCompleteCommandsAndCounters()
+    {
+        var result = TraceAudit.Read([
+            .. Start(), Data("tracked/hits", 2), Data("rebuild_bypass", 1), Exit(),
+            .. Start("b"), Data("rebuild_bypass", 1, sid: "b"),
+            .. Start("c"), Data("rebuild_bypass", 1, sid: "c", repo: null), Exit("c"),
+            .. Start("d"), Data("rebuild_transition", 1, sid: "d", repo: 0), Exit("d"),
+            .. Start("e"), Data("tracked/hits", 1, sid: "e"),
+            Data("rebuild_transition", 1, sid: "e", repo: null), Exit("e")
+        ]);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Equal(5, result.Incomplete);
+        Assert.Equal(0, result.Covered);
+        Assert.Equal(0, result.RebuildBypasses);
+        Assert.Equal(0, result.RebuildTransitions);
+    }
+
+    [Theory]
+    [InlineData("rebuild_bypass", 0)]
+    [InlineData("rebuild_bypass", 2)]
+    [InlineData("rebuild_transition", 0)]
+    [InlineData("rebuild_transition", 2)]
+    public void InvalidRebuildMarkerIsNotEvidence(string key, int value)
+    {
+        var result = TraceAudit.Read([.. Start(), Data(key, value), Exit()]);
+        Assert.Equal(1, result.ExitCode);
+        Assert.Equal(1, result.Violations);
+        Assert.Equal(0, result.Covered);
+        Assert.Equal(0, result.RebuildBypasses);
+        Assert.Equal(0, result.RebuildTransitions);
+    }
+
+    [Fact]
     public void TrackedCountersCannotPairAcrossRepositories()
     {
         var result = TraceAudit.Read([
@@ -188,11 +269,13 @@ public sealed class TraceAuditTests
     {
         Assert.Equal(2, TraceAudit.Read([]).ExitCode);
         var result = TraceAudit.Read([
-            .. Start(), Region("region_enter", "index", "do_write_index"),
+            .. Start(), Data("rebuild_bypass", 1, category: "index"),
+            Region("region_enter", "index", "do_write_index"),
             Data("write/cache_nr", 7, 2, "index"), Region("region_leave", "index", "do_write_index"), Exit()
         ]);
         Assert.Equal(2, result.ExitCode);
         Assert.Equal(0, result.Covered);
+        Assert.Equal(0, result.RebuildBypasses);
         Assert.Equal(1, result.IndexWrites);
     }
 }

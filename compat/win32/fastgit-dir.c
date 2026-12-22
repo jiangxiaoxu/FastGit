@@ -5,6 +5,7 @@
 #include "../../environment.h"
 #include "../../lockfile.h"
 #include "../../path.h"
+#include "../../preload-index.h"
 #include "../../read-cache-ll.h"
 #include "../../repository.h"
 #include "../../string-list.h"
@@ -48,7 +49,7 @@ struct fastgit_directory {
 };
 
 /* add_patterns() and is_nonbare_repository_dir() do not take a dir_struct.
- * Only observe calls within the foreground Git's own exclude setup or walk. */
+ * Only observe calls within Git's own exclude setup or walk. */
 static struct fastgit_directory *observing;
 int fastgit_check_others;
 
@@ -98,7 +99,7 @@ void fastgit_clear_directory(struct dir_struct *dir)
 	if (!cache)
 		return;
 	fastgit_end_others(dir);
-	git_ns = cache->view.git_ns;
+	git_ns = cache->view.fill.git_ns;
 	if (cache->begun)
 		fastgit_cache_release(&cache->view);
 	strbuf_release(&cache->inputs);
@@ -641,11 +642,13 @@ static uint64_t minimum_record_bytes(uint64_t names, uint64_t decisions,
 static int restore_directory(struct dir_struct *dir, int partial, int expand)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
+	enum fastgit_fill_mode partial_mode = FASTGIT_DIR_PARTIAL;
 	uint32_t header[6];
 	const char *cursor = (const char *)cache->view.data, *end, *names;
 	const char *previous = NULL;
 	uint64_t total, decisions;
 
+	cache->view.fill.mode = FASTGIT_DIR_INVALID;
 	if (cache->view.len < sizeof(header) || cache->view.len > DIRECTORY_LIMIT)
 		return 0;
 	memcpy(header, cursor, sizeof(header));
@@ -671,13 +674,18 @@ static int restore_directory(struct dir_struct *dir, int partial, int expand)
 		};
 		struct untracked_cache_dir *root = dir->untracked->root;
 
-		if (!records.nr)
+		if (!records.nr) {
+			cache->view.fill.mode = FASTGIT_DIR_UNTRACKED;
 			return 0;
-		if (!visit_untracked(&records, root) || !root->valid)
+		}
+		if (!visit_untracked(&records, root) || !root->valid) {
 			partial = 1;
+			partial_mode = FASTGIT_DIR_UNTRACKED;
+		}
 		strbuf_release(&records.path);
 		cursor += records.nr * GIT_SHA256_RAWSZ;
 	} else if (header[5]) {
+		cache->view.fill.mode = FASTGIT_DIR_UNTRACKED;
 		return 0;
 	}
 	/* The empty list is a usable baseline for a later single-file edit. */
@@ -712,8 +720,10 @@ static int restore_directory(struct dir_struct *dir, int partial, int expand)
 		}
 		/* An external gitdir or another name of nested/.git/HEAD can
 		 * change this decision without a worktree notification. */
-		if (is_nested_repository(name) != nested || !fastgit_check_others)
+		if (is_nested_repository(name) != nested || !fastgit_check_others) {
+			cache->view.fill.mode = FASTGIT_DIR_NESTED;
 			goto invalid;
+		}
 	}
 	previous = NULL;
 	if (partial && header[4])
@@ -738,6 +748,7 @@ static int restore_directory(struct dir_struct *dir, int partial, int expand)
 	if (partial) {
 		cache->old_nested_nr = header[3];
 		cache->old_check_nr = header[4];
+		cache->view.fill.mode = partial_mode;
 		return 0;
 	}
 	/* All nested inputs were checked above. A normal check-only walk
@@ -750,6 +761,7 @@ static int restore_directory(struct dir_struct *dir, int partial, int expand)
 	for (size_t i = cache->nr; i < total; i++)
 		restore_name(&dir->ignored, &dir->ignored_nr, &dir->internal.ignored_alloc,
 			     cache->names[i]);
+	cache->view.fill.mode = FASTGIT_DIR_RESTORED;
 	return 1;
 
 invalid:
@@ -910,6 +922,10 @@ static void prefetch_directories(struct fastgit_directory *cache)
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_workers", started);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_attempted", attempted);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetched", done);
+	if (done <= INT_MAX) {
+		cache->view.fill.flags |= FASTGIT_FILL_PREFETCH;
+		cache->view.fill.prefetched = (uint32_t)done;
+	}
 	trace2_region_leave("fastgit", "directory-prefetch", istate->repo);
 out:
 	free(paths);
@@ -928,6 +944,8 @@ static int can_use_untracked_leaves(struct index_state *istate)
 	if (!is_fscache_enabled(".") || !istate->repo->config ||
 	    git_configset_get_value(istate->repo->config, "core.ignorecase", &value, &info) ||
 	    (info.scope != CONFIG_SCOPE_LOCAL && info.scope != CONFIG_SCOPE_WORKTREE) ||
+	    (fastgit_rebuild_key &&
+	     git_config_bool("core.ignorecase", value) != repo_ignore_case(istate->repo)) ||
 	    !info.filename || mingw_lstat(info.filename, &st) ||
 	    st.st_mtime > istate->timestamp.sec ||
 	    (st.st_mtime == istate->timestamp.sec &&
@@ -958,8 +976,8 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	size_t key_len = GIT_SHA256_RAWSZ;
 	int partial, reuse = 0, expand = 0, preloaded = 0;
 
-	if (!cache || cache->unsafe || !ps)
-		return 0;
+	if (fastgit_rebuild_bypass || !cache || cache->unsafe || !ps)
+		goto native;
 	if (cache->listing)
 		cache->load_start = getnanotime();
 	if (!directory_key(dir, istate, path, len, ps, dir->flags,
@@ -985,11 +1003,17 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	if ((preloaded && !memcmp(key + key_len, no_ticket, sizeof(no_ticket))) ||
 	    !fastgit_cache_begin(istate, FASTGIT_DIRECTORY, key,
 				 key_len + (preloaded ? sizeof(no_ticket) : 0), &cache->view)) {
+		if (fastgit_rebuild_bypass)
+			goto native;
 		if (preloaded)
 			trace2_data_intmax("fastgit", istate->repo, "directory/preload_local", 1);
 		goto unavailable;
 	}
 	cache->begun = 1;
+	cache->view.fill.pathspec_items = ps->nr;
+	cache->view.fill.mode = cache->view.hit ? FASTGIT_DIR_SCOPE : FASTGIT_DIR_COLD;
+	if (preloaded)
+		cache->view.fill.flags |= FASTGIT_FILL_PRELOADED;
 	cache->borrowed = !memcmp(cache->view.token, no_ticket, sizeof(no_ticket));
 	cache->scoped = simple_pathspec(ps) &&
 		(!dir->flags || dir->flags == normal);
@@ -1040,7 +1064,7 @@ reread:
 	/* Switching between normal and all can replace UNTR with an empty
 	 * root even on a daemon hit. Git must populate the new nodes itself.
 	 * Prefetch only the listings it would otherwise read serially. */
-	if (!preloaded && !cache->listing && !len && !ps->nr &&
+	if (!fastgit_rebuild_key && !preloaded && !cache->listing && !len && !ps->nr &&
 	    !(dir->flags & DIR_SHOW_IGNORED_TOO) &&
 	    (dir->untracked ?
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
@@ -1059,6 +1083,30 @@ unavailable:
 	 * timeout and still belongs to the outer listing's FastGit time. */
 	if (cache->listing)
 		fastgit_charge_listing(istate, getnanotime() - cache->load_start);
+
+native:
+	/* A worker without a ticket has no consumer for its walk. */
+	if (fastgit_rebuild_key)
+		return 1;
+	if (dir->untracked && (cache || fastgit_rebuild_bypass || fastgit_direct_stat(istate))) {
+		if (dir->untracked->use_fsmonitor) {
+			/* Do not re-enable stale bits ignored during refresh. */
+			dir->untracked = NULL;
+		} else {
+			/* Keep the UNTR reconciliation inside this one native walk.
+			 * No Begin, observer, rule collection or publication. */
+			if (!cache)
+				CALLOC_ARRAY(dir->internal.fastgit, 1);
+			if (can_use_untracked_leaves(istate)) {
+				dir->internal.fastgit_use_untracked = 1;
+				dir->internal.fastgit_native_untracked =
+					preloaded || fastgit_native_preload(istate);
+			}
+		}
+	} else if (fastgit_rebuild_bypass) {
+		/* ls-files can prepare the observer before the tracked request. */
+		fastgit_clear_directory(dir);
+	}
 	return 0;
 }
 
@@ -1124,6 +1172,7 @@ static void store_checks(struct fastgit_directory *cache, struct strbuf *data,
 void fastgit_store_directory(struct dir_struct *dir)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
+	struct fastgit_fill *fill;
 	struct strbuf data = STRBUF_INIT;
 	uint32_t header[6];
 	uint64_t total, walk, hooks;
@@ -1133,7 +1182,11 @@ void fastgit_store_directory(struct dir_struct *dir)
 		return;
 	walk = getnanotime() - cache->walk_start;
 	hooks = cache->hook_ns + dir->internal.fastgit_untracked_ns;
-	cache->view.git_ns = walk - hooks;
+	fill = &cache->view.fill;
+	fill->git_ns = walk - hooks;
+	fill->checked = dir->internal.visited_directories;
+	fill->reused = cache->reused;
+	fill->reused_checks = cache->reused_checks;
 	fastgit_end_others(dir);
 	if (cache->prefetch) {
 		size_t unused = fscache_end_prefetch(cache->prefetch);
@@ -1143,9 +1196,15 @@ void fastgit_store_directory(struct dir_struct *dir)
 	trace2_data_intmax("fastgit", NULL, "directory/reused", cache->reused);
 	trace2_data_intmax("fastgit", NULL, "directory/checks", cache->reused_checks);
 	if (dir->internal.fastgit_use_untracked) {
-		if (dir->internal.fastgit_native_untracked)
+		fill->flags |= FASTGIT_FILL_UNTRACKED;
+		fill->untracked_candidates = dir->internal.fastgit_leaf_candidates;
+		fill->untracked_hits = dir->internal.fastgit_leaf_hits;
+		if (dir->internal.fastgit_native_untracked) {
+			fill->flags |= FASTGIT_FILL_NATIVE_UNTRACKED;
+			fill->untracked_nodes = dir->internal.fastgit_untracked_nodes;
 			trace2_data_intmax("fastgit", NULL, "directory/untracked_nodes",
 					   dir->internal.fastgit_untracked_nodes);
+		}
 		trace2_data_intmax("fastgit", NULL, "directory/untracked_candidates",
 				   dir->internal.fastgit_leaf_candidates);
 		trace2_data_intmax("fastgit", NULL, "directory/untracked_cache",
@@ -1153,11 +1212,11 @@ void fastgit_store_directory(struct dir_struct *dir)
 	}
 	if (cache->borrowed || cache->unsafe || !dir->internal.visited_directories ||
 	    dir->nr < 0 || dir->ignored_nr < 0 || cache->nested.nr > UINT32_MAX)
-		return;
+		goto abandon;
 	total = (uint64_t)dir->nr + dir->ignored_nr;
 	if (minimum_record_bytes(total, cache->nested.nr, 0) >
 	    DIRECTORY_LIMIT - sizeof(header))
-		return;
+		goto abandon;
 
 	header[0] = DIRECTORY_FORMAT;
 	header[1] = dir->nr;
@@ -1176,7 +1235,7 @@ void fastgit_store_directory(struct dir_struct *dir)
 
 		strbuf_release(&records.path);
 		if (!ok)
-			goto out;
+			goto abandon;
 		header[5] = records.nr;
 		qsort(data.buf + sizeof(header), records.nr, GIT_SHA256_RAWSZ, compare_record);
 	}
@@ -1184,14 +1243,14 @@ void fastgit_store_directory(struct dir_struct *dir)
 		const struct dir_entry *ent = i < header[1] ?
 			dir->entries[i] : dir->ignored[i - header[1]];
 		if (ent->len >= DIRECTORY_LIMIT - data.len)
-			goto out;
+			goto abandon;
 		strbuf_add(&data, ent->name, ent->len + 1);
 	}
 	for (size_t i = 0; i < cache->nested.nr; i++) {
 		struct string_list_item *item = &cache->nested.items[i];
 		size_t len = strlen(item->string) + 1;
 		if (len + 1 > DIRECTORY_LIMIT - data.len)
-			goto out;
+			goto abandon;
 		strbuf_addch(&data, (intptr_t)item->util - 1);
 		strbuf_add(&data, item->string, len);
 	}
@@ -1200,6 +1259,9 @@ void fastgit_store_directory(struct dir_struct *dir)
 	published = fastgit_cache_publish(&cache->view, data.buf, data.len,
 					  cache->inputs.buf, cache->inputs.len);
 	trace2_data_intmax("fastgit", NULL, "directory/published", published);
-out:
+	strbuf_release(&data);
+	return;
+
+abandon:
 	strbuf_release(&data);
 }

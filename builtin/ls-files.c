@@ -453,7 +453,7 @@ static void show_files(struct repository *repo, struct dir_struct *dir)
 			die("LFS index target changed during scan");
 		printf("fastgit-lfs-index-v2 %s%c", lfs_index_target, 0);
 	}
-	if (listing)
+	if (listing || fastgit_direct_stat(repo->index))
 		match_flags = CE_MATCH_IGNORE_FSMONITOR;
 	/* prune_index() leaves full names in a shorter, sorted index. Use
 	 * those positions only for a plain staged listing, never a worktree

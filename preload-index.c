@@ -20,6 +20,7 @@
 #include "trace2.h"
 #include "config.h"
 #ifdef WITH_FASTGIT
+#include "compat/win32/fastgit.h"
 #include "compat/win32/fastgit-preload.h"
 #include "trace.h"
 #endif
@@ -63,6 +64,10 @@ static void *preload_thread(void *_data)
 	struct cache_def cache = CACHE_DEF_INIT;
 
 #ifdef WITH_FASTGIT
+	/* A rejected FSMN baseline still needs verification. Do that in
+	 * Git's preload workers instead of leaving every bit to refresh. */
+	int recheck = !p->scan && fastgit_direct_stat(index);
+
 	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
 		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
 		return NULL;
@@ -93,7 +98,11 @@ static void *preload_thread(void *_data)
 			continue;
 		if (ce_skip_worktree(ce))
 			continue;
-		if (ce->ce_flags & CE_FSMONITOR_VALID)
+		if ((ce->ce_flags & CE_FSMONITOR_VALID)
+#ifdef WITH_FASTGIT
+		    && !recheck
+#endif
+		    )
 			continue;
 		if (p->progress && !(nr & 31)) {
 			struct progress_data *pd = p->progress;
@@ -112,6 +121,9 @@ static void *preload_thread(void *_data)
 #ifdef WITH_FASTGIT
 		if (p->scan) {
 			if (fscache_lstat_file(ce->name, &st, id, &p->lookup.parent))
+				continue;
+		} else if (recheck) {
+			if (fastgit_recheck_lstat(ce->name, &st))
 				continue;
 		} else
 #endif
@@ -170,7 +182,14 @@ void preload_index(struct index_state *index,
 			threads = 2;
 	}
 #ifdef WITH_FASTGIT
-	scan = fastgit_begin_preload(index, pathspec, threads >= 2, &entries);
+	/* Even a serial foreground command can request a stat-only rebuild.
+	 * Never fall through to a second, unpublishable walk in the worker. */
+	scan = fastgit_begin_preload(index, pathspec, threads >= 2 || fastgit_rebuild_key, &entries);
+	if (fastgit_rebuild_key) {
+		if (!scan)
+			return;
+		threads = max(threads, 2);
+	}
 	if (scan && !fastgit_preload_uses_fscache(scan)) {
 		/* The queue contains only matching entries without a proof. */
 		pathspec = NULL;
@@ -178,6 +197,7 @@ void preload_index(struct index_state *index,
 		if (threads < 2) {
 			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries);
 			fastgit_end_preload(scan, t2_sum_lstat, 0);
+			fastgit_note_preload(t2_sum_lstat);
 			trace2_data_intmax("index", NULL, "preload/sum_lstat", t2_sum_lstat);
 			return;
 		}
@@ -195,6 +215,9 @@ void preload_index(struct index_state *index,
 		int cores = online_cores();
 
 		threads = min(threads, cores);
+		/* The worker can read a smaller index than its caller did. */
+		if (fastgit_rebuild_key)
+			threads = min(threads, min((int)entries, 4));
 		trace2_data_intmax("fastgit", index->repo, "tracked/workers", threads);
 	} else
 #endif
@@ -254,6 +277,7 @@ void preload_index(struct index_state *index,
 		trace2_data_intmax("fastgit", index->repo, "tracked/by_parent", by_parent);
 	if (scan)
 		fastgit_end_preload(scan, t2_sum_lstat, verify_ns);
+	fastgit_note_preload(t2_sum_lstat);
 #endif
 
 	if (pathspec) {

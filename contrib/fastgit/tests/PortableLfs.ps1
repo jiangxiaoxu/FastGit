@@ -154,9 +154,8 @@ function Test-SparseLfs {
 	Assert-SparseLfs 'checkout'
 }
 
-function Get-PortableStats([string]$Directory) {
-	$query = @('fastgit', 'stats', '--full', '--json')
-	$stats = Invoke-PortableGit $query $Directory | ConvertFrom-Json
+function Get-PortableStats([string]$Directory, [switch]$Wait) {
+	$stats = Get-Stats $Directory $git -Environment $isolated -Wait:$Wait
 	if (!$stats.running) { throw 'No daemon after status' }
 	$relative = [IO.Path]::GetRelativePath($Root, $stats.git)
 	if ([IO.Path]::IsPathRooted($relative) -or $relative -like '..\*') {
@@ -240,14 +239,27 @@ function Test-LfsStatus {
 		$prints = @($events | Where-Object {
 			$_.event -eq 'region_enter' -and $_.category -eq 'status' -and $_.label -eq 'print'
 		})
-		$checked = [int](Get-FastGitTraceValue $trace 'tracked/checked')
-		$hits = [int](Get-FastGitTraceValue $trace 'tracked/hits')
+		$checked = Get-FastGitTraceValue $trace 'tracked/checked'
+		$hits = Get-FastGitTraceValue $trace 'tracked/hits'
 		$direct = 1 + [int]$Changed.IsPresent
-		if ($prints.Count -ne 1 -or $checked -lt $direct -or $checked + $hits -ne 3) {
+		$rebuild = (Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1
+		$stats = Get-PortableStats $tree -Wait:$rebuild
+		if ($prints.Count -ne 1 -or (!$stats.journal -and
+				($null -ne $checked -or $null -ne $hits -or $stats.cleanEntries)) -or
+			($stats.journal -and !$rebuild -and
+				($null -eq $hits -or $checked -lt $direct -or $checked + $hits -ne 3))) {
 			throw "Unexpected LFS status in $tree. Checked $checked, reused $hits"
 		}
 
-		$stats = Get-PortableStats $tree
+		if ($rebuild) {
+			Assert-RebuildTrace $trace
+			if (!$stats.rebuildsCompleted -or $stats.rebuildsFailed -or
+				($stats.journal -and $stats.cleanEntries -ne 3 - $direct) -or
+				($Before -and ($stats.overflows -le $Before.overflows -or
+					$stats.rebuildsCompleted -ne $Before.rebuildsCompleted + 1))) {
+				throw "Unexpected LFS rebuild in $tree. $stats"
+			}
+		}
 		if (!$stats.watching -or $stats.indexEntries -ne 3 -or
 			($Before -and $Before.pid -ne $stats.pid) -or
 			$stats.baselineStarts -ne 1 + $stats.overflows -or
@@ -432,7 +444,7 @@ try {
 	}
 
 	Assert-CloneStatus ''
-	$first = Get-PortableStats $clone
+	$first = Get-PortableStats $clone -Wait
 	if ($drive.DriveFormat -eq 'ReFS' -and !$first.journal) {
 		Assert-CloneStatus ''
 		$second = Get-PortableStats $clone

@@ -128,14 +128,13 @@ internal sealed class Git(string root)
         return start;
     }
 
-    public int Snapshot(bool discard)
+    public int Snapshot()
     {
         var start = ReadInfo(["status", "--porcelain=v2", "-z"], bypass: false);
-        start.RedirectStandardOutput = discard;
+        start.RedirectStandardOutput = false;
         start.RedirectStandardError = false;
         using var process = Process.Start(start)!;
         process.StandardInput.Close();
-        if (discard) process.StandardOutput.BaseStream.CopyTo(Stream.Null);
         process.WaitForExit();
         return process.ExitCode;
     }

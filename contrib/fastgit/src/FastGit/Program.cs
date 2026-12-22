@@ -14,12 +14,12 @@ internal static class Program
 
         try
         {
-            if (args is ["self", "__serve", var root, var bundle] &&
+            if (args is ["self", "__serve" or "__prepare", var root, var bundle] &&
                 typeof(Program).Assembly.GetName().Name == "fastgit-daemon" &&
                 Path.IsPathFullyQualified(root) && Path.IsPathFullyQualified(bundle))
             {
                 Git.InstallRoot = bundle;
-                return Service.Run(root);
+                return Service.Run(root, prepare: args[1] == "__prepare");
             }
 
             Git.InstallRoot = Git.BundleRoot(Environment.ProcessPath!);
@@ -76,7 +76,7 @@ internal static class Program
             return Print(Result.Failure($"custom Git environment ({key}) detected. Use a standard worktree environment."));
         if (IndexLock.Before(route) is { } result) return Print(result);
 
-        if (route.Args is ["snapshot"]) return new Git(route.Root).Snapshot(discard: false);
+        if (route.Args is ["snapshot"]) return new Git(route.Root).Snapshot();
         if (route.Args is ["index" or "check" or "verify", ..])
             return Print(Inspection.Run(route));
 
@@ -96,13 +96,6 @@ internal static class Program
         {
             int stop = Call(route with { Args = ["stop"] });
             return stop == 0 ? Call(route with { Args = ["start"] }) : stop;
-        }
-        if (route.Args is ["cache", "rebuild"])
-        {
-            int clear = Call(route with { Args = ["cache", "invalidate"] });
-            if (clear != 0) return clear;
-            int code = new Git(route.Root).Snapshot(discard: true);
-            return code == 0 ? Print(Result.Text("Read-only Git status completed.")) : code;
         }
         return Call(route);
     }

@@ -61,6 +61,8 @@ function Compare-Status(
 		-ExpectedExit -1
 	$expected = Invoke-Native ($scan + $Command)
 	Assert-ProgramEqual $actual $expected $context
+	$bypass = (Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1
+	$after = Get-Stats -Wait:$bypass
 	Assert-SingleStatus $context
 	if ((Get-IndexState) -cne $initialIndex) {
 		throw "$context rewrote an index with no stat updates"
@@ -85,12 +87,23 @@ function Compare-Status(
 			}
 		}
 	}
-	$after = Get-Stats
+	if (!$after.running -or !$after.watching -or $after.indexEntries -lt 4225) {
+		throw "$context lost the monitored index. $($after | ConvertTo-Json -Compress)"
+	}
+	if ($bypass) {
+		Assert-RebuildTrace $trace
+		if ($Before) { Assert-ReadContinuity $Before $after $context -DeferredDelete }
+		if ($Before -or $Hit -or $Refresh -or $Checks -ge 0 -or !$after.rebuildsCompleted -or
+			!$after.rebuildBypasses -or $after.rebuildsStarted -ne $after.rebuildsCompleted) {
+			throw "$context unexpected native fallback. $($after | ConvertTo-Json -Compress)"
+		}
+		return $after
+	}
 	$checked = Get-FastGitTraceValue $trace 'tracked/checked'
 	$reused = Get-FastGitTraceValue $trace 'tracked/hits'
-	if (!$after.running -or !$after.watching -or $after.indexEntries -lt 4225 -or
-		$null -eq $checked -or $null -eq $reused -or
-		([int]$checked + [int]$reused) -ne $after.indexEntries) {
+	if (($after.journal -and ($null -eq $checked -or $null -eq $reused -or
+			([int]$checked + [int]$reused) -ne $after.indexEntries)) -or
+		(!$after.journal -and ($null -ne $checked -or $null -ne $reused -or $after.cleanEntries))) {
 		$info = $after | ConvertTo-Json -Compress
 		throw "$context checked $checked and reused $reused tracked files. $info"
 	}
@@ -313,6 +326,7 @@ function Invoke-PausedStatus([string[]]$Command, [scriptblock]$During) {
 	[File]::Delete("$sandbox/checks")
 	[File]::WriteAllText("$sandbox/hold", '')
 	[File]::WriteAllText($trace, '')
+	$observed = @{}
 	$actual = Invoke-Program $client $Command `
 		-Environment @{ FASTGIT_TEST_PAUSE = '1'; GIT_TRACE2_EVENT = $trace } -OnStarted {
 		param($reader)
@@ -323,11 +337,24 @@ function Invoke-PausedStatus([string[]]$Command, [scriptblock]$During) {
 					throw 'No foreground clean filter in progress'
 				}
 			}
+			# Passive stats must return with the foreground filter still
+			# blocked. No worker may start before this reader exits.
+			$observed.stats = Get-Stats
+			if ($observed.stats.running -and $observed.stats.rebuildPid) {
+				throw 'The rebuild worker started while its triggering status was paused'
+			}
 			& $During
 			if ($reader.HasExited) { throw 'The status ended before the filter was released' }
 		} finally {
 			[File]::Delete("$sandbox/hold")
 		}
+	}
+	if ((Get-FastGitTraceValue $trace 'rebuild_bypass') -eq 1) {
+		if (!$observed.stats.running -or !$observed.stats.rebuilding) {
+			throw 'Passive stats missed the queued rebuild while the filter was paused'
+		}
+		$null = Wait-ReadRebuild $observed.stats
+		Assert-RebuildTrace $trace
 	}
 	Assert-SingleStatus "paused $Command"
 	if ([File]::ReadAllLines("$sandbox/checks").Length -ne 1) {
@@ -395,9 +422,9 @@ function Test-IndexDuringStatus {
 	# The same-size edit is clean under the original stat policy. Moving
 	# only the index timestamp makes this entry racy for the next Git.
 	$filter = @'
+echo checked >>../checks
 if test -n "$FASTGIT_TEST_PAUSE"
 then
-	echo checked >>../checks
 	i=0
 	while test -f ../hold
 	do

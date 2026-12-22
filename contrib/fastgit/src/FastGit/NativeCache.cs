@@ -83,7 +83,30 @@ internal static unsafe partial class NativeClient
         protected override void Dispose(bool disposing) { }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v2")]
+    // The private stat helper is a separate process and only publishes
+    // tickets returned to this PID. No foreground Git acquires its role.
+    private static bool rebuildWorker;
+    private static string? activityName;
+    private static int activityEntries = -1;
+    private static bool receivedTicket;
+    private static ForegroundSamples.Tag activityTag;
+
+    // Called once at Git's normal exit, only for sampled or slow commands.
+    // No pipe, file, JSON serialization or quota lock on this path.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_command_activity_v1")]
+    public static void CommandFinished(byte* command, CommandActivity* data)
+    {
+        if (activityName == null || command == null || data == null || rebuildWorker) return;
+        try
+        {
+            using var inbox = ForegroundSamples.Open(activityName);
+            inbox?.Post(activityTag, Argument(command), activityEntries, *data);
+        }
+        catch (Exception) { } // Diagnostics never change Git's exit.
+        finally { activityName = null; }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v3")]
     public static int CacheBegin(byte* worktree, byte* gitDir, byte* commonDir,
         byte* index, byte* version, int kind, byte* key, int keyLength, byte* reply)
     {
@@ -102,8 +125,27 @@ internal static unsafe partial class NativeClient
             var request = new CacheRequest(root, DirectoryPath(gitDir),
                 DirectoryPath(commonDir), Path.GetFullPath(Argument(index), root),
                 CacheProtocol.ReadVersion(new(version, CacheProtocol.VersionSize)),
-                (CacheKind)kind, new ReadOnlySpan<byte>(key, keyLength).ToArray());
-            var cache = Service.Begin(request, out ulong worktreeVolume);
+                (CacheKind)(kind & ~0x100), new ReadOnlySpan<byte>(key, keyLength).ToArray());
+            rebuildWorker = (kind & 0x100) != 0;
+            (string Name, ulong Volume) endpoint = default;
+            CacheReply? cache;
+            try { cache = Service.Begin(request, out endpoint, worker: rebuildWorker); }
+            finally
+            {
+                // A timeout after endpoint resolution may be the slowest
+                // command in the whole log. It still has a local inbox.
+                if (!rebuildWorker && endpoint.Name != null)
+                {
+                    activityName ??= endpoint.Name;
+                    if (request.Version.Entries >= 0) activityEntries = request.Version.Entries;
+                }
+            }
+            if (cache?.Code == CacheHeader.Rebuilding)
+            {
+                activityTag = receivedTicket ? cache.Job with { Phase = ForegroundSamples.Phase.Transition } : cache.Job;
+                return receivedTicket ? -3 : -1;
+            }
+            if (cache?.Code == CacheHeader.IndexOnly) return -2;
             if (cache == null) return 0;
 
             // Give Git one allocation with no managed pointers. Git can
@@ -122,8 +164,10 @@ internal static unsafe partial class NativeClient
             WriteInt32LittleEndian(output[28..], cache.Dirty.Length);
             WriteInt32LittleEndian(output[32..], cache.Hit ? 1 : 0);
             WriteInt32LittleEndian(output[36..], cache.Refs ? 1 : 0);
-            WriteUInt64LittleEndian(output[40..], worktreeVolume);
-            return 1;
+            WriteUInt64LittleEndian(output[40..], endpoint.Volume);
+            receivedTicket = true;
+            if (cache.Sample) activityTag = cache.Job;
+            return cache.Sample ? 2 : 1;
         }
         catch (Exception)
         {
@@ -133,9 +177,9 @@ internal static unsafe partial class NativeClient
         }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v2")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v3")]
     public static int CachePublish(byte* worktree, byte* token, byte* data,
-        int length, byte* extra, int extraLength, ulong clientNs, ulong gitNs)
+        int length, byte* extra, int extraLength, byte* timing)
     {
         try
         {
@@ -147,8 +191,12 @@ internal static unsafe partial class NativeClient
             if (ticket == default) return 0;
             using var body = new BorrowedBuffer(data, length);
             using var rules = new BorrowedBuffer(extra, extraLength);
-            return Service.Publish(CacheRoot(worktree), ticket, body.Memory, rules.Memory,
-                new(clientNs, gitNs)) ? 1 : 0;
+            if (Service.Publish(CacheRoot(worktree), ticket, body.Memory, rules.Memory,
+                timing == null ? default : FillTiming.Read(new(timing, FillTiming.Size)), rebuildWorker,
+                out var job)) return 1;
+            if (job == default) return 0;
+            activityTag = job with { Phase = ForegroundSamples.Phase.Transition };
+            return -1;
         }
         catch (Exception) { return 0; }
     }

@@ -38,7 +38,7 @@ function Assert-View([string]$Action, [string]$Tracked = '', [hashtable]$Environ
 		[File]::ReadAllText("$repo/loose/draft") -cne 'mine') {
 		throw "Unexpected worktree after $Action [$status]"
 	}
-	$prior = Get-Stats
+	$prior = Wait-ReadRebuild (Get-Stats)
 	$stage = Get-CheckedRead $Action @('ls-files', '--stage', '-z')
 	$unmerged = ($stage -split "`0") -cmatch ' [123]\t'
 	$expected = if ($Tracked.Contains('UU shared')) {

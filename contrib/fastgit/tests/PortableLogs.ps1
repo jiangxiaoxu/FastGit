@@ -86,10 +86,8 @@ function Assert-Report {
 	$null = Read-Logs @('--clear')
 }
 
-function Read-Service([string]$Tree = $repo) {
-	$query = 'self', 'stats', '--full', '--json'
-	$result = Invoke-Program $Exe $query $Tree $common
-	$utf8.GetString($result.Stdout) | ConvertFrom-Json
+function Read-Service([string]$Tree = $repo, [switch]$Wait) {
+	Get-Stats $Tree -Wait:$Wait -Environment $common
 }
 
 function Stop-Services {
@@ -107,20 +105,41 @@ function Assert-Status([hashtable]$Settings = $common,
 	$got = Invoke-Program $client $status $Tree ($Settings + @{ GIT_TRACE2_EVENT = $trace })
 	$want = Invoke-Program $Git $status $Tree $Settings
 	Assert-ProgramEqual $got $want 'logged status'
-	$prints = @([File]::ReadLines($trace) | Where-Object {
-		$_ -match '"event":"region_enter"' -and $_ -match '"category":"status"' -and
-			$_ -match '"label":"print"'
+	$state = Read-Service $Tree -Wait
+	if (!$state.running -or !$state.watching -or $state.rebuildsFailed) {
+		throw "Expected an active watch after logged status. $state"
+	}
+	$calls = @([File]::ReadLines($trace) | Where-Object {
+		($_.Contains('"event":"region_enter"') -and $_.Contains('"category":"status"') -and
+			$_.Contains('"label":"print"')) -or
+		($_.Contains('"event":"data"') -and ($_.Contains('"category":"fastgit"') -or
+			$_.Contains('"key":"directories-visited"')))
 	} | ConvertFrom-Json)
+	$prints = @($calls | Where-Object event -eq 'region_enter')
 	if ($prints.Count -ne 1 -or $prints[0].sid -notmatch '-P([0-9a-f]{8})$') {
 		throw 'Expected one native status printer with its Git process ID'
 	}
-	[void]$clients.Add([Convert]::ToInt32($Matches[1], 16))
+	$clientId = [Convert]::ToInt32($Matches[1], 16)
+	$values = @{}
+	foreach ($call in $calls) {
+		if ($call.event -eq 'data' -and $call.sid -ceq $prints[0].sid) {
+			$values[$call.key] = $call.value
+		}
+	}
 	if ($Tree -eq $repo) {
+		$script:lastStatusPid = $clientId
+		$clients[$clientId] = $values
+		if ($values['rebuild_bypass'] -eq 1) {
+			Assert-RebuildTrace $trace
+			$triggers[$state.generation] = $values
+			$owners[$state.generation] = $clientId
+		}
 		$shown = $utf8.GetString($want.Stdout).Contains($private)
 		if ($shown -eq $Settings.ContainsKey('GIT_CONFIG_GLOBAL')) {
 			throw 'Unexpected untracked paths in reference status'
 		}
 	}
+	$state
 }
 
 function Assert-Differences {
@@ -165,7 +184,8 @@ function Assert-Differences {
 	$hits = Get-FastGitTraceValue $trace 'tracked/hits'
 	$checked = Get-FastGitTraceValue $trace 'tracked/checked'
 	if ($before.pid -ne $after.pid -or $after.writerChecks -ne $before.writerChecks + 1 -or
-		$checked -lt 2 -or $hits + $checked -ne 3 -or
+		($after.journal -and ($null -eq $hits -or $checked -lt 2 -or $hits + $checked -ne 3)) -or
+		(!$after.journal -and ($null -ne $hits -or $null -ne $checked -or $after.cleanEntries)) -or
 		($before.journal -and $after.journal -and $before.overflows -eq $after.overflows -and
 			($hits -ne 1 -or $after.trackedHits -ne $before.trackedHits + 1 -or
 				$after.trackedMisses -ne $before.trackedMisses))) {
@@ -210,7 +230,9 @@ $private = 'private-path.txt'
 $tracked = 'private-tracked.txt'
 $common = @{ LOCALAPPDATA = $local; TEST_LOG_VALUE = 'private-env' }
 $trace = "$sandbox/status.jsonl"
-$clients = [Collections.Generic.HashSet[int]]::new()
+$clients = @{}
+$triggers = @{}
+$owners = @{}
 try {
 	[void][Directory]::CreateDirectory($local)
 	[void][Directory]::CreateDirectory($repo)
@@ -250,9 +272,9 @@ try {
 	$hot = Get-HotReadStats {
 		$script:hotStart = [DateTimeOffset]::UtcNow
 		Assert-Status
-		Read-Service
 	}
 	$hotEnd = [DateTimeOffset]::UtcNow
+	$recoveredPid = $lastStatusPid
 	if ((Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
 		($hot.journal -and (Get-FastGitTraceValue $trace 'tracked/hits') -lt 1)) {
 		throw 'Missing warm reuse in native status'
@@ -266,8 +288,8 @@ try {
 	# The configured status skips that listing and can reuse clean stats.
 	$config = "$repo/private-config"
 	[File]::WriteAllText($config, "[status]`nshowUntrackedFiles = no`n")
-	Assert-Status ($common + @{ GIT_CONFIG_GLOBAL = $config })
-	$hidden = Read-Service
+	$hidden = Assert-Status ($common + @{ GIT_CONFIG_GLOBAL = $config })
+	$quietPid = $lastStatusPid
 	if ($hidden.pid -ne $hot.pid -or $hidden.directoryHits -ne $hot.directoryHits -or
 		$hidden.directoryMisses -ne $hot.directoryMisses -or
 		($hidden.journal -and ($hidden.trackedHits -le $hot.trackedHits -or
@@ -277,7 +299,9 @@ try {
 	Assert-Differences
 
 	[File]::WriteAllText("$linked/$private", 'linked private')
-	Assert-Status $common $linked
+	$linkedState = Assert-Status $common $linked
+	Assert-InitialRebuild $linkedState $trace
+	if ($linkedState.pid -eq $hot.pid) { throw 'The linked tree reused the main daemon PID' }
 	$daemon = [Diagnostics.Process]::GetProcessById($hot.pid)
 	try {
 		Stop-Services
@@ -305,12 +329,100 @@ try {
 		($hot.journal -and $cold.command -notcontains 'tracked')) {
 		throw 'Missing cold data events in native status'
 	}
+	if ($triggers.Count -ne $hot.rebuildBypasses -or $triggers.Count -ne $hot.rebuildsCompleted -or
+		($hot.journal -and !$triggers.Count)) {
+		throw "Unexpected number of foreground bypasses and completed rebuilds. $hot"
+	}
+	$jobs = @($events | Where-Object kind -eq 'rebuild')
+	$samples = @($events | Where-Object kind -eq 'foreground')
+	$ids = @{}
+	foreach ($generation in $owners.Keys) {
+		$owner = $owners[$generation]
+		$phases = @($jobs | Where-Object triggerPid -eq $owner)
+		$sample = @($samples | Where-Object clientPid -eq $owner)
+		if (($phases.reason -join ',') -ne 'queued,started,completed' -or
+			$phases[0].rebuildId -le 0 -or $phases[0].pid -ne $hot.pid -or
+			$phases[1].workerPid -ne $phases[2].workerPid -or
+			$phases[2].generation -ne $generation -or
+			$phases[2].queueMs -ne $phases[1].elapsedMs -or
+			[math]::Abs($phases[2].queueMs + $phases[2].workerMs +
+				$phases[2].validationMs - $phases[2].elapsedMs) -gt 0.001 -or
+			$sample.Count -ne 1 -or $sample[0].reason -ne 'rebuild trigger' -or
+			$sample[0].command -ne 'status' -or $sample[0].triggerPid -ne $owner -or
+			$sample[0].cacheBeginMs -gt $sample[0].elapsedMs -or $sample[0].cachePublishMs -ne 0 -or
+			$sample[0].directoriesVisited -ne $triggers[$generation]['directories-visited'] -or
+			$sample[0].PSObject.Properties['trackedHits'] -or $sample[0].PSObject.Properties['trackedChecked']) {
+			throw "Unexpected rebuild phases or native trigger sample for PID $owner. $phases $sample"
+		}
+		$ids[$generation] = $phases[0].rebuildId
+		foreach ($row in $phases + $sample) {
+			if ($row.rebuildId -ne $ids[$generation] -or $row.pid -ne $hot.pid -or
+				$row.trigger -ne $phases[0].trigger -or $row.elapsedMs -lt 0) {
+				throw "Unlinked rebuild or foreground event. $row"
+			}
+		}
+	}
+	if ($ids.ContainsKey($hot.generation)) {
+		$reused = @($samples | Where-Object clientPid -eq $recoveredPid)
+		$values = $clients[$recoveredPid]
+		if ($reused.Count -ne 1 -or $reused[0].reason -ne 'after rebuild' -or
+			$reused[0].rebuildId -ne $ids[$hot.generation] -or !$reused[0].directoryHit -or
+			$reused[0].triggerPid -ne $owners[$hot.generation] -or
+			$reused[0].directoriesVisited -ne $values['directories-visited'] -or
+			($hot.journal -and ($reused[0].trackedHits -ne $values['tracked/hits'] -or
+				$reused[0].trackedChecked -ne $values['tracked/checked']))) {
+			throw "First actual reuse disagrees with native Trace2. $reused"
+		}
+	}
+	foreach ($row in $samples) {
+		if ($row.clientPid -eq $quietPid -and ($row.reason -ne 'slow command' -or $row.elapsedMs -lt 500)) {
+			throw "Ordinary hot status emitted a foreground sample. $row"
+		}
+	}
+	$workers = @{}
 	foreach ($row in $cold) {
-		if ($row.pid -ne $hot.pid -or !$clients.Contains($row.clientPid) -or
+		$values = $clients[[int]$row.clientPid]
+		$trigger = $triggers[$row.generation]
+		if ($row.pid -ne $hot.pid -or $row.clientPid -le 0 -or $row.clientPid -eq $row.pid -or
+			$row.pathspecItems -ne 0 -or
 			$row.indexEntries -ne 3 -or $row.journal -isnot [bool] -or $row.elapsedMs -lt 0) {
 			throw "Cache event did not identify the Git client and index. $row"
 		}
+		if ($trigger) {
+			# Only the worker can produce these cold fills. Its caller
+			# performed the same single-directory walk without a cache.
+			if ($values -or $row.rebuildId -ne $ids[$row.generation] -or $row.workerPid -ne $row.clientPid -or
+				($row.command -eq 'tracked' -and !$row.journal) -or
+				($workers.ContainsKey($row.generation) -and $workers[$row.generation] -ne $row.clientPid)) {
+				throw "Expected one background PID distinct from every foreground status. $row"
+			}
+			$workers[$row.generation] = $row.clientPid
+			if ($row.command -eq 'tracked' -and ($row.trackedMode -ne 'direct' -or
+				$row.trackedHits -ne 0 -or $row.trackedChecked -ne 3)) {
+				throw "Unexpected background checks for the three tracked entries. $row"
+			}
+			if ($row.command -eq 'directory' -and ($row.directoryRestore -ne 'cold' -or
+				$row.directoriesVisited -ne $trigger['directories-visited'] -or
+				$row.directoriesReused -ne 0 -or $row.checksReused -ne 0 -or $row.preloaded)) {
+				throw "Unexpected background directory walk. $row"
+			}
+			continue
+		}
+		if (!$values) { throw "Missing native Trace2 for the foreground cold fill. $row" }
+		if ($row.command -eq 'tracked' -and ($row.trackedMode -notin 'serial', 'fscache', 'direct' -or
+			$row.trackedHits -ne $values['tracked/hits'] -or
+			$row.trackedChecked -ne $values['tracked/checked'])) {
+			throw "Tracked fill disagrees with native Trace2. $row"
+		}
+		if ($row.command -eq 'directory' -and ($row.directoryRestore -ne 'cold' -or
+			$row.directoriesVisited -ne $values['directories-visited'] -or
+			$row.directoriesReused -ne $values['directory/reused'] -or
+			$row.checksReused -ne $values['directory/checks'] -or
+			$row.preloaded -ne [bool]$values['directory/preload_fscache'])) {
+			throw "Directory fill disagrees with native Trace2. $row"
+		}
 	}
+	if ($workers.Count -ne $triggers.Count) { throw 'Missing cache events for a completed rebuild' }
 	$fills = @($events | Where-Object {
 		$_.kind -eq 'cache' -and $_.reason -in 'cold fill', 'partial fill'
 	})
@@ -332,6 +444,8 @@ try {
 	}
 	foreach ($row in $initial) {
 		if ([DateTimeOffset]$row.timeUtc -lt $hotStart) { continue }
+		if ($row.kind -eq 'foreground' -and $row.clientPid -eq $recoveredPid -and
+			($row.reason -eq 'after rebuild' -or ($row.reason -eq 'slow command' -and $row.elapsedMs -ge 500))) { continue }
 		if ($row.kind -ne 'cache' -or $row.reason -notin 'slow request', 'partial fill' -or
 			$row.elapsedMs -lt 500) {
 			throw 'Ordinary cache hits should not emit events'
@@ -355,7 +469,17 @@ try {
 	$report = Invoke-Program $client @('fastgit', 'report', '--json') $repo $common
 	$reportText = $utf8.GetString($report.Stdout)
 	$view = $reportText | ConvertFrom-Json
+	$workerFills = @($fills | Where-Object { $_.PSObject.Properties['workerPid'] })
+	$workerMs = 0D
+	foreach ($fill in $workerFills) {
+		$workerMs += [decimal]::Parse([string]$fill.elapsedMs, [Globalization.CultureInfo]::InvariantCulture)
+	}
 	if ($report.Stderr.Length -or $view.loggedEvents -ne $events.Count -or $view.timedFills -ne $fills.Count -or
+		$view.workerFills -ne $workerFills.Count -or
+		[decimal]::Parse([string]$view.workerFillMs, [Globalization.CultureInfo]::InvariantCulture) -ne $workerMs -or
+		$view.rebuildEvents -ne $jobs.Count -or $view.foregroundEvents -ne $samples.Count -or
+		$view.rebuilds.completed -ne $owners.Count -or $view.rebuilds.missingEnd -or
+		$view.queueDrops -or $view.sampleDrops -or
 		$view.invalidationEvents -ne @($events | Where-Object kind -eq 'invalidate').Count -or
 		$view.rejectedEvents -ne @($events | Where-Object kind -eq 'reject').Count -or
 		$view.bypassEvents -ne @($events | Where-Object kind -eq 'bypass').Count -or
@@ -364,6 +488,16 @@ try {
 		$view.eventReasons.reason -notcontains 'cold fill' -or
 		$view.eventReasons.reason -notcontains 'index lock timeout') {
 		throw 'Incorrect data events in the offline report'
+	}
+	if ($owners.Count) {
+		$group = @($view.foreground | Where-Object { $_.reason -eq 'rebuild trigger' -and $_.command -eq 'status' })
+		$completed = @($view.rebuilds.outcomes | Where-Object reason -eq 'completed')
+		if (($group.cacheBegin.timed | Measure-Object -Sum).Sum -ne $owners.Count -or
+			($group.cachePublish.maxMs | Measure-Object -Maximum).Maximum -ne 0 -or
+			($completed.worker.timed | Measure-Object -Sum).Sum -ne $owners.Count -or
+			($completed.validation.timed | Measure-Object -Sum).Sum -ne $owners.Count) {
+			throw 'Missing client or worker timing in the offline report'
+		}
 	}
 	foreach ($name in $phases) {
 		$total = [decimal]::Parse([string]$view.$name, [Globalization.CultureInfo]::InvariantCulture)
@@ -380,9 +514,10 @@ try {
 	}
 	# Normal differences never become command failures in the data log.
 	$errors = $events | Where-Object {
-		$_.kind -notin 'cache', 'gap', 'lock', 'invalidate', 'reject', 'bypass' -or
+		$_.kind -notin 'cache', 'gap', 'lock', 'invalidate', 'reject', 'bypass', 'rebuild', 'foreground' -or
 			$_.reason -eq 'command failed' -or
-			($_.kind -ne 'lock' -and $_.command -notin 'tracked', 'directory', 'index', 'watch', 'publish')
+			($_.kind -eq 'foreground' -and $_.command -notin 'status', 'diff', 'update-index') -or
+			($_.kind -notin 'lock', 'foreground' -and $_.command -notin 'tracked', 'directory', 'index', 'watch', 'publish')
 	} | ForEach-Object command
 	$null = Read-Logs @('--clear')
 	if ($keep -eq '[]' -or (Read-Logs @('--json') $linked) -cne $keep -or

@@ -23,11 +23,12 @@ function Invoke-Native([string[]]$Command) {
     Invoke-Program $Git $Command -Environment @{ FASTGIT_BYPASS = '1' }
 }
 
-function Read-MonitoredStatus([string]$Step, $Expected) {
+function Read-MonitoredStatus([string]$Step, $Expected, [switch]$Cold) {
     [IO.File]::WriteAllText($trace, '')
     $actual = Invoke-Program $client $readOnly -Environment @{ GIT_TRACE2_EVENT = $trace }
     Assert-ProgramEqual $actual $Expected $Step
-    $stats = Get-Stats
+    $stats = Get-Stats -Wait:$Cold
+    if ($Cold) { Assert-InitialRebuild $stats $trace }
     if (!$stats.running -or !$stats.watching -or $stats.indexEntries -ne 4) {
         throw "Missing monitored index after $Step. $($stats | ConvertTo-Json -Compress)"
     }
@@ -38,12 +39,12 @@ function Test-ShortDirectory([string]$Repo) {
     # Exercise the ambiguous spelling even on volumes without 8.3 generation.
     [void][IO.Directory]::CreateDirectory("$repo/A/LONGDI~1")
     $null = Invoke-Native @('init', '-q', '-b', 'main')
-    foreach ($path in 'A/LONGDI~1/child', 'anchor') {
+    foreach ($path in 'A/LONGDI~1/child', 'A/FILE~1.TXT', 'anchor') {
         [IO.File]::WriteAllText("$repo/$path", 'base')
         [IO.File]::SetLastWriteTimeUtc("$repo/$path", $old)
     }
     $null = Invoke-Native @('add', '--', 'A', 'anchor')
-    $query = 'ls-files', '-dz'
+    $query = '-c', 'core.fscache=false', 'ls-files', '-dz'
     $warm = Get-HotReadStats {
         [IO.File]::WriteAllText($trace, '')
         $actual = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
@@ -51,8 +52,16 @@ function Test-ShortDirectory([string]$Repo) {
         Get-Stats
     }
     if ($warm.journal -and ((Get-FastGitTraceValue $trace 'tracked/checked') -ne 1 -or
+        (Get-FastGitTraceValue $trace 'tracked/hits') -ne 2)) {
+        throw 'Expected Win32 matches for the leaf and anchor, but no directory alias'
+    }
+    $listing = '-c', 'core.fscache=true', 'ls-files', '-dz'
+    [IO.File]::WriteAllText($trace, '')
+    $actual = Invoke-Program $client $listing -Environment @{ GIT_TRACE2_EVENT = $trace }
+    Assert-ProgramEqual $actual (Invoke-Native $listing) 'short leaf spelling'
+    if ($warm.journal -and ((Get-FastGitTraceValue $trace 'tracked/checked') -ne 2 -or
         (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1)) {
-        throw 'Expected only anchor to be reusable beside a possible directory alias'
+        throw 'A direct Win32 match cannot prove that Git enumerated the short leaf'
     }
     [IO.Directory]::Move("$repo/A/LONGDI~1", "$repo/A/renamed")
     $expected = Invoke-Native $query
@@ -120,6 +129,11 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
         # exercises the independent prefetch path.
         $tracked = $query + '-uno'
         Assert-ProgramEqual (Invoke-Program $client $tracked) (Invoke-Native $tracked) 'tracked-only preload'
+        $before = Get-Stats -Wait
+        Assert-InitialRebuild $before
+        if ($before.directoryMisses -or $before.directoryPublishes -or $before.directoryViews) {
+            throw 'The tracked-only rebuild walked untracked directories'
+        }
     }
     foreach ($step in 'cold', 'partial', 'hot') {
         if ($step -eq 'partial') {
@@ -127,34 +141,26 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             if ($Shared) { [IO.File]::WriteAllText($edited, 'new data') }
         }
         $want = if ($Shared) { Invoke-Native $query } else { Invoke-Native ($scan + $status) }
-        [IO.File]::WriteAllText($trace, '')
-        $got = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
+        $sharedCold = $Shared -and $step -eq 'cold'
+        $events = if ($sharedCold) { "$sandbox/shared.jsonl" } else { $trace }
+        [IO.File]::WriteAllText($events, '')
+        $got = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $events }
         Assert-ProgramEqual $got $want "directory prefetch $step"
+        if ($sharedCold) {
+            $before = Get-Stats -Wait
+            Assert-InitialRebuild $before $events
+            $sharedTrace = $events
+        }
         if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
             ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
             throw "Index changed during $step directory check"
         }
-        # The tracked preload needs a journal before it can lend Git's
-        # listings to a directory fill in the same command.
-        if ($Shared -and $step -eq 'cold') {
-            $journal = (Get-Stats).journal
-            $count = Get-FastGitTraceValue $trace 'tracked/fscache'
-            $workers = Get-FastGitTraceValue $trace 'tracked/workers'
-            $handoff = Get-FastGitTraceValue $trace 'directory/preload_fscache'
-            Write-Host "Shared preload. Journal=$journal, workers=$workers, tracked=$count, directory=$handoff."
-        }
-        if ($Shared -and !$journal) { continue }
-        $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
-        if ($Shared -and $step -eq 'cold') {
-            if ($workers -notin 1, 2 -or $count -ne 1026 -or $handoff -ne 1 -or $null -ne $attempted -or
-                (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
-                throw "Expected one shared preload. Tracked $count, prefetched $attempted"
-            }
-            foreach ($kind in 'tracked', 'directory') {
-                if ((Get-FastGitTraceValue $trace "$kind/git_us") -le 0 -or
-                    (Get-FastGitTraceValue $trace "$kind/fastgit_client_us") -le 0) {
-                    throw "Missing $kind traversal or client timing on a shared preload"
-                }
+        if ($Shared -and !$before.journal) { continue }
+        $attempted = Get-FastGitTraceValue $events 'directory/prefetch_attempted'
+        if ($sharedCold) {
+            if ($before.cleanEntries -ne 1026 -or $before.trackedPublishes -ne 1 -or
+                $before.directoryPublishes -ne 1 -or $before.directoryViews -ne 1) {
+                throw "Missing shared preload on the original watch. $before"
             }
         } elseif ($step -eq 'cold') {
             # The leaf with a tracked .gitignore must be read by Git.
@@ -215,29 +221,108 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
         }
     }
     $null = Invoke-Program $client @('fastgit', 'stop')
+    if ($Shared -and $before.journal) { Assert-RebuildPreload $before $sharedTrace 1026 }
 }
 
-function Test-CaseOnlyRename([string]$Repo) {
-    # Git's FSCache compares the spelling even when Windows can open either name.
-    $query = @('-c', 'core.ignoreCase=false', '-c', 'core.fscache=true',
-        '-c', 'core.preloadIndex=true', '-c', 'core.fsmonitor=false',
-        '-c', 'core.untrackedCache=true', '-c', 'status.showUntrackedFiles=all') + $readOnly
+function Test-RestoredRootTimestamp([string]$Repo) {
+    # The root is the one directory without a parent FSCache entry.
+    # A matching UNTR timestamp alone cannot cover a new name here.
+    $options = '-c', 'core.fscache=true', '-c', 'core.fsmonitor=false',
+        '-c', 'core.untrackedCache=true', '-c', 'status.showUntrackedFiles=all'
+    $path = "$repo/addition"
+    $index = "$repo/.git/index"
+    [IO.Directory]::SetLastWriteTimeUtc($repo, $old)
+    $seed = Invoke-Native ($options + $status)
+    if ($seed.Stdout.Length) { throw 'Expected an empty untracked list' }
+    $initial = [IO.File]::ReadAllBytes($index)
+    $mtime = [IO.File]::GetLastWriteTimeUtc($index)
+    try {
+        [IO.File]::WriteAllText($path, 'new')
+        [IO.Directory]::SetLastWriteTimeUtc($repo, $old)
+        $want = Invoke-Native ($scan + $status)
+        if ($utf8.GetString($want.Stdout) -cne "? addition`0") { throw 'Missing root addition' }
+        foreach ($step in 'cold', 'hot') {
+            [IO.File]::WriteAllText($trace, '')
+            $actual = Invoke-Program $client ($options + $readOnly) -Environment @{ GIT_TRACE2_EVENT = $trace }
+            Assert-ProgramEqual $actual $want "$step read after restoring root mtime"
+            if ($step -eq 'cold') { Assert-InitialRebuild (Get-Stats -Wait) $trace }
+            if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+                ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
+                throw "Unexpected index write during $step read of restored root"
+            }
+        }
+    } finally {
+        [IO.File]::Delete($path)
+        $null = Invoke-Program $client @('fastgit', 'stop')
+    }
+}
+
+function Test-CaseOnlyRename([string]$Repo, [switch]$Unicode) {
+    # Git's byte-oriented FSCache can distinguish non-ASCII case pairs
+    # even when core.ignoreCase is true and Windows opens either name.
+    $options = @('-c', "core.ignoreCase=$($Unicode.IsPresent)", '-c', 'core.fscache=true',
+        '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=true',
+        '-c', 'status.showUntrackedFiles=all')
     $index = "$repo/.git/index"
     $initial = [IO.File]::ReadAllBytes($index)
     $mtime = [IO.File]::GetLastWriteTimeUtc($index)
-    $dir = "$repo/Assets/Models/Group-1"
-    $original = "$dir/clean.uasset"
-    $renamed = "$dir/CLEAN.uasset"
+    $folder, $from, $to = if ($Unicode) { 2, 'É', 'é' } else { 1, 'clean', 'CLEAN' }
+    $relative = "Assets/Models/Group-$folder/$from.uasset"
+    $original = "$repo/$relative"
+    $renamed = "$repo/Assets/Models/Group-$folder/$to.uasset"
     [IO.File]::Move($original, "$original.tmp")
     try {
         [IO.File]::Move("$original.tmp", $renamed)
-        $want = Invoke-Native $query
-        foreach ($step in 'cold', 'hot') {
-            Assert-ProgramEqual (Invoke-Program $client $query) $want "case-only rename $step"
-            if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
-                ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
-                throw "Index changed during $step case-only rename check"
+        [IO.File]::WriteAllText("$repo/.git/full", "#!/bin/sh`nprintf 'token\0/\0'`n")
+        if ($Unicode) {
+            # Windows can still open the original name. Its proof can
+            # serve a direct lookup but must not mask a later FSCache miss.
+            $plain = $options + @('-c', 'core.fscache=false') + $readOnly + '-uno'
+            $want = Invoke-Native $plain
+            if ($want.Stdout.Length) { throw 'Expected Win32 to resolve the original spelling' }
+            [IO.File]::WriteAllText($trace, '')
+            $actual = Invoke-Program $client $plain -Environment @{ GIT_TRACE2_EVENT = $trace }
+            Assert-ProgramEqual $actual $want 'Win32 case-insensitive lookup'
+            $raw = Get-Stats -Wait
+            Assert-InitialRebuild $raw $trace
+            if ($raw.journal -and $raw.cleanEntries -ne 1026) { throw 'Missing Win32 matches' }
+        }
+        $modes = 'parallel', 'serial'
+        if (!$Unicode) { $modes += 'monitor', 'tracked' }
+        foreach ($mode in $modes) {
+            $query = $options + @('-c', "core.preloadIndex=$($mode -eq 'parallel')")
+            if ($mode -eq 'monitor') {
+                $query += '-c', 'core.fsmonitor=.git/full', '-c', 'core.fsmonitorHookVersion=2'
             }
+            $query += $readOnly
+            if ($mode -eq 'tracked') { $query[-1] = '-uno' }
+            $want = Invoke-Native $query
+            if (!$utf8.GetString($want.Stdout).Contains(" $relative`0")) {
+                throw "Missing case-only deletion in the reference for $mode"
+            }
+            foreach ($step in 'cold', 'hot') {
+                [IO.File]::WriteAllText($trace, '')
+                $actual = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
+                Assert-ProgramEqual $actual $want "case-only rename $relative $mode $step"
+                if ($step -eq 'cold') {
+                    $stats = Get-Stats -Wait
+                    if ($mode -eq 'parallel' -and !$Unicode) { Assert-InitialRebuild $stats $trace }
+                }
+                if ($Unicode -and $mode -eq 'parallel' -and $raw.journal -and
+                    ($stats.pid -ne $raw.pid -or $stats.rebuildsStarted -ne $raw.rebuildsStarted -or
+                        (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1025 -or
+                        (Get-FastGitTraceValue $trace 'tracked/checked') -ne 1)) {
+                    throw "Changing spelling rules should recheck only $relative in $step"
+                }
+                if (!$Unicode -and $mode -ne 'parallel' -and $null -ne (Get-FastGitTraceValue $trace 'tracked/hits')) {
+                    throw "Direct stat cannot prove the exact spelling during $mode $step"
+                }
+                if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
+                    ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
+                    throw "Index changed during $mode $step case-only rename check"
+                }
+            }
+            if ($mode -ne 'tracked') { $null = Invoke-Program $client @('fastgit', 'stop') }
         }
     } finally {
         if ([IO.File]::Exists($renamed)) { [IO.File]::Move($renamed, "$original.tmp") }
@@ -254,7 +339,7 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $folders = foreach ($n in 1..513) {
         $dir = "$repo/Assets/Models/Group-$n"
         $null = [IO.Directory]::CreateDirectory($dir)
-        $clean = if ($n -eq 513) { '.gitignore' } else { 'clean.uasset' }
+        $clean = if ($n -eq 513) { '.gitignore' } elseif ($n -eq 2) { 'É.uasset' } else { 'clean.uasset' }
         foreach ($name in 'edited.uasset', $clean) {
             [IO.File]::WriteAllText("$dir/$name", 'base')
             [IO.File]::SetLastWriteTimeUtc("$dir/$name", $old)
@@ -265,7 +350,9 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $null = Invoke-Native @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     Test-DirectoryPrefetch $repo -Shared
     Test-DirectoryPrefetch $repo
+    Test-RestoredRootTimestamp $repo
     Test-CaseOnlyRename $repo
+    Test-CaseOnlyRename $repo -Unicode
     $null = [IO.Directory]::CreateDirectory("$repo/.git/hooks")
     [IO.File]::WriteAllText("$repo/.git/hooks/frozen", $Hook)
     $notify = $Hook + "printf 'Assets/Models/Group-%s/\0' 1 2 3 4`n"
@@ -277,7 +364,8 @@ function Test-DistributedEdits([string]$Repo, [string]$Hook) {
     $index = "$repo/.git/index"
     $initial = [IO.File]::ReadAllBytes($index)
     $null = Invoke-Program $client $query
-    $before = Get-Stats
+    $before = Get-Stats -Wait
+    Assert-InitialRebuild $before
     if ($before.journal) {
         # Eight skipped entries cost 160 bytes as records, but only
         # 129 bytes as a bitmap over the full 1026-entry index.
@@ -389,7 +477,7 @@ try {
     }
     $index = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$repo/.git/index"))
     $mtime = [IO.File]::GetLastWriteTimeUtc("$repo/.git/index")
-    $cold = Read-MonitoredStatus 'cold read with stale FSMonitor' $reference
+    $cold = Read-MonitoredStatus 'cold read with stale FSMonitor' $reference -Cold
     $hot = Read-MonitoredStatus 'hot read with stale FSMonitor' $reference
     if ($hot.pid -ne $cold.pid -or $hot.directoryHits -le $cold.directoryHits -or
         (Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or

@@ -1203,33 +1203,6 @@ static void handle_ignored_arg(struct wt_status *s)
 		die(_("Invalid ignored mode '%s'"), ignored_arg);
 }
 
-static enum untracked_status_type parse_untracked_setting_name(const char *u)
-{
-	/*
-	 * Please update $__git_untracked_file_modes in
-	 * git-completion.bash when you add new options
-	 */
-	switch (git_parse_maybe_bool(u)) {
-	case 0:
-		u = "no";
-		break;
-	case 1:
-		u = "normal";
-		break;
-	default:
-		break;
-	}
-
-	if (!strcmp(u, "no"))
-		return SHOW_NO_UNTRACKED_FILES;
-	else if (!strcmp(u, "normal"))
-		return SHOW_NORMAL_UNTRACKED_FILES;
-	else if (!strcmp(u, "all"))
-		return SHOW_ALL_UNTRACKED_FILES;
-	else
-		return SHOW_UNTRACKED_FILES_ERROR;
-}
-
 static void handle_untracked_files_arg(struct wt_status *s)
 {
 	enum untracked_status_type u;
@@ -1237,7 +1210,7 @@ static void handle_untracked_files_arg(struct wt_status *s)
 	if (!untracked_files_arg)
 		return; /* default already initialized */
 
-	u = parse_untracked_setting_name(untracked_files_arg);
+	u = wt_status_parse_untracked(untracked_files_arg);
 	if (u == SHOW_UNTRACKED_FILES_ERROR)
 		die(_("Invalid untracked files mode '%s'"),
 		    untracked_files_arg);
@@ -1518,7 +1491,7 @@ static int git_status_config(const char *k, const char *v,
 	if (!strcmp(k, "status.showuntrackedfiles")) {
 		enum untracked_status_type u;
 
-		u = parse_untracked_setting_name(v);
+		u = wt_status_parse_untracked(v);
 		if (u == SHOW_UNTRACKED_FILES_ERROR)
 			return error(_("Invalid untracked files mode '%s'"), v);
 		s->show_untracked_files = u;
@@ -1638,7 +1611,7 @@ struct repository *repo UNUSED)
 	s.fastgit_index_lock = &index_lock;
 	if (s.show_untracked_files != SHOW_NO_UNTRACKED_FILES &&
 	    !s.pathspec.nr && s.show_ignored_mode == SHOW_NO_IGNORED)
-		fastgit_enable_status_preload(the_repository);
+		fastgit_enable_status_preload(the_repository, s.show_untracked_files);
 	else
 		fastgit_enable_preload(the_repository);
 #endif

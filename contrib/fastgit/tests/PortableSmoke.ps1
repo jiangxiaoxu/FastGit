@@ -48,15 +48,21 @@ try {
 	[File]::Copy($index, $copy.GIT_INDEX_FILE)
 	$clean = Invoke-Program $Git $status -Environment $copy
 	if ($clean.Stdout.Length) { throw 'Expected a clean fixture' }
-	# Capture the real reads and the single write in one file. A single
-	# passive snapshot identifies the service and its monitoring policy.
+	# Keep the real reads and the single write in one trace. Only the
+	# diagnostic between the two clean reads waits for the initial fill.
 	foreach ($pass in 'cold', 'hot') {
 		$result = Invoke-Program $Exe $status -Environment $trace
 		Assert-ProgramEqual $result $clean "$pass status"
+		if ($pass -eq 'cold') {
+			$cold = Get-Stats -Wait
+			Assert-InitialRebuild $cold $trace.GIT_TRACE2_EVENT
+		}
 	}
 	$stats = Get-Stats
 	$reads = [FastGit.TraceAudit]::Read([File]::ReadLines($trace.GIT_TRACE2_EVENT))
-	if (!$stats.running -or !$stats.watching -or $stats.git -ne $Exe -or
+	if (!$stats.running -or !$stats.watching -or $stats.git -ne $Exe -or $stats.pid -ne $cold.pid -or
+		$stats.startedAt -ne $cold.startedAt -or $stats.rebuilding -or
+		$stats.rebuildsStarted -ne $cold.rebuildsStarted -or $reads.RebuildBypasses -ne $cold.rebuildBypasses -or
 		$stats.clientVersion -cne $names.Tag -or $stats.daemonVersion -cne $names.Tag) {
 		throw "Unexpected daemon. $($stats | ConvertTo-Json -Compress)"
 	}
@@ -68,7 +74,8 @@ try {
 			$stats.trackedHits -or $stats.directoryHits -or $stats.directoryMisses -lt 2) {
 			throw "Expected two fresh ReFS reads without USN. $stats"
 		}
-	} elseif (!$reads.DirectoryHits -or ($stats.journal -and !$reads.TrackedHits)) {
+	} elseif (!$reads.DirectoryHits -or ($stats.journal -and
+		($reads.RebuildBypasses -ne 1 -or $reads.TrackedHits -ne 1 -or $reads.TrackedChecked -ne 0))) {
 		throw "Missing worktree reuse on clean status. $($reads | ConvertTo-Json -Compress)"
 	}
 

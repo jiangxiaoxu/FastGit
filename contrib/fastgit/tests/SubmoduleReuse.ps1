@@ -182,7 +182,12 @@ function Assert-Inspection([string[]]$Options, [string]$Pattern) {
 	$mtime = [File]::GetLastWriteTimeUtc($index)
 	$before = Get-Stats
 	$r = Invoke-Program $client (@('fastgit') + $Options) $repo $other
-	$after = Get-Stats
+	$rebuild = $Options -contains 'rebuild'
+	$after = Get-Stats -Wait:$rebuild
+	if ($rebuild -and ($after.rebuildsCompleted -ne $before.rebuildsCompleted + 1 -or
+		$after.rebuildsFailed -ne $before.rebuildsFailed)) {
+		throw "Expected one background rebuild. $after"
+	}
 	$text = $utf8.GetString($r.Stdout)
 	if ($text -cnotmatch $Pattern -or $r.Stderr.Length -or
 		!$after.running -or $after.pid -ne $before.pid -or
@@ -289,7 +294,7 @@ try {
 	Set-Warm $status
 	[File]::WriteAllText("$repo/another", 'new')
 	Assert-Inspection @('doctor', '--json') '"running"\s*:\s*true'
-	Assert-Inspection @('cache', 'rebuild') 'Read-only Git status completed'
+	Assert-Inspection @('cache', 'rebuild') 'Background rebuild queued'
 	Assert-Read $status
 	$null = Invoke-Reference @('config', '--unset', 'filter.unused.clean')
 
@@ -355,11 +360,13 @@ try {
 	Assert-Inspection @('verify') '^Verified 2 index entries and default status'
 	Assert-Inspection @('check', '--', 'deps/empty') 'Comparison: consistent'
 	Assert-Inspection @('index', 'plan') 'Git diff-files candidates'
-	Assert-Inspection @('cache', 'rebuild') 'Read-only Git status completed'
 	$seen = [File]::ReadAllLines($log)
 	if (!$seen.Length -or ($seen -cne 'other')) {
 		throw "Unexpected nested filter environment: $seen"
 	}
+	[File]::WriteAllText($log, '')
+	Assert-Inspection @('cache', 'rebuild') 'Background rebuild queued'
+	if ([File]::ReadAllText($log)) { throw 'A rebuild ran a nested clean filter' }
 
 	# Moving just the external HEAD sends no worktree notification.
 	# The same caller must see the new commit even with dirty and -uno.

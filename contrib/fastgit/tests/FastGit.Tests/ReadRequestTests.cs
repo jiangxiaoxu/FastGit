@@ -63,13 +63,34 @@ public sealed class ReadRequestTests
     [InlineData("stats")]
     [InlineData("status")]
     [InlineData("stop")]
-    public void PassiveManagementWorksWithoutAnExistingRepository(string command)
+    [InlineData("stats", "--wait")]
+    [InlineData("status", "--json", "--wait")]
+    [InlineData("stats", "--wait", "--full")]
+    [InlineData("status", "--wait", "--json", "--full")]
+    [InlineData("stats", "--full", "--wait", "--json")]
+    [InlineData("status", "--json", "--full", "--wait")]
+    public void PassiveManagementWorksWithoutAnExistingRepository(params string[] args)
     {
         string missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
-        var route = Assert.IsType<Route>(Route.Parse(["-C", missing, "self", command]));
+        var route = Assert.IsType<Route>(Route.Parse(["-C", missing, "self", .. args]));
         Assert.Equal(missing, route.Root);
+        Assert.Equal(args, route.Args);
         Assert.True(route.Passive);
         Assert.Null(Help.Local(route));
+    }
+
+    [Theory]
+    [InlineData("stats", "--wait", "--wait")]
+    [InlineData("status", "--wait", "--full", "--wait")]
+    [InlineData("stats", "--full", "--wait", "--full")]
+    [InlineData("status", "--json", "--wait", "--json")]
+    [InlineData("stats", "--wait", "10")]
+    [InlineData("status", "--wait", "--short")]
+    [InlineData("stop", "--wait")]
+    public void InvalidWaitOptionsFailBeforeContactingTheDaemon(params string[] args)
+    {
+        var route = Assert.IsType<Route>(Route.Parse(["self", .. args]));
+        Assert.Equal(2, Assert.IsType<Result>(Help.Local(route)).Code);
     }
 
     [Fact]

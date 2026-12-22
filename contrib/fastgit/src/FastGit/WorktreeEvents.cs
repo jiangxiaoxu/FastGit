@@ -97,16 +97,18 @@ internal sealed partial class Repository
         if (changes.Rules) DropDirectories();
         if (changes.Paths.Count > 0)
         {
-            preload = default;
+            emptyBaseline = false;
+            RevokePreloads("worktree");
             tracked?.Invalidate(changes.Paths);
             fills.Observe(changes.Paths);
             if (changes.ListingWrite == null) dirty = directories.Invalidate(changes.Paths);
         }
 
         int removed = clean - (tracked?.Count ?? 0), dropped = views - directories.Count;
-        if (removed != 0 || dropped != 0 || dirty != 0)
+        if (removed != 0 || dropped != 0 || dirty != 0 || changes.ScopedParents != 0)
             Invalidation("watch", changes.Rules ? "configuration or rule changed" : "worktree change",
-                removed, dropped, changes.Paths.Count, dirty);
+                removed, dropped, changes.Paths.Count, dirty,
+                scopedParents: changes.ScopedParents == 0 ? null : changes.ScopedParents);
     }
 
     private void Lost(string reason, string? detail, WatchRead phase, int? cleanBefore = null,
@@ -116,6 +118,8 @@ internal sealed partial class Repository
         lastGapDetail = ActivityEntry.SafeGapDetail(detail);
         lastGapPhase = phase.ToString().ToLowerInvariant();
         overflows++;
+        if (rebuild is { Active: false } && lastTracked is { } request)
+            rebuild.Queue(context?.ClientPid ?? 0, request, "monitoring gap");
         Reset(lastGap ?? "watcher overflow", context ?? new(), cleanBefore);
     }
 

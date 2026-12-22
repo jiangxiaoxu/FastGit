@@ -64,7 +64,7 @@ function Assert-Listing([string[]]$Command, [string]$Pattern, [switch]$Trace) {
 
 function Read-Checked([string[]]$Command, [string]$Pattern, [switch]$Trace) {
 	Assert-Listing @PSBoundParameters
-	if ($bundled) { Get-Stats -Program $client }
+	if ($bundled) { Wait-ReadRebuild (Get-Stats -Program $client) }
 }
 
 function Test-DirectoryCache($Stats) {
@@ -128,7 +128,7 @@ function Test-IndependentListing([scriptblock]$OnWarm, [string[]]$Command = $oth
 		param($retry)
 		if ($retry) {
 			$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
-			Assert-Listing $stage
+			$null = Read-Checked $stage
 		}
 		if ($bundled) { $before = Get-Stats }
 		$cold = Read-Checked $Command -Trace
@@ -627,6 +627,8 @@ function Test-ScopedListings([string]$Repo) {
 	[File]::WriteAllText($ignore, "hidden.cpp`n")
 	[File]::WriteAllText("$repo/.gitignore", "/Assets/z.ext`n")
 	[File]::WriteAllText("$repo/Assets/anchor", 'base')
+	# Keep one non-racy stat through the later update to Source/.
+	[File]::SetLastWriteTimeUtc("$repo/Assets/anchor", [DateTime]::UnixEpoch.AddYears(50))
 	$null = Invoke-Native @('add', '--', 'Source/.gitignore', '.gitignore', 'Assets/anchor')
 	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
 		'user.email=test@example.invalid', 'commit', '-qm', 'base')
@@ -742,6 +744,7 @@ function Test-ScopedRefresh([string]$Repo) {
 	$null = Invoke-Native @('init', '-q', '-b', 'main')
 	[File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
 	[File]::WriteAllText("$repo/Source/Hot/tracked", 'base')
+	[File]::SetLastWriteTimeUtc("$repo/Source/Hot/tracked", [DateTime]::UnixEpoch.AddYears(50))
 	[File]::WriteAllText("$repo/reserve", 'base')
 	$null = Invoke-Native @('add', '--', '.gitignore', 'Source/Hot/tracked', 'reserve')
 	$null = Invoke-Native @('-c', 'user.name=Test', '-c',
@@ -772,6 +775,9 @@ function Test-ScopedRefresh([string]$Repo) {
 		@{ Command = $others + '--', ':(literal)Source/'; Checks = $false }
 	)
 	$null = Invoke-Native $others
+	# The helper never receives a caller's pathspec. Establish tracked
+	# data first so all scoped walks below create their own directory views.
+	if ($bundled) { $null = Read-Checked ($status + '-uno') }
 	foreach ($case in $cases) {
 		$before = Read-Checked $case.Command -Trace
 		if (Test-DirectoryCache $before) { $case.Visits = Get-DirectoryVisitCount }
@@ -941,8 +947,14 @@ function Test-OtherInputs([string]$Repo) {
 		$after
 	}
 	function Read-ValidNested {
-		$before = Read-Pair $others '^nested/\0$' directory
-		Assert-Hit $text $before directory '^nested/\n$' -Trace
+		# A delayed close after the external refs move can retire the
+		# watch on either hot read. Check the whole read-only sequence
+		# against one baseline, including the change of output format.
+		Invoke-MonitoredTrial {
+			$cold = Read-Checked $others '^nested/\0$'
+			$before = if ($bundled) { Assert-Hit $others $cold directory '^nested/\0$' }
+			Assert-Hit $text $before directory '^nested/\n$' -Trace
+		}
 	}
 	$hot = Read-ValidNested
 	[File]::WriteAllText($head, "invalid`n")

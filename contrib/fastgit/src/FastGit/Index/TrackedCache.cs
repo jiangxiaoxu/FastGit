@@ -12,6 +12,10 @@ internal sealed class TrackedCache
     private GitIndex index;
     private UInt128[] ids;
     private byte[] clean;
+    // Windows may resolve a short alias or non-ASCII case variant which
+    // Git's FSCache cannot find. Keep the weaker proof only until a
+    // reader needs Git's spelling. ASCII entries remain shareable.
+    private byte[]? win32Only;
     private readonly Dictionary<UInt128, int> verified = [];
     private Dictionary<ReadOnlyMemory<char>, int>? paths;
     private Dictionary<ReadOnlyMemory<char>, List<int>>? aliases;
@@ -29,11 +33,23 @@ internal sealed class TrackedCache
     // A pipe response can outlive this generation.
     public byte[] Bitmap() => (byte[])clean.Clone();
 
+    internal int RequireGitSpelling()
+    {
+        if (win32Only == null) return 0;
+        // Revoke on the live snapshot, not just the returned bitmap.
+        // A pathspec can skip one of these positions even after Git
+        // consumes a new FSMonitor token.
+        int previous = Count;
+        Revoke(win32Only);
+        win32Only = null;
+        return previous - Count;
+    }
+
     // A case-folded match is sufficient for invalidation but cannot
     // establish which name received a modification notification.
     internal UInt128 VerifiedId(string path) =>
         paths != null && paths.TryGetValue(path.AsMemory(), out int pos) &&
-        pos >= 0 && index.Entries[pos].Path == path ? ids[pos] : 0;
+        pos >= 0 && !Win32Only(pos) && index.Entries[pos].Path == path ? ids[pos] : 0;
 
     private sealed class PathComparer : IEqualityComparer<ReadOnlyMemory<char>>
     {
@@ -80,7 +96,7 @@ internal sealed class TrackedCache
 
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
         IReadOnlyList<PathChange>? concurrent = null,
-        ReadOnlySpan<byte> revoked = default, bool singleLink = true)
+        ReadOnlySpan<byte> revoked = default, bool singleLink = true, bool win32Names = false)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
@@ -112,16 +128,7 @@ internal sealed class TrackedCache
         // Directory enumeration supplies IDs but no link counts. A partial
         // refresh or index transition can retain any of these IDs.
         CanMatchWrites &= singleLink;
-        if (!revoked.IsEmpty && TryRebuild(revoked)) revoked = default;
-        for (int b = 0; b < revoked.Length; b++)
-        {
-            uint bits = (uint)(revoked[b] & clean[b]);
-            while (bits != 0)
-            {
-                Clear(b * 8 + BitOperations.TrailingZeroCount(bits));
-                bits &= bits - 1;
-            }
-        }
+        if (!revoked.IsEmpty) Revoke(revoked);
         if (data.IsEmpty) return true;
 
         paths ??= IndexPaths(index.Entries);
@@ -154,8 +161,8 @@ internal sealed class TrackedCache
             // Moving a directory need not change any child ID. A short
             // index prefix cannot match a notification for the long name.
             var name = index.Entries[position].Path;
-            if (name.Contains('~') && RepositoryLayout.ShortNameParent(Path.GetDirectoryName(name.AsSpan())) >= 0)
-                continue;
+            int shortParent = RepositoryLayout.ShortNameParent(name);
+            if (shortParent >= 0 && shortParent < name.LastIndexOf('/')) continue;
             if (changedIds.Contains(id) || aliases?.ContainsKey(name.AsMemory()) == true ||
                 !verified.TryAdd(id, position))
             {
@@ -165,11 +172,25 @@ internal sealed class TrackedCache
                 (collisions ??= []).Add(id);
                 continue;
             }
-            Mark(position, id);
+            Mark(position, id, win32Names && (shortParent >= 0 || !System.Text.Ascii.IsValid(name)));
         }
         return true;
 
         bool Blocked(int pos) => blocked != null && (blocked[pos >> 3] & (1 << (pos & 7))) != 0;
+    }
+
+    private void Revoke(ReadOnlySpan<byte> revoked)
+    {
+        if (TryRebuild(revoked)) return;
+        for (int b = 0; b < revoked.Length; b++)
+        {
+            uint bits = (uint)(revoked[b] & clean[b]);
+            while (bits != 0)
+            {
+                Clear(b * 8 + BitOperations.TrailingZeroCount(bits));
+                bits &= bits - 1;
+            }
+        }
     }
 
     // When most entries lose their certification, rebuild the reverse
@@ -192,6 +213,7 @@ internal sealed class TrackedCache
         {
             uint bits = (uint)(clean[b] & ~revoked[b]);
             clean[b] = (byte)bits;
+            if (win32Only != null) win32Only[b] &= (byte)bits;
             while (bits != 0)
             {
                 int pos = b * 8 + BitOperations.TrailingZeroCount(bits);
@@ -205,10 +227,13 @@ internal sealed class TrackedCache
         return true;
     }
 
-    private void Mark(int position, UInt128 id)
+    private bool Win32Only(int pos) => win32Only != null && (win32Only[pos >> 3] & (1 << (pos & 7))) != 0;
+
+    private void Mark(int position, UInt128 id, bool raw)
     {
         ids[position] = id;
         clean[position >> 3] |= (byte)(1 << (position & 7));
+        if (raw) (win32Only ??= new byte[clean.Length])[position >> 3] |= (byte)(1 << (position & 7));
     }
 
     private void Clear(int position)
@@ -221,6 +246,7 @@ internal sealed class TrackedCache
         if (!verified.Remove(id, out int position)) return;
         ids[position] = 0;
         clean[position >> 3] &= (byte)~(1 << (position & 7));
+        if (win32Only != null) win32Only[position >> 3] &= clean[position >> 3];
     }
 
     public void Invalidate(IReadOnlyList<PathChange> changes)
@@ -230,6 +256,7 @@ internal sealed class TrackedCache
         verified.Clear();
         Array.Clear(ids);
         Array.Clear(clean);
+        win32Only = null;
     }
 
     private bool VisitChanges(IReadOnlyList<PathChange> changes, Action<int> visit)
@@ -293,6 +320,8 @@ internal sealed class TrackedCache
         if (!sameOrder)
         {
             var old = ids;
+            var raw = win32Only;
+            win32Only = null;
             ids = new UInt128[next.Entries.Length];
             clean = new byte[(ids.Length + 7) / 8];
             paths = null;
@@ -310,7 +339,7 @@ internal sealed class TrackedCache
                         position >= 0 && next.Entries[position].Path == path)
                     {
                         verified.Add(old[i], position);
-                        Mark(position, old[i]);
+                        Mark(position, old[i], raw != null && (raw[i >> 3] & (1 << (i & 7))) != 0);
                     }
                 }
             }
@@ -325,14 +354,14 @@ internal sealed class TrackedCache
     // These paths only add work to a writer's own checks.
     public IEnumerable<string> UnverifiedPaths()
     {
-        if (Count == ids.Length) yield break;
+        if (Count == ids.Length && win32Only == null) yield break;
         string? previous = null;
         for (int b = 0; b < clean.Length; b++)
         {
-            if (clean[b] == byte.MaxValue) continue;
+            if (clean[b] == byte.MaxValue && (win32Only == null || win32Only[b] == 0)) continue;
             int end = Math.Min(ids.Length, (b + 1) * 8);
             for (int i = b * 8; i < end; i++)
-                if (ids[i] == 0 && index.Entries[i].Path != previous)
+                if ((ids[i] == 0 || Win32Only(i)) && index.Entries[i].Path != previous)
                     yield return previous = index.Entries[i].Path;
         }
     }

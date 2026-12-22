@@ -38,7 +38,7 @@ function Assert-Query([string[]]$Command, [switch]$Hit, [switch]$NoIndex,
 	if ($builtins.Count -ne 1 -or $Command -cnotcontains $builtins[0].name -or
 		$reads.Count -ne [int](!$Hit -and !$NoIndex) -or
 		($data | Where-Object key -eq 'write/cache_nr')) {
-		throw "Unexpected native execution for $Command (hit=$Hit, reads=$($reads.Count))"
+		throw "Unexpected native execution for $format $Command (hit=$Hit, reads=$($reads.Count), options=$($EnvVars.Keys))"
 	}
 	$after = Get-Stats
 	if (!$before.running) {
@@ -80,6 +80,11 @@ function Test-Lookup([string]$format) {
 		"--object-format=$format")
 	[File]::WriteAllBytes("$repo/entry", [byte[]](0, 13, 10, 27, 128, 255))
 	[File]::WriteAllText("$repo/dir/file 甲", 'alternate')
+	# Keep one independently certifiable entry after editing the other.
+	# A racy index could otherwise schedule a new baseline mid-test.
+	foreach ($name in 'entry', 'dir/file 甲') {
+		[File]::SetLastWriteTimeUtc("$repo/$name", [DateTime]::UnixEpoch.AddYears(50))
+	}
 	$null = Invoke-Program $Git @('add', '--', 'entry', 'dir')
 	$null = Invoke-Program $Git @('-c', 'user.name=Test', '-c',
 		'user.email=example@test.invalid', 'commit', '-qm', 'base')
@@ -146,10 +151,14 @@ function Test-Lookup([string]$format) {
 	$status = '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uno'
 	Assert-ProgramEqual (Invoke-Program $client $status) `
 		(Invoke-Program $Git $status) 'before worktree edit'
+	$null = Get-Stats -Wait
 	[File]::WriteAllText("$repo/entry", 'unstaged')
 	Assert-Query @('cat-file', '-p', ':entry') -Hit
 	Assert-ProgramEqual (Invoke-Program $client $status) `
 		(Invoke-Program $Git $status) 'pending worktree edit'
+	# The replacement must follow any background work triggered by the
+	# previous query, or that work could already have read the new index.
+	$null = Get-Stats -Wait
 	[File]::SetLastWriteTimeUtc($alternate.GIT_INDEX_FILE,
 		[File]::GetLastWriteTimeUtc($index))
 	[File]::Move($alternate.GIT_INDEX_FILE, $index, $true)

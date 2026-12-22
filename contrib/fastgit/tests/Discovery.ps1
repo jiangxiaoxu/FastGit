@@ -87,7 +87,8 @@ function Get-DiscoveryDetails($Before, $After) {
     } | ConvertTo-Json -Depth 4 -Compress
 }
 
-function Assert-Reuse($Before, $After, [string]$Context, [switch]$Partial, [switch]$TrackedOnly) {
+function Assert-Reuse($Before, $After, [string]$Context, [switch]$Partial, [switch]$TrackedOnly,
+    [switch]$DirectoryOnly) {
     try { Assert-ReadContinuity $Before $After $Context -DeferredDelete }
     catch {
         Write-Host "$Context. $(Get-DiscoveryDetails $Before $After)"
@@ -97,7 +98,12 @@ function Assert-Reuse($Before, $After, [string]$Context, [switch]$Partial, [swit
         $After.baselineStarts -ne $Before.baselineStarts -or $After.overflows -ne $Before.overflows) {
         throw "Lost monitoring for $Context. $(Get-DiscoveryDetails $Before $After)"
     }
-    if ($Before.journal -and (!$After.journal -or $After.trackedHits -le $Before.trackedHits -or
+    if ($DirectoryOnly) {
+        if ($After.trackedHits -ne $Before.trackedHits -or $After.trackedMisses -ne $Before.trackedMisses -or
+            $null -ne (Get-FastGitTraceValue $trace 'tracked/hits')) {
+            throw "Unexpected direct lookup for $Context. $(Get-DiscoveryDetails $Before $After)"
+        }
+    } elseif ($Before.journal -and (!$After.journal -or $After.trackedHits -le $Before.trackedHits -or
         (Get-FastGitTraceValue $trace 'tracked/hits') -lt 1)) {
         throw "Clean tracked files were not reused for $Context. $(Get-DiscoveryDetails $Before $After)"
     }
@@ -141,7 +147,8 @@ function Assert-Discovery([string]$Mode, [switch]$Cold) {
     Assert-ProgramEqual $actual $expected "discovery $Mode, cold=$Cold"
     if (!$Cold) { return }
 
-    $first = Get-Stats
+    $first = Get-Stats -Wait
+    Assert-RebuildTrace $trace
     if (!$first.watching -or $first.indexEntries -lt 4608 -or
         ($first.journal -and ($first.trackedPublishes -le $before.trackedPublishes -or
             $first.cleanEntries -lt 4606)) -or
@@ -264,7 +271,10 @@ function Test-LinkedWrites {
     foreach ($reader in 'FastGit', 'Git') {
         $null = New-Item -ItemType HardLink -Path $alias -Target "$repo/$path"
         [IO.File]::AppendAllText($alias, 'cold update')
-        if ($reader -eq 'FastGit') { $actual = Read-Status $cached }
+        if ($reader -eq 'FastGit') {
+            $actual = Read-Status $cached
+            $null = Get-Stats -Wait
+        }
         else { $expected = Invoke-Native (@('--no-optional-locks') + $cached) }
         [IO.File]::Delete($alias)
         Set-FixtureFiles @{ $path = 'shared' }
@@ -280,6 +290,7 @@ function Test-LinkedWrites {
     if (!(Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Cold scan missed a write through another link'
     }
+    $null = Get-Stats -Wait
     Set-FixtureFiles @{ 'Generated/Cache/second.dat' = 'shared' }
     if ((Assert-GeneratedStatus -Direct).Contains(" $path`0")) {
         throw 'Restoring content through a second link left the path dirty'
@@ -317,24 +328,55 @@ function Assert-ColdUntrackedRead([string[]]$Command, $Expected, [switch]$Writab
     } else {
         $actual = Read-Status $Command
     }
-    Assert-ProgramEqual $actual $Expected "cold UNTR $mode"
-    $cold = Get-Stats
+    try { Assert-ProgramEqual $actual $Expected "cold UNTR $mode" }
+    catch {
+        if (!$Writable) {
+            # The read-only index is still the original stock UNTR fixture.
+            # Separate a stale native result from a FastGit-only discrepancy.
+            $stock = Invoke-Native (@('--no-optional-locks') + $Command)
+            Assert-ProgramEqual $actual $stock "cold UNTR $mode with identical Git settings"
+            Write-Host "Stock Git with the same options also disagreed with the uncached walk for $mode."
+        }
+        throw
+    }
+    $cold = Get-Stats -Wait
+    # In this small index Git does not preload. Its exact-spelling
+    # FSCache lookup cannot be replaced by a case-insensitive direct stat.
+    $directoryOnly = $Override -and $Command[1] -eq 'core.ignoreCase=false'
+    if ($directoryOnly) {
+        if (!$cold.watching -or $cold.rebuildsStarted -or $cold.trackedPublishes -or
+            $null -ne (Get-FastGitTraceValue $trace 'tracked/hits')) {
+            throw "Expected native tracked checks for $mode. $cold"
+        }
+    } else { Assert-InitialRebuild $cold $trace }
     $supported = $cold.running -and $cold.journal -and
         [IO.DriveInfo]::new($repo).DriveFormat -in 'NTFS', 'ReFS'
     $leaves = Get-FastGitTraceValue $trace 'directory/untracked_cache'
+    Assert-ProgramEqual (Read-Status $Command) $Expected "repeat UNTR $mode"
+    if ($supported) { Assert-Reuse $cold (Get-Stats) "hot UNTR $mode" -DirectoryOnly:$directoryOnly }
+    if ($null -ne (Get-FastGitTraceValue $trace 'directory/prefetch_attempted')) {
+        throw "Unexpected directory prefetch during hot UNTR $mode"
+    }
+    $null = Invoke-Program $Exe @('self', 'stop')
+    if ($supported -and !$directoryOnly) {
+        # Only the worker sees the cold directory ticket. Stop flushes
+        # its activity records before checking the original UNTR evidence.
+        $result = Invoke-Program $Exe @('self', 'logs', '--json')
+        $events = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
+        $fills = @($events | Where-Object {
+            $_.kind -eq 'cache' -and $_.reason -eq 'cold fill' -and $_.command -eq 'directory' -and
+                $_.pid -eq $cold.pid -and $_.generation -eq $cold.generation
+        })
+        if ($fills.Count -ne 1) { throw "Expected one cold UNTR directory fill for $mode" }
+        if ($fills[0].PSObject.Properties['untrackedHits']) { $leaves = $fills[0].untrackedHits }
+    }
     if ($Override) {
         if ($null -ne $leaves) { throw "Used the old UNTR rules for $mode" }
     } elseif (($supported -or $null -ne $leaves) -and [int]$leaves -lt 1) {
         throw "No clean UNTR leaf reused for $mode"
     }
-    Assert-ProgramEqual (Read-Status $Command) $Expected "repeat UNTR $mode"
-    if ($supported) { Assert-Reuse $cold (Get-Stats) "hot UNTR $mode" }
-    if ($null -ne (Get-FastGitTraceValue $trace 'directory/prefetch_attempted')) {
-        throw "Unexpected directory prefetch during hot UNTR $mode"
-    }
     if ($null -eq $leaves) { $leaves = 'bypassed' }
     Write-Host "Cold UNTR $mode, reused leaves=$leaves."
-    $null = Invoke-Program $Exe @('self', 'stop')
 }
 
 function Test-ColdUntrackedCache([string]$Repo) {

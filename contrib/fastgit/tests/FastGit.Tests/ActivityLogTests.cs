@@ -14,15 +14,16 @@ public sealed class ActivityLogTests : IDisposable
 		temp.CreateSubdirectory(name).FullName;
 
 	private static string Line(int n) => $"{{\"n\":{n}}}";
-	private static void Add(LogStore store, string root, int n) =>
+	private static bool Add(LogStore store, string root, int n) =>
 		store.Append(root, Encoding.UTF8.GetBytes(Line(n)));
 
 	[Fact]
 	public void LoggingDoesNotCreateChangesInsideTheWatchedWorktree()
 	{
 		var store = new LogStore(Logs);
-		Add(store, temp.FullName, 1);
-		store.Append(temp.FullName, "{}"u8.ToArray(), FileIdentity.At(temp.FullName));
+		Assert.False(Add(store, temp.FullName, 1));
+		Assert.False(store.Append(temp.FullName, "{}"u8.ToArray(),
+			FileIdentity.At(temp.FullName)));
 		Assert.False(Directory.Exists(Logs));
 	}
 
@@ -72,9 +73,9 @@ public sealed class ActivityLogTests : IDisposable
 		for (int i = 1; i <= 4; i++) Add(store, root, i);
 		Assert.Equal([Line(2), Line(3), Line(4)],
 			store.Tail(root, 3));
-		Add(store, root, 5);
-		store.Append(root, new byte[16]);
-		store.Append(root, "{}\n{}"u8.ToArray());
+		Assert.True(Add(store, root, 5));
+		Assert.False(store.Append(root, new byte[16]));
+		Assert.False(store.Append(root, "{}\n{}"u8.ToArray()));
 		Assert.Equal([Line(3), Line(4), Line(5)],
 			store.Tail(root, 20));
 		Assert.Equal(2, Directory.GetFiles(Logs).Length);
@@ -195,6 +196,21 @@ public sealed class ActivityLogTests : IDisposable
 	}
 
 	[Fact]
+	public void UnavailableQuotaRejectsTheWriteAndKeepsTheActiveSegment()
+	{
+		var store = new LogStore(Logs, 16, 16);
+		string root = Root("main"), other = Root("other");
+		Assert.True(Add(store, root, 1));
+		Assert.True(Add(store, other, 2));
+		using (File.Open(store.PathFor(other), FileMode.Open,
+			FileAccess.Read, FileShare.None))
+			Assert.False(Add(store, root, 3));
+		Assert.Equal([Line(1)], store.Tail(root, 2));
+		Assert.True(Add(store, root, 4));
+		Assert.Equal([Line(1), Line(4)], store.Tail(root, 2));
+	}
+
+	[Fact]
 	public void SkipCorruptAndTornRecordsWithoutLosingTheNextWrite()
 	{
 		var store = new LogStore(Logs);
@@ -217,8 +233,8 @@ public sealed class ActivityLogTests : IDisposable
 		var store = new LogStore(Logs);
 		string root = Root("main");
 		string line = "{\"x\":\"" + new string('a', 16384 - 9) + "\"}";
-		store.Append(root, Encoding.UTF8.GetBytes(line));
-		store.Append(root, Encoding.UTF8.GetBytes(line + " "));
+		Assert.True(store.Append(root, Encoding.UTF8.GetBytes(line)));
+		Assert.False(store.Append(root, Encoding.UTF8.GetBytes(line + " ")));
 		Assert.Equal(16384, new FileInfo(store.PathFor(root)).Length);
 		Assert.Equal([line], store.Tail(root, 20));
 	}
@@ -229,15 +245,15 @@ public sealed class ActivityLogTests : IDisposable
 		var store = new LogStore(Logs);
 		string root = Root("main");
 		File.WriteAllText(Logs, "occupied");
-		Add(store, root, 1);
+		Assert.False(Add(store, root, 1));
 		Assert.Equal("occupied", File.ReadAllText(Logs));
 		Assert.ThrowsAny<IOException>(() => store.Tail(root, 2));
 		File.Delete(Logs);
-		Add(store, root, 2);
+		Assert.True(Add(store, root, 2));
 		using (File.Open(store.PathFor(root), FileMode.Open,
 			FileAccess.ReadWrite, FileShare.None))
 		{
-			Add(store, root, 3);
+			Assert.False(Add(store, root, 3));
 			Assert.ThrowsAny<IOException>(
 				() => store.Tail(root, 2));
 			Assert.ThrowsAny<IOException>(() => store.Clear(root));
@@ -250,11 +266,13 @@ public sealed class ActivityLogTests : IDisposable
 	{
 		string root = Root("main");
 		var store = new LogStore(Logs);
-		Parallel.For(0, 100, new() { MaxDegreeOfParallelism = 6 },
-			i => Add(new LogStore(Logs), root, i));
+		var written = new bool[100];
+		Parallel.For(0, written.Length, new() { MaxDegreeOfParallelism = 6 },
+			i => written[i] = Add(new LogStore(Logs), root, i));
 		var lines = File.ReadAllLines(store.PathFor(root));
 		Assert.NotEmpty(lines);
-		Assert.Distinct(lines);
+		Assert.Equal(Enumerable.Range(0, written.Length)
+			.Where(i => written[i]).Select(Line).Order(), lines.Order());
 		Assert.Equal(lines, store.Tail(root, 100));
 	}
 }

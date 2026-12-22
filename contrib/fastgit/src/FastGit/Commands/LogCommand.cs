@@ -12,7 +12,8 @@ internal static class LogCommand
 	private static readonly string[] Counters =
 	[
 		"generation", "changedPaths", "invalidatedEntries",
-		"dirtyViews", "droppedViews", "queueDrops"
+		"dirtyViews", "droppedViews", "queueDrops", "sampleDrops", "coldInFlight", "scopedParents",
+		"usnPages", "usnRecords", "usnParents", "usnLookups", "usnOutsideHits", "usnBudgetMs"
 	];
 
 	public static Result Run(Route route)
@@ -119,8 +120,9 @@ internal static class LogCommand
 			value.ValueKind != JsonValueKind.Number ||
 			!value.TryGetInt64(out long count) || count < 0)
 			return null;
-		return count <= int.MaxValue || name is "generation" or "queueDrops" or "usnStart" or "usnEnd"
-			? count : null;
+		if (name == "rebuildId") return count > 0 ? count : null;
+		return count <= int.MaxValue || name is "generation" or "queueDrops" or "sampleDrops" or
+			"usnStart" or "usnEnd" ? count : null;
 	}
 
 	internal static decimal? Milliseconds(JsonElement entry, string name) =>
@@ -138,21 +140,123 @@ internal static class LogCommand
 		Milliseconds(entry, "fastGitPublishMs") is { } publish && client + transfer + publish == fastGit
 			? (git, fastGit, client, transfer, publish) : null;
 
+	// Older events pass unknown fields through JSON unchanged. Only recognized, valid
+	// diagnostics belong in the human-readable fill summary.
+	private static bool? ValidFillField(JsonProperty field) => field.Name switch
+	{
+		"trackedMode" => field.Value.ValueKind == JsonValueKind.String &&
+			field.Value.GetString() is "serial" or "direct" or "fscache",
+		"directoryRestore" => field.Value.ValueKind == JsonValueKind.String &&
+			field.Value.GetString() is "cold" or "restored" or "partial" or "scope" or
+				"untracked" or "nested" or "invalid",
+		"preloaded" => field.Value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+		"pathspecItems" or "trackedHits" or "trackedChecked" or "directoriesVisited" or
+			"directoriesReused" or "checksReused" or "prefetched" or "untrackedCandidates" or
+			"untrackedHits" or "untrackedNodes" => field.Value.ValueKind == JsonValueKind.Number &&
+				field.Value.TryGetInt32(out int value) && value >= 0,
+		_ => null
+	};
+
+	private static bool ValidWatchField(JsonElement entry, JsonProperty field) => field.Name switch
+	{
+		"usnReadMs" or "usnResolveMs" => Milliseconds(entry, field.Name) != null,
+		"usnTimeoutStage" => field.Value.ValueKind == JsonValueKind.String &&
+			ActivityEntry.SafeTimeoutStage(field.Value.GetString()) != null,
+		"preloadDetail" => field.Value.ValueKind == JsonValueKind.String &&
+			ActivityEntry.SafePreloadDetail(field.Value.GetString()) != null,
+		_ => true
+	};
+
+	// Foreground and rebuild rows have a closed schema. Validate fields
+	// independently so a bad optional measurement cannot hide a good one.
+	private static bool ValidField(JsonElement entry, string? kind, JsonProperty field)
+	{
+		bool rebuild = kind == "rebuild", foreground = kind == "foreground";
+		bool sample = rebuild || foreground;
+		string name = field.Name;
+		var value = field.Value;
+		string? Text() => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+		return name switch
+		{
+			"rebuildId" => (sample || kind is "cache" or "reject" or "gap" or "bypass") && Counter(entry, name) != null,
+			"workerPid" => (rebuild || kind is "cache" or "reject") && Counter(entry, name) > 0,
+			"triggerPid" => sample && Counter(entry, name) > 0,
+			"trigger" => sample && ActivityEntry.SafeTrigger(Text()) != null,
+			"rebuildDetail" => rebuild && ActivityEntry.SafeRebuildDetail(Text()) != null,
+			"startupMs" or "workerMs" or "validationMs" => rebuild && Milliseconds(entry, name) != null,
+			"cleanEntries" or "directoryViews" => rebuild && Counter(entry, name) != null,
+			"cacheBeginMs" or "cachePublishMs" => foreground && Milliseconds(entry, name) != null,
+			"preloadLstat" or "refreshLstat" => foreground && Counter(entry, name) != null,
+			"directoryHit" => foreground && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+			_ when !sample => ActivityEntry.IsSafeRenewalField(entry, field) &&
+				ValidWatchField(entry, field) && ValidFillField(field) != false &&
+				(!Counters.Contains(name) || Counter(entry, name) != null),
+			"kind" => true,
+			"timeUtc" => value.ValueKind == JsonValueKind.String && value.TryGetDateTime(out _),
+			"version" => Text() is { } version && Version.TryParse(version, out var parsed) &&
+				parsed.ToString() == version,
+			"command" => rebuild ? Text() == "watch" :
+				Text() is { } command && ActivityEntry.SafeCommand(command) == command,
+			"reason" => rebuild ? Text() is "queued" or "started" or "completed" or "failed" or "cancelled" :
+				Text() is "rebuild trigger" or "rebuild in progress" or "rebuild during command" or
+					"after rebuild" or "slow command",
+			"pid" => Counter(entry, name) > 0,
+			"clientPid" => foreground && Counter(entry, name) > 0,
+			"elapsedMs" => Milliseconds(entry, name) != null,
+			"queueMs" => rebuild && Milliseconds(entry, name) != null,
+			"journal" => rebuild && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
+			"indexEntries" or "generation" or "queueDrops" or "sampleDrops" => Counter(entry, name) != null,
+			"trackedHits" or "trackedChecked" or "directoriesVisited" => foreground && Counter(entry, name) != null,
+			_ => false
+		};
+	}
+
 	// Encode each object separately so malformed strings cannot leave
 	// partial JSON or unescaped terminal controls in the output.
 	private static string Encode(JsonElement entry)
 	{
+		string? kind = entry.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String
+			? k.GetString() : null;
 		var bytes = new ArrayBufferWriter<byte>();
 		using (var writer = new Utf8JsonWriter(bytes))
 		{
 			writer.WriteStartObject();
 			foreach (var field in entry.EnumerateObject())
-				if (ActivityEntry.IsSafeRenewalField(entry, field) &&
-					(!Counters.Contains(field.Name) || Counter(entry, field.Name) != null))
+				if (ValidField(entry, kind, field))
 					field.WriteTo(writer);
 			writer.WriteEndObject();
 		}
 		return Encoding.UTF8.GetString(bytes.WrittenSpan);
+	}
+
+	private static string SampleSummary(JsonElement entry, string kind)
+	{
+		string time = "-", elapsed = "-", command = "-", reason = "";
+		var details = new StringBuilder();
+		foreach (var field in entry.EnumerateObject())
+		{
+			if (!ValidField(entry, kind, field)) continue;
+			string text = field.Value.ValueKind == JsonValueKind.String
+				? field.Value.GetString()! : field.Value.GetRawText();
+			if (text.Length > 256 || !text.All(Printable)) continue;
+			switch (field.Name)
+			{
+				case "timeUtc": time = text; break;
+				case "elapsedMs": elapsed = text; break;
+				case "command": command = text; break;
+				case "reason": reason = text; break;
+				case "kind" or "version" or "rebuildId": break;
+				default:
+					details.Append("  ").Append(field.Name).Append('=').Append(text);
+					break;
+			}
+		}
+		string line = $"{time}  {elapsed,7} ms  {kind} {command}" + (reason.Length == 0 ? "" : $"  {reason}");
+		if (Counter(entry, "rebuildId") is { } id) line += $"  rebuildId={id}";
+		else if (kind == "rebuild" || reason is "rebuild trigger" or "rebuild in progress" or
+			"rebuild during command" or "after rebuild")
+			line += "  rebuildId=?";
+		return line + details;
 	}
 
 	private static string Summary(JsonElement entry)
@@ -168,6 +272,7 @@ internal static class LogCommand
 		}
 
 		string kind = Field("kind");
+		if (kind is "rebuild" or "foreground") return SampleSummary(entry, kind);
 		string reason = Field("reason", "");
 		string? detail = ActivityEntry.SafeGapDetail(Field("gapDetail"));
 		string? renewal = ActivityEntry.SafeRenewalDetail(
@@ -182,8 +287,14 @@ internal static class LogCommand
 			(detail == null ? "" : $" ({detail})") +
 			(renewal == null ? "" : $"  renewalBlocker=lfs ({renewal})") +
 			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
+		if (kind is "cache" or "reject" or "gap" or "bypass" && Counter(entry, "rebuildId") is { } id)
+		{
+			line += $"  rebuildId={id}";
+			if (Counter(entry, "pid") is { } pid && pid > 0) line += $"  pid={pid}";
+		}
 		if (kind is "cache" or "reject")
 		{
+			if (Counter(entry, "workerPid") is { } worker && worker > 0) line += $"  workerPid={worker}";
 			decimal? elapsed = Milliseconds(entry, "elapsedMs");
 			if (kind == "cache" && reason == "slow request" && Milliseconds(entry, "gitMs") == 0 &&
 				Milliseconds(entry, "fastGitMs") is { } ms && ms == elapsed)
@@ -192,6 +303,10 @@ internal static class LogCommand
 				ReadFillTiming(entry, elapsed) is { } t)
 				line += $"  gitMs={t.Git}  fastGitMs={t.FastGit}  fastGitClientMs={t.Client}" +
 					$"  fastGitTransferMs={t.Transfer}  fastGitPublishMs={t.Publish}";
+			if (kind == "reject" || reason is "cold fill" or "partial fill")
+				foreach (var field in entry.EnumerateObject())
+					if (ValidFillField(field) == true)
+						line += $"  {field.Name}={field.Value}";
 		}
 		else if (kind == "gap")
 		{
@@ -201,7 +316,13 @@ internal static class LogCommand
 			foreach (string name in new[] { "clientPid", "mixedParents", "usnStart", "usnEnd" })
 				if (Counter(entry, name) is { } value)
 					line += $"  {name}={value}";
+			if (Milliseconds(entry, "usnReadMs") is { } read) line += $"  usnReadMs={read}";
+			if (Milliseconds(entry, "usnResolveMs") is { } resolve) line += $"  usnResolveMs={resolve}";
+			if (ActivityEntry.SafeTimeoutStage(Field("usnTimeoutStage")) is { } stage)
+				line += $"  usnTimeoutStage={stage}";
 		}
+		else if (kind == "bypass" && ActivityEntry.SafePreloadDetail(Field("preloadDetail")) is { } preload)
+			line += $"  preloadDetail={preload}";
 		foreach (string name in Counters)
 			if (Counter(entry, name) is { } count)
 				line += $"  {name}={count}";

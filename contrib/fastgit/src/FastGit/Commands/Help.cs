@@ -5,27 +5,30 @@ internal static class Help
     public static string Command =>
         Git.InstallRoot == null ? "fastgit self" : "git fastgit";
 
+    private const string StatsOptions = "[--full] [--json] [--wait]";
+
     private static readonly Dictionary<string, string> Topics = new()
     {
         ["start"] = "start                     Start the bundled cache service without scanning.",
         ["stop"] = "stop                      Stop the service and release its in-memory snapshots.",
         ["restart"] = "restart                   Restart the bundled cache service.",
-        ["status"] = "status [--full] [--json]  Alias for stats. Never start or restart the daemon.",
-        ["stats"] = "stats [--full] [--json]   Show client and daemon versions, CPU, memory and cache activity.\n" +
-            "                          Use --full for all counters and diagnostics.",
+        ["status"] = $"status {StatsOptions}  Alias for stats. Never start or restart the daemon.",
+        ["stats"] = $"stats {StatsOptions}   Show client and daemon versions, CPU, memory and cache activity.\n" +
+            "                          Use --full for all counters and diagnostics.\n" +
+            "                          With --wait, report stats after any current background rebuild finishes.",
         ["logs"] = "logs [--json | --jsonl] [--limit <n>]  Show recent worktree events " +
             "(1-1000, default 20).\n" +
             "                          Use --json for an array or --jsonl for one event per line.\n" +
             "logs --path               Print the current log file path.\n" +
             "logs --clear              Clear this worktree's logs.",
-        ["report"] = "report [--json] [--limit <n>]  Summarize cache activity, invalidations, " +
-            "rejected fills, bypasses, monitoring gaps and locks offline " +
-            "(1-1000 events, default 1000).",
+        ["report"] = "report [--json] [--limit <n>]  Compare foreground Git times and background rebuilds.\n" +
+            "                          Summarize cache events, monitoring gaps and locks offline\n" +
+            "                          (1-1000 events, default 1000).",
         ["doctor"] = "doctor [--json]           Check the repository and report cache availability.",
         ["index"] = "index inspect [--json]    Read version, object format, checksum and extensions.\nindex plan                Show Git diff-files candidates without writing.\nindex verify              Compare index entries against git ls-files --stage -z.",
         ["verify"] = "verify [--full]            Check the index and compare Git status with a disk scan.\n                          Use --full to include all untracked files and configured Git.",
         ["lock"] = "lock status               Probe index.lock without taking it over.\nlock wait                 Wait or preserve an abandoned lock, as for index writers.",
-        ["cache"] = "cache invalidate          Forget all in-memory results.\ncache rebuild             Clear the cache and run a read-only Git status.",
+        ["cache"] = "cache invalidate          Forget all in-memory results.\ncache rebuild             Clear the cache and schedule a background rebuild.",
         ["check"] = "check -- <file>            Compare index, Windows open/list and Git status with/without caches.",
         ["snapshot"] = "snapshot                  Run a fresh read-only Git status (porcelain v2 -z).",
         ["explain"] = "explain -- <git args>     Explain command handling without running the command.",
@@ -69,15 +72,24 @@ internal static class Help
         }
         if (args is ["start" or "restart" or "stop" or "snapshot" or "verify"] or ["verify", "--full"]
             or ["check", "--", _] or ["doctor"] or ["doctor", "--json"]
-            or ["stats" or "status"] or ["stats" or "status", "--json" or "--full"]
-            or ["stats" or "status", "--json", "--full"] or ["stats" or "status", "--full", "--json"]
             or ["index", "inspect" or "verify" or "plan"] or ["index", "inspect", "--json"]
             or ["cache", "rebuild" or "invalidate"] or ["lock", "status" or "wait"])
             return null;
+        if (args[0] is "stats" or "status" && ValidStatsOptions(args.AsSpan(1)))
+            return null;
         if (args[0] == "stats")
-            return Result.Failure($"usage: {tool} stats [--full] [--json]", 2);
+            return Result.Failure($"usage: {tool} stats {StatsOptions}", 2);
         if (args[0] == "status")
             return Result.Failure($"'{tool} status' reports the service. Use 'git status' for worktree changes.", 2);
         return Result.Failure($"unknown management command or option. See '{tool} --help'.", 2);
+    }
+
+    private static bool ValidStatsOptions(ReadOnlySpan<string> options)
+    {
+        for (int i = 0; i < options.Length; i++)
+            if (options[i] is not ("--full" or "--json" or "--wait") ||
+                options[..i].Contains(options[i]))
+                return false;
+        return true;
     }
 }

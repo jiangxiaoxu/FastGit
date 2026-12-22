@@ -74,6 +74,7 @@ function Assert-Tracked([string[]]$Command, [int]$Exit = 0) {
 	Invoke-MonitoredTrial {
 		$before = Read-Diff $Command -Exit $Exit
 		if (!$bundled) { return }
+		$before = Wait-ReadRebuild $before
 		$other = @{ GIT_EDITOR = 'other'; GIT_NO_LAZY_FETCH = '1' }
 		$after = Read-Diff $Command $other $Exit
 		Assert-ReadContinuity $before $after "$format $Command" -DeferredDelete

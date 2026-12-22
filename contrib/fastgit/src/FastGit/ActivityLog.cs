@@ -9,7 +9,7 @@ internal static class ActivityLog
 {
 	private static readonly LogStore Logs = new();
 
-	internal static void Append(string root, byte[] json, FileIdentity? rootId) =>
+	internal static bool Append(string root, byte[] json, FileIdentity? rootId) =>
 		Logs.Append(root, json, rootId);
 
 	internal static string PathFor(string root) => Logs.PathFor(root);
@@ -80,7 +80,7 @@ internal sealed class LogStore(string? directory = null,
 
 	// One gate for the entire quota. A contended diagnostic event
 	// can be dropped, but an explicit read or clear must report failure.
-	private static void Locked(string path, bool append, Action action)
+	private static bool Locked(string path, bool append, Action action)
 	{
 		string folder = Path.GetDirectoryName(path)!;
 		using var gate = new Mutex(false, @"Global\FastGit.logs." +
@@ -89,13 +89,14 @@ internal sealed class LogStore(string? directory = null,
 		{
 			if (!gate.WaitOne(append ? 5 : 1000))
 			{
-				if (append) return;
+				if (append) return false;
 				throw new TimeoutException("Logs busy.");
 			}
 		}
 		catch (AbandonedMutexException) { }
 		try { action(); }
 		finally { gate.ReleaseMutex(); }
+		return true;
 	}
 
 	private static Dictionary<string, FileInfo> Files(string path)
@@ -168,7 +169,7 @@ internal sealed class LogStore(string? directory = null,
 		return files;
 	}
 
-	internal void Append(string root, byte[] json, FileIdentity? rootId = null)
+	internal bool Append(string root, byte[] json, FileIdentity? rootId = null)
 	{
 		try
 		{
@@ -176,17 +177,18 @@ internal sealed class LogStore(string? directory = null,
 				json.Length >= segmentBytes ||
 				json.AsSpan().ContainsAny(
 					(byte)'\r', (byte)'\n'))
-				return;
+				return false;
 			string path = PathFor(root, rootId);
 			// A repository can contain LOCALAPPDATA. Don't let the log
 			// itself keep invalidating the directory view it describes.
 			if (RepositoryLayout.WorktreeInput(root, path) != null)
-				return;
-			Locked(path, true, () => Write(path, json));
+				return false;
+			return Locked(path, true, () => Write(path, json));
 		}
 		catch (Exception)
 		{
 			// Logging must never change the command's result.
+			return false;
 		}
 	}
 

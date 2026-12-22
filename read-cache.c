@@ -1419,7 +1419,7 @@ static struct cache_entry *refresh_cache_ent(struct index_state *istate,
 #ifdef WITH_FASTGIT
 	/* Directory metadata may predate a write through another link. */
 	if (fastgit_direct_stat(istate))
-		stat_err = mingw_lstat(ce->name, &st);
+		stat_err = fastgit_recheck_lstat(ce->name, &st);
 	else
 #endif
 		stat_err = lstat(ce->name, &st);
@@ -1654,6 +1654,7 @@ int refresh_index(struct index_state *istate, unsigned int flags,
 	}
 #ifdef WITH_FASTGIT
 	fastgit_end_serial(istate);
+	fastgit_note_refresh(t2_sum_lstat);
 #endif
 	trace2_data_intmax("index", NULL, "refresh/sum_lstat", t2_sum_lstat);
 	trace2_data_intmax("index", NULL, "refresh/sum_scan", t2_sum_scan);
@@ -2379,6 +2380,13 @@ int do_read_index(struct index_state *istate, const char *path, int must_exist)
 			   istate->version);
 	trace2_data_intmax("index", istate->repo, "read/cache_nr",
 			   istate->cache_nr);
+
+#ifdef WITH_FASTGIT
+	/* A split index read would touch sharedindex.*. Do not expand
+	 * sparse trees or follow a replacement split index in the worker. */
+	if (fastgit_rebuild_key && (istate->split_index || istate->sparse_index))
+		die("unsupported index for FastGit rebuild");
+#endif
 
 	/*
 	 * If the command explicitly requires a full index, force it

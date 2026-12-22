@@ -36,6 +36,49 @@ public sealed class DirectoryCacheTests
         view with { Key = [.. view.Key, .. fill.Token.ToByteArray()] };
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OverlappingColdPreloadsKeepIndependentSingleUseHandoffs(bool reverse)
+    {
+        var events = new List<ActivityEntry>();
+        WithPreload((repo, view, tracked, record) =>
+        {
+            var a = repo.Begin(1, tracked)!;
+            var b = repo.Begin(2, tracked)!;
+            if (reverse) Assert.True(repo.Publish(2, b.Token, record, []));
+            Assert.True(repo.Publish(1, a.Token, record, []));
+            if (!reverse) Assert.True(repo.Publish(2, b.Token, record, []));
+            Assert.Equal(0, Assert.Single(events, e => e.Kind == "cache" && e.ClientPid == 1).ColdInFlight);
+            Assert.Equal(1, Assert.Single(events, e => e.Kind == "cache" && e.ClientPid == 2).ColdInFlight);
+            Assert.Null(repo.Begin(2, After(view, a)));
+            Assert.Equal("client", Assert.Single(events, e => e.Kind == "bypass").PreloadDetail);
+            Assert.NotNull(repo.Begin(1, After(view, a)));
+            Assert.NotNull(repo.Begin(2, After(view, b)));
+            Assert.Null(repo.Begin(1, After(view, a)));
+            Assert.Null(repo.Begin(2, After(view, b)));
+        }, events.Add);
+    }
+
+    [Theory]
+    [InlineData(false, "worktree")]
+    [InlineData(true, "rules")]
+    public void OneChangeRevokesPublishedAndInFlightHandoffs(bool rules, string reason)
+    {
+        var events = new List<ActivityEntry>();
+        WithPreload((repo, view, tracked, record) =>
+        {
+            var a = repo.Begin(1, tracked)!;
+            var b = repo.Begin(2, tracked)!;
+            Assert.True(repo.Publish(1, a.Token, record, []));
+            repo.ApplyChanges(new(false, rules, [new("scope", ChangeKind.Removed)]));
+            Assert.True(repo.Publish(2, b.Token, record, []));
+            Assert.Null(repo.Begin(2, After(view, b)));
+            Assert.Null(repo.Begin(1, After(view, a)));
+            Assert.Equal(reason, Assert.Single(events, e => e.Kind == "bypass").PreloadDetail);
+        }, events.Add);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ColdPreloadTransfersOnceWithoutChangingViewKeys(bool pair) =>

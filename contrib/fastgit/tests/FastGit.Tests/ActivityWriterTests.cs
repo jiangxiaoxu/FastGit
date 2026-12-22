@@ -47,18 +47,46 @@ public sealed class ActivityWriterTests
     }
 
     [Fact]
-    public async Task AFailedSaveDoesNotStopTheNextRecord()
+    public async Task FailedSavesAndOverflowsAreReportedOnceOnTheNextSuccessfulRecord()
     {
-        var saved = new TaskCompletionSource<ActivityEntry>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var first = new ActivityEntry("cache", "tracked", 0, "cold fill");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var saved = new List<ActivityEntry>();
+        var first = new ActivityEntry("cache", "tracked", 0, "cold fill") { SampleDrops = 3 };
+        var second = new ActivityEntry("reject", "tracked", 0, "stale fill") { SampleDrops = 5 };
         var next = new ActivityEntry("invalidate", "watch", 0, "cache cleared");
+        var last = new ActivityEntry("cache", "directory", 0, "cold fill");
         using var writer = new ActivityWriter(entry =>
         {
-            if (entry == first) throw new IOException();
-            saved.SetResult(entry);
-        });
+            if (entry == first)
+            {
+                entered.SetResult();
+                release.Wait();
+                throw new IOException();
+            }
+            if (entry == second) throw new IOException();
+            saved.Add(entry);
+            if (entry == last) drained.SetResult();
+        }, capacity: 3);
+
         writer.Enqueue(first);
-        writer.Enqueue(next);
-        Assert.Same(next, await saved.Task.WaitAsync(Timeout));
+        try
+        {
+            await entered.Task.WaitAsync(Timeout);
+            writer.Enqueue(second);
+            writer.Enqueue(next);
+            writer.Enqueue(last);
+            writer.Enqueue(new ActivityEntry("reject", "publish", 0, "stale fill") { SampleDrops = 7 });
+        }
+        finally { release.Set(); }
+
+        await drained.Task.WaitAsync(Timeout);
+        Assert.Equal([next, last], saved);
+        Assert.Equal(2, second.QueueDrops);
+        Assert.Equal(3, next.QueueDrops);
+        Assert.Equal(15, next.SampleDrops);
+        Assert.Null(last.QueueDrops);
+        Assert.Null(last.SampleDrops);
     }
 }

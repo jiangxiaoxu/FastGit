@@ -134,7 +134,7 @@ function Get-WriterBaseline([switch]$Empty) {
 		$clean = 1
 	}
 	$read = Invoke-Program $git $list
-	$before = Get-Stats
+	$before = Get-Stats -Wait
 	if ($read.Stdout.Length -or $read.Stderr.Length -or !$before.watching -or
 		$before.indexEntries -ne $total -or
 		($before.journal -and $before.cleanEntries -ne $clean)) {
@@ -163,7 +163,22 @@ function Test-UntrackedHints([switch]$Empty) {
 			throw 'Expected only d/old while priming the untracked cache'
 		}
 	}
+	if (!$Empty) {
+		# Even a scoped first read now seeds the full worktree. Leave
+		# both d/ entries stat-dirty under the frozen FSMonitor bits so
+		# only anchor can be certified before the 4 MiB + 1 hint test.
+		foreach ($name in 'd/f', 'd/g') {
+			[File]::SetLastWriteTimeUtc("$repo/$name", $old.AddMinutes(-1))
+		}
+	}
 	$before = Get-WriterBaseline -Empty:$Empty
+	if (!$Empty) {
+		# Restore the indexed stat before commit refreshes it. A stat-only
+		# refresh would clear the frozen FSMN bits needed by scoped add.
+		foreach ($name in 'd/f', 'd/g') {
+			[File]::SetLastWriteTimeUtc("$repo/$name", $old)
+		}
+	}
 	[File]::WriteAllText("$repo/d/new", 'new')
 	$status = '--no-optional-locks', 'status', '--porcelain'
 	if ((Get-NativeText $status) -cne "?? d/old`n") {
@@ -372,7 +387,7 @@ function Test-DelayedPathspec([string]$Verb, [string]$GitDir = "$repo/.git",
 			[File]::WriteAllText("$repo/.git", "gitdir: $Other`n")
 			$bytes = [File]::ReadAllBytes("$Other/index")
 			$null = Invoke-Program $git @('ls-files', '-mz')
-			$pending = Get-Stats
+			$pending = Get-Stats -Wait
 			if (!$pending.watching -or $pending.indexEntries -ne 1 -or
 				($pending.journal -and $pending.cleanEntries -ne 1)) {
 				throw 'Expected the other index to verify only keep'

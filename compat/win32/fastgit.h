@@ -3,6 +3,11 @@
 
 /* Eligible builtin in this process, with acceleration enabled. */
 extern int fastgit_active;
+/* Only the private, read-only worker has a rebuild key. The foreground
+ * process keeps its index binding and lock protocol even on a bypass. */
+extern const unsigned char *fastgit_rebuild_key;
+extern const wchar_t *fastgit_rebuild_root;
+extern int fastgit_rebuild_bypass;
 extern int fastgit_lfs_preview;
 extern int fastgit_writer_hints_enabled;
 extern char *fastgit_dirty_paths;
@@ -16,6 +21,35 @@ enum fastgit_cache_kind {
 	FASTGIT_DIRECTORY,
 	FASTGIT_SEED,
 	FASTGIT_LOOKUP
+};
+
+/* Same-build publish diagnostics only. Keep in sync with FillTiming in
+ * CacheProtocol.cs. Counts describe Git's work, never a cache decision. */
+enum fastgit_fill_mode {
+	FASTGIT_TRACKED_SERIAL = 1,
+	FASTGIT_TRACKED_DIRECT,
+	FASTGIT_TRACKED_FSCACHE,
+	FASTGIT_DIR_COLD,
+	FASTGIT_DIR_RESTORED,
+	FASTGIT_DIR_PARTIAL,
+	FASTGIT_DIR_SCOPE,
+	FASTGIT_DIR_UNTRACKED,
+	FASTGIT_DIR_NESTED,
+	FASTGIT_DIR_INVALID
+};
+
+enum fastgit_fill_flags {
+	FASTGIT_FILL_PRELOADED = 1,
+	FASTGIT_FILL_PREFETCH = 2,
+	FASTGIT_FILL_UNTRACKED = 4,
+	FASTGIT_FILL_NATIVE_UNTRACKED = 8
+};
+
+struct fastgit_fill {
+	uint64_t client_ns, git_ns;
+	uint32_t mode, flags, pathspec_items;
+	uint32_t checked, reused, reused_checks;
+	uint32_t prefetched, untracked_candidates, untracked_hits, untracked_nodes;
 };
 
 /* Borrowed until fastgit_cache_release(). A miss can still carry a
@@ -32,7 +66,8 @@ struct fastgit_view {
 	unsigned char token[16];
 	const char *root;
 	/* Local monotonic durations only. No shared epoch with the daemon. */
-	uint64_t client_start, git_ns;
+	uint64_t client_start;
+	struct fastgit_fill fill;
 };
 
 void fastgit_bind_index(struct index_state *istate, const char *path,
@@ -55,6 +90,13 @@ void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run);
 
 void fastgit_initialize(void);
+extern uint64_t fastgit_command_start;
+extern void (*fastgit_command_exit)(void);
+void fastgit_note_tracked(unsigned int hits, unsigned int checked);
+void fastgit_note_preload(unsigned int nr_lstat);
+void fastgit_note_refresh(unsigned int nr_lstat);
+void fastgit_note_directory(unsigned int visited, int restored);
+int fastgit_rebuild(struct repository *repo);
 int fastgit_runtime_path(wchar_t *path, DWORD capacity, const wchar_t *suffix);
 int fastgit_index_parent_id(const char *path, int len, FILE_ID_INFO *id, int *legacy);
 HANDLE fastgit_index_owner(const char *path);

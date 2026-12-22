@@ -682,7 +682,7 @@ function Test-StatusClean {
 	[File]::SetLastWriteTimeUtc("$repo/.gitattributes", [DateTime]::UnixEpoch.AddYears(51))
 	$null = Invoke-LfsGit @('update-index', '--refresh')
 	if (Invoke-LfsGit $status) { throw 'Expected a clean tree' }
-	$before = Get-Stats
+	$before = Get-Stats -Wait
 	if (!$before.running -or !$before.watching) {
 		throw "No active cache after the clean LFS status. $($before | ConvertTo-Json -Compress)"
 	}

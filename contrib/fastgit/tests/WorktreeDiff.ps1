@@ -30,7 +30,8 @@ function Invoke-Native([string[]]$Command) {
 
 function Read-Checked([string[]]$Command, [int]$Exit = 0, $Output = $null,
 	[int]$Checked = -1, [int]$Matched = $count, $Before = $null,
-	[switch]$Optional, [switch]$Refresh, [switch]$LengthError, [switch]$Cached) {
+	[switch]$Optional, [switch]$Refresh, [switch]$LengthError, [switch]$Cached, [switch]$Hot,
+	[switch]$EmptyBaseline) {
 	$query = if ($Optional) { $Command } else { @('--no-optional-locks') + $Command }
 	$bytes = [File]::ReadAllBytes($index)
 	$time = [File]::GetLastWriteTimeUtc($index)
@@ -75,11 +76,12 @@ function Read-Checked([string[]]$Command, [int]$Exit = 0, $Output = $null,
 		throw "$Command wrote $($writes.Count) indexes"
 	}
 	if (!$bundled) { return }
-	$after = Get-Stats
+	$bypass = Get-FastGitTraceValue $trace 'rebuild_bypass'
+	$after = Get-Stats -Wait:($null -ne $bypass)
 	$hits = Get-FastGitTraceValue $trace 'tracked/hits'
 	$direct = Get-FastGitTraceValue $trace 'tracked/checked'
 	if ($Cached) {
-		if ($null -ne $hits -or $null -ne $direct -or
+		if ($null -ne $bypass -or $null -ne $hits -or $null -ne $direct -or
 			$after.hits -ne $Before.hits -or $after.misses -ne $Before.misses) {
 			throw "A staged comparison requested worktree data for $Command"
 		}
@@ -89,22 +91,47 @@ function Read-Checked([string[]]$Command, [int]$Exit = 0, $Output = $null,
 		Assert-ReadContinuity $Before $after "$Command" -DeferredDelete
 	}
 	if (!$after.running -or !$after.watching) { throw "No active worktree watch for $Command" }
+	if ($null -ne $bypass) {
+		Assert-RebuildTrace $trace
+		# The first full scan belongs to the worker. Never accept a
+		# bypass for the second read or an expected incremental preload.
+		if ($Hot -or $EmptyBaseline -or ($Checked -ge 0 -and $Checked -lt $Matched) -or
+			!$after.rebuildsCompleted -or $after.rebuildsFailed -or (!$after.journal -and $after.cleanEntries) -or
+			($Before -and $Before.running -and ($after.pid -ne $Before.pid -or
+				$after.rebuildsCompleted -ne $Before.rebuildsCompleted + 1 -or
+				$after.trackedMisses -ne $Before.trackedMisses + 1))) {
+			throw "Unexpected tracked rebuild for $Command. $after"
+		}
+		return $after
+	}
+	# Without a journal or after a verified all-racy baseline, Git uses
+	# its native preload. Neither case should start another rebuild.
+	if (!$after.journal -or $EmptyBaseline) {
+		if ($null -ne $hits -or $null -ne $direct -or $after.cleanEntries -or
+			($EmptyBaseline -and (!$Before.running -or !$Before.watching -or $Before.cleanEntries -or
+				$Before.rebuilding -or $after.rebuilding -or $after.generation -ne $Before.generation -or
+				$after.trackedPublishes -ne $Before.trackedPublishes)) -or
+			($Before -and $Before.running -and ($after.trackedHits -ne $Before.trackedHits -or
+				$after.trackedMisses -ne $Before.trackedMisses + 1 -or
+				$after.rebuildsStarted -ne $Before.rebuildsStarted))) {
+			throw "Expected a native preload without tracked data for $Command. $after"
+		}
+		return $after
+	}
 	# The preload consumes only matching, ordinary stage-zero entries.
-	# With no journal, it must verify every one directly.
 	if ($null -eq $hits -or $null -eq $direct -or [int]$hits + [int]$direct -ne $Matched -or
-		(!$after.journal -and $hits) -or
-		($after.journal -and $Checked -ge 0 -and $direct -ne $Checked)) {
+		($Checked -ge 0 -and $direct -ne $Checked)) {
 		throw "Tracked preload for $Command checked $direct, reused $hits, expected $Checked of $Matched"
 	}
 	$after
 }
 
 function Assert-Diff([string[]]$Command, [int]$Checked, [int]$Matched = $count,
-	[int]$Exit = 0, $Output = $null, [int]$FirstChecked = -1, [switch]$Cached) {
+	[int]$Exit = 0, $Output = $null, [int]$FirstChecked = -1, [switch]$Cached, [switch]$EmptyBaseline) {
 	$before = if ($bundled) { Get-Stats }
-	$cold = Read-Checked $Command $Exit $Output $FirstChecked $Matched $before -Cached:$Cached
+	$cold = Read-Checked $Command $Exit $Output $FirstChecked $Matched $before -Cached:$Cached -EmptyBaseline:$EmptyBaseline
 	if (!$bundled -or $Cached) { return }
-	$hot = Read-Checked $Command $Exit $Output $Checked $Matched $cold -Cached:$Cached
+	$hot = Read-Checked $Command $Exit $Output $Checked $Matched $cold -Hot -EmptyBaseline:$EmptyBaseline
 	if ($cold.pid -ne $hot.pid -or $hot.overflows -ne $cold.overflows -or
 		($cold.journal -and $Checked -lt $Matched -and
 		 ($hot.trackedHits -ne $cold.trackedHits + 1 -or $hot.trackedMisses -ne $cold.trackedMisses))) {
@@ -194,6 +221,7 @@ function Test-WideDiff {
 			'commit', '-qm', 'base')
 
 		$ready = Read-Checked $tracked -Checked $count -Output ''
+		Assert-InitialRebuild $ready "$sandbox/worktree.jsonl"
 		if ($ready.journal -and ($ready.cleanEntries -ne $count -or !$ready.trackedPublishes)) {
 			throw "Expected a clean baseline for all $count tracked paths"
 		}
@@ -307,7 +335,7 @@ try {
 
 	$mtime = [File]::GetLastWriteTimeUtc($index)
 	[File]::SetLastWriteTimeUtc($index, $stamp)
-	Test-View { Assert-Diff $files $count }
+	Test-View { Assert-Diff $files $count -EmptyBaseline }
 	[File]::SetLastWriteTimeUtc($index, $mtime)
 
 	# A nonempty blob with zero stat fields must be checked on each read.

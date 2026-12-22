@@ -1,16 +1,21 @@
 #include "../../git-compat-util.h"
 #include "../../abspath.h"
 #include "../../config.h"
+#include "../../dir.h"
 #include "../../environment.h"
 #include "../../fsmonitor-settings.h"
 #include "../../hash.h"
 #include "../../lockfile.h"
 #include "../../path.h"
+#include "../../pathspec.h"
+#include "../../preload-index.h"
 #include "../../read-cache-ll.h"
 #include "../../repository.h"
+#include "../../setup.h"
 #include "../../strbuf.h"
 #include "../../trace.h"
 #include "../../trace2.h"
+#include "../../wt-status.h"
 #include "fastgit.h"
 #include "lazyload.h"
 
@@ -30,6 +35,14 @@ struct cache_reply {
 	uint64_t worktree_volume;
 };
 
+/* Same-build diagnostics only. A missing phase is distinct from zero work. */
+struct fastgit_command_activity {
+	uint64_t elapsed_ns, begin_ns, publish_ns;
+	int32_t tracked_hits, tracked_checked, preload_lstat, refresh_lstat;
+	int32_t directories_visited, directory_hit;
+};
+
+typedef void (__cdecl *activity_fn)(const char *, const struct fastgit_command_activity *);
 typedef int (__cdecl *prepare_fn)(const wchar_t *, int, const char **,
 				  int, const char **);
 typedef int (__cdecl *before_write_fn)(char *, int, const char *, const char *);
@@ -39,7 +52,7 @@ typedef int (__cdecl *begin_fn)(const char *, const char *, const char *,
 				const void *, int, struct cache_reply *);
 typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
 				  const void *, int, const void *, int,
-				  uint64_t, uint64_t);
+				  const struct fastgit_fill *);
 typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
@@ -61,6 +74,10 @@ static struct index_state *bound;
 static struct index_version version;
 static HANDLE index_read = INVALID_HANDLE_VALUE;
 int fastgit_active;
+const unsigned char *fastgit_rebuild_key;
+const wchar_t *fastgit_rebuild_root;
+int fastgit_rebuild_bypass;
+static int rebuilt_tracked, rebuilt_index_only;
 int fastgit_lfs_preview;
 int fastgit_writer_hints_enabled;
 /* Reserve the hint buffer only for writers. Leave a final NUL even
@@ -70,6 +87,69 @@ int fastgit_writer_hints_enabled;
  * full recheck ("/") in that case, so keep a writable empty list. */
 static char no_writer_hints[2];
 char *fastgit_dirty_paths = no_writer_hints;
+
+static DWORD command_thread;
+static HMODULE command_client;
+static const char *command_name;
+static int sample_requested;
+static struct fastgit_command_activity activity = {
+	.tracked_hits = -1, .tracked_checked = -1,
+	.preload_lstat = -1, .refresh_lstat = -1,
+	.directories_visited = -1, .directory_hit = -1
+};
+
+/* The main thread already aggregates Git's counters, even without Trace2. */
+static void add_activity_count(int32_t *count, unsigned int amount)
+{
+	unsigned int prior = *count < 0 ? 0 : *count;
+
+	if (fastgit_command_exit)
+		*count = amount > INT32_MAX - prior ? INT32_MAX : prior + amount;
+}
+
+void fastgit_note_tracked(unsigned int hits, unsigned int checked)
+{
+	add_activity_count(&activity.tracked_hits, hits);
+	add_activity_count(&activity.tracked_checked, checked);
+}
+
+void fastgit_note_preload(unsigned int nr_lstat)
+{
+	add_activity_count(&activity.preload_lstat, nr_lstat);
+}
+
+void fastgit_note_refresh(unsigned int nr_lstat)
+{
+	add_activity_count(&activity.refresh_lstat, nr_lstat);
+}
+
+void fastgit_note_directory(unsigned int visited, int restored)
+{
+	add_activity_count(&activity.directories_visited, visited);
+	if (fastgit_command_exit && (restored || visited))
+		activity.directory_hit = restored || activity.directory_hit == 1;
+}
+
+static void finish_activity(void)
+{
+	int saved_errno = errno;
+	DWORD error = GetLastError();
+
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 48);
+	if (GetCurrentThreadId() != command_thread)
+		return;
+	fastgit_command_exit = NULL;
+	activity.elapsed_ns = getnanotime() - fastgit_command_start;
+	if (sample_requested || activity.elapsed_ns >= 500000000) {
+		activity_fn report = (activity_fn)(FARVOIDPROC)
+			GetProcAddress(command_client, "fastgit_command_activity_v1");
+
+		if (report)
+			report(command_name, &activity);
+	}
+	errno = saved_errno;
+	SetLastError(error);
+}
 
 static HANDLE index_event(const char *name)
 {
@@ -354,6 +434,120 @@ static HMODULE load_client(wchar_t *path, DWORD capacity)
 			      LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
+static void bind_cache(HMODULE module)
+{
+	index_digest = (digest_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_index_digest_v1");
+	cache_publish = (publish_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_cache_publish_v3");
+	cache_free = (free_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_cache_free_v1");
+	if (cache_publish && cache_free && index_digest)
+		cache_begin = (begin_fn)(FARVOIDPROC)
+			GetProcAddress(module, "fastgit_cache_begin_v3");
+}
+
+/* No command dispatch, refresh_index(), worktree diff, or optional lock.
+ * An automatic rebuild takes a real reader's stat key. A single zero
+ * requests the repository defaults for an explicit cache rebuild. */
+int fastgit_rebuild(struct repository *repo)
+{
+	static wchar_t path[MAX_LONG_PATH];
+	static wchar_t root[MAX_PATH];
+	static unsigned char key[33];
+	DWORD len;
+	struct repo_config_values *cfg;
+	HMODULE module;
+	prepare_fn prepare;
+	int defaults, size;
+
+	if (bypassed || use_optional_locks() || repo->fetch_if_missing ||
+	    GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE)
+		return 1;
+	size = read_in_full(0, key, sizeof(key));
+	defaults = size == 1 && !key[0];
+	if (!defaults && (size != 32 || key[0] != 2 || key[7] ||
+	    key[10] > SHOW_ALL_UNTRACKED_FILES || (key[8] && !key[10])))
+		return 1;
+	if (!SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN))
+		SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS);
+	module = load_client(path, ARRAY_SIZE(path));
+	if (!module)
+		return 1;
+	prepare = (prepare_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_prepare_v3");
+	if (!prepare || prepare(path, 0, NULL, 0, NULL) != 1)
+		return 1;
+	bind_cache(module);
+	if (!cache_begin)
+		return 1;
+
+	len = GetEnvironmentVariableW(L"FASTGIT_REBUILD_ROOT", root, ARRAY_SIZE(root));
+	if (len < 3 || len >= ARRAY_SIZE(root) ||
+	    !((root[1] == L':' && root[2] == L'\\') ||
+	      (root[0] == L'\\' && root[1] == L'\\')))
+		return 1;
+	fastgit_rebuild_root = root;
+	fastgit_rebuild_key = key;
+	fastgit_active = 1;
+	if (!defaults) {
+		git_config_push_parameter(key[6] ? "core.longpaths=true" : "core.longpaths=false");
+		git_config_push_parameter("core.wslcompat=false");
+	}
+	if (setup_git_directory(repo))
+		return 1;
+	setup_work_tree(repo);
+	prepare_repo_settings(repo);
+	repo->settings.command_requires_full_index = 0;
+	fsm_settings__set_disabled(repo);
+	repo_config(repo, git_default_config, NULL);
+	cfg = repo_config_values(repo);
+	if (cfg->apply_sparse_checkout || repo->compat_hash_algo)
+		return 1;
+	if (defaults) {
+		const char *value;
+		enum untracked_status_type mode = SHOW_NORMAL_UNTRACKED_FILES;
+
+		if (!repo_config_get_value(repo, "status.showuntrackedfiles", &value))
+			mode = wt_status_parse_untracked(value);
+		if (mode == SHOW_UNTRACKED_FILES_ERROR)
+			return 1;
+		key[10] = mode;
+		key[8] = mode && core_fscache;
+	} else {
+		/* Keep stat settings without forwarding arbitrary arguments. */
+		cfg->check_stat = key[1];
+		cfg->trust_ctime = key[2];
+		cfg->trust_executable_bit = key[3];
+		cfg->ignore_case = key[4];
+		cfg->has_symlinks = key[5];
+		core_fscache = key[8] || (cfg->ignore_case && !key[11]);
+	}
+	enable_fscache(0);
+	if (repo_read_index(repo) > 0 && fastgit_cache_enabled(repo->index)) {
+		fastgit_enable_status_preload(repo, key[10]);
+		preload_index(repo->index, NULL, 0);
+	}
+	/* Without a journal an NTFS directory ticket can still be valid.
+	 * Only an explicit index-only reply permits this second request.
+	 * A failed IPC call must never trigger a walk. */
+	if ((rebuilt_tracked || rebuilt_index_only) && key[10]) {
+		struct dir_struct dir = DIR_INIT;
+		struct pathspec ps = { 0 };
+		struct lock_file unlocked = LOCK_INIT;
+
+		if (key[10] == SHOW_NORMAL_UNTRACKED_FILES)
+			dir.flags = DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES;
+		dir.untracked = repo->index->untracked;
+		fastgit_enable_directory(&dir, repo->index, &unlocked);
+		setup_standard_excludes(&dir);
+		fill_directory(&dir, repo->index, &ps);
+		dir_clear(&dir);
+	}
+	disable_fscache();
+	return !(rebuilt_tracked || rebuilt_index_only);
+}
+
 int fastgit_prepare(int global_argc, const char **global_argv,
 		    int argc, const char **argv, int allow_client)
 {
@@ -423,16 +617,12 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 	if (reader && prepare(path, 0, NULL, 0, NULL) != 1)
 		return -1;
 	if (reader || !strcmp(cmd, "update-index")) {
-		/* The cache never sees the command, arguments or output streams. */
-		index_digest = (digest_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_index_digest_v1");
-		cache_publish = (publish_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_publish_v2");
-		cache_free = (free_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_free_v1");
-		if (cache_publish && cache_free && index_digest)
-			cache_begin = (begin_fn)(FARVOIDPROC)
-				GetProcAddress(module, "fastgit_cache_begin_v2");
+		bind_cache(module);
+		/* Exit samples use only the constant from candidate_name().
+		 * Neither management commands nor the worker enter here. */
+		command_name = cmd;
+		command_client = module;
+		command_thread = GetCurrentThreadId();
 	}
 	if (reader) {
 		if (index_query)
@@ -541,8 +731,19 @@ int fastgit_verify_index(const struct index_state *istate, int fd)
 
 int fastgit_cache_enabled(struct index_state *istate)
 {
-	return istate && bound == istate && istate->initialized &&
+	return !fastgit_rebuild_bypass && istate && bound == istate && istate->initialized &&
 		!istate->split_index && !istate->sparse_index;
+}
+
+static void bypass_rebuild(struct repository *repo, int partial)
+{
+	/* Preserve index verification and the writer's lock protocol. A
+	 * late refusal cannot undo work done before the monitoring gap. */
+	fastgit_rebuild_bypass = 1;
+	fastgit_active = fastgit_lfs_preview = 0;
+	sample_requested = 1;
+	trace2_data_intmax("fastgit", repo,
+			   partial ? "rebuild_transition" : "rebuild_bypass", 1);
 }
 
 static int read_view(struct repository *repo, const struct index_version *v,
@@ -550,15 +751,38 @@ static int read_view(struct repository *repo, const struct index_version *v,
 		     struct fastgit_view *view)
 {
 	const char *root = repo_get_work_tree(repo);
+	const char *git_dir, *common_dir, *index_file;
 	struct cache_reply reply = { 0 };
+	uint64_t start;
 	int saved_errno = errno;
-	int ok = 0;
+	int result, ok = 0;
 
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct index_version) == 88);
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 48);
-	if (!root || key_len > INT_MAX ||
-	    !cache_begin(root, repo_get_git_dir(repo), repo_get_common_dir(repo),
-			 repo_get_index_file(repo), v, kind, key, key_len, &reply))
+	if (fastgit_rebuild_bypass || !root || key_len > INT_MAX)
+		goto done;
+	if (fastgit_rebuild_key && fastgit_rebuild_key[0] && kind == FASTGIT_TRACKED &&
+	    (key_len != 32 || memcmp(key, fastgit_rebuild_key, key_len)))
+		goto done;
+	git_dir = repo_get_git_dir(repo);
+	common_dir = repo_get_common_dir(repo);
+	index_file = repo_get_index_file(repo);
+	start = getnanotime();
+	result = cache_begin(root, git_dir, common_dir, index_file, v,
+			     kind | (fastgit_rebuild_key ? 0x100 : 0),
+			     key, key_len, &reply);
+	if (command_client) {
+		activity.begin_ns += getnanotime() - start;
+		fastgit_command_exit = finish_activity;
+		if (result == 2)
+			sample_requested = 1;
+	}
+	if (result == -2 && fastgit_rebuild_key && kind == FASTGIT_TRACKED) {
+		rebuilt_index_only = 1;
+	} else if (result == -1 || result == -3) {
+		bypass_rebuild(repo, result == -3);
+	}
+	if (result != 1 && result != 2)
 		goto done;
 	if ((unsigned int)reply.len > 64 * 1024 * 1024 ||
 	    (unsigned int)reply.dirty_len > 16 * 1024 * 1024 ||
@@ -599,10 +823,10 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	trace2_region_leave("fastgit", phase, istate->repo);
 	if (!ok)
 		return 0;
-	if (kind == FASTGIT_DIRECTORY && view->dirty_len)
+	if (kind != FASTGIT_TRACKED && view->dirty_len)
 		trace2_data_intmax("fastgit", istate->repo, "directory/dirty_bytes", view->dirty_len);
 	view->client_start = getnanotime();
-	view->git_ns = 0;
+	memset(&view->fill, 0, sizeof(view->fill));
 	return 1;
 }
 
@@ -611,22 +835,35 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 {
 	const char *phase = view->kind == FASTGIT_TRACKED ? "tracked-publish" : "directory-publish";
 	int saved_errno = errno;
-	uint64_t client_ns = getnanotime() - view->client_start;
+	struct fastgit_fill *fill = &view->fill;
 	int accepted;
 
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_fill) == 56);
+	fill->client_ns = getnanotime() - view->client_start;
 	trace2_region_enter("fastgit", phase, NULL);
-	accepted = len <= INT_MAX && extra_len <= INT_MAX &&
-		cache_publish(view->root, view->token, data, len, extra, extra_len,
-			      client_ns, view->git_ns);
+	accepted = 0;
+	if (!fastgit_rebuild_bypass && len <= INT_MAX && extra_len <= INT_MAX) {
+		uint64_t start = getnanotime();
+		int result = cache_publish(view->root, view->token, data, len,
+					   extra, extra_len, fill);
+
+		if (fastgit_command_exit)
+			activity.publish_ns += getnanotime() - start;
+		if (result == -1)
+			bypass_rebuild(NULL, 1);
+		accepted = result == 1;
+	}
+	if (fastgit_rebuild_key && view->kind == FASTGIT_TRACKED)
+		rebuilt_tracked = accepted;
 	trace2_region_leave("fastgit", phase, NULL);
-	if (view->git_ns <= client_ns) {
+	if (fill->git_ns <= fill->client_ns) {
 		const char *git = view->kind == FASTGIT_TRACKED ?
 			"tracked/git_us" : "directory/git_us";
 		const char *client = view->kind == FASTGIT_TRACKED ?
 			"tracked/fastgit_client_us" : "directory/fastgit_client_us";
 
-		trace2_data_intmax("fastgit", NULL, git, view->git_ns / 1000);
-		trace2_data_intmax("fastgit", NULL, client, (client_ns - view->git_ns) / 1000);
+		trace2_data_intmax("fastgit", NULL, git, fill->git_ns / 1000);
+		trace2_data_intmax("fastgit", NULL, client, (fill->client_ns - fill->git_ns) / 1000);
 	}
 	errno = saved_errno;
 	return accepted;

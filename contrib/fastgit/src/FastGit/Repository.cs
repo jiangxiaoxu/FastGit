@@ -3,9 +3,10 @@ using System.Diagnostics;
 
 namespace FastGit;
 
-// One consumer per worktree. No Git process, filter, formatter or index
-// writer runs here. The foreground Git can always finish without a reply.
-internal sealed partial class Repository(string root, Action<ActivityEntry>? log = null) : IDisposable
+// One consumer per worktree owns all evidence and publication decisions.
+// The foreground Git can always finish without a reply.
+internal sealed partial class Repository(string root, Action<ActivityEntry>? log = null,
+    Service.Rebuild? rebuild = null) : IDisposable
 {
     private readonly CacheFills fills = new();
     private readonly DirectoryCache directories = new();
@@ -16,20 +17,25 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     private IndexVersion version;
     private TrackedCache? tracked;
     private string? statKey;
-    private bool checkIndex;
-    private (Guid Token, int Pid, long Generation, bool Published) preload;
+    private bool checkIndex, emptyBaseline;
+    private CacheRequest? lastTracked;
 
     private static bool Unavailable(Exception e) => e is IOException or Win32Exception or
         UnauthorizedAccessException or NotSupportedException or InvalidDataException or
         ArgumentException or OverflowException;
 
-    public CacheReply? Begin(int pid, CacheRequest request)
+    public CacheReply? Begin(int pid, CacheRequest request, bool worker = false)
     {
         long start = Stopwatch.GetTimestamp();
         long? issued = null;
         try
         {
             if (pid <= 0 || request.Root != root) return null;
+            if (worker)
+            {
+                if (rebuild?.Accepts(pid, request) != true) return null;
+            }
+            else if (rebuild?.Active == true) return rebuild.Bypass();
             var target = new RepositoryLayout(root, request.GitDir, request.CommonDir,
                 request.IndexPath, request.Version.HashLength);
             bool probe = request.Kind == CacheKind.Lookup;
@@ -44,12 +50,21 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     target.IndexPath != IndexLock.DefaultIndex(root)) return null;
                 Reset("repository layout changed");
             }
+            bool foreground = !worker && rebuild != null && request.Kind == CacheKind.Tracked;
+            if (foreground) lastTracked = request;
             if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin, pid))
             {
                 // A late reader may still name the index used before a
                 // .git file changed. Do not reattach it after the reset.
+                if (rebuild?.Active == true) return worker ? null : rebuild.Bypass();
                 if (probe || target.IndexPath != IndexLock.DefaultIndex(root)) return null;
             }
+            // Git already has its index. Start the watch and read the
+            // cold index after this reader exits, even for a pure listing.
+            if (!worker && rebuild != null && watch == null &&
+                request.Kind is CacheKind.Tracked or CacheKind.Seed)
+                return QueueRebuild(pid, request, lastInvalidation is "idle timeout" or "cache cleared" or
+                    "snapshot expired" ? lastInvalidation : "cold cache");
             if (watch == null) StartWatching(target);
 
             if (probe)
@@ -68,7 +83,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             Span<byte> primary = stackalloc byte[CacheProtocol.KeySize];
             request.Key.AsSpan(0, primary.Length).CopyTo(primary);
             bool batch = request.Kind == CacheKind.Tracked && primary[8] == 1;
-            if (batch) primary[8] = 0;
+            // Keep the exact-name flag in byte 9. Direct Win32 and
+            // FSCache readers can share the same bitmap for ASCII paths.
+            bool win32Names = request.Kind == CacheKind.Tracked && primary[11] == 1;
+            if (request.Kind == CacheKind.Tracked) primary[8] = primary[10] = primary[11] = 0;
             string key = Convert.ToHexString(primary);
             byte[]? data;
             byte[] dirty = [];
@@ -82,15 +100,33 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                         watch.RootIdentity.Volume != version.Id.Volume)
                     {
                         trackedMisses++;
+                        if (worker) rebuild!.IndexOnly = true;
                         BypassOnce(Bypass.Tracked, "tracked",
                             watch.HasJournal ? "volume mismatch" : "journal unavailable", pid);
+                        return worker ? CacheReply.IndexOnly : null;
+                    }
+                    if (!win32Names && statKey == key && tracked != null)
+                    {
+                        int removed = tracked.RequireGitSpelling();
+                        if (removed != 0) Invalidation("tracked", "stat settings changed", removed, 0);
+                    }
+                    if (foreground && statKey == key && emptyBaseline)
+                    {
+                        // All entries were dirty or ineligible. Do not
+                        // repeat the cold verification in the caller.
+                        trackedMisses++;
                         return null;
                     }
+                    if (foreground && (statKey != key || tracked is not { Count: > 0 }))
+                        return QueueRebuild(pid, request, statKey == null ? "cold cache" :
+                            statKey == key ? "no clean entries" : "stat settings changed");
                     if (statKey != key)
                     {
                         if (tracked is { Count: > 0 })
                             Invalidation("tracked", "stat settings changed", tracked.Count, 0);
                         fills.Drop(CacheKind.Tracked);
+                        RevokePreloads("settings");
+                        emptyBaseline = false;
                         tracked = new(index!);
                         statKey = key;
                     }
@@ -111,23 +147,26 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     var prior = request.PreloadToken;
                     if (prior != default)
                     {
-                        if (preload != (prior, pid, generation, true))
+                        if (TakePreload(prior, pid) is { } detail)
                         {
-                            BypassOnce(Bypass.Preload, "directory", "preload rejected", pid);
+                            BypassOnce(Bypass.Preload, "directory", "preload rejected", pid, detail);
                             return null;
                         }
                         bypassed &= ~Bypass.Preload;
-                        preload = default;
                     }
                     // Prefer a complete result before encoding any dirty
                     // paths. Borrowing never retires changes in either view.
                     data = request.DirectoryPair ? directories.GetClean(key) : null;
-                    if (data == null && request.DirectoryPair && directories.GetClean(
-                        Convert.ToHexString(request.Key.AsSpan(CacheProtocol.KeySize,
-                            CacheProtocol.KeySize))) is { } borrowed)
+                    if (data == null && request.DirectoryPair)
                     {
-                        directoryHits++;
-                        return new(default, true, refs, borrowed, []);
+                        string alternate = Convert.ToHexString(request.Key.AsSpan(CacheProtocol.KeySize,
+                            CacheProtocol.KeySize));
+                        if (directories.GetClean(alternate) is { } borrowed)
+                        {
+                            directoryHits++;
+                            return new(default, true, refs, borrowed, [],
+                                Job: rebuild?.TakeSample(request.Kind, alternate) ?? default);
+                        }
                     }
                     data ??= directories.Get(key, out dirty);
                     if (data == null) directoryMisses++;
@@ -141,9 +180,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     return null;
             }
             issued = Stopwatch.GetTimestamp();
-            var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null, issued);
-            if (batch && data == null) preload = (token, pid, generation, false);
-            return new(token, data != null, refs, data ?? [], dirty);
+            var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null, issued, win32Names);
+            if (batch && data == null) StartPreload(token, pid, issued.Value);
+            return new(token, data != null, refs, data ?? [], dirty,
+                Job: data == null ? default : rebuild?.TakeSample(request.Kind, key) ?? default);
         }
         catch (Exception e) when (Unavailable(e))
         {
@@ -154,15 +194,50 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         finally
         {
             var elapsed = Stopwatch.GetElapsedTime(start, issued ?? Stopwatch.GetTimestamp());
-            if (elapsed.TotalMilliseconds >= ActivityEntry.SlowMs)
+            // A queued index seed runs entirely in the daemon. Its time
+            // belongs on the rebuild row, not a second client request.
+            if (elapsed.TotalMilliseconds >= ActivityEntry.SlowMs && !(worker && request.Kind == CacheKind.Seed))
                 Record(pid, request.Kind, elapsed, "slow request");
         }
+    }
+
+    private CacheReply QueueRebuild(int pid, CacheRequest request, string cause)
+    {
+        // An old reader must never publish into a replacement baseline.
+        fills.Clear();
+        RevokePreloads("reset");
+        rebuild!.Queue(pid, request, cause);
+        return rebuild.Bypass();
+    }
+
+    internal bool ValidateRebuild()
+    {
+        try
+        {
+            // A final drain also catches edits made while the directory
+            // walk was running. ReadIndex retains only unchanged slots.
+            // Where tracked certification is unavailable, retain the
+            // independently verified index and the NTFS directory watch.
+            return watch != null && layout != null && index != null &&
+                (tracked != null || rebuild?.IndexOnly == true) &&
+                Drain(WatchRead.Background) && ReadIndex(layout, null, out _);
+        }
+        catch (Exception e) when (Unavailable(e)) { return false; }
+    }
+
+    internal void RejectRebuild() => Reset("background rebuild failed");
+
+    internal void CancelFill(int pid, Guid token)
+    {
+        if (fills.Cancel(pid, token)) preloads.Remove(token);
     }
 
     public bool Publish(int pid, Guid token, byte[] data, byte[] extra, FillTiming timing = default)
     {
         long publishing = Stopwatch.GetTimestamp();
         var pending = fills.Pending(pid, token);
+        bool worker = rebuild?.Pid == pid;
+        if (rebuild?.Active == true && !worker) return false;
         bool accepted = false;
         string source = "publish", reason = "stale fill";
         int? dropped = null;
@@ -187,10 +262,13 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 reason = "tracked data rejected";
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
-                    (extra.Length == 0 ? data.Length == 0 : !ticket.Hit) ||
-                    !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload))
+                    (extra.Length == 0 ? data.Length == 0 && (!worker || ticket.Hit) : !ticket.Hit) ||
+                    !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload, win32Names: ticket.Win32Names))
                     return false;
-                if (preload.Token == token) preload.Published = true;
+                if (ticket.Preload && preloads.TryGetValue(token, out var preload) &&
+                    preload.Revoked == null) preload.Published = true;
+                if (worker) rebuild!.Published = true;
+                emptyBaseline = worker && tracked.Count == 0 && delta.Count == 0;
                 trackedPublishes++;
             }
             else
@@ -227,6 +305,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     return false;
                 }
                 if (!directories.Put(ticket.Key, data, delta)) return false;
+                if (worker) rebuild!.SampleDirectory = ticket.Key;
+                else if (rebuild?.SampleDirectory == ticket.Key) rebuild.SampleDirectory = null;
                 fills.PublishedDirectory(ticket);
                 directoryPublishes++;
             }
@@ -236,7 +316,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             var elapsed = Stopwatch.GetElapsedTime(ticket.Start);
             if (!ticket.Hit || elapsed.TotalMilliseconds >= ActivityEntry.SlowMs)
                 Record(pid, ticket.Kind, elapsed, ticket.Hit ? "partial fill" : "cold fill",
-                    timing, Stopwatch.GetElapsedTime(ticket.Start, publishing));
+                    timing, Stopwatch.GetElapsedTime(ticket.Start, publishing), ticket.ColdInFlight);
             return true;
         }
         catch (Exception e) when (Unavailable(e))
@@ -247,7 +327,14 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         }
         finally
         {
-            if (!accepted) Rejected(pid, source, reason, dropped, pending, publishing, timing);
+            if (!accepted)
+            {
+                // An early rejection may not have reached Take.
+                if (pending != null) fills.Cancel(pid, token);
+                if (pending is { Preload: true } && preloads.TryGetValue(token, out var preload))
+                    preload.Revoked ??= "rejected";
+                Rejected(pid, source, reason, dropped, pending, publishing, timing);
+            }
         }
     }
 
@@ -265,7 +352,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
 
     private void DropDirectories()
     {
-        preload = default;
+        if (rebuild != null) rebuild.SampleDirectory = null;
+        RevokePreloads("rules");
         directories.Clear();
         rules.Clear();
         fills.Drop(CacheKind.Directory);
@@ -273,6 +361,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
 
     private void Reset(string reason, GapContext? gap = null, int? cleanBefore = null)
     {
+        rebuild?.ClearSample();
         if (watch != null)
         {
             if (reason != "stopped")
@@ -284,12 +373,13 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         }
         warmJournal = false;
         fills.Clear();
+        RevokePreloads("reset");
         DropDirectories();
         if (index != null) lastIndexCount = index.Entries.Length;
         index = spare = null;
         tracked = null;
         statKey = null;
-        checkIndex = false;
+        emptyBaseline = checkIndex = false;
         layout = null;
         observedAt = null;
     }

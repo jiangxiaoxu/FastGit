@@ -15,13 +15,13 @@ internal sealed class LfsCleanCache : IDisposable
     private long sweepAt;
     internal bool HasEntries => entries.Count != 0;
 
-    private sealed class Entry(FileIdentity id, long length, int pid, LfsReadLease lease)
+    private sealed class Entry(FileIdentity id, long length, int pid, ReadLease lease)
     {
         internal readonly FileIdentity Id = id;
         internal readonly long Length = length;
         internal int Pid = pid;
         internal Guid Ticket = Guid.NewGuid();
-        internal readonly LfsReadLease Lease = lease;
+        internal readonly ReadLease Lease = lease;
         internal readonly long Expires = Environment.TickCount64 + LifetimeMs;
         internal Media? Object;
     }
@@ -29,7 +29,7 @@ internal sealed class LfsCleanCache : IDisposable
     // Several source paths can reference the same object. Retain its
     // observation only until the last such source is evicted.
     private sealed record Media(string Path, FileIdentity Id, long Length,
-        byte[] Proof, LfsReadLease Lease)
+        byte[] Proof, ReadLease Lease)
     {
         internal int Users = 1;
         internal bool Valid => FileIdentity.At(Path) == Id && Lease.Valid;
@@ -81,7 +81,7 @@ internal sealed class LfsCleanCache : IDisposable
             return current;
         }
         var id = Identity(proof[32..]);
-        var lease = LfsReadLease.TryOpen(path, id, length);
+        var lease = ReadLease.TryOpen(path, id, length);
         if (lease == null) return null;
         try
         {
@@ -164,7 +164,7 @@ internal sealed class LfsCleanCache : IDisposable
             Remove(path, entry);
         }
         if (!allowFill || ticket != default || entries.Count >= Capacity) return null;
-        var lease = LfsReadLease.TryOpen(full, id, length);
+        var lease = ReadLease.TryOpen(full, id, length);
         if (lease == null) return null;
         try
         {

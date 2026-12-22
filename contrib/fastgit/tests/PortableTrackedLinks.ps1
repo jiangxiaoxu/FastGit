@@ -35,18 +35,18 @@ function Read-Candidate([string]$Step, [string[]]$Command) {
 	Assert-Index "FastGit $Step"
 	[pscustomobject]@{
 		Step = $Step
+		Trace = $trace
 		Command = $Command
 		Actual = $actual
 		Hits = Get-FastGitTraceValue $trace 'tracked/hits'
 		Checked = Get-FastGitTraceValue $trace 'tracked/checked'
-		FSCache = Get-FastGitTraceValue $trace 'tracked/fscache'
 	}
 }
 
 function Assert-Read($Read, [string]$Pattern) {
 	$expected = Invoke-Program $Git $Read.Command -Environment @{ GIT_TEST_PRELOAD_INDEX = '1' }
 	Assert-Index "Git $($Read.Step)"
-	$context = "$($Read.Step) on $format, hits=$($Read.Hits), checked=$($Read.Checked), fscache=$($Read.FSCache)"
+	$context = "$($Read.Step) on $format, hits=$($Read.Hits), checked=$($Read.Checked)"
 	Assert-ProgramEqual $Read.Actual $expected $context
 	$text = [Text.Encoding]::UTF8.GetString($expected.Stdout)
 	if ($text -cnotmatch $Pattern) { throw "Unexpected Git output for $context. [$text]" }
@@ -79,10 +79,16 @@ function Test-LongLeaf([string]$Repo) {
 	$initial = [File]::ReadAllBytes($index)
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 	$short = @('-c', 'core.longpaths=false') + $status
-	Assert-Read (Read-Candidate long-cold $short) '\A\z'
+	$cold = Read-Candidate long-cold $short
+	Assert-Read $cold '\A\z'
+	$before = Get-Stats -Wait
+	Assert-InitialRebuild $before $cold.Trace
+	Assert-Index 'Long leaf rebuild'
 	$hot = Read-Candidate long-hot $short
 	Assert-Read $hot '\A\z'
-	if ((Get-Stats).journal -and ($hot.Hits -ne 1 -or $hot.Checked -ne 1)) {
+	$after = Get-Stats
+	if (!$after.running -or $after.pid -ne $before.pid -or $after.overflows -ne $before.overflows -or
+		($before.journal -and ($before.cleanEntries -ne 1 -or $hot.Hits -ne 1 -or $hot.Checked -ne 1))) {
 		throw "Expected only anchor.txt to be reusable next to the long name on $format"
 	}
 }
@@ -112,7 +118,10 @@ try {
 		[File]::SetLastWriteTimeUtc($writer.SafeFileHandle, $old)
 		$cold = Read-Candidate cold $status
 		Assert-Read $cold '\A\z'
-		$before = Get-Stats
+		# The same external handle must span the entire background scan.
+		$before = Get-Stats -Wait
+		Assert-InitialRebuild $before $cold.Trace
+		Assert-Index 'Hard link rebuild'
 		if (!$before.running -or !$before.watching -or $before.indexEntries -ne 2) {
 			throw "Missing tracked watch on $format. $($before | ConvertTo-Json -Compress)"
 		}
@@ -138,14 +147,19 @@ try {
 		Write-Output "Skipping tracked reuse assertions on $format. No USN journal. $($before.lastGap)"
 		return
 	}
-	if ($cold.FSCache -ne 2 -or $before.cleanEntries -ne 1) {
-		throw "Expected two FSCache checks and one reusable file on $format. Checked=$($cold.FSCache), clean=$($before.cleanEntries)"
+	$after = Get-Stats
+	if (!$after.running -or $after.pid -ne $before.pid -or $after.overflows -ne $before.overflows -or
+		$before.cleanEntries -ne 1) {
+		throw "Expected one reusable file on the same watch on $format. $before $after"
 	}
 	foreach ($read in $listing, $warm, $direct) {
 		if ($read.Hits -ne 1 -or $read.Checked -ne 1) {
 			throw "$($read.Step) on $format should reuse only anchor.txt. Hits=$($read.Hits), checked=$($read.Checked). $((Get-Stats) | ConvertTo-Json -Compress)"
 		}
 	}
+	$null = Invoke-Program $Exe @('self', 'stop')
+	# The open writer can revoke the directory handoff after the tracked scan.
+	Assert-RebuildPreload $before $cold.Trace 2 -TrackedOnly
 	Write-Host "Tracked hard link, long leaf and single-link reuse passed on $format."
 } finally {
 	Remove-TestSandbox @($repo, "$sandbox/long")

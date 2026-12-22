@@ -449,7 +449,11 @@ try {
 	$null = Invoke-Native @('commit', '-qm', 'base')
 	$null = Invoke-Native @('branch', 'old')
 	Assert-Query 'baseline listing' $stage
-	$before = Get-Stats
+	$before = Get-Stats -Wait
+	if ($before.rebuildsCompleted -ne 1 -or $before.indexEntries -ne 27 -or
+		$before.cleanEntries -or $before.directoryViews -or $before.trackedMisses -or $before.directoryMisses) {
+		throw "A cold stage listing must seed only the index. $before"
+	}
 	[IO.File]::WriteAllText($tracked, "listed only`n")
 	$null = Invoke-Program $client @('add', '--', 'tracked.txt')
 	Assert-Query 'index-only update' $stage -Before $before -IndexChanged
@@ -461,6 +465,7 @@ try {
 	}
 	$null = Invoke-Native @('checkout', 'HEAD', '--', 'tracked.txt')
 	Assert-Query 'baseline' $all '^$'
+	$null = Get-Stats -Wait
 	Assert-Query 'restored listing' $stage -AfterStatus
 	$before = Get-Stats
 	$null = Invoke-Native @('update-ref',

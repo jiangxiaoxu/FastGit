@@ -74,7 +74,7 @@ function Assert-ReusedData([string[]]$Seed, [string[]]$Query, [switch]$Different
 	}
 	Invoke-MonitoredTrial {
 		Assert-NativeStatus $Seed $First
-		if ($bundled) { $before = Get-Stats }
+		if ($bundled) { $before = Get-Stats -Wait }
 		$trace = Assert-NativeStatus $Query $expected -PassThru
 		if (!$bundled) { return }
 		$after = Get-Stats

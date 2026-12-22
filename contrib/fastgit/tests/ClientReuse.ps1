@@ -82,10 +82,14 @@ function Assert-Shared(
 	} elseif (!$othersOnly) {
 		# Each caller still checks the dirty file. A different output
 		# format or language does not invalidate the clean neighbors.
-		$valid = $valid -and (Get-FastGitTraceValue $trace 'tracked/checked') -gt 0
+		$checked = Get-FastGitTraceValue $trace 'tracked/checked'
+		$hits = Get-FastGitTraceValue $trace 'tracked/hits'
 		if ($after.journal) {
-			$valid = $valid -and $after.trackedHits -gt $before.trackedHits -and
-				(Get-FastGitTraceValue $trace 'tracked/hits') -gt 0
+			$valid = $valid -and $checked -gt 0 -and $hits -gt 0 -and
+				$after.trackedHits -gt $before.trackedHits
+		} else {
+			$valid = $valid -and $null -eq $checked -and $null -eq $hits -and
+				!$after.cleanEntries -and $after.trackedHits -eq $before.trackedHits
 		}
 	}
 	if ($othersOnly -or $Command -contains 'status') {

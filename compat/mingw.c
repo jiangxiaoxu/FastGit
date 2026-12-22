@@ -20,6 +20,10 @@
 #include "win32.h"
 #include "win32/exit-process.h"
 #include "win32/fscache.h"
+#ifdef WITH_FASTGIT
+#include "trace.h"
+#include "win32/fastgit.h"
+#endif
 #include "win32/lazyload.h"
 #include "win32/wsl.h"
 #include "wrapper.h"
@@ -1446,6 +1450,20 @@ int mingw_chdir(const char *dirname)
 	if (xutftowcs_long_path(wdirname, dirname) < 0)
 		return -1;
 
+#ifdef WITH_FASTGIT
+	/* The private worker has one immutable worktree. Keep ordinary Git
+	 * discovery and ownership checks, but never pin its root as cwd. */
+	if (fastgit_rebuild_root) {
+		wchar_t full[MAX_PATH];
+		DWORD size = GetFullPathNameW(wdirname, ARRAY_SIZE(full), full, NULL);
+
+		if (size && size < ARRAY_SIZE(full) && !_wcsicmp(full, fastgit_rebuild_root))
+			return 0;
+		errno = EINVAL;
+		return -1;
+	}
+#endif
+
 	if (repo_has_symlinks(the_repository)) {
 		HANDLE hnd = CreateFileW(wdirname, 0,
 				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -1997,8 +2015,16 @@ realpath_failed:
 char *mingw_getcwd(char *pointer, int len)
 {
 	wchar_t cwd[MAX_PATH], wpointer[MAX_PATH];
-	DWORD ret = GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd);
+	DWORD ret;
 	HANDLE hnd;
+
+#ifdef WITH_FASTGIT
+	if (fastgit_rebuild_root) {
+		wcscpy(cwd, fastgit_rebuild_root);
+		ret = wcslen(cwd);
+	} else
+#endif
+		ret = GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd);
 
 	if (!ret || ret >= ARRAY_SIZE(cwd)) {
 		errno = ret ? ENAMETOOLONG : err_win_to_posix(GetLastError());
@@ -4486,6 +4512,50 @@ int handle_long_path(wchar_t *path, int len, int max_path, int expand)
 	int result;
 	wchar_t buf[MAX_LONG_PATH];
 
+#ifdef WITH_FASTGIT
+	if (fastgit_rebuild_root && len &&
+	    !(is_wdir_sep(path[0]) && is_wdir_sep(path[1])) &&
+	    !(path[1] == L':' && is_wdir_sep(path[2]))) {
+		const wchar_t *root = fastgit_rebuild_root;
+		size_t n, prefix;
+		int offset = 0;
+
+		/* Never resolve \foo or X:foo against the worker's system
+		 * directory. Other drive-relative names have no known base. */
+		if (is_wdir_sep(path[0])) {
+			if (root[1] != L':') {
+				errno = EINVAL;
+				return -1;
+			}
+			n = prefix = 2;
+		} else {
+			if (path[1] == L':') {
+				if (_wcsnicmp(path, root, 2)) {
+					errno = EINVAL;
+					return -1;
+				}
+				len -= 2;
+				offset = 2;
+			}
+			n = wcslen(root);
+			prefix = n + !is_wdir_sep(root[n - 1]);
+		}
+
+		/* Only expanded paths have a MAX_LONG_PATH output buffer. */
+		if (prefix + len >= (expand ? MAX_LONG_PATH : max_path)) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		memmove(path + prefix, path + offset, (len + 1) * sizeof(*path));
+		memcpy(path, root, n * sizeof(*path));
+		if (prefix != n)
+			path[n] = L'\\';
+		len += prefix;
+		if (len < max_path)
+			return len;
+	}
+#endif
+
 	/*
 	 * we don't need special handling if path is relative to the current
 	 * directory, and current directory + path don't exceed the desired
@@ -4680,6 +4750,10 @@ int wmain(int argc, const wchar_t **wargv)
 	const char **argv;
 
 	trace2_initialize_clock();
+#ifdef WITH_FASTGIT
+	/* Include early Git setup even when Trace2 itself is disabled. */
+	fastgit_command_start = getnanotime();
+#endif
 
 #ifdef _MSC_VER
 #ifdef _DEBUG

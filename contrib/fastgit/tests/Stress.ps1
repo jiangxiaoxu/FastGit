@@ -34,7 +34,7 @@ function Get-IndexState {
 	"$stamp $([Convert]::ToBase64String([IO.File]::ReadAllBytes($index)))"
 }
 
-function Assert-StatusTrace([string]$Trace) {
+function Assert-StatusTrace([string]$Trace, [switch]$CompleteRebuild) {
 	$events = [IO.File]::ReadLines($Trace) | ConvertFrom-Json -AsHashtable
 	$commands = @($events | Where-Object { $_.event -eq 'cmd_name' -and $_.name -eq 'status' })
 	$prints = @($events | Where-Object {
@@ -42,6 +42,17 @@ function Assert-StatusTrace([string]$Trace) {
 	})
 	if ($commands.Count -ne 1 -or $prints.Count -ne 1 -or $commands[0].sid -cne $prints[0].sid) {
 		throw "Expected Git to run status and print once. Commands=$($commands.Count) prints=$($prints.Count)"
+	}
+	if ($CompleteRebuild -and ($events | Where-Object {
+		$_.sid -ceq $commands[0].sid -and $_['category'] -ceq 'fastgit' -and $_['key'] -ceq 'rebuild_bypass'
+	})) {
+		# The worker seeds only the first mode. Finish that job before
+		# asking the next Git process to supply the other directory view.
+		Assert-RebuildTrace $Trace
+		$done = Get-Stats -Wait
+		if (!$done.running -or !$done.rebuildsCompleted -or $done.rebuildsFailed) {
+			throw "Status rebuild failed during $action. $done"
+		}
 	}
 }
 
@@ -123,7 +134,7 @@ function Assert-Status([switch]$PassThru, [switch]$NormalFirst, [hashtable]$Trac
 		$expected[$mode] = Invoke-ReferenceGit $arguments -1
         Assert-ProgramEqual $actual $expected[$mode] "$action $mode"
         if ($expected[$mode].ExitCode -ne 0) { throw "Git status failed for $mode" }
-		Assert-StatusTrace $trace
+		Assert-StatusTrace $trace -CompleteRebuild
 		if ($null -ne $Traces) { $Traces[$mode] = $trace }
         $script:comparisons++
     }
@@ -135,6 +146,7 @@ function Assert-Recovery($Before, $After) {
 	# The first responses already matched Git. A gap can discard the
 	# first mode while computing the second. Rewarm both.
 	Write-Host "Checking recovery for $action ($($After.lastGap))"
+	$null = Wait-ReadRebuild $After
 	$hotPair = Get-HotReadStats { Assert-Status; Get-Stats }
 	if (!$After.lastGap -or $hotPair.pid -ne $Before.pid -or
 		$hotPair.baselineStarts -le $Before.baselineStarts -or
