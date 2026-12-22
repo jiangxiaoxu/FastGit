@@ -464,9 +464,14 @@ Keep the x64 layouts in `compat/win32/fastgit.c`, `NativeCache.cs` and
 DLL reply occupies 48 bytes. Pipe requests start with a 32-byte header
 and a 32-byte build digest.
 
-1. `fastgit_cache_begin_v3` requests data by repository layout, index
-   version, kind and key. The reply includes the worktree volume serial
-   from the identity used to select the pipe. Git checks tracked file
+1. `fastgit_cache_begin_v4` requests data by repository layout, index
+   version, kind and key. The high 16 bits of `kind` carry a command ID
+   for diagnostics. Bit `0x100` identifies the helper at the DLL boundary.
+   Bit `0x200` permits a parallel preload to try a read-only progress
+   query. The tracked request carries the command ID in reserved key
+   byte 31 on the pipe. The decoder clears it before using the key.
+   The reply includes the worktree volume serial from the identity
+   used to select the pipe. Git checks tracked file
    IDs against that volume. A hit can include dirty paths. Even a miss
    can return a ticket for publishing new evidence. The DLL returns
    1 for a usable reply, 2 for a hit requesting a foreground sample,
@@ -474,13 +479,18 @@ and a 32-byte build digest.
    helper's index-only reply and -3 for a rebuild encountered after
    an earlier ticket. Only tracked and directory hits can set the
    reply's `Sample` flag (mask 4).
-2. Git does the remaining work locally. `fastgit_cache_publish_v3`
-   borrows Git's buffers for one synchronous call. For publication
-   only, the header and build digest precede a 56-byte little-endian
-   diagnostic record. Keep `struct fastgit_fill` in `fastgit.h` aligned
-   with `FillTiming` in `CacheProtocol.cs`. Two 64-bit durations measure
-   client and Git time in nanoseconds. Ten 32-bit fields carry the mode,
-   flags and counts. The build digest includes the record size. The
+2. Git does the remaining work locally. `fastgit_cache_publish_v4`
+   borrows Git's buffers for one synchronous call. A final publication
+   sends a 128-byte little-endian diagnostic record after the header
+   and build digest. Keep `struct fastgit_fill` in `fastgit.h` aligned
+   with `FillTiming` in `CacheProtocol.cs`. The first 56 bytes hold two
+   64-bit durations and ten 32-bit fields for mode, flags and counts.
+   Four more 32-bit fields describe the directory query, fallback and
+   UNTR node counts. Five 64-bit durations cover preparation, UNTR
+   verification, walk hooks, encoding and UNTR encoding. The last
+   16 bytes hold two 32-bit counters for unused predictions and copied
+   UNTR nodes, plus a 64-bit prefetch duration. All durations
+   use nanoseconds. The build digest includes the record size. The
    service reads the record only after matching the build. Diagnostics
    change neither payload limits nor cache decisions. `CacheFills.cs`
    binds each ticket to the calling PID and records intervening file
@@ -502,11 +512,13 @@ PID and two 16-bit codes for the trigger and phase into 16 bytes.
 Only sampled hits and rebuild refusals carry this tag immediately
 after the reply header. A reader skipping the pipe checks the job
 in shared memory against the readiness signal instead.
-`fastgit_command_activity_v1` takes a command label and a 48-byte
-record with three 64-bit nanosecond durations and six 32-bit counters.
-A negative count means unobserved. The client posts a sample to one of
-256 shared memory slots without waiting for the daemon or writing a
-file. `ForegroundSamples.cs` validates the records and hands them to
+`fastgit_command_activity_v2` takes a command label and a 176-byte
+record. The first 48 bytes hold three 64-bit nanosecond durations and
+six 32-bit command counters. A negative count means unobserved. The
+embedded `fastgit_fill` describes the longest directory query by client
+time. The client posts a sample to one of 256 slots in `.samples-v2`
+without waiting for the daemon or writing a file.
+`ForegroundSamples.cs` validates the records and hands them to
 the 128-event activity queue. Neither the samples nor the rebuild IDs
 can authorize reuse.
 
@@ -518,6 +530,10 @@ the return from Begin and entry to Publish. The difference between the
 two intervals before validation includes transport and scheduling.
 The service rounds cumulative boundaries to hundredths of a millisecond
 before subtracting them. Invalid measurements leave the split absent.
+[Directory stages](PORTABLE.md#inspect-directory-queries) use separate
+presence flags and round to thousandths of a millisecond. The walk uses
+`git_ns`. UNTR verification falls inside preparation and UNTR encoding
+inside encoding.
 
 For FSCache preload, charge the extra identity checks on the last
 worker to finish to FastGit. Adding every worker would count parallel
@@ -557,11 +573,11 @@ the installed executable against the manifest. Duplicated handles
 keep the local `.ready` event and sample mapping alive across startup
 even if Git exits before the pipe opens.
 
-The event stays unsignaled during this startup and the single pending
-or active rebuild for this worktree. Git keeps its own preload and walk.
-Other clients can skip the pipe. The service also rejects unrelated
-publications, writer hints and LFS clean and lookup requests. Index
-lock coordination stays in effect.
+The `.ready` event stays unsignaled during startup and the single
+pending or active rebuild for this worktree. Clients can skip the pipe.
+Only a tracked reader can probe for verified progress. The service
+rejects unrelated publications, writer hints and LFS clean and lookup
+requests. Index lock coordination stays in effect.
 
 For an automatic rebuild the service waits for the triggering process
 to exit. At startup it checks the process creation time against the
@@ -592,8 +608,31 @@ the ticket owner can publish. A successful cold scan can report zero
 clean entries. When tracked reuse is unavailable, an explicit index-only
 reply can still allow a separate directory request on NTFS. The helper
 derives directory keys from its own walk settings and ignore inputs.
-After the helper exits, the service drains changes and rereads the index
-before exposing verified results. Failed validation discards the cache.
+
+During a cold preload each helper thread can send completed ranges of
+16K to 128K entries. When another thread is sending a batch, the next
+attempt can include the previous range up to the same 128K limit.
+`fastgit_rebuild_progress` calls Publish with a null timing pointer.
+The DLL sends `RebuildProgress` with positive matches only, up to 4 MiB.
+The service rechecks the worker PID, tracked ticket, monitoring and
+index. The original ticket and all intervening changes remain live
+for the full publication. Batches neither authorize a directory handoff
+nor increment `trackedPublishes`.
+
+When `.tracked` is signaled, the reader tries one immediate `RebuildRead`
+connection with a 50 ms probe timeout. `Repository.BorrowProgress` checks the
+active worker, root version, journal coverage, repository layout,
+same-volume index version and stat key again. A sampled hit with an
+all-zero token gives Git a read-only bitmap. The native preload skips
+only eligible positions after its pathspec, timestamp and FSMonitor
+checks. When a status walk will need the native FSCache, each thread
+keeps the first metadata lookup for each parent to warm its listing.
+Git handles the rest locally without a directory request or publication.
+A confirmed index replacement or loss of the original tracked ticket
+revokes the preview and cancels that helper. A failed preview transfer
+alone does not cancel the full publication. After the helper exits, the service drains changes and
+rereads the index before resuming normal requests. Failed validation
+discards the cache.
 
 ### Native cache users
 
@@ -641,13 +680,24 @@ before exposing verified results. Failed validation discards the cache.
   `-X` files it reads on each invocation. For `.gitignore` files read
   during traversal, `Monitoring/IgnoreInputs.cs` tracks identity,
   change time and a digest of the original bytes. Whole-tree walks and
-  eligible literal or glob pathspecs can reuse unaffected subtrees. A
-  scoped walk needs evidence of the previous traversal even for an
-  empty subtree. Changes outside a common directory prefix can leave
-  the whole result valid. Git checks the record format and rechecks
-  nested repositories before reuse. With an active UNTR extension,
-  only a status holding the optional index lock with Git's write
-  policy enabled can consume changes from the forced-update view.
+  scoped normal or all-file walks can reuse unaffected subtrees.
+  The latter allow plain, literal and glob patterns with `top`, `icase`
+  or `exclude` magic. The ordered patterns must match the view key.
+  Git must select the same subtree spelling and have evidence of the
+  previous traversal even for an empty subtree. Only a query without
+  `icase` or `exclude` can skip a whole clean common prefix after
+  changes elsewhere. Git checks the record format and rechecks
+  nested repositories before reuse.
+- With an active UNTR extension, only a `status` holding the optional
+  index lock with Git's write policy enabled can consume changes from
+  the forced-update view. Git saves path-bound UNTR node digests in
+  depth-first order and compares them in the same order. A misplaced
+  child triggers a lookup table for matching shifted nodes by full
+  digest. Uncertain timestamps and unverified children still require
+  a fresh check. After a root-only walk, Git can copy the verified
+  child digests when every recursive child was reused in the same
+  order and no ignore-rule or monitor invalidation intervened.
+  It always recomputes the root record.
   A new UNTR root must be filled even on a directory hit. An unscoped
   read-only status may send a second 32-byte key to borrow a clean
   writable view. A borrowed reply has no publication ticket. In
@@ -665,13 +715,18 @@ before exposing verified results. Failed validation discards the cache.
   timestamps. Foreground fallback keeps these checks inside its own
   walk and skips stale FSMonitor data. The helper also checks the local
   case setting before using UNTR leaves.
-- An unscoped `status` can prefetch directories from the sorted index
-  when Git has no preload data and needs a full walk. This includes
-  an empty UNTR root after switching untracked modes while holding
-  the optional index lock. With FSCache and index preload enabled,
-  up to four workers enumerate directories after the service issues a
-  ticket. Git skips predictions for the immediate parent of an
-  up-to-date tracked `.gitignore`. It still accepts only complete,
+- With FSCache and index preload enabled, a full `status` can prefetch
+  directories from the sorted index when Git needs a new walk. This
+  includes an empty UNTR root after switching untracked modes while
+  holding the optional index lock. Broad scoped reads and `ls-files`
+  listings can also prefetch. A common directory prefix or a list
+  of narrow patterns disables speculation. A single wildcard uses
+  Git's own early pruning. Full status and ReFS use at most four workers.
+  Other eligible walks use at most 16 workers, limited by CPU and
+  candidate count. A listing consumes exact-name pages directly at
+  `opendir` without changing how Git handles file stats or ignore files.
+  Git skips predictions for parents of tracked `.gitignore` files.
+  It accepts only complete,
   exact-name listings that fit in one buffer and contain no
   `.gitignore`. A temporary watch cancels unused predictions on any
   change or error. Git chooses where to descend, reads the ignore
@@ -1118,10 +1173,13 @@ the worktree to locate it. The report separates versions. For an
 aggregate input, each row must also identify its worktree with a
 hexadecimal `file` digest. Keep each worktree's original event order.
 
-In both reports, `foreground` includes distributions for `cacheBegin`
-and `cachePublish`. Under `rebuilds.outcomes`, compare `startup`,
-`queue`, `worker` and `validation`. Each distribution uses only
-recorded durations. In the offline audit, `workerFills` and
+In both reports, compare `foreground` for command and client times,
+[`foregroundDirectories`](PORTABLE.md#inspect-directory-queries) for
+walk and UNTR costs, and `service` for repeated starts and stops.
+Under `rebuilds.outcomes`, compare `startup`, `queue`, `worker` and
+`validation`. `firstVerified` starts at queuing and can overlap the
+worker. Each distribution uses only recorded durations.
+In the offline audit, `workerFills` and
 `slowWorkerFills` are subsets of `fills` and `slowFills`.
 `workerFillMs` totals the recorded worker fill times.
 A single helper can publish both tracked
@@ -1152,12 +1210,14 @@ pairs, that `directory/checks` never exceeds `directory/reused` and
 that a complete directory hit visits no directories or paths in the
 same `read_directory` region.
 
-`Covered` includes complete commands with a tracked or directory
-batch, a rebuild bypass or a mid-command transition. `RebuildBypasses`
-counts each bypassed command once, even when it skipped the pipe.
+`Covered` includes complete commands with a tracked or directory batch
+or a rebuild marker. `RebuildBypasses` counts each bypassed command
+once, even when it skipped the pipe.
 A bypass alone contributes no tracked or directory batch.
 `RebuildTransitions` counts commands that switched after a ticket.
 Earlier batches still count toward the work observed in that command.
+`RebuildPartials` counts commands that received a read-only bitmap.
+Use `TrackedHits` to check how many entries Git actually skipped.
 Check `TrackedBatches` and `DirectoryBatches` before interpreting a
 zero. A missing category has no measured hit rate. In particular, a
 shallow trace can omit directory data. `IndexWrites` counts Git's
@@ -1183,13 +1243,15 @@ include paths and arguments.
   for the same daemon PID. One Git command can hit several caches and
   still need local checks. `directoryRefreshes` counts
   directory hits that carried dirty paths. `cleanEntries` counts
-  verified positions currently retained by the service.
+  verified positions retained outside a rebuild. During a rebuild
+  `cleanEntries` and `directoryViews` both read zero.
 - Check `journal`, `generation`, `indexTransitions`, `rejectedPublishes`,
   `overflows` and `lastGap` when investigating repeated misses.
 - In Trace2 category `fastgit`, `rebuild_bypass=1` identifies a native
   fallback. `rebuild_transition=1` marks a later switch after Git
-  received a ticket. The helper disables Trace2. Use its PID in the
-  activity log to separate background fills from foreground checks.
+  received a ticket. `rebuild_partial=1` marks receipt of a read-only
+  tracked bitmap during a rebuild. The helper disables Trace2. Use its
+  PID in the activity log to separate background fills from foreground checks.
   Compare `tracked/hits` with `tracked/checked` to see how many
   positions Git reused or checked.
   `tracked/by_parent` counts successful lookups relative to the
@@ -1203,6 +1265,11 @@ include paths and arguments.
   Subtract `directory/prefetch_unused` from `directory/prefetched` for
   the number of listings Git consumed. `directory/prefetch_changed`
   marks a cancellation after a worktree change.
+  `directory/prepare_us` includes `directory/prefetch_us` and
+  `directory/untracked_verify_us`. `directory/encode_us` includes
+  `directory/untracked_encode_us`. `directory/hooks_us` measures
+  FastGit work inside Git's own traversal. `directory/untracked_copied`
+  counts verified nodes copied into the new view.
   `directory/published` reports whether Git's fill was accepted.
 
 ### Benchmarks
