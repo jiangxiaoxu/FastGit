@@ -8,7 +8,7 @@ namespace FastGit;
 internal sealed unsafe class TrackedHandoff : IDisposable
 {
     private const int RecordSize = 20, BytesPerEntry = 128;
-    private const int Armed = 1, Complete = 2;
+    private const int Armed = 1, Complete = 2, Consumed = 3;
 
     private struct Header
     {
@@ -17,18 +17,22 @@ internal sealed unsafe class TrackedHandoff : IDisposable
 
     private readonly MemoryMappedFile map;
     private readonly MemoryMappedViewAccessor view;
+    private readonly EventWaitHandle? staged;
     private readonly Header* header;
     private readonly int capacity, recordLimit;
     internal Guid Id { get; }
     internal nint Gate => (nint)header;
+    internal WaitHandle? Staged => staged;
 
-    private TrackedHandoff(Guid id, int entries, int capacity, MemoryMappedFile map, MemoryMappedViewAccessor view)
+    private TrackedHandoff(Guid id, int entries, int capacity, MemoryMappedFile map,
+        MemoryMappedViewAccessor view, EventWaitHandle? staged)
     {
         Id = id;
         this.capacity = capacity;
         recordLimit = (int)Math.Min(capacity, (long)entries * RecordSize);
         this.map = map;
         this.view = view;
+        this.staged = staged;
         byte* address = null;
         view.SafeMemoryMappedViewHandle.AcquirePointer(ref address);
         header = (Header*)address;
@@ -50,16 +54,25 @@ internal sealed unsafe class TrackedHandoff : IDisposable
         string name = $@"Local\FastGit.preload-v2.{id:N}.{job.Id:X16}.{job.Owner:X8}";
         MemoryMappedFile? map = null;
         MemoryMappedViewAccessor? view = null;
+        EventWaitHandle? staged = null;
         try
         {
             int size = sizeof(Header) + capacity;
             const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
             map = MemoryMappedFile.CreateOrOpen(name, size, access);
             view = map.CreateViewAccessor(0, size, access);
-            return new(id, entries, capacity, map, view);
+            // Directory pages remain behind the original owner-exit
+            // barrier. Only a stats-only frame can wake an early reader.
+            if (!listings)
+            {
+                try { staged = new(false, EventResetMode.ManualReset, name + ".staged"); }
+                catch (Exception) { } // Owner exit still delivers the frame.
+            }
+            return new(id, entries, capacity, map, view, staged);
         }
         catch (Exception)
         {
+            staged?.Dispose();
             view?.Dispose();
             map?.Dispose();
             return null;
@@ -85,16 +98,17 @@ internal sealed unsafe class TrackedHandoff : IDisposable
         header->Length = records.Length;
         header->Listings = pages.Length;
         Volatile.Write(ref header->State, Complete);
+        staged?.Set();
         return true;
     }
 
-    // Called after the original process exits. Take a private copy for
-    // repeated passes over stat positions. DirectoryCache takes its own
-    // copy of the optional pages before the caller closes this mapping.
+    // Either the notification or owner exit can arrive first. Claim a
+    // complete frame once and validate positions on a private copy.
+    // DirectoryCache copies any optional pages before the mapping closes.
     internal byte[]? Read(out ReadOnlySpan<byte> pages)
     {
         pages = [];
-        if (Volatile.Read(ref header->State) != Complete) return null;
+        if (Interlocked.CompareExchange(ref header->State, Consumed, Complete) != Complete) return null;
         int length = header->Length, bytes = header->Listings;
         if (!Valid(length)) return null;
         var payload = new ReadOnlySpan<byte>(header + 1, capacity);
@@ -104,6 +118,7 @@ internal sealed unsafe class TrackedHandoff : IDisposable
 
     public void Dispose()
     {
+        staged?.Dispose();
         view.SafeMemoryMappedViewHandle.ReleasePointer();
         view.Dispose();
         map.Dispose();

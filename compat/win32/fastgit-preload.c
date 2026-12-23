@@ -55,7 +55,7 @@ struct fastgit_listing {
 	SRWLOCK progress_lock;
 	SRWLOCK background_io;
 	char reader_name[64];
-	int progress_failed;
+	int progress_sent, progress_failed;
 	struct tracked_entry *entries;
 	size_t alloc;
 	unsigned int full_nr, next_pos, finished_workers;
@@ -787,11 +787,15 @@ void fastgit_collect_preload_ids(const struct fastgit_listing *scan)
 	fscache_collect_file_ids(scan->collect_pages);
 }
 
+#define EARLY_PROGRESS 1024u
+#define MIN_PROGRESS (16u * 1024)
+#define MAX_PROGRESS (128u * 1024)
+
 /* Each worker thread reports only its own completed, contiguous range.
  * Coalesce busy ranges up to one bounded frame. The final publication
  * includes all records and uses the original observation window. */
 static unsigned int progress_preload(struct fastgit_listing *scan, unsigned int start,
-				     unsigned int end)
+				     unsigned int end, int early)
 {
 	struct tracked_entry *batch;
 	unsigned int added = 0;
@@ -799,21 +803,27 @@ static unsigned int progress_preload(struct fastgit_listing *scan, unsigned int 
 
 	if (!TryAcquireSRWLockExclusive(&scan->progress_lock))
 		return start;
-	if (!scan->progress_failed) {
-		if (end - start > 128u * 1024)
-			start = end - 128u * 1024;
+	/* Only the first nonempty range gets an extra frame. Other threads
+	 * keep their entire first range for the regular checkpoint. */
+	if (!scan->progress_failed && !(early && scan->progress_sent)) {
+		if (end - start > MAX_PROGRESS)
+			start = end - MAX_PROGRESS;
 		ALLOC_ARRAY(batch, end - start);
 		for (unsigned int i = start; i < end; i++)
 			if (scan->entries[i].pos != UINT_MAX && has_id(scan->entries + i))
 				batch[added++] = scan->entries[i];
-		if (added && !fastgit_rebuild_progress(&scan->view, batch,
-						    st_mult(added, sizeof(*batch))))
-			scan->progress_failed = 1;
+		if (added) {
+			size_t len = st_mult(added, sizeof(*batch));
+
+			scan->progress_sent = 1;
+			scan->progress_failed = !fastgit_rebuild_progress(&scan->view, batch, len);
+		}
 		free(batch);
+		start = end;
 	}
 	ReleaseSRWLockExclusive(&scan->progress_lock);
 	errno = saved_errno;
-	return end;
+	return start;
 }
 
 void fastgit_end_rebuild_batch(struct fastgit_listing *scan, struct fastgit_rebuild_batch *batch)
@@ -829,22 +839,29 @@ void fastgit_end_rebuild_batch(struct fastgit_listing *scan, struct fastgit_rebu
 unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
 				   struct fastgit_rebuild_batch *batch, unsigned int pos)
 {
-	unsigned int step = min(128u * 1024, max(16u * 1024, scan->nr / 32));
+	unsigned int step = min(MAX_PROGRESS, max(MIN_PROGRESS, scan->nr / 32));
 	HANDLE reader;
 
 	fastgit_end_rebuild_batch(scan, batch);
 	if (!batch->size) {
 		batch->size = 64;
 		batch->reported = pos;
-		batch->until_report = step;
+		/* A borrowed bitmap is already readable. On a cold rebuild,
+		 * don't wait for a full batch on a slow or shared volume. */
+		batch->until_report = !scan->view.hit && scan->nr >= MIN_PROGRESS ?
+			EARLY_PROGRESS : step;
 	} else {
 		if (GetTickCount() == batch->started)
 			batch->size = min(step, batch->size * 2);
 		else
 			batch->size = max(1u, batch->size / 2);
 		if (!batch->until_report) {
-			batch->reported = progress_preload(scan, batch->reported, pos);
-			batch->until_report = step;
+			/* Only the first checkpoint is this short. Keep later
+			 * boundaries aligned even when another sender won. */
+			int early = pos - batch->reported == EARLY_PROGRESS;
+
+			batch->reported = progress_preload(scan, batch->reported, pos, early);
+			batch->until_report = early ? step - EARLY_PROGRESS : step;
 		}
 	}
 	if (scan->reader_name[0]) {

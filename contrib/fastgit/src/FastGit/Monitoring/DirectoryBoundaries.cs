@@ -6,7 +6,7 @@ internal sealed partial class ImportedDirectories
 {
     // When the exact walk cannot be reconstructed, bound its effects.
     // The order of two different files' operations is immaterial. Each ID
-    // must have one physical parent and a verifiable end state.
+    // must have a verified parent on each side of a move and a verifiable end state.
     internal readonly record struct BoundaryPlan(List<PathChange> Scopes, List<UInt128> Unseen,
         bool RootChanged)
     {
@@ -19,44 +19,84 @@ internal sealed partial class ImportedDirectories
 
     internal readonly record struct RootWatch(IReadOnlyList<PathChange> Paths,
         Func<string, bool> Missing,
-        IReadOnlyDictionary<(UInt128, bool), DirectoryLocations.Removal>? Known = null);
+        IReadOnlyDictionary<(UInt128, bool), DirectoryLocations.Removal>? Known = null,
+        DirectoryLocations.Departure? Move = null);
 
     private sealed class BoundaryNode(UInt128 parent, bool directory)
     {
-        internal readonly UInt128 Parent = parent;
+        internal readonly UInt128 Origin = parent;
+        internal UInt128 Parent = parent;
         internal readonly bool Directory = directory;
         internal uint Last;
         internal bool Closed => (Last & Close) != 0;
         internal bool Observed;
         internal bool Born;
+        internal bool Moved;
         internal string? LiveName;
 
-        internal bool Add(Entry entry)
+        internal bool Add(Entry entry, bool allowMove = false)
         {
-            if (entry.Parent != Parent || Last == ClosedDelete ||
+            if (Last == ClosedDelete ||
                 entry.Attributes != (Directory ? FileAttributes.Directory : FileAttributes.Archive))
                 return false;
             uint reason = entry.Reason;
+            if (entry.Parent != Parent)
+            {
+                if (!allowMove || Moved || Last != OldName || reason != NewName) return false;
+                Parent = entry.Parent;
+            }
             if (Last == 0 && reason == Create) Born = true;
+            // A permissions change can accumulate on the same handle as
+            // a replace. Only the complete, same-parent file sequence is valid.
+            const uint secured = Basic | 0x800, securedOld = secured | OldName, securedNew = secured | NewName;
             // A NEW_NAME close can arrive alone in the next read. Never
             // use it to repair a broken rename within the current read.
             bool valid = Last switch
             {
+                Basic when reason == secured => !Directory && allowMove,
+                secured => reason == securedOld,
+                securedOld => reason == securedNew,
+                securedNew => reason == (securedNew | Close),
                 OldName => reason == NewName,
                 NewName => reason == (NewName | Close),
-                _ when reason == OldName => !Directory && (Last == 0 || Closed),
+                _ when reason == OldName => (!Directory || allowMove && !Moved) && (Last == 0 || Closed),
                 _ when reason == (NewName | Close) => !Directory && Last == 0,
-                _ when reason == ClosedDelete => Last == 0 || Closed,
+                _ when reason == ClosedDelete => (!Directory || !Moved) && (Last == 0 || Closed),
                 // The journal accumulates an open handle's reasons. A
                 // close on its own cannot close a preceding create.
                 _ => reason != 0 && (reason & ~(Create | Basic | Close | (Directory ? 0 : Data))) == 0 &&
                     (Closed || (reason & Last) == Last) &&
                     ((reason & Create) == 0 || Last == 0 || !Closed && (Last & Create) != 0)
             };
+            Moved |= reason == NewName;
             Observed |= (reason & (Data | Basic | OldName | NewName)) != 0 || reason == ClosedDelete;
             Last = reason;
             return valid;
         }
+    }
+
+    // A local rename is outside the import shortcut. If even the
+    // distinct local lookups cannot fit, leave both queues intact for
+    // a full read. No path or ID is trusted on this estimate alone.
+    internal bool NeedsMoveRead(ReadBudget budget)
+    {
+        if (!CanVerifyBoundaries || records.Count == 0) return false;
+        var ids = new HashSet<UInt128>();
+        bool localMove = false;
+        foreach (var row in records)
+        {
+            if (budget.Expired) return true;
+            if (!locations.TryGetValue((row.Parent, true), out var path) || path == null ||
+                Observation.IsMetadata(path)) continue;
+            localMove |= row.Attributes == FileAttributes.Directory && row.Reason == OldName;
+            if (budget.CanProbeImport(ids.Count))
+            {
+                ids.Add(row.Parent);
+                ids.Add(row.Child);
+            }
+            if (localMove && !budget.CanProbeImport(ids.Count)) return true;
+        }
+        return false;
     }
 
     internal BoundaryPlan? RecoverBoundaries(JournalFence journal, string root, FileIdentity identity,
@@ -83,7 +123,7 @@ internal sealed partial class ImportedDirectories
                 (ids, deadline) => source == journal && batch == journal.Batch &&
                     journal.ConfirmLateBatch(start, ids, deadline, watchedRoot),
                 journal.LinksChanged ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
-            budget, new(paths, Missing, removedNames));
+            budget, new(paths, Missing, removedNames, rootMove));
     }
 
     internal BoundaryPlan? CheckBoundaries(HashSet<string> unmatched, bool deletion,
@@ -102,10 +142,11 @@ internal sealed partial class ImportedDirectories
         Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ref ReadBudget budget,
         RootWatch? watch)
     {
-        if (incompleteJournal || !ReadBudget.CanGrow((long)records.Count * 320)) return null;
+        if (!CanVerifyBoundaries || !ReadBudget.CanGrow((long)records.Count * 320)) return null;
         var roots = new Dictionary<UInt128, string>();
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var missing = new HashSet<string>(unmatched, StringComparer.Ordinal);
+        UInt128 root = 0;
         // Keep matched, independent parents on the normal watch path.
         // A failed deletion match also needs every folded local tree and
         // each branch whose rename might have consumed a removal name.
@@ -114,10 +155,10 @@ internal sealed partial class ImportedDirectories
             if (budget.Expired || !extended) return null;
             if (path == null) continue;
             if (!names.Add(path)) return null;
-            if (missing.Remove(path)) roots.Add(id, path);
+            if (path.Length == 0 && watch?.Move?.Parent == id) root = id;
+            if (missing.Remove(path) || id == root) roots.Add(id, path);
         }
         bool exterior = false;
-        UInt128 root = 0;
         if (collapsed != null)
             foreach (var ((id, extended), path) in collapsed)
             {
@@ -132,7 +173,7 @@ internal sealed partial class ImportedDirectories
                 missing.Remove(path);
                 roots.Add(id, path);
             }
-        if (missing.Count != 0 || roots.Count == 0) return null;
+        if (missing.Count != 0) return null;
         Dictionary<UInt128, Entry>? links = null;
         foreach (var entry in records)
         {
@@ -140,8 +181,15 @@ internal sealed partial class ImportedDirectories
             if (entry.Child == root) return null;
             if (entry.Parent == root)
             {
-                // USN has no old spelling for a root-level rename.
-                if ((entry.Reason & (OldName | NewName)) != 0) return null;
+                if (watch?.Move is { } move)
+                {
+                    // The only top-level edit is the departure of a
+                    // previously identified directory. Check its watch below.
+                    if (move.Parent != root || move.Child != entry.Child ||
+                        entry.Reason != OldName || entry.Attributes != FileAttributes.Directory)
+                        return null;
+                }
+                else if ((entry.Reason & (OldName | NewName)) != 0) return null;
                 if (locations.GetValueOrDefault((entry.Child, true)) is { } live)
                     roots.TryAdd(entry.Child, live);
             }
@@ -161,17 +209,28 @@ internal sealed partial class ImportedDirectories
                 // A moved ancestor could have changed the scope of even
                 // an earlier write. Aggregate parent flags lose this fact
                 // when ParsePage folds a removed directory into its parent.
-                if (entry.Attributes != FileAttributes.Directory ||
-                    entry.Reason == 0 || entry.Reason != ClosedDelete &&
-                    (entry.Reason & ~(Create | Basic | Close)) != 0)
+                if (entry.Attributes != FileAttributes.Directory || entry.Reason == 0)
                     return null;
+                if ((entry.Reason & (OldName | NewName)) != 0)
+                {
+                    // Invalidate both full parents, even when one already
+                    // matched the watch. A deleted source or a move through
+                    // metadata or outside the watch has no such boundary.
+                    if (watch == null || checks.Watch != null ||
+                        (locations.GetValueOrDefault((entry.Parent, true)) ??
+                         collapsed?.GetValueOrDefault((entry.Parent, true))) is not { } area ||
+                        entry.Parent != root && !RepositoryLayout.OrdinaryPath(area)) return null;
+                    roots.TryAdd(entry.Parent, area);
+                }
+                else if (entry.Reason != ClosedDelete &&
+                    (entry.Reason & ~(Create | Basic | Close)) != 0) return null;
             }
             else if (deletion && (entry.Reason & (OldName | NewName)) != 0 &&
                 locations.GetValueOrDefault((entry.Parent, true)) is { } path &&
                 !Observation.IsMetadata(path))
                 roots.TryAdd(entry.Parent, path);
         }
-        if (checks.Watch != null && links == null) return null;
+        if (roots.Count == 0 || checks.Watch != null && links == null) return null;
 
         // A new, surviving child directory may itself have children in
         // this batch. Include them even if the watch named that directory.
@@ -216,7 +275,7 @@ internal sealed partial class ImportedDirectories
                 if (directory && (entry.Reason & Create) != 0 && observed.Contains(entry.Child)) return null;
                 nodes.Add(entry.Child, child = new(entry.Parent, directory));
             }
-            if (!child.Add(entry)) return null;
+            if (!child.Add(entry, allowMove: true)) return null;
         }
         if (!observed.IsSupersetOf(roots.Keys)) return null;
 
@@ -224,7 +283,7 @@ internal sealed partial class ImportedDirectories
         // discovery. No occurrence of a child ID may escape its owner.
         foreach (var entry in records)
             if (budget.Expired || nodes.TryGetValue(entry.Child, out var child) &&
-                child.Parent != entry.Parent) return null;
+                child.Parent != entry.Parent && child.Origin != entry.Parent) return null;
 
         budget = budget.ForImport(roots.Count + nodes.Count + (links?.Count ?? 0));
         if (exterior)
@@ -241,9 +300,12 @@ internal sealed partial class ImportedDirectories
             if (id != root && !Below(name, scopes)) changes.Add(new(name, ChangeKind.Removed));
         }
         List<UInt128> unseen = [];
+        HashSet<string>? moved = null;
         foreach (var (id, node) in nodes)
         {
             if (budget.Expired || !node.Closed) return null;
+            if (node.Parent != node.Origin &&
+                (!roots.ContainsKey(node.Origin) || !roots.ContainsKey(node.Parent))) return null;
             members.Add(id);
             // ParsePage already withdrew writes, deletes and renames.
             if (!node.Directory && !node.Observed) unseen.Add(id);
@@ -266,19 +328,75 @@ internal sealed partial class ImportedDirectories
                     : DirectoryRotation.Direct(parent, name)) ||
                 (roots.TryGetValue(id, out var known) ? name != known : !names.Add(name)))
                 return null;
-            if (node.Parent == root)
+            if (node.Directory && node.Moved)
+            {
+                node.LiveName = name;
+                (moved ??= new(StringComparer.OrdinalIgnoreCase)).Add(name);
+            }
+            else if (node.Parent == root)
             {
                 node.LiveName = name;
                 if (!roots.ContainsKey(id)) changes.Add(new(name, ChangeKind.Removed));
             }
         }
-        if (root != 0 && !MatchRoot(root, watch!.Value, nodes, names, budget)) return null;
+        if (terminals != 0 && moved == null) return null;
+        if (moved != null)
+            foreach (var node in nodes.Values)
+            {
+                if (budget.Expired) return null;
+                if (node.Directory && node.Moved &&
+                    (!Stable(node.Origin, moved) || !Stable(node.Parent, moved))) return null;
+            }
+        if (root != 0 && !(watch?.Move is { } origin
+                ? nodes.TryGetValue(origin.Child, out var departing) && departing.Origin == root &&
+                    departing.Directory && departing.Moved && departing.LiveName is { } target &&
+                    MatchRootMove(origin.Name, target, watch!.Value, budget)
+                : MatchRoot(root, watch!.Value, nodes, names, budget))) return null;
         if (links != null && !CheckExteriorLinks(links, null, members, checks, budget)) return null;
         return !budget.Expired && checks.Confirm(members, budget) && !budget.Expired
             ? new(changes, unseen, root != 0) : null;
 
         bool Known(UInt128 id) => locations.ContainsKey((id, true)) ||
             collapsed?.ContainsKey((id, true)) == true;
+
+        bool Stable(UInt128 id, HashSet<string> moves) =>
+            !nodes.ContainsKey(id) && roots.TryGetValue(id, out var path) &&
+            !moves.Contains(path) && !Below(path, moves);
+    }
+
+    // At the watch root, retiring the entire parent would discard every
+    // tracked sibling. Require the earlier ID's exact old name, an absent
+    // source and a notification for the re-opened destination, in order.
+    private static bool MatchRootMove(string old, string target, RootWatch watch, ReadBudget budget)
+    {
+        if (!RepositoryLayout.OrdinaryPath(old) || old.Contains('/') || !target.Contains('/'))
+            return false;
+        const StringComparison fold = StringComparison.OrdinalIgnoreCase;
+        ChangeKind? expected = null;
+        bool arrived = false;
+        foreach (var (name, kind) in watch.Paths)
+        {
+            if (budget.Expired) return false;
+            if (name.Equals(old, fold))
+            {
+                if (name != old || expected != null) return false;
+                if (kind == ChangeKind.Modified) continue;
+                if (kind is not (ChangeKind.Removed or ChangeKind.RenamedFrom)) return false;
+                expected = kind == ChangeKind.Removed ? ChangeKind.Added : ChangeKind.RenamedTo;
+            }
+            else if (name.Equals(target, fold))
+            {
+                if (name != target || !arrived && expected != kind ||
+                    arrived && kind != ChangeKind.Modified) return false;
+                arrived = true;
+            }
+            else if (name.Length > old.Length && name[old.Length] == '/' && name.StartsWith(old, fold))
+            {
+                if (expected != null || !name.StartsWith(old, StringComparison.Ordinal)) return false;
+            }
+            else if (!name.Contains('/') && kind != ChangeKind.Modified) return false;
+        }
+        return arrived && !budget.Expired && watch.Missing(old);
     }
 
     // Removing the empty path would discard every tracked sibling. Bind

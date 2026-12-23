@@ -128,7 +128,10 @@ internal sealed partial class Repository
         if (watch == null) return;
         try
         {
-            coalescedEvents += watch.Collect();
+            FileIdentity? scanning = rebuild is { Readable: true, Published: false, Pid: not null }
+                ? version.Id : null;
+            coalescedEvents += watch.Collect(scanning, out bool replaced);
+            if (replaced) rebuild!.RevokeTracked(this, "index unavailable");
             warmJournal = true;
             backgroundBatches++;
         }

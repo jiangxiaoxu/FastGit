@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace FastGit;
 
 internal sealed unsafe partial class JournalFence
@@ -24,10 +26,109 @@ internal sealed unsafe partial class JournalFence
             position => ReadPage(_volume, start.Journal, position,
                 buffer.AsSpan(0, PageSize), out int size)
                 ? buffer.AsMemory(0, size) : default,
-            OutsideWatch, () => Query(_volume), out failed, out var detail);
+            OutsideWatch, moves => CheckTransientMoves(moves, anchors, root.Volume, budget),
+            () => Query(_volume), out failed, out var detail);
         // OutsideWatch can identify an in-scope parent or Git metadata.
         GapDetail ??= detail;
         return verified;
+    }
+
+    // A renamed directory can have vanished by the time we look. Its
+    // surviving parent must be disjoint from every watched directory,
+    // and neither side may have moved into or out of the other.
+    private bool CheckTransientMoves(TransientMoves moves, HashSet<UInt128> anchors,
+        ulong volume, ReadBudget budget)
+    {
+        var batch = new List<(string Location, FileIdentity Id)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        FileIdentity? Identify(string path) => budget.Expired ? null : FileIdentity.At(path);
+        bool Stable(UInt128 id) => !budget.Expired && ResolveDeleteParent(id, batch) &&
+            batch[^1].Id.Volume == volume &&
+            DirectoryAncestry.Unmoved(batch[^1].Location, batch[^1].Id, moves.Changed, Identify, seen);
+
+        foreach (var (outer, parent) in moves.Outers)
+            if (budget.Expired || !ResolveDeleteParent(outer, batch) ||
+                batch[^1].Id.Volume != volume ||
+                Path.GetDirectoryName(batch[^1].Location) is not { } direct ||
+                Identify(direct) != new FileIdentity(volume, parent)) return false;
+        foreach (var parent in moves.Parents)
+            if (!Stable(parent)) return false;
+        if (!CheckDeleteScope(CollectionsMarshal.AsSpan(batch), null)) return false;
+
+        var watched = new HashSet<UInt128>(anchors);
+        foreach (string path in new[] { _root, _layout!.GitDir, _layout.CommonDir })
+        {
+            if (Identify(path) is not { } id) return false;
+            if (id.Volume == volume) watched.Add(id.Id);
+        }
+        // Check the inverse containment as well, including physical
+        // ancestors of an input that currently has no file.
+        moves.Changed.UnionWith(moves.Parents);
+        seen.Clear();
+        foreach (var id in watched)
+            if (!Stable(id)) return false;
+        return true;
+    }
+
+    internal sealed class TransientMoves
+    {
+        internal readonly HashSet<UInt128> Changed = [], Parents = [];
+        internal readonly Dictionary<UInt128, UInt128> Outers = [];
+        private readonly Dictionary<UInt128, UInt128> births = [];
+        private UInt128 last, owner;
+        private uint next;
+        internal bool Pending => next != 0;
+        internal bool Required { get; private set; }
+
+        // Only an unused ID born after the final earlier move can be
+        // bound to an exterior parent. Require adjacent CREATE and CLOSE.
+        internal void Before(UInt128 child, UInt128 parent, uint reason, uint source,
+            FileAttributes attributes, HashSet<UInt128> seen)
+        {
+            births.Remove(child);
+            bool directory = source == 0 && child != 0 && child != parent &&
+                parent != 0 && attributes == FileAttributes.Directory;
+            if (directory && reason == 0x80000100 && child == last && parent == owner)
+                births.Add(child, parent);
+            last = directory && reason == 0x100 && !seen.Contains(child) ? child : 0;
+            owner = parent;
+        }
+
+        internal void Invalidate(UInt128 child) => births.Remove(child);
+
+        internal bool Bind(UInt128 outer)
+        {
+            if (!births.TryGetValue(outer, out var parent)) return false;
+            Outers.Add(outer, parent);
+            Parents.Add(parent);
+            return true;
+        }
+
+        // Before any birth even a cross-parent move must finish. After
+        // all lifetimes finish, only a complete in-place rename qualifies.
+        internal bool Move(UInt128 child, UInt128 parent, uint reason, uint source,
+            FileAttributes attributes, bool earlier, bool outer)
+        {
+            const uint old = 0x1000, renamed = 0x2000, reparse = 0x100000, close = 0x80000000;
+            if (source != 0 || parent == 0 || child == 0 || parent == child ||
+                outer && births.GetValueOrDefault(child) != parent) return false;
+            Required = true;
+            if (earlier) births.Clear();
+            else Parents.Add(parent);
+            if (Pending && (last != child || next != reason ||
+                owner != parent && !(earlier && reason == renamed))) return false;
+            if (attributes == FileAttributes.Directory &&
+                (Pending ? (reason & reparse) == 0 : reason == old))
+                next = reason == old ? renamed : reason == renamed ? renamed | close : 0;
+            else if (earlier && attributes == (FileAttributes.Directory | FileAttributes.ReparsePoint) &&
+                (Pending || (reason & close) == 0) &&
+                ((reason & ~close) == reparse || (reason & ~close) == (reparse | 0x100)))
+                next = Pending ? 0 : reason | close;
+            else return false;
+            last = Pending ? child : 0;
+            owner = parent;
+            return true;
+        }
     }
 
     // A file can be reopened or renamed any number of times, but every
@@ -40,6 +141,7 @@ internal sealed unsafe partial class JournalFence
 
         internal bool Record(uint reason, bool current)
         {
+            const uint create = 0x100, delete = 0x200;
             const uint oldName = 0x1000, newName = 0x2000, close = 0x80000000;
             if (Deleted) return false;
             if (rename != 0)
@@ -53,9 +155,14 @@ internal sealed unsafe partial class JournalFence
                 rename = oldName;
                 return writes.IsClosed;
             }
-            if (reason == (0x200 | close))
+            if ((reason & delete) != 0)
             {
-                Deleted = current && writes.IsClosed && writes.HasData;
+                if (!current || (reason & close) == 0) return false;
+                // ReFS can delete on the creating handle's first close.
+                // Apart from DELETE, the close must repeat its exact writes.
+                if (reason != (delete | close) && ((reason & create) == 0 ||
+                    !writes.Accept(reason & ~delete, FileAttributes.Archive))) return false;
+                Deleted = writes.IsClosed && writes.HasData;
                 return Deleted;
             }
             return writes.Accept(reason, FileAttributes.Archive);
@@ -105,7 +212,8 @@ internal sealed unsafe partial class JournalFence
     internal static bool VerifyTransientDirectories(IReadOnlyList<ParentId> candidates,
         Watermark start, Watermark end, ReadBudget budget, HashSet<UInt128> anchors,
         Func<long, ReadOnlyMemory<byte>> read, Func<UInt128, bool> outside,
-        Func<Watermark?> query, out ParentId failed, out GapDetailCode? detail)
+        Func<TransientMoves, bool>? confirmMoves, Func<Watermark?> query,
+        out ParentId failed, out GapDetailCode? detail)
     {
         failed = default;
         detail = GapDetailCode.TransientInputUnavailable;
@@ -114,6 +222,8 @@ internal sealed unsafe partial class JournalFence
         detail = GapDetailCode.TransientHistoryMismatch;
         var members = new Dictionary<UInt128, TransientHistory>();
         var outers = new Dictionary<UInt128, ParentId>();
+        var moves = new TransientMoves();
+        int completed = 0;
         // Discover other children as their CREATE arrives. An earlier
         // appearance in either role elsewhere disqualifies the whole ID.
         var unrelated = new HashSet<UInt128>();
@@ -151,6 +261,8 @@ internal sealed unsafe partial class JournalFence
             outers.Clear();
             unrelated.Clear();
             members.Clear();
+            moves = new();
+            completed = 0;
             foreach (var id in candidates)
                 members[id.Value] = members[id.FirstChild] = new(id);
             if (!Replay(end.Next, out failed, out detail)) return false;
@@ -165,12 +277,31 @@ internal sealed unsafe partial class JournalFence
                 return false;
             }
         foreach (var (outer, id) in outers)
+        {
+            if (moves.Required && !moves.Bind(outer))
+            {
+                failed = id;
+                detail = GapDetailCode.TransientHistoryMismatch;
+                return false;
+            }
             if (!InTime(out detail) || !outside(outer))
             {
                 failed = id;
                 detail ??= GapDetailCode.DeleteParentUnavailable;
                 return false;
             }
+        }
+        if (moves.Required)
+        {
+            detail = GapDetailCode.TransientHistoryMismatch;
+            if (moves.Pending || moves.Parents.Overlaps(moves.Changed) ||
+                moves.Parents.Overlaps(anchors) || confirmMoves == null ||
+                !InTime(out detail) || !confirmMoves(moves))
+            {
+                detail ??= GapDetailCode.TransientHistoryMismatch;
+                return false;
+            }
+        }
         if (!InTime(out detail) || Recheck(end, out detail) is not { } mark) return false;
         if (mark.Next > end.Next)
         {
@@ -235,6 +366,27 @@ internal sealed unsafe partial class JournalFence
             const uint create = 0x100, delete = 0x200, security = 0x800;
             const uint rename = 0x3000, link = 0x10000, reparse = 0x100000;
             bool known = members.TryGetValue(child, out var history);
+            bool folder = (attributes & FileAttributes.Directory) != 0;
+            bool current = usn >= start.Next && usn < end.Next;
+            if (moves.Required && usn >= end.Next && (folder || moves.Parents.Contains(child)))
+                return false;
+            if (current && first == start.Next)
+            {
+                moves.Changed.Add(child);
+                bool earlier = outers.Count == 0;
+                if (moves.Pending || folder && (reason & (rename | reparse)) != 0)
+                {
+                    if (known || members.ContainsKey(parent) || anchors.Contains(child) ||
+                        anchors.Contains(parent) || !earlier && completed != candidates.Count ||
+                        !moves.Move(child, parent, reason, source, attributes, earlier,
+                            outers.ContainsKey(child))) return false;
+                    unrelated.Add(child);
+                    unrelated.Add(parent);
+                    return true;
+                }
+                if (earlier) moves.Before(child, parent, reason, source, attributes, unrelated);
+                else if (!outers.ContainsKey(child)) moves.Invalidate(child);
+            }
             if (known || members.TryGetValue(parent, out history))
             {
                 problem = history!.Id;
@@ -261,17 +413,17 @@ internal sealed unsafe partial class JournalFence
                         unrelated.Contains(child) || outers.ContainsKey(child)) return false;
                     members.Add(child, history);
                 }
-                return history.Record(child, parent, reason, attributes,
-                    usn >= start.Next && usn < end.Next);
+                if (!history.Record(child, parent, reason, attributes, current)) return false;
+                if (history.Complete) completed++;
+                return true;
             }
             if (usn < end.Next)
             {
                 unrelated.Add(child);
                 unrelated.Add(parent);
             }
-            bool folder = (attributes & FileAttributes.Directory) != 0;
-            // An older, unrelated move before the first birth cannot
-            // move any member. Keep the veto for the entire active read.
+            // A suffix or a read that needed a lookback cannot use
+            // the fresh-parent proof for a directory move.
             if (folder && (reason & (rename | reparse)) != 0 &&
                 (usn >= start.Next || outers.Count != 0)) return false;
             // A replacement of a missing input directory would leave a

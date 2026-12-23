@@ -21,31 +21,48 @@ internal sealed partial class ImportedDirectories
     private readonly Dictionary<(UInt128, bool), string?> locations = [];
     private Dictionary<(UInt128, bool), string?>? collapsed;
     private IReadOnlyDictionary<(UInt128, bool), DirectoryLocations.Removal>? removedNames;
+    private DirectoryLocations.Departure? rootMove;
     private JournalFence? source;
     private Watermark start;
     private ReadBudget readBudget;
     private long batch;
-    private int lateCloses;
-    private bool rejected, incompleteJournal;
+    private int lateCloses, terminals;
+    private bool rejected, invalidJournal, verifiedTerminals;
+    private bool incompleteJournal => invalidJournal || terminals != 0;
+    private bool CanVerifyBoundaries => !invalidJournal && (terminals == 0 || verifiedTerminals);
 
     internal void Begin()
     {
         source = null;
         LateWriteFailure = null;
-        lateCloses = 0;
-        rejected = incompleteJournal = false;
+        lateCloses = terminals = 0;
+        rejected = invalidJournal = verifiedTerminals = false;
         records.Clear();
         locations.Clear();
         collapsed?.Clear();
         removedNames = null;
+        rootMove = null;
     }
 
-    internal void RejectIncompleteJournal() => incompleteJournal = true;
+    internal void RejectIncompleteJournal() => invalidJournal = true;
+
+    // The ordinary import and replacement proofs need every record.
+    // Only a physical move proof may use a separate, complete history
+    // for the parentless closes omitted from records.
+    internal void RecordTerminal()
+    {
+        terminals++;
+        verifiedTerminals = false;
+    }
+
+    internal bool VerifyTerminals(DeferredDeletes deletes, long from) =>
+        verifiedTerminals = !rejected && !invalidJournal && terminals == deletes.Count &&
+            deletes.IndependentCloses(from);
 
     internal void Record(ParentId parent, UInt128 child, uint reason,
         FileAttributes attributes, uint source = 0)
     {
-        if (rejected || source != 0 || !parent.Extended) incompleteJournal = true;
+        if (rejected || source != 0 || !parent.Extended) invalidJournal = true;
         if (rejected) return;
         // Keep the complete evidence or reject it. Check memory only when
         // the backing array needs to grow.
@@ -54,7 +71,7 @@ internal sealed partial class ImportedDirectories
             !ReadBudget.CanGrow(
                 (long)records.Count * 2 * Unsafe.SizeOf<Entry>()))
         {
-            rejected = incompleteJournal = true;
+            rejected = invalidJournal = true;
             return;
         }
         if (MayNeedName(reason, attributes)) lateCloses++;
@@ -73,10 +90,10 @@ internal sealed partial class ImportedDirectories
         {
             rejected = true;
             if (locations.ContainsKey(id.Key) || !(collapsed ??= []).TryAdd(id.Key, name))
-                incompleteJournal = true;
+                invalidJournal = true;
         }
         else if (collapsed?.ContainsKey(id.Key) == true || !locations.TryAdd(id.Key, name))
-            rejected = incompleteJournal = true;
+            rejected = invalidJournal = true;
     }
 
     internal void Complete(JournalFence journal, ReadBudget budget, Watermark start,
@@ -86,6 +103,7 @@ internal sealed partial class ImportedDirectories
         batch = journal.Batch;
         readBudget = budget;
         this.start = start;
+        rootMove = history.RootMove;
         if (collapsed?.ContainsValue("") == true) removedNames = history.TakeRemovedNames();
     }
 

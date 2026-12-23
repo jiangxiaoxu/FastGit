@@ -51,6 +51,7 @@ internal static partial class Service
         }
 
         internal WaitHandle? Signal { get; private set; }
+        internal WaitHandle? HandoffSignal => handoff?.Staged;
         internal bool Active => root != null;
         internal int? Pid => worker?.Id;
         internal long Started { get; private set; }
@@ -62,6 +63,7 @@ internal static partial class Service
         internal bool IndexOnly { get; set; }
         internal Guid TrackedToken { get; set; }
         internal bool Readable => progress != null;
+        internal bool OwnerPreview => Readable && worker == null && handoffEntries > 0;
         internal bool Expired => Active && Environment.TickCount64 >= deadline;
         internal long? ActiveId => Active ? Id : null;
         private long Id { get; set; }
@@ -130,13 +132,16 @@ internal static partial class Service
 
         // Only an irrevocably lost original tracked fill warrants killing
         // the helper. A declined preview or broken pipe is not such proof.
-        // Discard its evidence immediately and let the normal process-exit
-        // notification finish the job, without waiting on the reader's pipe.
+        // Withdraw the preview immediately. An index replacement can still
+        // preserve earlier batches, but rereading it must stay off the
+        // reader's pipe and no further publication can use this ticket.
         internal void RevokeTracked(Repository repository, string detail)
         {
             if (worker == null || TrackedToken == default || Published || revoked != null) return;
             revoked = detail;
-            repository.RejectRebuild();
+            WithdrawProgress();
+            if (detail == "index unavailable") repository.CancelFill(worker.Id, TrackedToken);
+            else repository.RejectRebuild();
             StopWorker(worker, 0);
         }
 
@@ -263,6 +268,14 @@ internal static partial class Service
             ownerToken = default;
         }
 
+        private void ImportHandoff(Repository repository)
+        {
+            if (StableRoot() && handoff!.Read(out var pages) is { } data)
+                handoffEntries = repository.ImportHandoff(triggerPid, ownerToken, request!, data, pages);
+            else repository.CancelFill(triggerPid, ownerToken);
+            CloseHandoff();
+        }
+
         internal bool Accepts(int pid, CacheRequest query)
         {
             if (revoked != null) return false;
@@ -316,8 +329,8 @@ internal static partial class Service
             return start;
         }
 
-        // Called only for the foreground process's exit, the helper's
-        // exit or a bounded lifetime. A worker cannot start a new service.
+        // A complete stat frame can precede owner exit by an entire
+        // directory walk. Never start the helper on that signal alone.
         internal void Advance(Repository repository)
         {
             if (root == null) return;
@@ -325,7 +338,11 @@ internal static partial class Service
             {
                 if (revoked != null)
                 {
-                    Release(revoked);
+                    validationAt = Stopwatch.GetTimestamp();
+                    bool retained = revoked == "index unavailable" && worker is { HasExited: true } &&
+                        repository.RetainRebuildProgress();
+                    if (!retained) repository.RejectRebuild();
+                    Release(revoked, retained ? repository : null);
                     return;
                 }
                 if (Expired)
@@ -335,6 +352,15 @@ internal static partial class Service
                 }
                 if (worker == null)
                 {
+                    if (Signal is ProcessExit owner && !owner.WaitOne(0))
+                    {
+                        if (HandoffSignal?.WaitOne(0) == true)
+                        {
+                            ImportHandoff(repository);
+                            if (handoffEntries is > 0) Verified(handoffEntries.Value, final: true);
+                        }
+                        return;
+                    }
                     ownerExitCode = (Signal as ProcessExit)?.ExitCode;
                     if (request is { Kind: CacheKind.Seed } seed)
                     {
@@ -359,17 +385,14 @@ internal static partial class Service
                         Finish(repository, "installation changed");
                         return;
                     }
-                    // No progress or directory publication can derive
-                    // from this transfer alone. The helper must first
-                    // read the live index and finish its own ticket.
-                    if (handoff != null)
-                    {
-                        if (identity == rootVersion && Signal is ProcessExit owner && owner.WaitOne(0) &&
-                            handoff.Read(out var pages) is { } data)
-                            handoffEntries = repository.ImportHandoff(triggerPid, ownerToken, request!, data, pages);
-                        else repository.CancelFill(triggerPid, ownerToken);
-                        CloseHandoff();
-                    }
+                    // Owner exit also covers an interrupted notification.
+                    // Never rebase an early preview onto a moved root.
+                    // The helper must acquire its own ticket before a new
+                    // preview, directory publication or final validation.
+                    WithdrawProgress();
+                    if (handoff != null) ImportHandoff(repository);
+                    else if (handoffEntries > 0 && identity != rootVersion)
+                        repository.RejectRebuild();
                     rootVersion = identity;
                     workerAt = Stopwatch.GetTimestamp();
                     worker = Process.Start(StartInfo(root));
@@ -416,7 +439,7 @@ internal static partial class Service
         {
             if (failure == null && !repository.ValidateRebuild()) failure = "validation";
             if (failure != null) repository.RejectRebuild();
-            Release(failure, repository);
+            Release(failure, failure == null ? repository : null);
         }
 
         internal void Cancel(string reason = "invalidate")
@@ -483,7 +506,7 @@ internal static partial class Service
             LastMs = Elapsed(Stopwatch.GetTimestamp());
             if (Volatile.Read(ref moving) != 0)
             {
-                if (failure == null) repository?.RejectRebuild();
+                repository?.RejectRebuild();
                 failure = "root changed";
             }
             if (failure == null)
@@ -499,10 +522,11 @@ internal static partial class Service
             else
             {
                 ClearSample();
+                sampleTracked = repository?.RebuildState.Clean > 0;
                 Failed++;
                 bool cancelled = failure is "stop" or "invalidate" or "superseded" or "root changed"
                     or "index unavailable" or "ticket invalidated";
-                Record(cancelled ? "cancelled" : "failed", LastMs.Value, failure);
+                Record(cancelled ? "cancelled" : "failed", LastMs.Value, failure, repository);
             }
             worker?.Dispose();
             worker = null;

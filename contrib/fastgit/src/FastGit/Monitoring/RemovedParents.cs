@@ -23,8 +23,8 @@ internal sealed partial class DeferredDeletes
     {
         timedOut = false;
         int limit = maxHistory + 1024 * 1024;
-        if (first < end.First || first > start || start >= end.Next ||
-            end.Next - first > limit || removed is not { Count: > 0 } directories ||
+        if (first < end.First || !WithinHistory(first, start, end.Next, maxHistory) ||
+            CheckMoves || removed is not { Count: > 0 } directories ||
             files.Values.Any(file => !file.Complete) || anchors.Overlaps(files.Keys) ||
             anchors.Overlaps(parents)) return false;
 

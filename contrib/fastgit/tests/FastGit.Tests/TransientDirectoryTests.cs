@@ -73,7 +73,8 @@ public sealed class TransientDirectoryTests
         Func<UInt128, bool>? outside = null, Clock? clock = null,
         int start = 0, int first = 0, ParentId[]? candidates = null,
         HashSet<UInt128>? anchors = null, Action<ParentId>? failure = null,
-        GapDetailCode? expectedDetail = null, int pagesRead = 0, int size = Size)
+        GapDetailCode? expectedDetail = null, int pagesRead = 0, int size = Size,
+        Func<TransientMoves, bool>? confirmMoves = null)
     {
         var budget = new ReadBudget(clock ?? new Clock());
         for (int i = 0; i < pagesRead; i++) Assert.True(budget.TryBeginPage());
@@ -85,7 +86,7 @@ public sealed class TransientDirectoryTests
                 int i = (int)((position - Usn(0)) / size);
                 Assert.Equal(Usn(i, size), position);
                 return Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)), size);
-            }, outside ?? (id => id == Outer), query ?? (() => Mark(records.Length, size)),
+            }, outside ?? (id => id == Outer), confirmMoves, query ?? (() => Mark(records.Length, size)),
             out var failed, out var detail);
         if (result) Assert.Null(detail);
         else
@@ -120,6 +121,119 @@ public sealed class TransientDirectoryTests
             })
                 Assert.False(Accepts([.. Batch[..i], changed, .. Batch[(i + 1)..]]));
         }
+    }
+
+    [Fact]
+    public void ACreatingHandleCanDeleteOnCloseAlongsideAnOrdinaryDelete()
+    {
+        UInt128 second = Leaf + 1;
+        Entry[] rows =
+        [
+            .. Batch[..5], new(second, Folder, 0x100), new(second, Folder, 0x101),
+            new(second, Folder, 0x103), new(second, Folder, 0x107), Batch[5],
+            new(second, Folder, 0x80000307), Batch[6]
+        ];
+        Assert.True(Accepts(rows, perPage: 5));
+        Assert.True(Accepts(rows, start: 9));
+        Assert.False(Accepts([.. rows[..7], .. rows[8..]]));
+        Assert.False(Accepts([.. rows, rows[5]], end: rows.Length,
+            expectedDetail: TransientSuffixChanged));
+        var close = rows[^2];
+        foreach (var bad in new Entry[]
+        {
+            close with { Reason = 0x307 }, close with { Reason = 0x80000207 },
+            close with { Reason = 0x80000303 }, close with { Reason = 0x80010307 },
+            close with { Parent = Outer }, close with { Child = Leaf },
+            close with { Source = 1 }, close with { Attributes = 0x420 }
+        })
+            Assert.False(Accepts([.. rows[..^2], bad, rows[^1]]));
+    }
+
+    [Fact]
+    public void CombinedDeleteRequiresAnOpenCreationWithDataInTheCurrentDrain()
+    {
+        var close = new Entry(Leaf, Folder, 0x80000302);
+        Entry[] rows = [.. Batch[..4], close, Batch[^1]];
+        Assert.True(Accepts(rows, start: 4));
+        Assert.False(Accepts(rows, start: 5));
+        Assert.False(Accepts([.. Batch[..3], close with { Reason = 0x80000300 }, Batch[^1]]));
+        Assert.False(Accepts([.. Batch[..5], close, Batch[^1]]));
+        Assert.False(Accepts([.. Batch[..5], new(Leaf, Folder, 2),
+            close with { Reason = 0x80000202 }, Batch[^1]]));
+        Assert.False(Accepts([.. Batch[..5], new(Leaf, Folder, 2), close, Batch[^1]]));
+    }
+
+    private static Entry[] Rename(UInt128 directory, UInt128 from, UInt128 to) =>
+    [
+        new(directory, from, 0x1000, 0x10), new(directory, to, 0x2000, 0x10),
+        new(directory, to, 0x80002000, 0x10)
+    ];
+
+    [Fact]
+    public void OnlyFreshExteriorParentsCanSeparateEarlierMovesFromLaterRenames()
+    {
+        Entry[] prior =
+        [
+            .. Rename(7, 8, 9), new(10, 11, 0x100100, 0x410),
+            new(10, 11, 0x80100100, 0x410), new(12, 11, 0x100000, 0x410),
+            new(12, 11, 0x80100000, 0x410)
+        ];
+        Entry[] birth = [new(Outer, 14, 0x100, 0x10), new(Outer, 14, 0x80000100, 0x10)];
+        Entry[] life = [.. Batch[..4], new(Leaf, Folder, 0x80000302), Batch[^1]];
+        Entry[] later = [.. Rename(13, 15, 15), new(13, 15, 0x80000200, 0x10), .. Rename(Outer, 14, 14)];
+        Entry[] rows = [.. prior, .. birth, .. life, .. later];
+        int checks = 0;
+        bool Confirm(TransientMoves proof)
+        {
+            checks++;
+            Assert.Equal((UInt128)14, proof.Outers[Outer]);
+            Assert.True(proof.Parents.SetEquals([14, 15]));
+            Assert.True(proof.Changed.IsSupersetOf([7, 10, 12, 13, Outer, Folder]));
+            return true;
+        }
+        Assert.True(Accepts(rows, perPage: 8, confirmMoves: Confirm));
+        Assert.Equal(1, checks);
+        Assert.False(Accepts(rows, confirmMoves: _ => false));
+        Assert.False(Accepts(rows, confirmMoves: _ => true, outside: _ => false));
+        Assert.False(Accepts(rows, confirmMoves: _ => true, anchors: [15]));
+        Assert.False(Accepts(rows, confirmMoves: _ => true, start: 12));
+        Assert.False(Accepts([.. rows, .. Rename(7, 8, 8)], end: rows.Length,
+            confirmMoves: _ => true, expectedDetail: TransientSuffixChanged));
+        Assert.False(Accepts([.. rows, new(16, Outer, 0x100, 0x10)], end: rows.Length,
+            confirmMoves: _ => true, expectedDetail: TransientSuffixChanged));
+
+        bool Verify(Entry[] records) => Accepts(records, confirmMoves: _ => true);
+        Assert.False(Verify([.. birth, .. prior, .. life]));
+        Assert.False(Verify([.. prior, new(Outer, 16, 1), .. birth, .. life]));
+        Assert.False(Verify([.. prior, birth[0], birth[1] with { Parent = 15 }, .. life]));
+        Assert.False(Verify([.. birth, .. life[..3], .. Rename(7, 8, 8), .. life[3..]]));
+        Assert.False(Verify([.. birth, .. life, .. Rename(Outer, 15, 15)]));
+        Assert.False(Verify([.. birth, .. life, .. Rename(13, 14, 15)]));
+        Assert.False(Verify([.. birth, .. life, .. prior[3..5]]));
+        Assert.False(Verify([.. rows, new(14, 17, 0x80000200, 0x10)]));
+        Assert.False(Verify([new(14, 17, 2), .. rows]));
+        Assert.False(Verify([.. rows, new(15, 17, 2)]));
+        foreach (int i in new[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, rows.Length - 2, rows.Length - 1 })
+        {
+            Assert.False(Verify([.. rows[..i], .. rows[(i + 1)..]]));
+            Assert.False(Verify([.. rows[..i], rows[i] with { Source = 1 }, .. rows[(i + 1)..]]));
+        }
+    }
+
+    [Fact]
+    public void ExteriorRenamesRequireEveryCandidateAndOuterBirth()
+    {
+        var second = Pair(1);
+        Entry[] birth = [new(Outer, 14, 0x100, 0x10), new(Outer, 14, 0x80000100, 0x10)];
+        bool Verify(Entry[] rows) => Accepts(rows, candidates: [Candidate, second],
+            outside: _ => true, confirmMoves: _ => true);
+        Assert.True(Verify([.. birth, .. Batch, .. Sequence(second, Outer), .. Rename(Outer, 14, 14)]));
+        Assert.False(Verify([.. birth, .. Batch, .. Rename(Outer, 14, 14), .. Sequence(second, Outer)]));
+        Assert.False(Verify([.. birth, .. Batch, .. Sequence(second, 18), .. Rename(Outer, 14, 14)]));
+        Entry[] next = [new(18, 14, 0x100, 0x10), new(18, 14, 0x80000100, 0x10)];
+        Assert.True(Verify([.. birth, .. next, .. Batch, .. Sequence(second, 18), .. Rename(Outer, 14, 14)]));
+        Assert.False(Verify([.. birth, .. next, .. Batch, new(18, 14, 0x80000200, 0x10),
+            .. next, .. Sequence(second, 18), .. Rename(Outer, 14, 14)]));
     }
 
     [Theory]
@@ -353,7 +467,7 @@ public sealed class TransientDirectoryTests
         bool Verify(byte[] page)
         {
             bool verified = VerifyTransientDirectories([Candidate], Mark(0),
-                Mark(7), new ReadBudget(new Clock()), [], _ => page, _ => true,
+                Mark(7), new ReadBudget(new Clock()), [], _ => page, _ => true, null,
                 () => Mark(7), out _, out var detail);
             Assert.Equal(TransientInputUnavailable, detail);
             return verified;
@@ -391,7 +505,7 @@ public sealed class TransientDirectoryTests
                 {
                     if (++reads == pages.Length) clock.Now = 12;
                     return pages[reads - 1];
-                }, _ => true, () => Mark(8), out _, out var detail));
+                }, _ => true, null, () => Mark(8), out _, out var detail));
             Assert.Equal(pages.Length, reads);
             Assert.Equal(expected, detail);
         }
@@ -424,7 +538,7 @@ public sealed class TransientDirectoryTests
                 Assert.Equal(Usn(5), position);
                 clock.Now = 12;
                 return Page(5, Batch[5..]);
-            }, _ => true, () => end, out _, out var detail));
+            }, _ => true, null, () => end, out _, out var detail));
         Assert.Equal(reason, detail?.Text());
     }
 
@@ -498,7 +612,7 @@ public sealed class TransientDirectoryTests
                 earliest = Math.Min(earliest, position);
                 if (position == cut) return tail;
                 return position == Usn(0) ? prefix : default;
-            }, _ => true, () => end, out _, out var detail);
+            }, _ => true, null, () => end, out _, out var detail);
         Assert.Equal<GapDetailCode?>(covered ? null : TransientInputUnavailable, detail);
         Assert.Equal(Usn(0) + (padding & ~4095L), earliest);
         Assert.Equal(covered, result);

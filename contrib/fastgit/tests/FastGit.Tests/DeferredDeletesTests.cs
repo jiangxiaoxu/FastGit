@@ -683,7 +683,7 @@ public sealed class DeferredDeletesTests
     public void RememberedUnlinkCanOutliveTheLargestReadWindow(bool renamed)
     {
         var birth = (renamed ? History : Direct)[..^1];
-        CheckLateClose(Remember(birth), birth.Length, direct: !renamed);
+        CheckLateClose(Remember(birth), birth.Length, direct: true);
     }
 
     [Theory]
@@ -1007,7 +1007,7 @@ public sealed class DeferredDeletesTests
             Assert.Equal(Usn(i + 1), position);
         }
         Assert.True(deletes.Confirm(parent => parent == Parent));
-        Assert.Equal(!rename, deletes.DirectOnly);
+        Assert.True(deletes.DirectOnly);
 
         deletes.Rewind();
         position = Usn(0);
@@ -1033,8 +1033,9 @@ public sealed class DeferredDeletesTests
             Assert.False(deletes.DirectOnly);
             Assert.True(deletes.Replay(Page(8, other), ref position, Usn(13)));
             Assert.True(deletes.Confirm(id => id == Parent));
-            Assert.Equal(records == Direct, deletes.DirectOnly);
-            Assert.Equal(records == Direct, deletes.TryScope(@"E:\Repo", @"E:\Repo\Code", 1));
+            bool scoped = records == Direct || records == History;
+            Assert.Equal(scoped, deletes.DirectOnly);
+            Assert.Equal(scoped, deletes.TryScope(@"E:\Repo", @"E:\Repo\Code", 1));
         }
     }
 
@@ -1467,6 +1468,180 @@ public sealed class DeferredDeletesTests
         Assert.False(Accepts([.. History, new(Parent, 6, 0x80000200,
             Attributes: directory)], terminal: 7));
         Assert.False(Accepts([.. History, new(Parent, 6, 0x100)], terminal: 7));
+    }
+
+    [Fact]
+    public void AFullReadCanExcludeASeparateDirectoryMoveForEveryLiveParent()
+    {
+        UInt128 high = (UInt128)1 << 80;
+        var other = History.Select(e => e with
+        {
+            Child = Child + high, Parent = e.Parent == 0 ? 0 : Parent + high
+        }).ToArray();
+        var move = new Entry(7, 8, 0x1000, Attributes: 0x10);
+        Entry[] records =
+        [
+            .. History[..^1], .. other[..^1], move,
+            move with { Parent = 9, Reason = 0x2000 },
+            move with { Parent = 9, Reason = 0x80002000 },
+            History[^1], other[^1]
+        ];
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Child, Usn(records.Length - 2)));
+        Assert.True(closes.Add(Child + high, Usn(records.Length - 1)));
+        long at = Usn(0), end = Usn(records.Length);
+        for (int i = 0; i < records.Length; i++)
+            Assert.True(closes.Replay(Page(i, records[i]), ref at, end, collectRemoved: true));
+        Assert.True(closes.CheckMoves);
+
+        const string root = @"\\?\E:\Tree";
+        List<(string Location, FileIdentity Id)> batch =
+        [
+            (root + @"\Shared\First", new(1, Parent)),
+            (root + @"\Shared\Second", new(1, Parent + high))
+        ];
+        // Retain the high 64 bits and share the three ancestor queries.
+        Dictionary<string, FileIdentity> chain = new(StringComparer.Ordinal)
+        {
+            [root + @"\Shared"] = new(1, high + 7),
+            [root] = new(1, 10),
+            [@"\\?\E:\"] = new(1, 11)
+        };
+        Assert.False(closes.Confirm(_ => true));
+        Assert.False(closes.Confirm(_ => true, [batch[0]], p => chain[p]));
+        Assert.False(closes.Confirm(_ => true, [batch[0], batch[0]], p => chain[p]));
+        Assert.False(closes.Confirm(_ => true, batch, p => p == root ? null : chain[p]));
+        Assert.False(closes.Confirm(_ => true, batch, p => p == root ? new(2, 10) : chain[p]));
+        foreach (var ancestor in chain.Keys)
+            Assert.False(closes.Confirm(_ => true, batch,
+                p => p == ancestor ? new(1, move.Child) : chain[p]));
+        Assert.False(closes.IndependentCloses(Usn(14)));
+        Assert.True(closes.Confirm(_ => true, batch, p => chain.Remove(p, out var id) ? id : null));
+        Assert.Empty(chain);
+        Assert.False(closes.IndependentCloses(Usn(13))); // The second LINK is still in this drain.
+        Assert.True(closes.IndependentCloses(Usn(14)));
+        Assert.True(closes.IndependentCloses(Usn(records.Length - 2)));
+        Assert.False(closes.IndependentCloses(Usn(records.Length - 1)));
+        foreach (var (path, _) in batch)
+            Assert.True(closes.TryScope(root, path, batch.Count));
+        Assert.True(closes.ScopedParents!.SetEquals(["Shared/First", "Shared/Second"]));
+
+        // The suffix is read after sampling. It must not admit a race.
+        Assert.False(closes.Replay(Page(records.Length, move), ref at, end + Size));
+        closes.Rewind();
+        Assert.False(closes.CheckMoves);
+        Assert.Null(closes.ScopedParents);
+    }
+
+    [Fact]
+    public void AFailedChainCannotCertifyTheNextDirectory()
+    {
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        HashSet<UInt128> moved = [9];
+        FileIdentity? Identify(string path) => new(1, path == @"E:\Repo" ? 9u : 8u);
+        foreach (string leaf in new[] { @"E:\Repo\Sub\A", @"E:\Repo\Sub\B" })
+            Assert.False(DirectoryAncestry.Unmoved(leaf, GitDir with { Volume = 1 },
+                moved, Identify, seen));
+        Assert.False(DirectoryAncestry.Unmoved(@"E:\", new(1, 9), moved, Identify, seen));
+        Assert.True(DirectoryAncestry.Unmoved(@"E:\", new(1, 10), moved, Identify, seen));
+    }
+
+    [Fact]
+    public void AFullReadStillRejectsDirectParentMovesAndUnverifiableRecords()
+    {
+        var move = new Entry(7, 8, 0x1000, Attributes: 0x10);
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Child, Usn(8)));
+        foreach (var edit in new[]
+        {
+            move with { Child = Parent }, move with { Child = 0 },
+            move with { Source = 1 }, move with { Parent = 0 },
+            move with { Reason = 0x101000 }, move with { Attributes = 0x410 },
+            History[4] with { Parent = 8 }, History[^2]
+        })
+        {
+            long at = Usn(0);
+            closes.Rewind();
+            Assert.False(closes.Replay(Page(0, [.. History[..4], edit, .. History[4..]]),
+                ref at, Usn(9), collectRemoved: true));
+        }
+    }
+
+    [Fact]
+    public void AnAlreadyReadDrainDoesNotConsumeTheLookbackAllowance()
+    {
+        const long start = 44635552, terminal = 49111816;
+        var end = new JournalFence.Watermark(1, 22605824, 51702928);
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Child, terminal));
+        long first = closes.ReplayStart(start, end, MaxHistory);
+        Assert.True(end.Next - first > MaxHistory + 1024 * 1024);
+        Assert.True(DeferredDeletes.WithinHistory(first, start, end.Next, MaxHistory));
+        Assert.True(DeferredDeletes.WithinHistory(start - MaxHistory - 4095, start, end.Next, MaxHistory));
+        Assert.False(DeferredDeletes.WithinHistory(start - MaxHistory - 4096, start, end.Next, MaxHistory));
+        Assert.False(DeferredDeletes.WithinHistory(first, start, start, MaxHistory));
+    }
+
+    [Fact]
+    public void AShortProbeOnlyDefersForARetainedEarlierPrefix()
+    {
+        const int far = 110489; // 8.84 MB from CREATE to the terminal close.
+        var end = Mark(far + 1);
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Child, Usn(far)));
+        long start = Usn(far - 1);
+        int probe = new JournalFence.ReadBudget(new Clock()).BeginHistory();
+        long attempted = closes.ReplayStart(start, end, probe);
+        long first = closes.ReplayStart(start, end, MaxHistory);
+        Assert.True(attempted > first);
+        Assert.Equal(end.First, first);
+        var link = History[^2];
+        long at = attempted;
+        Assert.False(closes.Replay(Page(far - 2, link), ref at, end.Next, collectRemoved: true));
+        Assert.True(closes.CanWidenProbe(start, end, attempted, end));
+        Assert.False(closes.CanWidenProbe(start, end, first, end));
+        Assert.False(closes.CanWidenProbe(start, end, attempted, null));
+        Assert.False(closes.CanWidenProbe(start, end, attempted, end with { First = first + 1 }));
+        Assert.False(closes.CanWidenProbe(start, end, attempted, end with { Journal = 7 }));
+        Assert.False(closes.CanWidenProbe(start, end, attempted, end with { Next = start }));
+        var trimmed = end with { First = attempted };
+        Assert.False(closes.CanWidenProbe(start, trimmed, attempted, trimmed));
+
+        foreach (var conflict in new[]
+        {
+            link with { Source = 1 }, link with { Attributes = 0x420 },
+            link with { Parent = 0 }, link with { Reason = 0x10000 }, History[^1]
+        })
+        {
+            closes.Rewind();
+            at = attempted;
+            Assert.False(closes.Replay(Page(far - 2, conflict), ref at, end.Next, collectRemoved: true));
+            Assert.False(closes.CanWidenProbe(start, end, attempted, end));
+        }
+
+        closes.Rewind();
+        at = first;
+        Assert.True(closes.Replay(Page(0, History[..^2]), ref at, end.Next, collectRemoved: true));
+        Assert.True(closes.Replay(Page(far - 2, link), ref at, end.Next, collectRemoved: true));
+        Assert.True(closes.Replay(Page(far, History[^1]), ref at, end.Next, collectRemoved: true));
+        Assert.True(closes.Confirm(id => id == Parent));
+    }
+
+    [Fact]
+    public void AReadCanBeginInsideAnySupportedWriteOrRename()
+    {
+        foreach (var rows in new[] { History, Reopened, Copied, SparseCopy, ResetToNormal })
+        {
+            var closes = new DeferredDeletes();
+            Assert.True(closes.Add(Child, Usn(rows.Length - 1)));
+            for (int i = 1; i < rows.Length; i++)
+            {
+                closes.Rewind();
+                long at = Usn(i);
+                Assert.False(closes.Replay(Page(i, rows[i]), ref at, Usn(rows.Length)));
+                Assert.True(closes.MissingStart);
+            }
+        }
     }
 
     [Fact]

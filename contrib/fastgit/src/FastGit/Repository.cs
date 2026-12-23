@@ -34,30 +34,40 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         return Convert.ToHexString(primary);
     }
 
-    // The only foreground operation allowed to read a worker's progress.
+    // The only foreground operation allowed to read a verified preview.
     // It cannot attach a watch, reread an index, start a fill, or publish.
     internal CacheReply? BorrowProgress(int pid, CacheRequest request)
     {
         if (pid <= 0 || request.Kind != CacheKind.Tracked || request.Root != root ||
-            rebuild is not { Active: true, Readable: true, Pid: int worker } job ||
+            rebuild is not { Active: true, Readable: true } job ||
             watch is not { HasJournal: true } ||
             layout == null || request.GitDir != layout.GitDir || request.CommonDir != layout.CommonDir ||
             request.IndexPath != layout.IndexPath || version.Id.Volume != watch.RootIdentity.Volume ||
             tracked is not { Count: > 0 } || statKey != PrimaryKey(request)) return null;
+        // The owner has already surrendered its one-shot ticket. Once
+        // the helper starts, only its own live ticket or final publication
+        // can support another preview.
+        int? worker = job.Pid;
+        if (worker == null && !job.OwnerPreview) return null;
+        // A reader can race the background collector and consume the
+        // replacement notification itself. A late request for a different
+        // generation alone is never a reason to cancel the live scan.
+        bool Replaced() => FileIdentity.At(layout.IndexPath) is { } current && current != version.Id;
         try
         {
             if (request.Version != version || checkIndex)
             {
-                // A late reader alone is not evidence of a replacement.
-                // Confirm a new on-disk identity independently of Git.
-                if (!job.Published && FileIdentity.At(layout.IndexPath) is { } current && current != version.Id)
-                    job.RevokeTracked(this, "index unavailable");
+                if (!job.Published && Replaced())
+                {
+                    if (worker != null) job.RevokeTracked(this, "index unavailable");
+                    else job.WithdrawProgress();
+                }
                 return null;
             }
             // A short read must defer to the worker if a complete drain
             // would be expensive. Never trust the event or an old snapshot.
             bool drained = Drain(WatchRead.Lookup, pid);
-            if (!job.Published && !fills.Owns(worker, job.TrackedToken))
+            if (worker != null && !job.Published && !fills.Owns(worker.Value, job.TrackedToken))
             {
                 job.RevokeTracked(this, "ticket invalidated");
                 return null;
@@ -65,7 +75,9 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             if (!drained) return null;
             if (!CurrentIndex(layout))
             {
-                if (!job.Published && !fills.Owns(worker, job.TrackedToken))
+                if (worker == null) job.WithdrawProgress();
+                else if (!job.Published && (!fills.Owns(worker.Value, job.TrackedToken) ||
+                         checkIndex && Replaced()))
                     job.RevokeTracked(this, "index unavailable");
                 return null;
             }
@@ -286,8 +298,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     }
 
     // The nonce crosses the process boundary, the actual observation
-    // ticket stays here. No bitmap, directory preload or writer hint
-    // can be obtained from the owner while the service is rebuilding.
+    // ticket stays here. An imported stat bitmap can be borrowed, but
+    // neither a directory preload nor a writer hint is available yet.
     internal Guid BeginHandoff(int pid, CacheRequest request, FileIdentity attached)
     {
         try
@@ -367,6 +379,21 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 Drain(WatchRead.Background) && ReadIndex(layout, null, out _);
         }
         catch (Exception e) when (Unavailable(e)) { return false; }
+    }
+
+    // The obsolete helper has stopped. Only its already accepted positive
+    // stats can survive, never the rejected batch, preload or directory
+    // pages. The normal live-index transition retires every old ticket
+    // and remaps just the entries with identical persisted fields.
+    internal bool RetainRebuildProgress()
+    {
+        var previous = version;
+        if (rebuild?.StableRoot() != true || watch is not { HasJournal: true } ||
+            version.Id.Volume != watch.RootIdentity.Volume || tracked is not { Count: > 0 } ||
+            !ValidateRebuild() || version == previous || tracked.Count == 0 ||
+            version.Id.Volume != watch.RootIdentity.Volume || !rebuild.StableRoot()) return false;
+        DropDirectories();
+        return true;
     }
 
     internal void RejectRebuild() => Reset("background rebuild failed");
@@ -515,8 +542,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                         preload.Revoked ??= "rejected";
                 }
                 Rejected(pid, source, reason, dropped, pending, publishing, timing);
-                if (progress && !fills.Owns(pid, token))
-                    rebuild!.RevokeTracked(this, reason == "index unavailable" ? reason : "ticket invalidated");
+                if (worker && reason == "index unavailable" && rebuild!.TrackedToken == token)
+                    rebuild.RevokeTracked(this, reason);
+                else if (progress && !fills.Owns(pid, token))
+                    rebuild!.RevokeTracked(this, "ticket invalidated");
             }
         }
     }

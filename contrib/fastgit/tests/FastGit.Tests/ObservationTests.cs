@@ -380,6 +380,45 @@ public sealed class ObservationTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyANewIndexIdentityEndsTheScanAndTheDrainStillSeesIt(bool external)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var temp = Directory.CreateTempSubdirectory("fastgit-index-signal-");
+        try
+        {
+            var root = temp.CreateSubdirectory("work");
+            string git = external ? temp.CreateSubdirectory("metadata").FullName :
+                root.CreateSubdirectory(".git").FullName;
+            string index = Path.Combine(git, "index");
+            File.WriteAllText(index, "before");
+            var original = FileIdentity.At(index)!.Value;
+            using var watch = new Observation(new(root.FullName, git, git, index, 20), false, new(), null);
+            var signal = watch.Signals[^1];
+
+            File.AppendAllText(index, " in place");
+            Assert.True(signal.WaitOne(TimeSpan.FromSeconds(3)));
+            watch.Collect(original, out bool changed);
+            Assert.False(changed);
+            Assert.True(watch.Drain(_ => { }, true).Index);
+
+            File.WriteAllText(index + ".lock", "after");
+            File.Move(index + ".lock", index, true);
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                watch.Collect(original, out bool replaced);
+                return replaced;
+            }, TimeSpan.FromSeconds(3)));
+            watch.SetIndex(FileIdentity.At(index)!.Value);
+            var result = watch.Drain(_ => { }, true);
+            Assert.Equal(DrainOutcome.Complete, result.Outcome);
+            Assert.True(result.Index);
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -425,7 +464,7 @@ public sealed class ObservationTests
                 foreach (var file in files) File.AppendAllText(file.Path, "edit");
                 Assert.True(SpinWait.SpinUntil(() =>
                 {
-                    watch.Collect();
+                    watch.Collect(null, out _);
                     return watch.QueuedPaths >= files.Length;
                 }, TimeSpan.FromSeconds(3)));
 

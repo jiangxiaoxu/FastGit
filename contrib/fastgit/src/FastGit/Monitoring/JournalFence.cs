@@ -739,11 +739,29 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         // ConfirmDeletes receives a copy. Include its
                         // deadline in this read's metrics only.
                         if (VolumeFormat == "ReFS") budget.Extend(busy: true);
-                        bool allowScoped = candidate == null && !files.UnsafeDirectory &&
-                            files.Rotation == null && transient == 0;
+                        bool allowScoped = candidate == null && files.Rotation == null && transient == 0 &&
+                            (!files.UnsafeDirectory || capture != null && !LinksChanged);
                         if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
-                            allowScoped))
-                            return Lost(GapReason.MissingParent);
+                            allowScoped, out bool probeRetry))
+                            return probeRetry && !largeRead ? DrainResult.Deferred : Lost(GapReason.MissingParent);
+                        if (files.UnsafeDirectory && allowScoped)
+                        {
+                            // The independent history excludes moves of
+                            // the files' parents and ancestors. Prove the
+                            // active moves separately after both watches.
+                            var moves = capture!;
+                            bool separate = moves.VerifyTerminals(deferred, start.Next);
+                            if (deferred.ScopedParents != null)
+                            {
+                                if (!separate)
+                                    return DrainResult.Lost(GapReason.MissingParent,
+                                        GapDetailCode.DeleteHistoryDirectoryRename);
+                                files.UnmatchedTree = GapDetailCode.MixedOrigin;
+                            }
+                            if (!largeRead && separate &&
+                                (files.UnmatchedTree != null || moves.NeedsMoveRead(budget)))
+                                return DrainResult.Deferred;
+                        }
                         if (deferred.ScopedParents is { } scopes)
                         {
                             files.DataWrite = files.RuleWrite = null;
@@ -756,11 +774,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     // Defer costly identity lookups before either the
                     // journal cursor or the watch is consumed. An unmatched
                     // folded tree already requires a full boundary proof.
-                    else if (!largeRead && capture != null && (files.UnsafeDirectory
-                        ? CanCheckImport(capture) && capture.NeedsFullRead(budget)
-                        : changed.Count != 0 && VolumeFormat == "ReFS" &&
-                            (files.UnmatchedTree != null ||
-                             capture.NeedsFullCloseRead(budget) && CanCheckImport(capture))))
+                    else if (!largeRead && capture != null &&
+                        (files.UnmatchedTree != null || (files.UnsafeDirectory
+                            ? CanCheckImport(capture) && (capture.NeedsFullRead(budget) ||
+                                VolumeFormat == "ReFS" && capture.NeedsMoveRead(budget))
+                            : changed.Count != 0 && VolumeFormat == "ReFS" &&
+                                capture.NeedsFullCloseRead(budget) && CanCheckImport(capture))))
                         return DrainResult.Deferred;
                     _cursor = consumed;
                     if (pending != null && pending.First >= consumed.First)
@@ -995,8 +1014,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 // A folded tree and independent exterior links can share
                 // one physical boundary proof after the watch drains.
-                // Neither can supply a missing deletion or directory move.
-                if (capture == null || deferred != null || probe || files.UnsafeDirectory ||
+                // A local move must prove both parents independently.
+                if (capture == null || deferred != null || probe ||
+                    files.UnsafeDirectory && LinksChanged ||
                     LinksChanged && files.LinkParents != null ||
                     GapDetail == GapDetailCode.MixedSuffix)
                     return Lost(budget.Expired ? GapReason.TimeLimit : GapReason.DeletedDirectory);
@@ -1201,7 +1221,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 observeFile?.Invoke(child.Value);
             if (id.Value == 0)
             {
-                source?.capture?.RejectIncompleteJournal();
+                source?.capture?.RecordTerminal();
                 // Keep all earlier writes and link changes. Only the
                 // final close can be explained by a separate history read.
                 if (source == null || !extended || reason != 0x80000200 ||

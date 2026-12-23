@@ -96,8 +96,8 @@ internal static partial class Service
             bytes, default, out endpoint, query: request);
         if (reply?.Header.Code == CacheHeader.Rebuilding)
         {
-            // A cold or queued worker has nothing to share. Once a batch
-            // is available try the idle pipe exactly once, never queue
+            // Once a verified owner or worker batch is available, try
+            // the idle pipe exactly once, never queue
             // behind a publication, startup or the worker's final check.
             if (allowProgress && !worker && request.Kind == CacheKind.Tracked &&
                 request.Version.Id.Volume == endpoint.Volume && Rebuild.HasProgress(endpoint.Name))
@@ -661,7 +661,7 @@ internal static partial class Service
                 WaitHandle[] foreground = samples?.Signal is { } posted ?
                     [incoming, stop, published, posted] : [incoming, stop, published];
                 WaitHandle[]? subscribed = null;
-                WaitHandle? stage = null;
+                WaitHandle? stage = null, handoff = null;
                 WaitHandle[] handles = foreground;
                 long checkAt = Environment.TickCount64 + HealthIntervalMs;
                 while (true)
@@ -678,11 +678,13 @@ internal static partial class Service
                         repository.ReleaseIdleCache();
                     }
                     var signals = repository.WatchSignals;
-                    if (signals != subscribed || stage != rebuild.Signal)
+                    if (signals != subscribed || stage != rebuild.Signal || handoff != rebuild.HandoffSignal)
                     {
                         stage = rebuild.Signal;
+                        handoff = rebuild.HandoffSignal;
                         subscribed = signals;
-                        handles = stage != null ? [.. foreground, stage, .. signals ?? []] :
+                        handles = handoff != null ? [.. foreground, stage!, handoff, .. signals ?? []] :
+                            stage != null ? [.. foreground, stage, .. signals ?? []] :
                             signals == null ? foreground : [.. foreground, .. signals];
                     }
                     bool warm = repository.CanWarm;
@@ -693,9 +695,9 @@ internal static partial class Service
                     // WaitAny already consumed the auto-reset notification.
                     bool drain = ready == 3 && foreground.Length == 4;
                     if (drain) samples!.Drain();
-                    if (stage != null && (rebuild.Expired || stage.WaitOne(0)))
+                    if (stage != null && (rebuild.Expired || stage.WaitOne(0) || handoff?.WaitOne(0) == true))
                     {
-                        if (!Attached()) break;
+                        if (stop.WaitOne(0) || !Attached()) break;
                         rebuild.Advance(repository);
                         continue;
                     }

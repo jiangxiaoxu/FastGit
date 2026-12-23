@@ -98,11 +98,29 @@ internal sealed class Observation : IDisposable
             journal?.RecordIndex(id);
     }
 
-    public int Collect()
+    // A replacement can make the helper's remaining scan obsolete long
+    // before its next progress frame. Inspect only newly queued names.
+    // Never consume the notification here. Publication still needs the
+    // complete drain, including the journal and both index identities.
+    public int Collect(FileIdentity? scanning, out bool replaced)
     {
+        replaced = false;
         if (!CanCollect) return 0;
+        var indexWatch = externalIndex ?? worktree;
+        int start = indexWatch.CollectedPaths.Length;
         int duplicates = worktree.CollectWorktree();
         externalIndex?.Collect();
+        var queued = indexWatch.CollectedPaths;
+        if (scanning is { } previous && queued.Length > start)
+        {
+            string name = layout.RelativeIndex ?? Path.GetFileName(layout.IndexPath);
+            foreach (var change in queued[start..])
+                if (change.Path.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    replaced = FileIdentity.At(layout.IndexPath) is { } current && current != previous;
+                    break;
+                }
+        }
         return duplicates;
     }
 
@@ -324,15 +342,30 @@ internal sealed class Observation : IDisposable
         }
         // Only a mismatch between two complete sources can be scoped.
         // Do not let a watch failure, a lost journal interval or a failed
-        // directory move proof enter this path. Retain every watch name.
+        // rotation suffix enter this path. Retain every watch name.
         if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
-            VolumeFormat == "ReFS" && edits.Rotation == null && !edits.UnsafeDirectory &&
-            edits.LinkParents == null && edits.ScopedDeletes == null &&
+            VolumeFormat == "ReFS" && edits.Rotation == null &&
+            (!edits.UnsafeDirectory || journal is { LinksChanged: false }) &&
+            edits.LinkParents == null && (edits.ScopedDeletes == null || edits.UnsafeDirectory) &&
             (edits.UnmatchedTree != null || deleted != null || journal is { LinksChanged: false }) &&
             imports?.RecoverBoundaries(journal!, layout.Root, RootIdentity, parents, paths,
                 deleted != null || edits.UnmatchedTree != null) is { } boundary)
         {
             boundary.Apply(paths, ObserveFile);
+            // Never lend a history-derived name to the watch proof.
+            // Include these additional revocations only after it passed.
+            int additional = 0;
+            if (edits.ScopedDeletes is { } verified)
+            {
+                var covered = new HashSet<string>(boundary.Scopes.Select(p => p.Path), StringComparer.Ordinal);
+                foreach (var parent in verified)
+                    if (covered.Add(parent))
+                    {
+                        paths.Add(new(parent, ChangeKind.Removed));
+                        additional++;
+                    }
+                rules = true;
+            }
             // An exterior link may have lost an earlier local name. A
             // top-level removal can affect every rule and directory view.
             rules |= boundary.RootChanged || journal!.LinksChanged;
@@ -345,7 +378,7 @@ internal sealed class Observation : IDisposable
             // A late close can stand for an earlier name. Force another
             // index read and revisit every descendant, including rules.
             return new(true, rules, paths)
-                { ScopedParents = boundary.Scopes.Count + (boundary.RootChanged ? 1 : 0) };
+                { ScopedParents = boundary.Scopes.Count + (boundary.RootChanged ? 1 : 0) + additional };
         }
         return new(index, rules, paths, gap is { } reason
             ? DrainResult.Lost(reason, detail) : DrainResult.Complete)

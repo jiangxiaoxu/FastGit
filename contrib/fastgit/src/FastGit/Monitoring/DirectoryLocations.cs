@@ -14,6 +14,9 @@ internal sealed class DirectoryLocations
     internal readonly record struct Removal(string Path, UInt128 Parent, long Usn, bool Replayed = false);
     private Dictionary<(UInt128, bool), Removal>? removed;
     private (JournalFence.Watermark Cursor, Dictionary<(UInt128, bool), Removal> Names)? replay;
+    internal readonly record struct Departure(UInt128 Child, UInt128 Parent, long Usn, string Name);
+    internal Departure? RootMove { get; private set; }
+    private (JournalFence.Watermark Cursor, Departure Move)? replayMove;
 
     internal int OutsideCount => recent.Count + older.Count;
 
@@ -63,9 +66,16 @@ internal sealed class DirectoryLocations
     internal bool WasLocal(JournalFence.ParentId id) =>
         local.ContainsKey(id.Key) || previousLocal.ContainsKey(id.Key);
 
+    // Snapshot the old spelling before the first rename clears every
+    // cached path. A root move must also match the watch and physical IDs.
+    private string? PreviousRootName(JournalFence.ParentId id) =>
+        (local.GetValueOrDefault(id.Key) ?? previousLocal.GetValueOrDefault(id.Key))
+            is { } name && !name.Contains('/') ? name : null;
+
     internal void BeginBatch(JournalFence.Watermark cursor)
     {
         if (replay is { } prior && prior.Cursor != cursor) replay = null;
+        if (replayMove is { } origin && origin.Cursor != cursor) replayMove = null;
     }
 
     // Apply invalidations immediately. Stage both promotions and new
@@ -75,15 +85,19 @@ internal sealed class DirectoryLocations
         JournalFence.Watermark? cursor = null)
     {
         replay = null;
+        replayMove = null;
+        var origin = RootMove;
+        RootMove = null;
         if (outcome == DrainOutcome.Lost) Clear();
         else if (outcome == DrainOutcome.Deferred)
         {
-            // Discard every provisional lookup. Only a removal that
-            // consumed an earlier name can be confirmed again on replay.
+            // Discard every provisional lookup. Only a removal or move
+            // that consumed an earlier name can be confirmed on replay.
             var names = removed;
             removed = null;
             ClearLocal();
             if (cursor is { } start && names is { Count: > 0 }) replay = (start, names);
+            if (cursor is { } mark && origin is { } move) replayMove = (mark, move);
         }
         else if (pendingOutside != null)
             foreach (var key in pendingOutside) AddOutside(key);
@@ -102,6 +116,8 @@ internal sealed class DirectoryLocations
     private void ClearLocal()
     {
         replay = null;
+        replayMove = null;
+        RootMove = null;
         local.Clear();
         previousLocal.Clear();
         localBytes = 0;
@@ -145,9 +161,25 @@ internal sealed class DirectoryLocations
         const uint create = 0x100, delete = 0x200, security = 0x800,
             rename = 0x3000, link = 0x10000, reparse = 0x100000;
         if ((reason & (rename | reparse | link | security)) != 0)
+        {
+            Departure? origin = null;
+            if (reason == 0x1000 && child.Extended && parent != 0 && usn >= 0)
+            {
+                if (replayMove is { } prior && usn >= prior.Cursor.Next &&
+                    prior.Move.Child == child.Value && prior.Move.Parent == parent && prior.Move.Usn == usn)
+                    origin = prior.Move;
+                else if (PreviousRootName(child) is { } name)
+                    origin = new(child.Value, parent, usn, name);
+            }
+            else if (reason is 0x2000 or 0x80002000 && child.Extended && RootMove?.Child == child.Value)
+                origin = RootMove;
             Clear();
+            RootMove = origin;
+        }
         else if ((reason & (create | delete)) != 0)
         {
+            if (RootMove?.Child == child.Value) RootMove = null;
+            if (replayMove?.Move.Child == child.Value) replayMove = null;
             pendingOutside?.Clear();
             var key = (child.Value, child.Extended);
             recent.Remove(key);
