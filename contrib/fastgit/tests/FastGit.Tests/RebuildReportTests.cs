@@ -25,6 +25,32 @@ public sealed class RebuildReportTests
 	}
 
 	[Fact]
+	public void EarlierMissingStopsAreDistinctFromTheLatestServiceAndFromLateStops()
+	{
+		string[] lines =
+		[
+			"""{"kind":"service","command":"watch","reason":"started","pid":21,"serviceId":101,"jobObject":"kill on close"}""",
+			"""{"kind":"service","command":"watch","reason":"started","pid":21,"serviceId":102,"jobObject":"none"}""",
+			"""{"kind":"service","command":"watch","reason":"started","pid":22,"serviceId":103}""",
+			"""{"kind":"service","command":"watch","reason":"stopped","pid":21,"serviceId":102}""",
+			"""{"kind":"service","command":"watch","reason":"started","version":"0.5.31","pid":21}""",
+			"""{"kind":"service","command":"watch","reason":"stopped","version":"0.5.31","serviceId":101}""",
+			"""{"kind":"rebuild","command":"watch","reason":"started","rebuildId":1,"handoffEntries":12}""",
+			"""{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"handoffEntries":12}""",
+			"""{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":2,"handoffEntries":5}"""
+		];
+		using var doc = Report(lines);
+		var services = doc.RootElement.GetProperty("service").EnumerateArray().ToArray();
+		Assert.Equal(1, services.Sum(s => s.GetProperty("earlierStartsWithoutStop").GetInt32()));
+		Assert.Equal(1, services.Sum(s => s.GetProperty("killOnClose").GetInt32()));
+		var outcome = Assert.Single(doc.RootElement.GetProperty("rebuilds").GetProperty("outcomes").EnumerateArray());
+		Assert.Equal(17, outcome.GetProperty("handoffEntries").GetInt32());
+		var text = ActivityReport.Format(lines, 100, false).Utf8;
+		Assert.Contains("earlier starts without stop 1", text);
+		Assert.Contains("handoff=17", text);
+	}
+
+	[Fact]
 	public void SeparatesVersionsAndCountsOnlyObservedProgressAndTrackedReuse()
 	{
 		const string end = """

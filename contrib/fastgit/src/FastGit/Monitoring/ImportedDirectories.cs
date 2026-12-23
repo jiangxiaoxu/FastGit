@@ -20,6 +20,7 @@ internal sealed partial class ImportedDirectories
     private readonly List<Entry> records = [];
     private readonly Dictionary<(UInt128, bool), string?> locations = [];
     private Dictionary<(UInt128, bool), string?>? collapsed;
+    private IReadOnlyDictionary<(UInt128, bool), DirectoryLocations.Removal>? removedNames;
     private JournalFence? source;
     private Watermark start;
     private ReadBudget readBudget;
@@ -36,6 +37,7 @@ internal sealed partial class ImportedDirectories
         records.Clear();
         locations.Clear();
         collapsed?.Clear();
+        removedNames = null;
     }
 
     internal void RejectIncompleteJournal() => incompleteJournal = true;
@@ -77,12 +79,14 @@ internal sealed partial class ImportedDirectories
             rejected = incompleteJournal = true;
     }
 
-    internal void Complete(JournalFence journal, ReadBudget budget, Watermark start)
+    internal void Complete(JournalFence journal, ReadBudget budget, Watermark start,
+        DirectoryLocations history)
     {
         source = journal;
         batch = journal.Batch;
         readBudget = budget;
         this.start = start;
+        if (collapsed?.ContainsValue("") == true) removedNames = history.TakeRemovedNames();
     }
 
     // Neither endpoint of a closed exterior link change may appear in

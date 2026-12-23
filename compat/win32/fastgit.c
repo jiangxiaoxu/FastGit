@@ -760,8 +760,9 @@ static void bypass_rebuild(struct repository *repo, int partial)
 
 static int read_view(struct repository *repo, const struct index_version *v,
 		     enum fastgit_cache_kind kind, const void *key, size_t key_len,
-		     struct fastgit_view *view, int allow_progress)
+		     struct fastgit_view *view, unsigned int flags)
 {
+	static const unsigned char no_ticket[16];
 	const char *root = repo_get_work_tree(repo);
 	const char *git_dir, *common_dir, *index_file;
 	struct cache_reply reply = { 0 };
@@ -781,8 +782,7 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	index_file = repo_get_index_file(repo);
 	start = getnanotime();
 	result = cache_begin(root, git_dir, common_dir, index_file, v,
-			     kind | (fastgit_rebuild_key ? 0x100 : command_id << 16) |
-			     (allow_progress ? 0x200 : 0),
+			     kind | (fastgit_rebuild_key ? 0x100 : command_id << 16) | flags,
 			     key, key_len, &reply);
 	if (command_client) {
 		activity.begin_ns += getnanotime() - start;
@@ -795,8 +795,23 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	} else if (result == -1 || result == -3) {
 		bypass_rebuild(repo, result == -3);
 	}
-	if (result != 1 && result != 2)
+	view->handoff = NULL;
+	if (result == 3) {
+		/* Only the triggering reader can stage evidence. The pointer
+		 * belongs to the client's mapping, never to cache_free(). */
+		if (kind != FASTGIT_TRACKED || !(flags & FASTGIT_ALLOW_HANDOFF) ||
+		    fastgit_rebuild_key)
+			goto done;
+		bypass_rebuild(repo, 0);
+		if (!reply.block || (uintptr_t)reply.block % sizeof(uint32_t) ||
+		    reply.hit || reply.refs || reply.len || reply.dirty_len ||
+		    !memcmp(reply.token, no_ticket, sizeof(no_ticket)))
+			goto done;
+		view->handoff = (const uint32_t *)reply.block;
+		reply.block = NULL;
+	} else if (result != 1 && result != 2) {
 		goto done;
+	}
 	if ((unsigned int)reply.len > 64 * 1024 * 1024 ||
 	    (unsigned int)reply.dirty_len > 16 * 1024 * 1024 ||
 	    (!reply.block && (reply.len || reply.dirty_len)) ||
@@ -823,7 +838,7 @@ done:
 
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
 			const unsigned char *key, size_t key_len, struct fastgit_view *view,
-			int allow_progress)
+			unsigned int flags)
 {
 	const char *phase = kind == FASTGIT_TRACKED ? "tracked-begin" : "directory-begin";
 	int ok;
@@ -833,7 +848,7 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	     istate->cache_nr != (unsigned int)version.entries))
 		return 0;
 	trace2_region_enter("fastgit", phase, istate->repo);
-	ok = read_view(istate->repo, &version, kind, key, key_len, view, allow_progress);
+	ok = read_view(istate->repo, &version, kind, key, key_len, view, flags);
 	trace2_region_leave("fastgit", phase, istate->repo);
 	if (!ok)
 		return 0;
@@ -868,7 +883,7 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 	fill->client_ns = getnanotime() - view->client_start;
 	trace2_region_enter("fastgit", phase, NULL);
 	accepted = 0;
-	if (!fastgit_rebuild_bypass && len <= INT_MAX && extra_len <= INT_MAX) {
+	if ((!fastgit_rebuild_bypass || view->handoff) && len <= INT_MAX && extra_len <= INT_MAX) {
 		uint64_t start = getnanotime();
 		int result = cache_publish(view->root, view->token, data, len,
 					   extra, extra_len, fill);

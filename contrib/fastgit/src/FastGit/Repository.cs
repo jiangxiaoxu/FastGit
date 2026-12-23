@@ -118,8 +118,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 if (rebuild?.Active == true) return worker ? null : rebuild.Bypass();
                 if (probe || target.IndexPath != IndexLock.DefaultIndex(root)) return null;
             }
-            // Git already has its index. Start the watch and read the
-            // cold index after this reader exits, even for a pure listing.
+            // Git already has its index. A cold watch and index read
+            // belong to the service loop, outside the foreground pipe.
             if (!worker && rebuild != null && watch == null &&
                 request.Kind is CacheKind.Tracked or CacheKind.Seed)
                 return QueueRebuild(pid, request, lastInvalidation is "idle timeout" or "cache cleared" or
@@ -142,6 +142,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             bool win32Names = request.Kind == CacheKind.Tracked && request.Key[11] == 1;
             string key = PrimaryKey(request);
             byte[]? data;
+            byte[]? listings = null;
             byte[] dirty = [];
             switch (request.Kind)
             {
@@ -222,7 +223,16 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                         }
                     }
                     data ??= directories.Get(key, out dirty);
-                    if (data == null) directoryMisses++;
+                    if (data == null)
+                    {
+                        directoryMisses++;
+                        // Only broad walks opt in via the high bit of their
+                        // key. A verified preload already has local pages.
+                        // This remains a cold ticket for the exact query,
+                        // including its own complete ignore-rule evidence.
+                        if (prior == default && (request.Key[0] & 0x80) != 0)
+                            listings = directories.GetListings(out dirty);
+                    }
                     else
                     {
                         directoryHits++;
@@ -233,10 +243,21 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     return null;
             }
             issued = Stopwatch.GetTimestamp();
-            var token = fills.Begin(pid, request.Kind, key, data != null, batch && data == null, issued, win32Names);
-            if (worker && request.Kind == CacheKind.Tracked) rebuild!.TrackedToken = token;
-            if (batch && data == null) StartPreload(token, pid, issued.Value);
-            return new(token, data != null, refs, data ?? [], dirty,
+            // A worker can start with the owner's verified subset. Its own
+            // parallel FSCache still needs the full observation window for
+            // the following directory walk, even if no new files match.
+            bool preload = batch && (worker || data == null);
+            var token = fills.Begin(pid, request.Kind, key, data != null, preload, issued, win32Names);
+            if (worker && request.Kind == CacheKind.Tracked)
+            {
+                rebuild!.TrackedToken = token;
+                // The worker has now independently read the current
+                // index. Its ticket protects any borrowed owner subset.
+                if (data != null && version.Id.Volume == watch.RootIdentity.Volume)
+                    rebuild.Verified(tracked!.Count, final: true);
+            }
+            if (preload) StartPreload(token, pid, issued.Value);
+            return new(token, data != null || listings != null, refs, data ?? listings ?? [], dirty,
                 Job: data == null ? default : rebuild?.TakeSample(request.Kind, key) ?? default);
         }
         catch (Exception e) when (Unavailable(e))
@@ -262,6 +283,75 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         RevokePreloads("reset");
         rebuild!.Queue(pid, request, cause);
         return rebuild.Bypass();
+    }
+
+    // The nonce crosses the process boundary, the actual observation
+    // ticket stays here. No bitmap, directory preload or writer hint
+    // can be obtained from the owner while the service is rebuilding.
+    internal Guid BeginHandoff(int pid, CacheRequest request, FileIdentity attached)
+    {
+        try
+        {
+            var target = new RepositoryLayout(root, request.GitDir, request.CommonDir,
+                request.IndexPath, request.Version.HashLength);
+            if (request.Version.Id.Volume != attached.Volume ||
+                target.IndexPath != IndexLock.DefaultIndex(root) ||
+                target.IndexPath != Path.Combine(target.GitDir, "index")) return default;
+            if (watch == null) StartWatching(target);
+            if (layout != target || watch is not { HasJournal: true } || watch.RootIdentity != attached ||
+                !ReadIndex(target, request.Version, out _)) return default;
+            return fills.Begin(pid, CacheKind.Tracked, PrimaryKey(request), false,
+                preload: request.Key[8] == 1, win32Names: request.Key[11] == 1);
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            Reset("cache read unavailable");
+            return default;
+        }
+    }
+
+    internal int ImportHandoff(int pid, Guid token, CacheRequest request, byte[] data,
+        ReadOnlySpan<byte> pages = default)
+    {
+        try
+        {
+            if (watch is not { HasJournal: true } || index == null || layout == null ||
+                version != request.Version || !Drain(WatchRead.Publish, pid) ||
+                fills.Take(pid, token, out var changed, out var delta) is not
+                    { Kind: CacheKind.Tracked, Hit: false } ticket ||
+                ticket.Key != PrimaryKey(request)) return 0;
+
+            // Stat positions belong to the original, digest-checked
+            // index. First revoke every observed ID and path. If Git
+            // published an index, the ordinary transition then carries
+            // forward only entries with equal persisted fields.
+            TrackedCache? candidate = null;
+            if (data.Length != 0)
+            {
+                candidate = new(index);
+                if (!candidate.Apply(data, changed, delta, singleLink: !ticket.Preload,
+                    win32Names: ticket.Win32Names)) return 0;
+                if (candidate.Count != 0)
+                {
+                    tracked = candidate;
+                    statKey = ticket.Key;
+                    emptyBaseline = false;
+                }
+            }
+            if (!ReadIndex(layout, null, out _) || rebuild?.StableRoot() != true)
+            {
+                Reset("background rebuild failed");
+                return 0;
+            }
+            // A tracked-only helper cannot read these pages. They stay
+            // behind the rebuild barrier, including the helper's final
+            // drain. Never reinsert them across an index transition.
+            if (!pages.IsEmpty && version == request.Version && TrackedHandoff.CanShareListings(request))
+                directories.PutListings(pages, delta, ticket.Start);
+            return candidate?.Count ?? 0;
+        }
+        catch (Exception e) when (Unavailable(e)) { Reset("cache fill unavailable"); return 0; }
+        finally { fills.Cancel(pid, token); }
     }
 
     internal bool ValidateRebuild()
@@ -306,8 +396,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 rebuild.RevokeTracked(this, "ticket invalidated");
                 return false;
             }
+            // A helper may already have the owner's verified subset. Its
+            // new ranges use the same original ticket and change history.
             if (watch == null || version.Id.Volume != watch.RootIdentity.Volume ||
-                pending is not { Kind: CacheKind.Tracked, Hit: false } ||
+                pending.Kind != CacheKind.Tracked ||
                 extra.Length != 0 || data.Length is 0 or > CacheProtocol.ProgressLimit) return false;
         }
         bool accepted = false;
@@ -334,7 +426,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 reason = "tracked data rejected";
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
-                    (extra.Length == 0 ? data.Length == 0 && (!worker || ticket.Hit) : !ticket.Hit) ||
+                    (extra.Length == 0 ? data.Length == 0 && !worker : !ticket.Hit) ||
                     !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload,
                         win32Names: ticket.Win32Names, progress: progress))
                     return false;
@@ -350,12 +442,13 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 if (ticket.Preload && preloads.TryGetValue(token, out var preload) &&
                     preload.Revoked == null) preload.Published = true;
                 if (worker) rebuild!.Published = true;
-                emptyBaseline = worker && tracked.Count == 0 && delta.Count == 0;
+                emptyBaseline = worker && !ticket.Hit && tracked.Count == 0 && delta.Count == 0;
                 trackedPublishes++;
             }
             else
             {
                 reason = "directory data rejected";
+                if (!DirectoryCache.Split(data, out var records, out var pages)) return false;
                 // Merge only complete rule records. Other directory keys
                 // may still need evidence for subtrees skipped by this walk.
                 var inputs = new IgnoreInputs();
@@ -386,7 +479,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     else reason = "rule limit";
                     return false;
                 }
-                if (!directories.Put(ticket.Key, data, delta)) return false;
+                if (!directories.Put(ticket.Key, records, delta)) return false;
+                directories.PutListings(pages, delta, ticket.Start);
                 if (worker) rebuild!.SampleDirectory = ticket.Key;
                 else if (rebuild?.SampleDirectory == ticket.Key) rebuild.SampleDirectory = null;
                 fills.PublishedDirectory(ticket);
@@ -396,7 +490,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             lastRejection = default;
             observedAt = DateTime.UtcNow;
             var elapsed = Stopwatch.GetElapsedTime(ticket.Start);
-            if (!ticket.Hit || elapsed.TotalMilliseconds >= ActivityEntry.SlowMs)
+            if (!ticket.Hit || worker && ticket.Kind == CacheKind.Tracked ||
+                elapsed.TotalMilliseconds >= ActivityEntry.SlowMs)
                 Record(pid, ticket.Kind, elapsed, ticket.Hit ? "partial fill" : "cold fill",
                     timing, Stopwatch.GetElapsedTime(ticket.Start, publishing), ticket.ColdInFlight);
             return true;

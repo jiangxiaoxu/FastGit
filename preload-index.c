@@ -50,7 +50,7 @@ struct thread_data {
 	int t2_nr_lstat;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan, *borrowed;
-	unsigned int borrowed_hits;
+	unsigned int borrowed_hits, workers;
 	struct fastgit_lookup lookup;
 	uint64_t verify_ns, finished;
 #endif
@@ -70,11 +70,13 @@ static void *preload_thread(void *_data)
 	int recheck = !p->scan && fastgit_direct_stat(index);
 	struct fastgit_rebuild_batch batch = { 0 };
 	int next = fastgit_rebuild_key ? p->nr : -1;
+	int capture;
 
 	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
 		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
 		return NULL;
 	}
+	capture = p->scan && fastgit_preload_ready(p->scan);
 #endif
 	nr = p->nr;
 	if (nr + p->offset > index->cache_nr)
@@ -83,8 +85,8 @@ static void *preload_thread(void *_data)
 
 	enable_fscache(nr);
 #ifdef WITH_FASTGIT
-	if (p->scan)
-		fscache_collect_file_ids();
+	if (capture)
+		fastgit_collect_preload_ids(p->scan);
 #endif
 	do {
 		struct cache_entry *ce = *cep++;
@@ -104,8 +106,16 @@ static void *preload_thread(void *_data)
 			continue;
 		if (S_ISGITLINK(ce->ce_mode))
 			continue;
-		if (ce_uptodate(ce))
+		if (ce_uptodate(ce)) {
+#ifdef WITH_FASTGIT
+			/* Even an all-hit parent needs a directory listing for
+			 * the helper's subsequent walk. Keep that work parallel. */
+			if (fastgit_rebuild_key && fastgit_first_in_parent(ce, &p->lookup) &&
+			    !threaded_has_symlink_leading_path(&cache, ce->name, ce_namelen(ce)))
+				lstat(ce->name, &st);
+#endif
 			continue;
+		}
 		if (ce_skip_worktree(ce))
 			continue;
 		if ((ce->ce_flags & CE_FSMONITOR_VALID)
@@ -133,12 +143,20 @@ static void *preload_thread(void *_data)
 			p->borrowed_hits++;
 			continue;
 		}
+		if (p->scan && !capture && fastgit_preload_ready(p->scan)) {
+			/* Earlier listings have no IDs and stay local to Git.
+			 * Only new, exact-name listings can supply candidates. */
+			fastgit_collect_preload_ids(p->scan);
+			cache_def_clear(&cache);
+			cache = (struct cache_def)CACHE_DEF_INIT;
+			capture = 1;
+		}
 #endif
 		if (threaded_has_symlink_leading_path(&cache, ce->name, ce_namelen(ce)))
 			continue;
 		p->t2_nr_lstat++;
 #ifdef WITH_FASTGIT
-		if (p->scan) {
+		if (capture) {
 			if (fscache_lstat_file(ce->name, &st, id, &p->lookup.parent))
 				continue;
 		} else if (recheck) {
@@ -152,7 +170,7 @@ static void *preload_thread(void *_data)
 			continue;
 		ce_mark_uptodate(ce);
 #ifdef WITH_FASTGIT
-		if (p->scan) {
+		if (capture) {
 			uint64_t start = getnanotime();
 
 			fastgit_record_preload(p->scan, cep - index->cache - 1, id, &p->lookup);
@@ -174,8 +192,10 @@ static void *preload_thread(void *_data)
 	cache_def_clear(&cache);
 	merge_fscache(fscache);
 #ifdef WITH_FASTGIT
-	if (p->scan)
+	if (p->scan) {
 		p->finished = getnanotime();
+		fastgit_finish_preload_worker(p->scan, p->offset, p->nr, p->workers);
+	}
 #endif
 	return NULL;
 }
@@ -274,6 +294,7 @@ void preload_index(struct index_state *index,
 #ifdef WITH_FASTGIT
 		p->scan = scan;
 		p->borrowed = borrowed;
+		p->workers = threads;
 #endif
 		if (pathspec)
 			copy_pathspec(&p->pathspec, pathspec);

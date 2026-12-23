@@ -18,11 +18,13 @@ public sealed class RebuildTests
         JsonSerializer.Deserialize(repo.Execute(new(view.Root, ["stats", "--json"])).Output,
             Reports.Default.ServiceStats)!;
 
-    [Fact]
-    public void IntermediateBatchesRetainEveryChangeFromTheOriginalTicket()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IntermediateBatchesRetainEveryChangeFromTheOriginalTicket(bool hit)
     {
         var fills = new CacheFills(historyBudget: 2048);
-        var token = fills.Begin(15, CacheKind.Tracked, "key", false);
+        var token = fills.Begin(15, CacheKind.Tracked, "key", hit);
         fills.Observe(1u);
         var first = new PathChange("one", ChangeKind.Modified);
         var next = new PathChange("two", ChangeKind.Removed);
@@ -42,7 +44,7 @@ public sealed class RebuildTests
         Assert.Equal([first, next], paths);
         Assert.Null(fills.Take(15, token, out _, out _, progress: true));
 
-        token = fills.Begin(15, CacheKind.Tracked, "key", false);
+        token = fills.Begin(15, CacheKind.Tracked, "key", hit);
         fills.Observe(1u);
         Assert.NotNull(fills.Take(15, token, out _, out _, progress: true));
         fills.Observe([new(new string('a', 1024), ChangeKind.Modified)]);

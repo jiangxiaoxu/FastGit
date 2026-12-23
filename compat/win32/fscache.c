@@ -41,7 +41,8 @@ struct fscache {
 	unsigned int scope_nr;
 	size_t prefetch_remaining, scoped_used;
 	int standalone;
-	int collect_file_ids;
+	int collect_file_ids, collect_listings;
+	struct fsentry *first_observed, *last_observed;
 	HANDLE parent;
 	const struct fsentry *parent_list;
 #endif
@@ -76,8 +77,13 @@ struct fsentry {
 	struct fsentry *next;
 
 	union {
-		/* Reference count of the directory listing. */
-		volatile long refcnt;
+		struct {
+			volatile long refcnt;
+#ifdef WITH_FASTGIT
+			/* Only directory headers use this space. */
+			struct fsentry *next_observed;
+#endif
+		} d;
 		struct {
 			/* More stat members (only used for file entries). */
 			off64_t st_size;
@@ -92,6 +98,8 @@ struct fsentry {
 #ifdef WITH_FASTGIT
 	unsigned char coherent_directory : 1;
 	unsigned char has_file_id : 1;
+	unsigned char has_ignore : 1;
+	unsigned char observed : 1;
 	unsigned char prefetch_scope;
 #endif
 	/*
@@ -177,7 +185,7 @@ static struct fsentry *fsentry_alloc(struct fscache *cache, struct fsentry *list
 	/* init the rest of the structure */
 	fsentry_init(fse, list, name, len);
 	fse->next = NULL;
-	fse->u.refcnt = 1;
+	fse->u.d.refcnt = 1;
 #ifdef WITH_FASTGIT
 	fse->has_file_id = !!id;
 	if (id)
@@ -194,7 +202,7 @@ inline static void fsentry_addref(struct fsentry *fse)
 	if (fse->list)
 		fse = fse->list;
 
-	InterlockedIncrement(&(fse->u.refcnt));
+	InterlockedIncrement(&(fse->u.d.refcnt));
 }
 
 /*
@@ -205,7 +213,7 @@ static void fsentry_release(struct fsentry *fse)
 	if (fse->list)
 		fse = fse->list;
 
-	InterlockedDecrement(&(fse->u.refcnt));
+	InterlockedDecrement(&(fse->u.d.refcnt));
 }
 
 static int xwcstoutfn(char *utf, int utflen, const wchar_t *wcs, int wcslen)
@@ -381,6 +389,7 @@ static struct fsentry *fsentry_create_list(struct fscache *cache, const struct f
 	list->st_mode = S_IFDIR;
 	list->dirent.d_type = DT_DIR;
 #ifdef WITH_FASTGIT
+	list->has_ignore = list->observed = 0;
 	if (!speculative && cache->collect_file_ids)
 		info = FILE_ID_EXTD_CLASS;
 retry:
@@ -454,9 +463,14 @@ retry:
 		}
 #endif
 		/* Read ignore-file stat and contents together in the foreground. */
-		if (speculative && di->FileNameLength == 10 * sizeof(WCHAR) &&
-		    CompareStringOrdinal(name, 10, L".gitignore", 10, TRUE) == CSTR_EQUAL)
-			goto discard;
+		if (di->FileNameLength == 10 * sizeof(WCHAR) &&
+		    CompareStringOrdinal(name, 10, L".gitignore", 10, TRUE) == CSTR_EQUAL) {
+			if (speculative)
+				goto discard;
+#ifdef WITH_FASTGIT
+			list->has_ignore = 1;
+#endif
+		}
 		*phead = fseentry_create_entry(cache, list, di, name, id);
 		if (!*phead) {
 #ifdef WITH_FASTGIT
@@ -537,6 +551,11 @@ static int compare_prefetch(void *unused UNUSED, const struct fsentry *a,
 #define PREFETCH_FILTER (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | \
 	FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE | \
 	FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SECURITY)
+
+HANDLE fscache_watch_worktree(void)
+{
+	return FindFirstChangeNotificationW(L".", TRUE, PREFETCH_FILTER);
+}
 
 struct prefetch_branch {
 	size_t first, count, len;
@@ -630,7 +649,7 @@ out:
 struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr)
 {
 	struct fscache *cache;
-	HANDLE watch = FindFirstChangeNotificationW(L".", TRUE, PREFETCH_FILTER);
+	HANDLE watch = fscache_watch_worktree();
 
 	if (watch == INVALID_HANDLE_VALUE)
 		return NULL;
@@ -836,6 +855,7 @@ static void fscache_clear(struct fscache *cache)
 {
 #ifdef WITH_FASTGIT
 	release_parent(cache);
+	cache->first_observed = cache->last_observed = NULL;
 #endif
 	mem_pool_discard(&cache->mem_pool, 0);
 	mem_pool_init(&cache->mem_pool, 0);
@@ -1140,9 +1160,23 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 		if (coherent && fse->coherent_directory && S_ISDIR(st->st_mode))
 			*coherent = 1;
 		if (id && cache->collect_file_ids && fse->has_file_id && S_ISREG(st->st_mode)) {
+			struct fsentry *list = fse->list;
+
 			memcpy(id, fse->dirent.d_name + fse->len + 1, 16);
-			if (fse->list == cache->parent_list)
+			if (list == cache->parent_list)
 				*parent = cache->parent;
+			/* Earlier lookups have no IDs. Only a fresh, complete
+			 * parent with an exact child enters this one-shot chain. */
+			if (cache->collect_listings && !list->observed && list->len &&
+			    !list->has_ignore) {
+				list->observed = 1;
+				list->u.d.next_observed = NULL;
+				if (cache->last_observed)
+					cache->last_observed->u.d.next_observed = list;
+				else
+					cache->first_observed = list;
+				cache->last_observed = list;
+			}
 		}
 	}
 #endif
@@ -1157,12 +1191,14 @@ int fscache_lstat(const char *filename, struct stat *st)
 }
 
 #ifdef WITH_FASTGIT
-void fscache_collect_file_ids(void)
+void fscache_collect_file_ids(int collect_listings)
 {
 	struct fscache *cache = lstat == fscache_lstat ? fscache_getcache() : NULL;
 
-	if (cache)
+	if (cache) {
 		cache->collect_file_ids = 1;
+		cache->collect_listings = collect_listings;
+	}
 }
 
 int fscache_lstat_file(const char *filename, struct stat *st,
@@ -1264,21 +1300,76 @@ static DIR *open_list(struct fsentry *list)
 }
 
 #ifdef WITH_FASTGIT
+/* Joining the workers transferred both their pools and their lists.
+ * Lend each unopened cursor only for the duration of this callback. */
+void fscache_visit_listings(int (*visit)(DIR *, const char *, size_t, void *), void *data)
+{
+	struct fscache *cache = fscache_getcache();
+	struct fsentry *list;
+	char path[MAX_LONG_PATH];
+
+	if (!cache)
+		return;
+	list = cache->first_observed;
+	cache->first_observed = cache->last_observed = NULL;
+	for (; list; list = list->u.d.next_observed) {
+		fscache_DIR stream = { .base_dir.preaddir = fscache_readdir, .pfsentry = list };
+
+		if (list->len + 1u >= sizeof(path))
+			continue;
+		memcpy(path, list->dirent.d_name, list->len);
+		path[list->len] = '/';
+		path[list->len + 1] = 0;
+		if (!visit(&stream.base_dir, path, list->len + 1, data))
+			break;
+	}
+}
+
+/* Only an unopened cursor over a complete FSCache listing can describe
+ * all children. In particular, a check-only walk can stop after one file.
+ * Never transfer a folded spelling, stats, or a local ignore file. */
+int fscache_copy_listing(DIR *dir, const char *path, size_t len,
+			 struct strbuf *out, size_t limit)
+{
+	const struct fsentry *list, *entry;
+
+	if (dir->preaddir != fscache_readdir)
+		return 0;
+	list = ((fscache_DIR *)dir)->pfsentry;
+	if (list->list || list->has_ignore || list->len + 1u != len ||
+	    memcmp(list->dirent.d_name, path, list->len))
+		return 0;
+	for (entry = list->next; entry; entry = entry->next) {
+		if (is_dot_or_dotdot(entry->dirent.d_name))
+			continue;
+		if (entry->len + 2u >= limit - out->len)
+			return 0;
+		strbuf_addch(out, entry->dirent.d_type);
+		strbuf_add(out, entry->dirent.d_name, entry->len + 1);
+	}
+	strbuf_addch(out, 0);
+	return 1;
+}
+
+/* A listing key omits the trailing slash. Preserve the current reader's
+ * path conversion and wildcard length errors, including core.longPaths. */
+int fscache_can_open(const char *dirname)
+{
+	wchar_t path[MAX_LONG_PATH];
+
+	return xutftowcs_path_ex(path, dirname, MAX_LONG_PATH, -1, MAX_PATH - 2,
+				 are_long_paths_enabled()) >= 0;
+}
+
 DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname)
 {
 	struct heap_fsentry key;
 	struct fsentry *list;
 	size_t len = strlen(dirname);
-	wchar_t path[MAX_LONG_PATH];
 
 	if (len && is_dir_sep(dirname[len - 1]))
 		len--;
-	if (!len || len >= MAX_LONG_PATH)
-		return NULL;
-	/* The key omits the trailing slash, but dirent_opendir checks the
-	 * actual spelling before appending its wildcard. Preserve its errors. */
-	if (xutftowcs_path_ex(path, dirname, MAX_LONG_PATH, -1, MAX_PATH - 2,
-			       are_long_paths_enabled()) < 0)
+	if (!len || len >= MAX_LONG_PATH || !fscache_can_open(dirname))
 		return NULL;
 	fsentry_init(&key.u.ent, NULL, dirname, len);
 	list = take_prefetched(cache, &key.u.ent, 1);
@@ -1364,6 +1455,15 @@ void fscache_merge(struct fscache *dest)
 		hashmap_add(&dest->map, e);
 
 	mem_pool_combine(&dest->mem_pool, &cache->mem_pool);
+#ifdef WITH_FASTGIT
+	if (cache->first_observed) {
+		if (dest->last_observed)
+			dest->last_observed->u.d.next_observed = cache->first_observed;
+		else
+			dest->first_observed = cache->first_observed;
+		dest->last_observed = cache->last_observed;
+	}
+#endif
 
 	dest->lstat_requests += cache->lstat_requests;
 	dest->opendir_requests += cache->opendir_requests;

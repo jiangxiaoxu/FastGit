@@ -23,6 +23,12 @@ enum fastgit_cache_kind {
 	FASTGIT_LOOKUP
 };
 
+/* Optional foreground preload capabilities in NativeCache.cs. */
+enum fastgit_begin_flags {
+	FASTGIT_ALLOW_PROGRESS = 0x200,
+	FASTGIT_ALLOW_HANDOFF = 0x400
+};
+
 /* Same-build publish diagnostics only. Keep in sync with FillTiming in
  * CacheProtocol.cs. Counts describe Git's work, never a cache decision. */
 enum fastgit_fill_mode {
@@ -51,7 +57,10 @@ enum fastgit_fill_flags {
 	FASTGIT_FILL_WRITE = 512,
 	FASTGIT_FILL_PREFETCH_CHANGED = 1024,
 	FASTGIT_FILL_PREFETCH_ERROR = 2048,
-	FASTGIT_FILL_PREFETCH_SCOPED = 4096
+	FASTGIT_FILL_PREFETCH_SCOPED = 4096,
+	/* A listing-only reply and an exact subtree restore are exclusive.
+	 * The two reuse counters hold pages available and opens served. */
+	FASTGIT_FILL_LISTINGS = 8192
 };
 
 /* Categories only. No pattern, path or key crosses the logging boundary. */
@@ -112,6 +121,8 @@ struct fastgit_view {
 	uint64_t volume;
 	unsigned char token[16];
 	const char *root;
+	/* Borrowed from the client until publication. Never a cache hit. */
+	const uint32_t *handoff;
 	/* Local monotonic durations only. No shared epoch with the daemon. */
 	uint64_t client_start;
 	struct fastgit_fill fill;
@@ -124,7 +135,7 @@ int fastgit_verify_index(const struct index_state *istate, int fd);
 int fastgit_cache_enabled(struct index_state *istate);
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
 			const unsigned char *key, size_t key_len, struct fastgit_view *view,
-			int allow_progress);
+			unsigned int flags);
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len);
 int fastgit_rebuild_progress(const struct fastgit_view *view, const void *data, size_t len);

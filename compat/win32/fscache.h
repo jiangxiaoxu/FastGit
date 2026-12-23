@@ -32,7 +32,8 @@ struct fscache *fscache_getcache(void);
 
 #ifdef WITH_FASTGIT
 /* Preload workers can collect file IDs with their ordinary directory reads. */
-void fscache_collect_file_ids(void);
+void fscache_collect_file_ids(int collect_listings);
+void fscache_visit_listings(int (*visit)(DIR *, const char *, size_t, void *), void *data);
 int fscache_lstat_file(const char *filename, struct stat *st,
 		       unsigned char id[16], HANDLE *parent);
 
@@ -46,6 +47,10 @@ struct fscache_path {
 };
 
 struct fscache_batch;
+HANDLE fscache_watch_worktree(void);
+int fscache_copy_listing(DIR *dir, const char *path, size_t len,
+			 struct strbuf *out, size_t limit);
+int fscache_can_open(const char *dirname);
 struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr);
 DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,

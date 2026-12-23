@@ -125,12 +125,13 @@ function Get-FastGitTraceValue([string]$Path, [string]$Key) {
     $value
 }
 
-# A full rebuild runs in a different Git process, without the caller's
-# trace. The original command must not claim any work done by that process.
+# The triggering preload may stage its own checks for the worker. It
+# cannot claim a hit, a publication or any work done by that process.
 function Assert-RebuildTrace([string]$Path) {
     $sid = $null
     $count = 0
     $unexpected = $null
+    $tracked = @{}
     foreach ($line in [IO.File]::ReadLines($Path)) {
         if (!$sid) { $sid = ($line | ConvertFrom-Json).sid }
         if (!$line.Contains('"fastgit"')) { continue }
@@ -141,6 +142,13 @@ function Assert-RebuildTrace([string]$Path) {
         if (($event.key -ceq 'directory/fallback' -and $event.value -eq 10) -or
             ($event.key -cmatch '^directory/(hooks_us|prepare_us|prefetched|prefetch_[a-z_]+)$' -and
              [long]$event.value -ge 0)) { continue }
+        if ($event.key -cmatch '^tracked/(workers|by_parent|by_name|fscache|hits|checked|handoff|handoff_listings|handoff_listing_bytes|git_us|fastgit_client_us)$') {
+            if ([long]$event.value -lt 0 -or $tracked.ContainsKey($Matches[1])) {
+                throw "Invalid foreground check in $Path. $line"
+            }
+            $tracked[$Matches[1]] = [long]$event.value
+            continue
+        }
         if ($event.key -cne 'rebuild_bypass' -or $event.value -ne 1) {
             $unexpected ??= $line
             continue
@@ -149,6 +157,21 @@ function Assert-RebuildTrace([string]$Path) {
     }
     if ($unexpected) { throw "Unexpected FastGit data during native fallback in $Path. $unexpected" }
     if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
+    if ($tracked.ContainsKey('handoff_listings') -or $tracked.ContainsKey('handoff_listing_bytes')) {
+        if (!$tracked.ContainsKey('fscache') -or !$tracked.ContainsKey('handoff_listings') -or
+            !$tracked.ContainsKey('handoff_listing_bytes') -or $tracked.handoff_listings -gt $tracked.checked -or
+            [bool]$tracked.handoff_listings -ne [bool]$tracked.handoff_listing_bytes -or
+            $tracked.handoff_listing_bytes + 20L * $tracked.handoff -gt 64MB) {
+            throw "Invalid directory handoff in $Path. $($tracked | ConvertTo-Json -Compress)"
+        }
+    }
+    if ($tracked.Count -and ($tracked['hits'] -ne 0 -or !$tracked.ContainsKey('checked') -or
+        !$tracked.ContainsKey('handoff') -or $tracked.handoff -gt $tracked.checked -or
+        ($tracked.ContainsKey('fscache') -and $tracked.fscache -ne $tracked.checked) -or
+        ($tracked.ContainsKey('by_name') -and $tracked.by_name -gt $tracked.checked) -or
+        ($tracked.ContainsKey('by_parent') -and $tracked.by_parent -gt $tracked.checked))) {
+        throw "Invalid tracked handoff in $Path. $($tracked | ConvertTo-Json -Compress)"
+    }
 }
 
 function Assert-InitialRebuild($Stats, [string]$Trace) {
@@ -168,19 +191,38 @@ function Assert-RebuildPreload($Stats, [string]$Trace, [int]$Entries, [switch]$T
     finally { $reader.Dispose() }
     if ($sid -notmatch '-P([0-9a-f]{8})$') { throw "Missing Git PID in $Trace" }
     $foreground = [Convert]::ToInt32($Matches[1], 16)
+    $staged = Get-FastGitTraceValue $Trace 'tracked/handoff'
     $result = Invoke-Program $Exe @('self', 'logs', '--json') $Stats.root
     $events = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
     $fills = @($events | Where-Object {
-        $_.kind -eq 'cache' -and $_.reason -eq 'cold fill' -and
+        $_.kind -eq 'cache' -and ($_.reason -eq 'cold fill' -or
+            ($_.reason -eq 'partial fill' -and $_.command -eq 'tracked' -and
+             $_.PSObject.Properties['workerPid'])) -and
         $_.pid -eq $Stats.pid -and $_.generation -eq $Stats.generation -and
         (!$TrackedOnly -or $_.command -eq 'tracked')
     })
     $expected = if ($TrackedOnly) { 1 } else { 2 }
     if ($fills.Count -ne $expected -or $fills[0].command -ne 'tracked' -or
         $fills[0].clientPid -le 0 -or $fills[0].clientPid -in $foreground, $Stats.pid -or
-        $fills[0].trackedMode -ne 'fscache' -or $fills[0].trackedHits -ne 0 -or
-        $fills[0].trackedChecked -ne $Entries) {
-        throw "Expected one background FSCache preload for $Entries entries. $($fills | ConvertTo-Json -Compress)"
+        $fills[0].trackedHits + $fills[0].trackedChecked -ne $Entries -or
+        $fills[0].trackedHits -gt [long]$staged) {
+        throw "Expected one background preload covering $Entries entries. $($fills | ConvertTo-Json -Compress)"
+    }
+    $partial = $fills[0].reason -eq 'partial fill'
+    if ($staged) {
+        $job = @($events | Where-Object {
+            $_.kind -eq 'rebuild' -and $_.pid -eq $Stats.pid -and
+            $_.rebuildId -eq $fills[0].rebuildId -and $_.reason -eq 'completed'
+        })
+        if ($job.Count -ne 1 -or $job[0].triggerPid -ne $foreground -or
+            $job[0].workerPid -ne $fills[0].clientPid -or $job[0].handoffEntries -gt $staged -or
+            $job[0].handoffEntries -lt $fills[0].trackedHits) {
+            throw "Foreground, service and worker disagree on the handoff. $($job | ConvertTo-Json -Compress)"
+        }
+    }
+    if ($fills[0].trackedMode -ne 'fscache' -or ($partial -and !$staged) -or
+        (!$partial -and $fills[0].trackedHits)) {
+        throw "Unexpected worker preload after staging $staged entries. $($fills[0] | ConvertTo-Json -Compress)"
     }
     if (!$TrackedOnly -and ($fills[1].command -ne 'directory' -or
         $fills[0].clientPid -ne $fills[1].clientPid -or
@@ -192,7 +234,7 @@ function Assert-RebuildPreload($Stats, [string]$Trace, [int]$Entries, [switch]$T
         # Git. Its client component then rounds to 0 in the JSON log.
         if ($row.indexEntries -ne $Entries -or !$row.journal -or $row.pathspecItems -ne 0 -or
             $row.fastGitClientMs -lt 0 -or ($Entries -ge 1000 -and ($row.gitMs -le 0 -or
-                ($row.command -eq 'tracked' -and $row.fastGitClientMs -eq 0)))) {
+                ($row.command -eq 'tracked' -and $row.trackedChecked -and $row.fastGitClientMs -eq 0)))) {
             throw "Unexpected traversal or client timing on a shared preload. $row"
         }
     }

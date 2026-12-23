@@ -28,21 +28,29 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
-    public void OnlySingleFileDeletionsUseTheTransientDirectoryBudget()
+    public void OnlyAnObservedDirectoryLinkCloseCanTriggerTransientReplay()
     {
-        var edits = new TreeEdits { Removed = 1 };
-        var id = new ParentId(2, true) { Edits = edits };
+        ParentId[] parents = new ParentId[2];
+        int count = 0;
+        long position = 100;
+        void Append(UInt128 child, UInt128 parent, uint reason, bool directory = false) =>
+            Assert.True(ParsePage(ChildPage(position, 3, child, parent, reason, directory),
+                ref position, parents, ref count, out _));
+
+        Append(3, 2, 0x80000200);
+        Append(4, 2, 0x80000200);
+        Assert.True(parents[0].Ambiguous);
+        Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(parents[0]));
+        Append(2, 1, 0x80010000);
+        Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(parents[0]));
+        Append(2, 1, 0x80010000, directory: true);
+        var id = parents[0];
         Assert.Null(TransientBlocker(id));
-        Assert.Null(TransientBlocker(id with { Edits = edits with { Created = 1 } }));
         Assert.Equal(GapDetailCode.TransientUnsupportedId, TransientBlocker(id with { Extended = false }));
         foreach (var mixed in new[]
         {
-            id with { Ambiguous = true }, id with { DeletedSubtree = true },
-            id with { Edits = edits with { Pending = 3 } },
-            id with { Edits = edits with { Unsafe = true } },
-            id with { Edits = edits with { Created = 2 } },
-            id with { Edits = edits with { Removed = 0 } },
-            id with { Edits = edits with { Removed = 2 } }
+            id with { LinkChanged = true }, id with { DeletedSubtree = true },
+            id with { UnsafeDirectory = true }
         })
             Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(mixed));
     }

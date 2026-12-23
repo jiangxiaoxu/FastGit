@@ -9,7 +9,8 @@ internal sealed record DirectoryGroup(string Version, string Command, string Dir
 	ActivityTiming DirectoryWalk, ActivityTiming DirectoryPrepare, ActivityTiming DirectoryPrefetch, ActivityTiming UntrackedVerify,
 	ActivityTiming DirectoryHooks, ActivityTiming DirectoryEncode, ActivityTiming UntrackedEncode,
 	long? DirectoriesVisited, long? DirectoriesReused, long? UntrackedVerified, long? UntrackedEncoded,
-	long? UntrackedCopied, long? PrefetchUsed, long? PrefetchUnused);
+	long? UntrackedCopied, long? PrefetchUsed, long? PrefetchUnused,
+	long? ListingsAvailable, long? ListingsReused);
 
 internal sealed partial class ActivityReport
 {
@@ -18,7 +19,8 @@ internal sealed partial class ActivityReport
 		bool? Prefix, bool? Writable, bool? Untracked,
 		decimal? Elapsed, decimal? Walk, decimal? Prepare, decimal? Prefetch, decimal? Verify, decimal? Hooks,
 		decimal? Encode, decimal? Write, long? Visited, long? Reused, long? Verified, long? Encoded,
-		long? Copied, long? PrefetchUsed, long? PrefetchUnused);
+		long? Copied, long? PrefetchUsed, long? PrefetchUnused,
+		long? ListingsAvailable, long? ListingsReused);
 
 	private readonly List<DirectorySample> directories = [];
 
@@ -46,7 +48,8 @@ internal sealed partial class ActivityReport
 			LogCommand.Milliseconds(entry, "directoryEncodeMs"), LogCommand.Milliseconds(entry, "untrackedEncodeMs"),
 			LogCommand.Counter(entry, "directoriesVisited"), LogCommand.Counter(entry, "directoriesReused"),
 			LogCommand.Counter(entry, "untrackedVerified"), LogCommand.Counter(entry, "untrackedEncoded"),
-			LogCommand.Counter(entry, "untrackedCopied"), LogCommand.Counter(entry, "prefetched") - unused, unused));
+			LogCommand.Counter(entry, "untrackedCopied"), LogCommand.Counter(entry, "prefetched") - unused, unused,
+			LogCommand.Counter(entry, "listingsAvailable"), LogCommand.Counter(entry, "listingsReused")));
 	}
 
 	public DirectoryGroup[] ForegroundDirectories => directories.GroupBy(d =>
@@ -64,7 +67,8 @@ internal sealed partial class ActivityReport
 				Timing(g.Select(d => d.Hooks)), Timing(g.Select(d => d.Encode)), Timing(g.Select(d => d.Write)),
 				Total(g.Select(d => d.Visited)), Total(g.Select(d => d.Reused)),
 				Total(g.Select(d => d.Verified)), Total(g.Select(d => d.Encoded)),
-				Total(g.Select(d => d.Copied)), Total(g.Select(d => d.PrefetchUsed)), Total(g.Select(d => d.PrefetchUnused)));
+				Total(g.Select(d => d.Copied)), Total(g.Select(d => d.PrefetchUsed)), Total(g.Select(d => d.PrefetchUnused)),
+				Total(g.Select(d => d.ListingsAvailable)), Total(g.Select(d => d.ListingsReused)));
 		})
 		.OrderByDescending(g => g.P95Ms).ThenByDescending(g => g.Samples)
 		.ThenBy(g => g.Command, StringComparer.Ordinal).ThenBy(g => g.Version, StringComparer.Ordinal)
@@ -112,6 +116,8 @@ internal sealed partial class ActivityReport
 			WriteDetails();
 			if (g.DirectoriesVisited != null) details.Add($"visited {g.DirectoriesVisited}");
 			if (g.DirectoriesReused != null) details.Add($"reused {g.DirectoriesReused}");
+			if (g.ListingsAvailable != null) details.Add($"listings available {g.ListingsAvailable}");
+			if (g.ListingsReused != null) details.Add($"listing opens served {g.ListingsReused}");
 			if (g.UntrackedVerified != null) details.Add($"verified {g.UntrackedVerified}");
 			if (g.UntrackedEncoded != null) details.Add($"encoded {g.UntrackedEncoded}");
 			if (g.UntrackedCopied != null) details.Add($"copied {g.UntrackedCopied}");

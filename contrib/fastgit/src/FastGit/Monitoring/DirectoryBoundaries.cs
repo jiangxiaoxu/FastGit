@@ -7,7 +7,8 @@ internal sealed partial class ImportedDirectories
     // When the exact walk cannot be reconstructed, bound its effects.
     // The order of two different files' operations is immaterial. Each ID
     // must have one physical parent and a verifiable end state.
-    internal readonly record struct BoundaryPlan(List<PathChange> Scopes, List<UInt128> Unseen)
+    internal readonly record struct BoundaryPlan(List<PathChange> Scopes, List<UInt128> Unseen,
+        bool RootChanged)
     {
         internal void Apply(List<PathChange> paths, Action<UInt128> observe)
         {
@@ -16,6 +17,10 @@ internal sealed partial class ImportedDirectories
         }
     }
 
+    internal readonly record struct RootWatch(IReadOnlyList<PathChange> Paths,
+        Func<string, bool> Missing,
+        IReadOnlyDictionary<(UInt128, bool), DirectoryLocations.Removal>? Known = null);
+
     private sealed class BoundaryNode(UInt128 parent, bool directory)
     {
         internal readonly UInt128 Parent = parent;
@@ -23,6 +28,8 @@ internal sealed partial class ImportedDirectories
         internal uint Last;
         internal bool Closed => (Last & Close) != 0;
         internal bool Observed;
+        internal bool Born;
+        internal string? LiveName;
 
         internal bool Add(Entry entry)
         {
@@ -30,6 +37,7 @@ internal sealed partial class ImportedDirectories
                 entry.Attributes != (Directory ? FileAttributes.Directory : FileAttributes.Archive))
                 return false;
             uint reason = entry.Reason;
+            if (Last == 0 && reason == Create) Born = true;
             // A NEW_NAME close can arrive alone in the next read. Never
             // use it to repair a broken rename within the current read.
             bool valid = Last switch
@@ -51,23 +59,38 @@ internal sealed partial class ImportedDirectories
         }
     }
 
-    internal BoundaryPlan? RecoverBoundaries(JournalFence journal, string root,
+    internal BoundaryPlan? RecoverBoundaries(JournalFence journal, string root, FileIdentity identity,
         HashSet<string> unmatched, List<PathChange> paths, bool deletion)
     {
         if (source != journal || batch != journal.Batch || !journal.Watches(root)) return null;
         var budget = readBudget;
         budget.Extend(busy: true);
+        FileIdentity? watchedRoot = null;
+        bool Parent(FileWrite file)
+        {
+            if (file.Parent.Length != 0) return journal.ConfirmLateParent(file);
+            if (file.ParentId != identity.Id || FileIdentity.At(root) != identity) return false;
+            watchedRoot = identity;
+            return true;
+        }
+        bool Missing(string name)
+        {
+            try { return PathProbe.Read(Path.Combine(root, name)) is { Opened: false, Listed: false }; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+        }
         return CheckBoundaries(unmatched, deletion, journal.ResolveChild,
-            new(journal.ConfirmedGone, journal.ConfirmLateParent, journal.CheckExterior,
-                journal.LinksChanged ? ConfirmPhysicalBatch : ConfirmLateBatch,
+            new(journal.ConfirmedGone, Parent, journal.CheckExterior,
+                (ids, deadline) => source == journal && batch == journal.Batch &&
+                    journal.ConfirmLateBatch(start, ids, deadline, watchedRoot),
                 journal.LinksChanged ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
-            budget);
+            budget, new(paths, Missing, removedNames));
     }
 
     internal BoundaryPlan? CheckBoundaries(HashSet<string> unmatched, bool deletion,
-        Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ReadBudget budget = default)
+        Func<FileWrite, bool, string?> resolve, LateWriteChecks checks,
+        ReadBudget budget = default, RootWatch? watch = null)
     {
-        var plan = BuildBoundaryPlan(unmatched, deletion, resolve, checks, ref budget);
+        var plan = BuildBoundaryPlan(unmatched, deletion, resolve, checks, ref budget, watch);
         // The journal read has already completed. A later timeout during
         // physical verification must include its actual, possibly larger budget.
         if (plan == null && budget.Expired && source?.Batch == batch)
@@ -76,7 +99,8 @@ internal sealed partial class ImportedDirectories
     }
 
     private BoundaryPlan? BuildBoundaryPlan(HashSet<string> unmatched, bool deletion,
-        Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ref ReadBudget budget)
+        Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ref ReadBudget budget,
+        RootWatch? watch)
     {
         if (incompleteJournal || !ReadBudget.CanGrow((long)records.Count * 320)) return null;
         var roots = new Dictionary<UInt128, string>();
@@ -93,12 +117,18 @@ internal sealed partial class ImportedDirectories
             if (missing.Remove(path)) roots.Add(id, path);
         }
         bool exterior = false;
+        UInt128 root = 0;
         if (collapsed != null)
             foreach (var ((id, extended), path) in collapsed)
             {
                 if (budget.Expired || !extended) return null;
                 if (path == null) { exterior = true; continue; }
                 if (!deletion || !names.Add(path)) return null;
+                if (path.Length == 0)
+                {
+                    if (watch == null || id == 0) return null;
+                    root = id;
+                }
                 missing.Remove(path);
                 roots.Add(id, path);
             }
@@ -107,6 +137,14 @@ internal sealed partial class ImportedDirectories
         foreach (var entry in records)
         {
             if (budget.Expired) return null;
+            if (entry.Child == root) return null;
+            if (entry.Parent == root)
+            {
+                // USN has no old spelling for a root-level rename.
+                if ((entry.Reason & (OldName | NewName)) != 0) return null;
+                if (locations.GetValueOrDefault((entry.Child, true)) is { } live)
+                    roots.TryAdd(entry.Child, live);
+            }
             if ((entry.Reason & HardLink) != 0)
             {
                 // Only a resolved exterior parent can contribute a link.
@@ -169,6 +207,8 @@ internal sealed partial class ImportedDirectories
             else if (!roots.ContainsKey(entry.Child)) continue;
             if (!nodes.TryGetValue(entry.Child, out var child))
             {
+                if (entry.Parent == root && (entry.Reason & Create) != 0 &&
+                    entry.Reason != Create) return null;
                 bool directory = entry.Attributes == FileAttributes.Directory;
                 if (Known(entry.Child) && (!directory || !roots.ContainsKey(entry.Child))) return null;
                 // A directory cannot have children before its first CREATE.
@@ -196,9 +236,9 @@ internal sealed partial class ImportedDirectories
         var changes = new List<PathChange>(scopes.Count);
         foreach (var (id, name) in roots)
         {
-            if (budget.Expired || !RepositoryLayout.OrdinaryPath(name) ||
+            if (budget.Expired || id != root && !RepositoryLayout.OrdinaryPath(name) ||
                 !checks.Parent(new(name, 0, id, true))) return null;
-            if (!Below(name, scopes)) changes.Add(new(name, ChangeKind.Removed));
+            if (id != root && !Below(name, scopes)) changes.Add(new(name, ChangeKind.Removed));
         }
         List<UInt128> unseen = [];
         foreach (var (id, node) in nodes)
@@ -222,15 +262,81 @@ internal sealed partial class ImportedDirectories
                 members.Add(node.Parent);
             }
             if (resolve(new(parent, id, node.Parent, true), node.Directory) is not { } name ||
-                !DirectoryRotation.Direct(parent, name) ||
+                !(node.Parent == root ? !name.Contains('/') && RepositoryLayout.OrdinaryPath(name)
+                    : DirectoryRotation.Direct(parent, name)) ||
                 (roots.TryGetValue(id, out var known) ? name != known : !names.Add(name)))
                 return null;
+            if (node.Parent == root)
+            {
+                node.LiveName = name;
+                if (!roots.ContainsKey(id)) changes.Add(new(name, ChangeKind.Removed));
+            }
         }
+        if (root != 0 && !MatchRoot(root, watch!.Value, nodes, names, budget)) return null;
         if (links != null && !CheckExteriorLinks(links, null, members, checks, budget)) return null;
         return !budget.Expired && checks.Confirm(members, budget) && !budget.Expired
-            ? new(changes, unseen) : null;
+            ? new(changes, unseen, root != 0) : null;
 
         bool Known(UInt128 id) => locations.ContainsKey((id, true)) ||
             collapsed?.ContainsKey((id, true)) == true;
+    }
+
+    // Removing the empty path would discard every tracked sibling. Bind
+    // pre-existing children to earlier physical names. For new temporary
+    // children all names must be added, removed and independently absent.
+    // The original watch paths remain in the live and pending invalidations.
+    private static bool MatchRoot(UInt128 root, RootWatch watch,
+        Dictionary<UInt128, BoundaryNode> nodes, HashSet<string> live, ReadBudget budget)
+    {
+        var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var removed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var descendants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (path, kind) in watch.Paths)
+        {
+            if (budget.Expired) return false;
+            int slash = path.IndexOf('/');
+            if (slash >= 0)
+            {
+                var branch = path.AsSpan(0, slash);
+                if (removed.GetAlternateLookup<ReadOnlySpan<char>>().Contains(branch) ||
+                    added.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(branch, out var parent) &&
+                        !branch.SequenceEqual(parent)) return false;
+                var seen = descendants.GetAlternateLookup<ReadOnlySpan<char>>();
+                if (!seen.Add(branch) && seen.TryGetValue(branch, out parent) &&
+                    !branch.SequenceEqual(parent)) return false;
+                continue;
+            }
+            if (!RepositoryLayout.OrdinaryPath(path) || removed.Contains(path)) return false;
+            if (kind == ChangeKind.Modified) continue;
+            if (kind == ChangeKind.Added)
+            {
+                if (descendants.Contains(path) || !added.Add(path)) return false;
+            }
+            else if (kind != ChangeKind.Removed || live.Contains(path) ||
+                descendants.TryGetValue(path, out var old) && old != path ||
+                !removed.Add(path) || !watch.Missing(path)) return false;
+        }
+        if (removed.Count == 0) return false;
+        int temporary = 0;
+        foreach (var (id, node) in nodes)
+        {
+            if (budget.Expired) return false;
+            if (node.Parent != root) continue;
+            if (node.LiveName is { } name)
+            {
+                if (node.Born && !Take(added, name)) return false;
+            }
+            else if (node.Born) temporary++;
+            else if (!node.Directory || watch.Known == null ||
+                !watch.Known.TryGetValue((id, true), out var old) ||
+                old.Parent != root || !Take(removed, old.Path)) return false;
+        }
+        if (added.Count != temporary || removed.Count != temporary) return false;
+        foreach (var name in removed)
+            if (budget.Expired || !Take(added, name)) return false;
+        return true;
+
+        static bool Take(HashSet<string> names, string name) =>
+            names.TryGetValue(name, out var exact) && exact == name && names.Remove(name);
     }
 }

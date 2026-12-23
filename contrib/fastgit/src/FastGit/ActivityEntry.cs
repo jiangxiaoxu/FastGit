@@ -44,6 +44,8 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? DirectoriesVisited { get; internal set; }
     public int? DirectoriesReused { get; private set; }
     public int? ChecksReused { get; private set; }
+    public int? ListingsAvailable { get; private set; }
+    public int? ListingsReused { get; private set; }
     public bool? Preloaded { get; private set; }
     public int? Prefetched { get; private set; }
     public int? PrefetchUnused { get; private set; }
@@ -69,7 +71,11 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? OwnerExitCode { get; init; }
     public int? WorkerExitCode { get; init; }
     public int? ProgressBatches { get; init; }
+    public int? HandoffEntries { get; init; }
     public double? FirstVerifiedMs { get; init; }
+    public long? ServiceId { get; init; }
+    public long? SystemUptimeMs { get; init; }
+    public string? JobObject { get; init => field = SafeJobObject(value); }
     public string? ServiceDetail { get; init => field = SafeServiceDetail(value); }
     public string? RebuildDetail { get; init => field = SafeRebuildDetail(value); }
     public double? StartupMs { get; init; }
@@ -212,9 +218,22 @@ internal sealed class ActivityEntry(string kind, string command,
             if (work.Checked >= 0) DirectoriesVisited = work.Checked;
             PrefetchWork(work);
         }
-        if (work.Reused >= 0) DirectoriesReused = work.Reused;
-        if (work.ReusedChecks >= 0 && work.ReusedChecks <= work.Reused)
-            ChecksReused = work.ReusedChecks;
+        if (flags.HasFlag(FillFlags.Listings))
+        {
+            // A check-only walk can reopen the same page for a full walk.
+            if (work.Reused > 0 && work.ReusedChecks >= 0)
+            {
+                ListingsAvailable = work.Reused;
+                ListingsReused = work.ReusedChecks;
+                DirectoriesReused = ChecksReused = 0;
+            }
+        }
+        else
+        {
+            if (work.Reused >= 0) DirectoriesReused = work.Reused;
+            if (work.ReusedChecks >= 0 && work.ReusedChecks <= work.Reused)
+                ChecksReused = work.ReusedChecks;
+        }
         Preloaded = flags.HasFlag(FillFlags.Preloaded);
         if (flags.HasFlag(FillFlags.Untracked))
         {
@@ -338,6 +357,9 @@ internal sealed class ActivityEntry(string kind, string command,
 
     internal static string? SafeServiceDetail(string? value) =>
         value is "cold start" or "start" or "stop" or "detached" or "retire" or "error" ? value : null;
+
+    internal static string? SafeJobObject(string? value) =>
+        value is "none" or "member" or "kill on close" ? value : null;
 
     internal static string? SafeTriggerKind(string? value) =>
         value is "tracked" or "seed" or "manual" ? value : null;

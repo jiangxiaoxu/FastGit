@@ -144,15 +144,15 @@ try {
 	@'
 {"version":"0.5.29","kind":"foreground","reason":"rebuild in progress","rebuildId":1,"command":"status","elapsedMs":600,"directoriesVisited":100}
 {"version":"0.5.30","kind":"gap","pid":4,"generation":1}
-{"version":"0.5.30","kind":"service","command":"watch","pid":4,"reason":"started","serviceDetail":"cold start","rebuildId":1}
-{"version":"0.5.30","kind":"service","command":"watch","pid":4,"reason":"started","serviceDetail":"cold start","rebuildId":3}
+{"version":"0.5.30","kind":"service","command":"watch","pid":4,"reason":"started","serviceDetail":"cold start","rebuildId":1,"serviceId":111,"jobObject":"kill on close"}
+{"version":"0.5.30","kind":"service","command":"watch","pid":4,"reason":"started","serviceDetail":"cold start","rebuildId":3,"serviceId":222,"jobObject":"private"}
 {"version":"0.5.30","kind":"cache","command":"directory","pid":4,"generation":2,"workerPid":5,"reason":"cold fill","elapsedMs":10000,"directoryQuery":"status","directoryWalkMs":9999}
 {"version":"0.5.30","kind":"foreground","reason":"rebuild in progress","rebuildId":1,"command":"status","elapsedMs":501,"trackedHits":30,"trackedChecked":3,"preloadLstat":2,"refreshLstat":0,"directoryQuery":"status","directoryDisplay":"normal","directoryFallback":"dirty path","pathspecKind":"glob","directoryRestore":"partial","directoryWritable":true,"directoryPrefix":false,"directoryUntracked":true,"directoryWalkMs":100,"directoryPrepareMs":40,"untrackedVerifyMs":37.5,"directoryHooksMs":10,"directoryEncodeMs":50,"untrackedEncodeMs":45,"directoriesVisited":1,"directoriesReused":20,"untrackedVerified":70,"untrackedEncoded":75}
 {"version":"0.5.30","kind":"foreground","reason":"rebuild in progress","rebuildId":1,"command":"status","elapsedMs":701,"trackedHits":0,"trackedChecked":5,"directoryHit":true,"directoryQuery":"status","directoryDisplay":"normal","directoryFallback":"dirty path","pathspecKind":"glob","directoryRestore":"partial","directoryWritable":true,"directoryPrefix":false,"directoryUntracked":true,"directoryWalkMs":0,"directoryPrepareMs":-1,"directoryEncodeMs":"private","directoriesVisited":0,"directoriesReused":2,"untrackedVerified":2147483648}
 {"version":"0.5.30","kind":"foreground","reason":"slow command","command":"ls-files","elapsedMs":502,"directoryQuery":"ls-files","directoryFallback":"pathspec","pathspecKind":"exclude","directoryRestore":"scope","directoryDisplay":"private","directoryPrefix":"private","directoryUntracked":false}
 {"version":"0.5.30","kind":"foreground","reason":"slow command","command":"status","directoryQuery":"private","directoryWalkMs":1234}
-{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321}
-{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321,"handoffEntries":5000}
+{"version":"0.5.30","kind":"rebuild","command":"watch","reason":"completed","rebuildId":1,"progressBatches":2,"firstVerifiedMs":180,"workerExitCode":0,"ownerExitCode":-1,"elapsedMs":321,"handoffEntries":5000}
 {"version":"0.5.30","kind":"rebuild","command":"watch","reason":"queued","rebuildId":1,"trigger":"cold start","triggerKind":"tracked","triggerCommand":"status","triggerPlan":"normal","progressBatches":0}
 {"version":"0.5.30","kind":"rebuild","command":"watch","reason":"queued","rebuildId":2,"triggerKind":"private","triggerCommand":"private","triggerPlan":"private","progressBatches":0,"workerExitCode":2147483648}
 '@ | Set-Content -LiteralPath $raw
@@ -162,6 +162,7 @@ try {
 	if ($json -match 'private' -or $report.skippedLines -or $old.foregroundDirectories.Count -or
 		$old.foreground[0].unlinked -ne 1 -or $g.foregroundDirectories.Count -ne 2 -or
 		$g.service[0].serviceDetail -ne 'cold start' -or $g.service[0].events -ne 2 -or
+		$g.service[0].earlierStartsWithoutStop -ne 1 -or $g.service[0].killOnClose -ne 1 -or
 		$g.service[0].withRebuildId -ne 2 -or $g.service[0].unlinked -ne 1 -or $g.rebuilds.queuedOnly -ne 1 -or
 		$g.nextFills -or $g.missingIdentity -or $g.workerFills -ne 1) {
 		throw 'Unexpected classification, service boundary or exposure of private labels.'
@@ -185,13 +186,14 @@ try {
 		$s.trackedChecked -ne 8 -or $s.preloadLstat -ne 2 -or $s.refreshLstat -ne 0 -or $s.trigger -ne 'cold start' -or
 		$done.triggerKind -ne 'tracked' -or $done.triggerCommand -ne 'status' -or $done.triggerPlan -ne 'normal' -or
 		$done.progressBatches -ne 2 -or $done.firstVerified.timed -ne 1 -or $done.firstVerified.p95Ms -ne 180 -or
+		$done.handoffEntries -ne 5000 -or $null -ne $missing.handoffEntries -or
 		$done.ownerExitCode -ne -1 -or $done.workerExitCode -ne 0 -or $missing.progressBatches -ne 0 -or
 		$null -ne $missing.workerExitCode -or $missing.firstVerified.timed) {
 		throw 'Unexpected concurrent tracked reuse, progress or outcome attribution.'
 	}
 
 	@'
-{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryPrepareMs":10,"directoryPrefetchMs":2,"prefetched":10,"prefetchUnused":4,"untrackedEncoded":15,"untrackedCopied":9}
+{"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryPrepareMs":10,"directoryPrefetchMs":2,"prefetched":10,"prefetchUnused":4,"untrackedEncoded":15,"untrackedCopied":9,"listingsAvailable":9,"listingsReused":11}
 {"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryPrefetchMs":0,"prefetched":9,"prefetchUnused":0,"untrackedEncoded":0,"untrackedCopied":0}
 {"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","prefetched":44,"prefetchUsed":1000,"untrackedEncoded":1,"untrackedCopied":2}
 {"version":"0.5.30","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","prefetched":7,"prefetchUnused":9,"untrackedCopied":3}
@@ -203,6 +205,7 @@ try {
 	$hot, $old = $g.foregroundDirectories
 	if ($hot.directoryPrefetch.timed -ne 2 -or $hot.directoryPrefetch.medianMs -ne 1 -or
 		$hot.directoryPrepare.p95Ms -ne 10 -or $hot.prefetchUsed -ne 15 -or $hot.prefetchUnused -ne 4 -or
+		$hot.listingsAvailable -ne 9 -or $hot.listingsReused -ne 11 -or
 		$hot.untrackedEncoded -ne 16 -or $hot.untrackedCopied -ne 9 -or
 		$null -ne $old.prefetchUsed -or $null -ne $old.prefetchUnused -or $null -ne $old.untrackedCopied -or
 		$g.rebuilds.outcomes.rebuildDetail -notcontains 'index unavailable' -or

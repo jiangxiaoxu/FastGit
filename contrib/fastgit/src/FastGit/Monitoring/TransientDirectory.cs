@@ -30,32 +30,75 @@ internal sealed unsafe partial class JournalFence
         return verified;
     }
 
+    // A file can be reopened or renamed any number of times, but every
+    // handle and rename must finish before the next operation on its ID.
+    private sealed class TransientFile
+    {
+        private RefsWrites writes;
+        private uint rename;
+        internal bool Deleted { get; private set; }
+
+        internal bool Record(uint reason, bool current)
+        {
+            const uint oldName = 0x1000, newName = 0x2000, close = 0x80000000;
+            if (Deleted) return false;
+            if (rename != 0)
+            {
+                if (reason != (rename == oldName ? newName : newName | close)) return false;
+                rename = rename == oldName ? newName : 0;
+                return true;
+            }
+            if (reason == oldName)
+            {
+                rename = oldName;
+                return writes.IsClosed;
+            }
+            if (reason == (0x200 | close))
+            {
+                Deleted = current && writes.IsClosed && writes.HasData;
+                return Deleted;
+            }
+            return writes.Accept(reason, FileAttributes.Archive);
+        }
+    }
+
     private sealed class TransientHistory(ParentId id)
     {
         internal readonly ParentId Id = id;
         internal UInt128 Outer;
-        internal int Step;
+        private readonly Dictionary<UInt128, TransientFile> files = [];
+        private int pending;
+        private int step;
+        internal bool Started => step != 0;
+        internal bool Complete => step == 3;
 
         internal bool Record(UInt128 child, UInt128 parent, uint reason,
             FileAttributes attributes, bool current)
         {
-            const uint create = 0x100, extend = 2, delete = 0x200;
-            const uint link = 0x10000, close = 0x80000000;
-            bool directory = child == Id.Value && parent == Outer &&
-                attributes == FileAttributes.Directory;
-            bool file = child == Id.FirstChild && parent == Id.Value &&
-                attributes == FileAttributes.Archive;
-            return Step++ switch
+            const uint create = 0x100, link = 0x10000, close = 0x80000000;
+            if (child == Id.Value)
             {
-                0 => directory && reason == create,
-                1 => directory && reason == (create | close),
-                2 => file && reason == create,
-                3 => file && reason == (create | extend),
-                4 => file && reason == (create | extend | close),
-                5 => current && file && reason == (delete | close),
-                6 => current && directory && reason == (link | close),
-                _ => false
-            };
+                if (parent != Outer || attributes != FileAttributes.Directory) return false;
+                return step++ switch
+                {
+                    0 => reason == create,
+                    1 => reason == (create | close),
+                    2 => current && reason == (link | close) && pending == 0 &&
+                        files.ContainsKey(Id.FirstChild),
+                    _ => false
+                };
+            }
+            if (step != 2 || parent != Id.Value || attributes != FileAttributes.Archive)
+                return false;
+            if (!files.TryGetValue(child, out var file))
+            {
+                if (reason != create) return false;
+                files.Add(child, file = new());
+                pending++;
+            }
+            if (!file.Record(reason, current)) return false;
+            if (file.Deleted) pending--;
+            return true;
         }
     }
 
@@ -66,11 +109,14 @@ internal sealed unsafe partial class JournalFence
     {
         failed = default;
         detail = GapDetailCode.TransientInputUnavailable;
-        if (candidates.Count == 0 || start.Next < 0 ||
-            !end.Covers(start)) return false;
+        if (candidates.Count == 0 || start.Next < 0 || !end.Covers(start) ||
+            !ReadBudget.CanGrow((long)budget.Records * 256)) return false;
         detail = GapDetailCode.TransientHistoryMismatch;
         var members = new Dictionary<UInt128, TransientHistory>();
         var outers = new Dictionary<UInt128, ParentId>();
+        // Discover other children as their CREATE arrives. An earlier
+        // appearance in either role elsewhere disqualifies the whole ID.
+        var unrelated = new HashSet<UInt128>();
         foreach (var id in candidates)
         {
             failed = id;
@@ -103,13 +149,16 @@ internal sealed unsafe partial class JournalFence
             int prefixPages = (int)((start.Next - first + PageSize - 1) / PageSize);
             limit = 2 * limit + Math.Max(lookback / PageSize, prefixPages + 1);
             outers.Clear();
-            foreach (var id in candidates) members[id.Value].Step = 0;
+            unrelated.Clear();
+            members.Clear();
+            foreach (var id in candidates)
+                members[id.Value] = members[id.FirstChild] = new(id);
             if (!Replay(end.Next, out failed, out detail)) return false;
         }
         // A suffix can disprove a lifetime, never complete it. Return the
         // actual unresolved ID for an ordinary directory deletion race.
         foreach (var id in candidates)
-            if (members[id.Value].Step != 7)
+            if (!members[id.Value].Complete)
             {
                 failed = id;
                 detail = GapDetailCode.TransientHistoryMismatch;
@@ -185,11 +234,12 @@ internal sealed unsafe partial class JournalFence
         {
             const uint create = 0x100, delete = 0x200, security = 0x800;
             const uint rename = 0x3000, link = 0x10000, reparse = 0x100000;
-            if (members.TryGetValue(child, out var history))
+            bool known = members.TryGetValue(child, out var history);
+            if (known || members.TryGetValue(parent, out history))
             {
-                problem = history.Id;
-                if (source != 0) return false;
-                if (history.Step == 0)
+                problem = history!.Id;
+                if (source != 0 || child == 0 || child == parent) return false;
+                if (!history.Started)
                 {
                     if (child != history.Id.Value || reason != create)
                     {
@@ -205,13 +255,19 @@ internal sealed unsafe partial class JournalFence
                     history.Outer = parent;
                     outers.TryAdd(parent, history.Id);
                 }
+                if (!known)
+                {
+                    if (parent != history.Id.Value || anchors.Contains(child) ||
+                        unrelated.Contains(child) || outers.ContainsKey(child)) return false;
+                    members.Add(child, history);
+                }
                 return history.Record(child, parent, reason, attributes,
                     usn >= start.Next && usn < end.Next);
             }
-            if (members.TryGetValue(parent, out history))
+            if (usn < end.Next)
             {
-                problem = history.Id;
-                return false;
+                unrelated.Add(child);
+                unrelated.Add(parent);
             }
             bool folder = (attributes & FileAttributes.Directory) != 0;
             // An older, unrelated move before the first birth cannot

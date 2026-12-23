@@ -23,7 +23,7 @@ public sealed partial class JournalFenceTests
         var batch = new ImportedDirectories();
         batch.Record(new(2, true), 3, 0x80002000, FileAttributes.Archive);
         batch.Locate(new(2, true), "a");
-        batch.Complete(fence, budget, default);
+        batch.Complete(fence, budget, default, new());
         Assert.Null(batch.CheckBoundaries(["a"], false, BoundaryName, BoundaryChecks with
         {
             Confirm = (_, _) => { clock.Milliseconds = 43; return true; }
@@ -190,6 +190,105 @@ public sealed partial class JournalFenceTests
 
         Assert.NotNull(Check(late: false));
         Assert.Null(Check(late: true));
+    }
+
+    private static ImportedDirectories RootForest(bool move = false)
+    {
+        const FileAttributes file = FileAttributes.Archive, dir = FileAttributes.Directory;
+        var batch = new ImportedDirectories();
+        void Row(uint parent, uint child, uint reason, FileAttributes attr) =>
+            batch.Record(new(parent, true), child, reason, attr);
+        Row(1, 2, 0x100, dir);
+        Row(1, 2, 0x80000100, dir);
+        foreach (uint reason in new uint[] { 0x100, 0x102, 0x80000102, 2, 0x80000002, 0x1000 })
+            Row(2, 3, reason, file);
+        Row(1, 4, 0x100, file);
+        Row(1, 4, 0x80000100, file);
+        foreach (uint reason in new uint[] { 0x2000, 0x80002000, DeleteClose })
+            Row(move ? 7u : 2u, 3, reason, file);
+        Row(7, 8, DeleteClose, file);
+        Row(6, 7, DeleteClose, dir);
+        Row(1, 2, DeleteClose, dir);
+        Row(9, 10, DeleteClose, file);
+        Row(1, 9, DeleteClose, dir);
+        batch.Locate(new(1, true) { DeletedSubtree = true }, "");
+        batch.Locate(new(6, true) { DeletedSubtree = true }, "other/parent");
+        return batch;
+    }
+
+    [Fact]
+    public void RootBoundariesKeepUnrelatedTrackedEntriesAcrossMixedDeletions()
+    {
+        var locations = new DirectoryLocations();
+        locations.RememberLocal(new(9, true), "old");
+        locations.Observe(new(9, true), DeleteClose, 1, 120);
+        var cursor = new Watermark(5, 80, 100);
+        locations.EndBatch(DrainOutcome.Deferred, cursor);
+        locations.BeginBatch(cursor);
+        locations.Observe(new(9, true), DeleteClose, 1, 120);
+        var known = locations.TakeRemovedNames();
+        locations.EndBatch();
+        Assert.Null(locations.TakeRemovedNames());
+        PathChange[] events =
+        [
+            new("temporary", ChangeKind.Added), new("temporary/item", ChangeKind.Added),
+            new("new", ChangeKind.Added), new("temporary/item", ChangeKind.RenamedFrom),
+            new("temporary/second", ChangeKind.RenamedTo), new("temporary/second", ChangeKind.Removed),
+            new("temporary", ChangeKind.Removed), new("old/file", ChangeKind.Removed),
+            new("old", ChangeKind.Removed)
+        ];
+        var watch = new RootWatch(events, path => path is "temporary" or "old", known);
+        var checks = BoundaryChecks with
+        {
+            Parent = p => p.ParentId == 1 && p.Parent == "" ||
+                p.ParentId == 6 && p.Parent == "other/parent",
+            Gone = id => id != 4,
+            Confirm = (ids, _) => ids.SetEquals([1, 2, 3, 4, 6, 7, 8, 9, 10])
+        };
+        static string? Resolve(FileWrite file, bool directory) =>
+            file.Child == 4 && file.ParentId == 1 && !directory ? "new" : null;
+        var batch = RootForest();
+        var plan = Assert.NotNull(batch.CheckBoundaries([], true, Resolve, checks, watch: watch));
+        Assert.True(plan.RootChanged);
+        List<PathChange> paths = [.. events];
+        var unseen = new List<UInt128>();
+        plan.Apply(paths, unseen.Add);
+        Assert.Equal((UInt128)4, Assert.Single(unseen));
+        Assert.DoesNotContain(paths, item => item.Path.Length == 0);
+        Assert.Contains(new("other/parent", ChangeKind.Removed), paths);
+        Assert.Contains(new("new", ChangeKind.Removed), paths);
+        var cache = new TrackedCache(GitIndex.Parse(Create(2,
+            [Entry("keep"), Entry("new"), Entry("old/missing"), Entry("other/parent/lost"),
+             Entry("temporary/alias")])));
+        var data = new byte[5 * 20];
+        for (int i = 0; i < 5; i++)
+        {
+            WriteInt32LittleEndian(data.AsSpan(i * 20), i);
+            WriteUInt128LittleEndian(data.AsSpan(i * 20 + 4), (uint)(100 + i));
+        }
+        Assert.True(cache.Apply(data, []));
+        cache.Invalidate(paths);
+        Assert.Equal((byte)1, cache.Bitmap()[0]);
+
+        foreach (var bad in new[]
+        {
+            watch with { Known = null }, watch with { Missing = p => p == "old" },
+            watch with { Paths = events[1..] }, watch with { Paths = events[..^1] },
+            watch with { Paths = [.. events, new("temporary", ChangeKind.Removed)] },
+            watch with { Paths = [.. events, new("old/new", ChangeKind.Added)] },
+            watch with { Paths = [.. events[..^1], new("Old", ChangeKind.Removed)] },
+            watch with { Paths = [new("TEMPORARY", ChangeKind.Added), .. events[1..]] },
+            watch with { Paths = [new(".git", ChangeKind.Removed), .. events] }
+        })
+            Assert.Null(batch.CheckBoundaries([], true, Resolve, checks, watch: bad));
+        Assert.Null(batch.CheckBoundaries([], true, Resolve, checks));
+        Assert.Null(batch.CheckBoundaries([], true, Resolve, checks with
+            { Gone = id => id != 3 }, watch: watch));
+        Assert.Null(batch.CheckBoundaries([], true, Resolve, checks with
+            { Parent = p => p.ParentId != 1 }, watch: watch));
+        Assert.Null(batch.CheckBoundaries([], true, Resolve, checks with
+            { Confirm = (_, _) => false }, watch: watch));
+        Assert.Null(RootForest(move: true).CheckBoundaries([], true, Resolve, checks, watch: watch));
     }
 
     [Fact]

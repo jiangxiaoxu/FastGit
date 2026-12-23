@@ -58,12 +58,18 @@ public sealed class RemovedParentTests
                 !closes.Add(records[i].Child, i * Size)) return false;
         var end = new Watermark(5, 0, records.Length * Size);
         long at = first * Size;
-        if (closes.Replay(Page(first, records.AsSpan(first)), ref at, end.Next) ||
-            !closes.CheckRemoved) return false;
+        for (int i = first; i < records.Length; i += 3)
+            if (!closes.Replay(Page(i, records.AsSpan(i, Math.Min(3, records.Length - i))),
+                ref at, end.Next, collectRemoved: true)) return false;
+        if (!closes.CheckRemoved) return false;
+        Assert.False(closes.Confirm(_ => true));
+        Assert.False(closes.DirectOnly);
         Entry[] all = [.. records, .. suffix ?? []];
+        var budget = new ReadBudget(clock ?? new Clock(), true);
+        int maxHistory = budget.BeginHistory();
         bool accepted = closes.VerifyRemovedParents(first * Size, start * Size, end,
-            new(clock ?? new Clock(), true), anchors ?? [], Read,
-            outside ?? (id => id == Outer),
+            budget, maxHistory, anchors ?? [], Read,
+            ids => ids.All(outside ?? (id => id == Outer)),
             query ?? (() => end with { Next = all.Length * Size }), out bool timedOut);
         Assert.Equal(expectTimeout, timedOut);
         return accepted;
@@ -73,6 +79,102 @@ public sealed class RemovedParentTests
             int i = (int)(position / Size);
             onRead?.Invoke(i);
             return Page(i, all.AsSpan(i, Math.Min(3, all.Length - i)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void InterleavedTreesAndLiveParentsNeedEveryExteriorIdentity(
+        bool closeFirst, bool createSurvivor)
+    {
+        UInt128 other = Outer + ((UInt128)1 << 64), second = other + 2;
+        Entry[] born = createSurvivor
+            ? [new(other, 9, 0x100, 0x10), new(other, 9, 0x80000100, 0x10)] : [];
+        Entry[] live =
+        [
+            new(second, other, 0x100), new(second, other, 0x102),
+            new(second, other, 0x80000102), new(second, other, 1),
+            new(second, other, 0x80000001), new(second, other, 0x80010000),
+            new(second, 0, 0x80000200)
+        ];
+        Entry[] prefix =
+        [
+            .. Timestamped[..3], .. born, .. live[..2], .. Timestamped[3..6], live[2],
+            new(Leaf, Parent, 4), live[3], new(Leaf, Parent, 6), live[4],
+            new(Leaf, Parent, 0x80000006), Timestamped[6], live[5]
+        ];
+        Entry[] records = closeFirst
+            ? [.. prefix, live[6], Timestamped[8], Timestamped[7]]
+            : [.. prefix, Timestamped[7], Timestamped[8], live[6]];
+        HashSet<UInt128> exterior = [Outer, other];
+        Assert.True(Accepts(records, start: prefix.Length, outside: exterior.Remove));
+        Assert.Empty(exterior);
+        Assert.False(Accepts(records, outside: id => id == other));
+        Assert.False(Accepts(records, outside: id => id == Outer));
+        foreach (var id in new[] { Outer, Parent, Leaf, other, second })
+            Assert.False(Accepts(records, anchors: [id], outside: _ => true));
+        foreach (var conflict in new Entry[]
+        {
+            new(other, 9, 0x80000200, 0x10), new(other, 9, 0x100, 0x10),
+            new(second, other, 1), new(9, second, 0x100), new(9, other, 0x100, 0x10),
+            new(Parent, Outer, 0x100, 0x10), new(9, Parent, 0x100),
+            new(Leaf, Parent, 1), new(9, 8, 0x2000, 0x10)
+        })
+            Assert.False(Accepts(records, outside: _ => true, suffix: [conflict]));
+
+        // No additional alias, move or writer is safe, even in a different
+        // branch from the first disappearing parent.
+        foreach (var edit in new Entry[]
+        {
+            live[3] with { Parent = Parent }, live[3] with { Source = 1 },
+            live[3] with { Attributes = 0x420 }, new(second, other, 0x80010000),
+            new(Leaf, Parent, 0x80010000), new(Leaf, other, 0x1000)
+        })
+            Assert.False(Accepts([.. records[..(prefix.Length - 4)], edit,
+                .. records[(prefix.Length - 4)..]], outside: _ => true));
+    }
+
+    [Fact]
+    public void AnEarlierSurvivingFileCannotHideAnAncestorMoveBeforeTheDeletedTree()
+    {
+        UInt128 second = Leaf + 9;
+        Entry[] early =
+        [
+            new(second, Outer, 0x100), new(second, Outer, 0x102),
+            new(second, Outer, 0x80000102), new(second, Outer, 0x80010000)
+        ];
+        Entry[] late = [.. Timestamped, new(second, 0, 0x80000200)];
+        int start = early.Length + late.Length - 2;
+        Assert.True(Accepts([.. early, .. late], start: start));
+        Assert.False(Accepts([.. early, new(8, 7, 0x1000, 0x10), .. late], start: start + 1));
+        Assert.False(Accepts([.. early, new(8, 7, 0x80000200, 0x10), .. late],
+            start: start + 1, anchors: [8]));
+    }
+
+    [Fact]
+    public void ADeletedDirectoryNeedsItsOwnBirthEvenWhenEveryFileIsComplete()
+    {
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Leaf, 8 * Size));
+        var end = new Watermark(5, 0, 9 * Size);
+        foreach (int first in new[] { 2, 1, 0 })
+        {
+            closes.Rewind();
+            long at = first * Size;
+            Assert.True(closes.Replay(Page(first, Timestamped.AsSpan(first)),
+                ref at, end.Next, collectRemoved: true));
+            var budget = new ReadBudget(new Clock(), true);
+            int maxHistory = budget.BeginHistory();
+            bool verified = closes.VerifyRemovedParents(first * Size, 8 * Size, end,
+                budget, maxHistory, [],
+                _ => Page(first, Timestamped.AsSpan(first)), ids => ids.SetEquals([Outer]),
+                () => end, out bool timedOut);
+            Assert.False(timedOut);
+            Assert.Equal(first == 0, verified);
+            Assert.Equal(first != 0, closes.MissingStart);
         }
     }
 

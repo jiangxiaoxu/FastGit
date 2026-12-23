@@ -120,11 +120,11 @@ internal static class LogCommand
 			value.ValueKind != JsonValueKind.Number ||
 			!value.TryGetInt64(out long count) || count < 0)
 			return null;
-		if (name == "rebuildId") return count > 0 ? count : null;
+		if (name is "rebuildId" or "serviceId") return count > 0 ? count : null;
 		if (name == "prefetchUnused") return count <= Counter(entry, "prefetched") ? count : null;
 		if (name == "untrackedCopied") return count <= Counter(entry, "untrackedEncoded") ? count : null;
 		return count <= int.MaxValue || name is "generation" or "queueDrops" or "sampleDrops" or
-			"usnStart" or "usnEnd" ? count : null;
+			"usnStart" or "usnEnd" or "systemUptimeMs" ? count : null;
 	}
 
 	internal static int? ExitCode(JsonElement entry, string name) =>
@@ -170,7 +170,8 @@ internal static class LogCommand
 				"directoryEncodeMs" or "untrackedVerifyMs" or "untrackedEncodeMs" => Milliseconds(value) != null,
 			"prefetchUnused" or "untrackedCopied" => Counter(entry, field.Name) != null,
 			"pathspecItems" or "trackedHits" or "trackedChecked" or "directoriesVisited" or
-				"directoriesReused" or "checksReused" or "prefetched" or "untrackedCandidates" or
+				"directoriesReused" or "checksReused" or "listingsAvailable" or "listingsReused" or
+				"prefetched" or "untrackedCandidates" or
 				"untrackedHits" or "untrackedNodes" or "untrackedVerified" or "untrackedEncoded" =>
 					value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int count) && count >= 0,
 			_ => null
@@ -207,11 +208,15 @@ internal static class LogCommand
 			"triggerKind" => rebuild && ActivityEntry.SafeTriggerKind(Text()) != null,
 			"triggerPlan" => rebuild && ActivityEntry.SafeTriggerPlan(Text()) != null,
 			"triggerCommand" => rebuild && ActivityEntry.SafeTriggerCommand(Text()) != null,
+			"serviceId" => service && Counter(entry, name) != null,
+			"systemUptimeMs" => service && job && Counter(entry, name) != null,
+			"jobObject" => service && job && ActivityEntry.SafeJobObject(Text()) != null,
 			"serviceDetail" => service && ActivityEntry.SafeServiceDetail(Text()) != null,
 			"rebuildDetail" => rebuild && ActivityEntry.SafeRebuildDetail(Text()) != null,
 			"workerExitCode" or "ownerExitCode" => rebuild && ExitCode(entry, name) != null,
 			"startupMs" or "workerMs" or "validationMs" or "firstVerifiedMs" => rebuild && Milliseconds(value) != null,
-			"cleanEntries" or "directoryViews" or "progressBatches" => rebuild && Counter(entry, name) != null,
+			"cleanEntries" or "directoryViews" or "progressBatches" or "handoffEntries" =>
+				rebuild && Counter(entry, name) != null,
 			"cacheBeginMs" or "cachePublishMs" => foreground && Milliseconds(entry, name) != null,
 			"preloadLstat" or "refreshLstat" => foreground && Counter(entry, name) != null,
 			"directoryHit" => foreground && value.ValueKind is JsonValueKind.True or JsonValueKind.False,

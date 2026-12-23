@@ -36,7 +36,8 @@ $directoryLabels = [ordered]@{
 }
 $directoryPhases = 'directoryWalk','directoryPrepare','directoryPrefetch','untrackedVerify',
 	'directoryHooks','directoryEncode','untrackedEncode'
-$directoryCounts = 'directoriesVisited','directoriesReused','untrackedVerified','untrackedEncoded','untrackedCopied','prefetchUnused'
+$directoryCounts = 'directoriesVisited','directoriesReused','listingsAvailable','listingsReused',
+	'untrackedVerified','untrackedEncoded','untrackedCopied','prefetchUnused'
 $trackedCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat'
 $details = 'ready','index only','empty','directory only','stop','invalidate','superseded','root changed',
 	'worker timeout','owner timeout','launch','worker failed','no publication','validation','installation changed',
@@ -79,8 +80,10 @@ function Add-RebuildEvent($summary, $event, $id) {
 	foreach ($field in 'startupMs','queueMs','workerMs','validationMs','firstVerifiedMs') {
 		$task[$field] ??= Get-ActivityTime $event[$field]
 	}
-	$batches = Get-ActivityCounter $event.progressBatches
-	if ($null -ne $batches -and $batches -gt $task.progressBatches) { $task.progressBatches = $batches }
+	foreach ($field in 'progressBatches','handoffEntries') {
+		$value = Get-ActivityCounter $event[$field]
+		if ($null -ne $value -and $value -gt $task[$field]) { $task[$field] = $value }
+	}
 	$conflict = $false
 	foreach ($field in 'workerExitCode','ownerExitCode') {
 		$code = $event[$field]
@@ -181,8 +184,14 @@ function Complete-ActivityGroup($group) {
 		foreach ($id in $s.ids) {
 			if (!$r.tasks.ContainsKey($id)) { $s.unlinked++ }
 		}
+		foreach ($run in $s.starts) {
+			if ($run -ne $group.lastStart -and !$group.stops.Contains($run)) { $s.earlierStartsWithoutStop++ }
+		}
+		$s.Remove('starts')
 		$s.Remove('ids')
 	}
+	$group.PSObject.Properties.Remove('lastStart')
+	$group.PSObject.Properties.Remove('stops')
 	$group.service = @($group.service.Values | ForEach-Object { [pscustomobject]$_ } | Sort-Object reason,serviceDetail)
 	$group.foregroundDirectories = @(Complete-ActivityBuckets $group.foregroundDirectories $directoryPhases ($directoryCounts + 'prefetchUsed') |
 		Sort-Object @{ Expression = 'p95Ms'; Descending = $true }, @{ Expression = 'samples'; Descending = $true },
@@ -239,7 +248,7 @@ function Complete-ActivityGroup($group) {
 		$b.tasks++
 	}
 	$r.tasks = $r.tasks.Count
-	$r.outcomes = @(Complete-ActivityBuckets $buckets startup,queue,worker,validation,firstVerified progressBatches |
+	$r.outcomes = @(Complete-ActivityBuckets $buckets startup,queue,worker,validation,firstVerified progressBatches,handoffEntries |
 		Sort-Object trigger,reason,rebuildDetail,triggerKind,triggerPlan,triggerCommand,workerExitCode,ownerExitCode)
 }
 
@@ -270,6 +279,7 @@ try {
 				workerFills = 0; workerFillMs = 0D; slowWorkerFills = 0; foregroundEvents = 0; rebuildEvents = 0
 				foreground = [Collections.Generic.List[object]]::new()
 				foregroundDirectories = @{}; service = @{}
+				lastStart = 0; stops = [Collections.Generic.HashSet[long]]::new()
 				rebuilds = [ordered]@{
 					tasks = @{}; queued = 0; started = 0; completed = 0; failed = 0; cancelled = 0
 					missingQueue = 0; missingStart = 0; missingEnd = 0; queuedOnly = 0; conflictingEnds = 0; unlinkedEvents = 0
@@ -297,8 +307,18 @@ try {
 				$s = $g.service["$reason/$detail"] ??= [ordered]@{
 					version = $g.version; reason = $reason; serviceDetail = $detail; events = 0
 					ids = [Collections.Generic.List[long]]::new(); unlinked = 0
+					starts = [Collections.Generic.List[long]]::new(); earlierStartsWithoutStop = 0; killOnClose = 0
 				}
 				if ($reason -eq 'started' -and $id) { $s.ids.Add($id) }
+				if ($e.serviceId -is [long] -and $e.serviceId -gt 0) {
+					if ($reason -eq 'started') {
+						$g.lastStart = $e.serviceId
+						$s.starts.Add($e.serviceId)
+					} else { [void]$g.stops.Add($e.serviceId) }
+				}
+				if ($reason -eq 'started' -and $e.jobObject -is [string] -and $e.jobObject -ceq 'kill on close') {
+					$s.killOnClose++
+				}
 				$s.events++
 			}
 			continue

@@ -186,10 +186,11 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             # The parent listing may need more than one buffer.
             $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
             $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
+            $saved = Get-FastGitTraceValue $trace 'directory/listings_saved'
             if ($attempted -ne 514 -or $null -eq $unused -or
-                $ready - $unused -lt 512 -or
+                $ready - $unused -lt 512 -or $saved -lt 512 -or $saved -gt 514 -or
                 (Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
-                throw "Incomplete prefetch. Tried $attempted, ready $ready, unused $unused"
+                throw "Incomplete prefetch. Tried $attempted, ready $ready, unused $unused, saved $saved"
             }
         } elseif ($Shared -and ((Get-FastGitTraceValue $trace 'tracked/checked') -ne 1 -or
             (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1025)) {
@@ -212,16 +213,21 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             $expected = Invoke-Native $command
             [IO.File]::WriteAllText($trace, '')
             $actual = Invoke-Program $client $command -Environment @{ GIT_TRACE2_EVENT = $trace }
-            Assert-ProgramEqual $actual $expected "prefetch for $command"
+            Assert-ProgramEqual $actual $expected "shared listings for $command"
             $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
+            $available = Get-FastGitTraceValue $trace 'directory/listings_available'
+            $reused = Get-FastGitTraceValue $trace 'directory/listings_reused'
             if ($command[-1] -eq ':(icase)assets/models/group-1/*') {
-                if ($null -ne $attempted) { throw 'A narrow pathspec triggered broad prefetch' }
+                if ($null -ne $attempted -or $null -ne $available) {
+                    throw 'A narrow pathspec triggered broad prefetch or a full listing transfer'
+                }
             } else {
-                $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
-                $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
-                if ($attempted -ne 514 -or $null -eq $unused -or $ready - $unused -lt 512 -or
-                    $null -eq (Get-FastGitTraceValue $trace 'directory/prefetch_us')) {
-                    throw "Unexpected prefetch for $command. Tried $attempted, ready $ready, unused $unused"
+                # Group-1 gained an untracked file after the initial
+                # publication. Group-513 has a tracked ignore file. The
+                # other 511 leaves need neither another scan nor a stat.
+                if ($available -lt 511 -or $reused -lt 511 -or $null -ne $attempted -or
+                    $null -ne (Get-FastGitTraceValue $trace 'directory/hit')) {
+                    throw "Unexpected listings for $command. Available $available, reused $reused, tried $attempted"
                 }
             }
         }
@@ -272,8 +278,13 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
             $attempted = Get-FastGitTraceValue $trace 'directory/prefetch_attempted'
             $ready = Get-FastGitTraceValue $trace 'directory/prefetched'
             $unused = Get-FastGitTraceValue $trace 'directory/prefetch_unused'
-            if ($attempted -ne 514 -or $null -eq $unused -or $ready - $unused -lt 512) {
-                throw "Unexpected UNTR prefetch for $mode. Tried $attempted, ready $ready, unused $unused"
+            $reused = Get-FastGitTraceValue $trace 'directory/listings_reused'
+            # An incompatible exact UNTR view still requires a fresh
+            # walk. On ReFS the distributed-close case above also dirtied
+            # 131 leaves, which the first reader must reopen itself.
+            if (($attempted -ne 514 -or $null -eq $unused -or $ready - $unused -lt 512) -and
+                ($null -ne $attempted -or $reused -lt 380)) {
+                throw "Unexpected UNTR scan for $mode. Tried $attempted, ready $ready, unused $unused, reused $reused"
             }
         }
     }

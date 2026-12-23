@@ -54,6 +54,27 @@ public sealed class TrackedCacheTests
     }
 
     [Fact]
+    public void WorkerBatchesExtendTheOwnersSubsetWithoutRevivingAnEdit()
+    {
+        var cache = new TrackedCache(Index("a", "b", "c", "d"));
+        Assert.True(cache.Apply(Records((0, 1)), []));
+        Assert.False(cache.Apply(Records((0, 0)), [], progress: true));
+        Assert.False(cache.Apply(Records((1, 2)), [], revoked: [1], progress: true));
+        Assert.Equal(new byte[] { 1 }, cache.Bitmap());
+
+        var first = Records((1, 2), (2, 3));
+        Assert.True(cache.Apply(first, [], progress: true));
+        Assert.Equal(new byte[] { 7 }, cache.Bitmap());
+        cache.Invalidate(2u);
+        PathChange[] edits = [new("c", ChangeKind.Modified)];
+        cache.Invalidate(edits);
+        Assert.True(cache.Apply(Records((3, 4)), [2u], edits, progress: true));
+        Assert.Equal(new byte[] { 9 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((1, 2), (2, 3), (3, 4)), [2u], edits));
+        Assert.Equal(new byte[] { 9 }, cache.Bitmap());
+    }
+
+    [Fact]
     public void AShortLeafNeedsSpellingEvidenceEvenWhenTheNameUsesOnlyAscii()
     {
         var cache = new TrackedCache(Index("A/FILE~1.TXT", "A/LONGDI~1/file", "A/keep", "SHORT~12", "long~tmp"));

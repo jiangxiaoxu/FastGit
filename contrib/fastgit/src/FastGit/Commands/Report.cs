@@ -9,7 +9,7 @@ internal sealed record EventReason(string Kind, string Command, string Reason,
 	string? GapDetail, int Events);
 
 internal sealed record ServiceEvent(string Version, string Reason, string? ServiceDetail,
-	int Events, int WithRebuildId, int Unlinked);
+	int Events, int WithRebuildId, int Unlinked, int EarlierStartsWithoutStop, int KillOnClose);
 
 internal sealed partial class ActivityReport(int limit)
 {
@@ -19,10 +19,16 @@ internal sealed partial class ActivityReport(int limit)
 	private readonly HashSet<string> versions = [];
 	public string[] Versions => versions.Order(StringComparer.Ordinal).ToArray();
 	public bool MixedVersions => versions.Count > 1;
-	private readonly List<(string Version, string Reason, string? Detail, long Id)> service = [];
+	private sealed record ServiceRow(string Version, string Reason, string? Detail, long Id,
+		long? Run, bool KillOnClose);
+	private readonly List<ServiceRow> service = [];
+	private readonly Dictionary<string, long> latestStart = [];
+	private readonly HashSet<(string, long)> stops = [];
 	public ServiceEvent[] Service => service.GroupBy(e => (e.Version, e.Reason, e.Detail))
 		.Select(g => new ServiceEvent(g.Key.Version, g.Key.Reason, g.Key.Detail, g.Count(),
-			g.Count(e => e.Id > 0), g.Count(e => e.Id > 0 && !jobs.ContainsKey((e.Version, e.Id)))))
+			g.Count(e => e.Id > 0), g.Count(e => e.Id > 0 && !jobs.ContainsKey((e.Version, e.Id))),
+			g.Count(e => e.Reason == "started" && e.Run is { } run && run != latestStart[e.Version] &&
+				!stops.Contains((e.Version, run))), g.Count(e => e.KillOnClose)))
 		.OrderBy(e => e.Version, StringComparer.Ordinal)
 		.ThenBy(e => e.Reason, StringComparer.Ordinal)
 		.ThenBy(e => e.ServiceDetail, StringComparer.Ordinal).ToArray();
@@ -93,8 +99,19 @@ internal sealed partial class ActivityReport(int limit)
 		{
 			string? reason = Text(entry, "reason");
 			if (command == "watch" && reason is "started" or "stopped")
-				service.Add((version, reason, ActivityEntry.SafeServiceDetail(Text(entry, "serviceDetail")),
-					reason == "started" ? LogCommand.Counter(entry, "rebuildId") ?? 0 : 0));
+			{
+				// The newest service may still be active. Pair earlier starts
+				// with stops anywhere in the window, independent of PID reuse.
+				long? run = LogCommand.Counter(entry, "serviceId");
+				if (run.HasValue)
+				{
+					if (reason == "started") latestStart[version] = run.Value;
+					else stops.Add((version, run.Value));
+				}
+				service.Add(new(version, reason, ActivityEntry.SafeServiceDetail(Text(entry, "serviceDetail")),
+					reason == "started" ? LogCommand.Counter(entry, "rebuildId") ?? 0 : 0, run,
+					reason == "started" && Text(entry, "jobObject") == "kill on close"));
+			}
 		}
 		else if (kind is "lock" or "invalidate" or "reject" or "bypass" ||
 			kind is "cache" or "gap" && ActivityEntry.IsDataCommand(command))
@@ -223,7 +240,9 @@ internal sealed partial class ActivityReport(int limit)
 			foreach (var e in Service)
 				lines.Add($"  {e.Events,4}  {e.Reason}" +
 					(e.ServiceDetail == null ? "" : $" ({e.ServiceDetail})") + VersionLabel(e.Version) +
-					(e.WithRebuildId == 0 ? "" : $"   no matching rebuild {e.Unlinked}/{e.WithRebuildId}"));
+					(e.WithRebuildId == 0 ? "" : $"   no matching rebuild {e.Unlinked}/{e.WithRebuildId}") +
+					(e.EarlierStartsWithoutStop == 0 ? "" : $"   earlier starts without stop {e.EarlierStartsWithoutStop}") +
+					(e.KillOnClose == 0 ? "" : $"   kill-on-close job {e.KillOnClose}"));
 		}
 		AddRebuildSummary(lines);
 		if (events.Count > 0)

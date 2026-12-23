@@ -175,6 +175,30 @@ function Test-CleanRefresh {
     }
 }
 
+function Test-PreloadedAssumeValid {
+    # Git's normal preload marks an existing CE_VALID file uptodate
+    # before --really-refresh considers clearing the bit. Force two
+    # workers on the small fixture, with core.ignoreStat disabled.
+    $null = Invoke-Program $Git @('update-index', '--assume-unchanged', '--', 'dirty.txt')
+    Write-FixtureFile dirty.txt 'different size' 2
+    $reference = "$sandbox/reference.index"
+    [IO.File]::Copy($index, $reference, $true)
+    $parallel = @{ GIT_TEST_PRELOAD_INDEX = '1' }
+    $command = '-c', 'core.fscache=false', 'update-index', '--really-refresh'
+    $expected = Invoke-Program $Git $command -Environment ($parallel + @{ GIT_INDEX_FILE = $reference })
+    $actual = Invoke-RefreshGit $command 0 0 $parallel
+    Assert-ProgramEqual $actual $expected 'preloaded --really-refresh'
+    $preload = [IO.File]::ReadLines($trace) | Where-Object {
+        $_.Contains('"preload/sum_lstat"')
+    } | ConvertFrom-Json
+    $flags = Invoke-Program $Git @('ls-files', '-v', '--', 'dirty.txt')
+    if ($preload.value -ne 3 -or [Text.Encoding]::UTF8.GetString($flags.Stdout).Trim() -cne 'h dirty.txt' -or
+        ![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($index), [IO.File]::ReadAllBytes($reference))) {
+        throw 'Preloaded --really-refresh did not preserve Git''s assume-valid entry'
+    }
+    $null = Invoke-Program $Git @('update-index', '--no-assume-unchanged', '--', 'dirty.txt')
+}
+
 function Assert-Extensions([switch]$WithMonitor) {
     $result = Invoke-Program $Exe @('self', 'index', 'inspect', '--json') -Environment $settings
     $info = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
@@ -513,6 +537,8 @@ try {
         )
         if ($variant -eq 'clean') {
             $config += 'ignoreStat=false', 'preloadIndex=false'
+        } elseif ($variant -eq 'plain') {
+            $config += 'ignoreStat=false', 'preloadIndex=true'
         } elseif ($variant -eq 'extensions') {
             $config += '[index]', 'version=4', 'skipHash=true', 'threads=2', 'recordEndOfIndexEntries=true'
         } elseif ($variant -eq 'untracked') {
@@ -546,6 +572,7 @@ try {
         }
         $staged = Invoke-Program $git $stage
         if ($bundled) { $null = Invoke-Program $Exe @('self', 'start') }
+        if ($bundled -and $variant -eq 'plain') { Test-PreloadedAssumeValid }
         if ($variant -eq 'extensions') {
             $null = Invoke-Program $git @('status', '--porcelain=v2', '-unormal')
             Assert-Extensions -WithMonitor

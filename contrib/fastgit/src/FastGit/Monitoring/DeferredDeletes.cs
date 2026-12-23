@@ -1,8 +1,103 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
+
+// A named file starts at CREATE. ReFS accumulates reasons on an open
+// handle, then repeats the complete set at CLOSE. An arbitrary number of
+// subsequent writes can be proved without guessing the writer or name.
+// Callers bind the records to one ID and parent and verify the final loss.
+internal struct RefsWrites
+{
+    private const uint Overwrite = 1, Extend = 2, Truncate = 4, Basic = 0x8000;
+    private const uint Create = 0x100, Security = 0x800, Close = 0x80000000;
+    private const uint Data = Overwrite | Extend | Truncate;
+    private const FileAttributes Archive = FileAttributes.Archive;
+
+    private enum Form : byte { None, Empty, Direct, Index, Exterior, Secured, Normal }
+
+    private uint pending;
+    private Form closed;
+    private bool sparse, otherOrder;
+    internal readonly bool Started => pending != 0 || closed != Form.None;
+    internal readonly bool IsClosed => pending == 0 && closed is not (Form.None or Form.Secured);
+    internal bool HasData { readonly get; private set; }
+    internal readonly bool Direct => IsClosed && closed == Form.Direct;
+    internal readonly bool CanBeIndex => IsClosed && closed is Form.Direct or Form.Index;
+    internal readonly FileAttributes Attributes =>
+        closed == Form.Normal ? FileAttributes.Normal : Archive;
+
+    internal bool Accept(uint reason, FileAttributes attributes, bool special = false)
+    {
+        if (!Started)
+        {
+            if (reason != Create || attributes != Archive) return false;
+            pending = Create;
+            return true;
+        }
+
+        // An ACL change on the creating handle needs a separate reset to
+        // normal attributes. Neither operation can establish an index.
+        if (closed == Form.Normal) return false;
+        if (closed == Form.Secured)
+        {
+            if (attributes != FileAttributes.Normal ||
+                reason != (pending == 0 ? Basic : Basic | Close)) return false;
+            if (pending == 0) pending = Basic;
+            else
+            {
+                pending = 0;
+                closed = Form.Normal;
+            }
+            return true;
+        }
+
+        if ((reason & Close) != 0)
+        {
+            if (pending == 0 || reason != (pending | Close) || attributes != Archive ||
+                sparse && pending != (Create | Basic | Extend | Overwrite)) return false;
+            // The narrower placement proofs for local subtrees and Git
+            // metadata do not inherit general exterior write permissions.
+            closed = (closed, pending) switch
+            {
+                (Form.None, Create) => Form.Empty,
+                (Form.None, Create | Extend) => Form.Direct,
+                (Form.None, Create | Extend | Security) => Form.Secured,
+                (Form.None, Create | Extend | Overwrite | Basic) when !otherOrder => Form.Index,
+                (Form.Empty, Truncate | Extend | Overwrite) when !otherOrder => Form.Index,
+                _ => Form.Exterior
+            };
+            HasData |= (pending & Data) != 0;
+            pending = 0;
+            sparse = false;
+            return true;
+        }
+
+        uint added = reason ^ pending;
+        if ((reason & pending) != pending || !BitOperations.IsPow2(added) ||
+            (pending & Security) != 0 ||
+            (added & (Data | Basic)) == 0 &&
+            !(special && added == Security && pending == (Create | Extend))) return false;
+
+        // A sparse copy sets the flag before allocating data and clears
+        // it at close. Do not admit an unexplained attribute transition.
+        if (special && attributes == (Archive | FileAttributes.SparseFile))
+        {
+            if (!sparse && pending == Create && added == Basic) sparse = true;
+            else if (!sparse || added != ((pending & Extend) == 0 ? Extend : Overwrite))
+                return false;
+        }
+        else if (sparse || attributes != Archive) return false;
+
+        otherOrder |= added == Overwrite && (pending & Extend) == 0 ||
+            added == Extend && (pending & (Create | Truncate)) == 0 ||
+            added == Basic && !sparse && (pending & Overwrite) == 0;
+        pending = reason;
+        return true;
+    }
+}
 
 // ReFS can remove the name of an open file long before the final handle
 // closes. The latter record has no parent. A link change alone cannot tell
@@ -22,125 +117,79 @@ internal sealed partial class DeferredDeletes
         "delete history changed" or "delete parent in scope" or
         "delete parent unavailable";
 
-    private const uint Overwrite = 1, Extend = 2, Truncate = 4, Basic = 0x8000;
     private const uint Create = 0x100, Delete = 0x200, Security = 0x800;
     private const uint OldName = 0x1000, NewName = 0x2000, Reparse = 0x100000;
     private const uint Link = 0x10000, Close = 0x80000000;
-    private static ReadOnlySpan<uint> Sequence =>
-    [
-        Create, Create | Extend, Create | Extend | Close,
-        OldName, NewName, NewName | Close, Link | Close, Delete | Close
-    ];
-    // An empty file can be closed, then reopened with CREATE_ALWAYS.
-    // Require the complete second write before the same unlink and delete.
-    private static ReadOnlySpan<uint> ReopenedSequence =>
-    [
-        Create, Create | Close, Truncate, Truncate | Extend,
-        Truncate | Extend | Overwrite, Truncate | Extend | Overwrite | Close,
-        Link | Close, Delete | Close
-    ];
-    // CopyFile can overwrite allocated data and restore timestamps on
-    // the creating handle. Require that whole sequence before the unlink.
-    private static ReadOnlySpan<uint> CopiedSequence =>
-    [
-        Create, Create | Extend, Create | Extend | Overwrite,
-        Create | Extend | Overwrite | Basic, Create | Extend | Overwrite | Basic | Close,
-        Link | Close, Delete | Close
-    ];
-    // A copy may only overwrite the allocation or only set timestamps
-    // before close. These shorter histories require an exterior parent.
-    private static ReadOnlySpan<uint> OverwrittenSequence =>
-    [
-        Create, Create | Extend, Create | Extend | Overwrite,
-        Create | Extend | Overwrite | Close, Link | Close, Delete | Close
-    ];
-    private static ReadOnlySpan<uint> TimestampedSequence =>
-    [
-        Create, Create | Extend, Create | Extend | Basic,
-        Create | Extend | Basic | Close, Link | Close, Delete | Close
-    ];
-    // For a large copy ReFS can set SparseFile before extending the
-    // destination, then clear it when the creating handle closes.
-    private static ReadOnlySpan<uint> SparseCopySequence =>
-    [
-        Create, Create | Basic, Create | Basic | Extend,
-        Create | Basic | Extend | Overwrite, Create | Basic | Extend | Overwrite | Close,
-        Link | Close, Delete | Close
-    ];
-
-    // ReFS can report a security change on the creating handle, then
-    // a separate attribute reset. Only this sequence ends with Normal.
-    private static ReadOnlySpan<uint> SecurityChangeSequence =>
-    [
-        Create, Create | Extend, Create | Extend | Security,
-        Create | Extend | Security | Close, Basic, Basic | Close,
-        Link | Close, Delete | Close
-    ];
-
-    private enum WriteKind
-    {
-        Original, Direct, Reopened, Copied, SparseCopy, SecurityChange,
-        Overwritten, Timestamped
-    }
 
     private sealed class History(long terminal, long from = 0)
     {
+        private enum Stage : byte { Writing, Old, New, Renamed, Unlinked, Deleted }
+
         internal long Terminal = terminal;
         internal readonly long From = from;
         internal long Placed, Unlink;
         internal UInt128 Parent;
-        internal int Step, PrefixBytes;
-        internal WriteKind Kind;
+        internal int PrefixBytes;
         internal bool Observed;
-        private ReadOnlySpan<uint> Pattern => Kind switch
-        {
-            WriteKind.Reopened => ReopenedSequence,
-            WriteKind.Copied => CopiedSequence,
-            WriteKind.SparseCopy => SparseCopySequence,
-            WriteKind.SecurityChange => SecurityChangeSequence,
-            WriteKind.Overwritten => OverwrittenSequence,
-            WriteKind.Timestamped => TimestampedSequence,
-            _ => Sequence
-        };
-        internal bool Complete => Observed || Step == Pattern.Length;
-        internal bool AwaitingClose => Step == Pattern.Length - 1;
+        private RefsWrites writes;
+        private Stage stage;
+        internal bool Started => Observed || writes.Started;
+        internal bool Complete => Observed || stage == Stage.Deleted;
+        internal bool AwaitingClose => stage == Stage.Unlinked;
+        internal bool Empty => writes.IsClosed && !writes.HasData;
+        internal bool CanBeIndex => writes.CanBeIndex;
+        internal bool Direct { get; private set; }
 
         internal History Copy() => (History)MemberwiseClone();
 
+        internal void Reset()
+        {
+            writes = default;
+            stage = Stage.Writing;
+            Direct = Observed = false;
+            Placed = Unlink = 0;
+            Parent = 0;
+        }
+
         internal bool Record(long usn, UInt128 parent, uint reason, FileAttributes attributes)
         {
-            if (Observed) return false;
-            if (Step == 0) Parent = parent;
-            if (Step == 1 && reason == (Create | Close)) Kind = WriteKind.Reopened;
-            if (Step == 1 && reason == (Create | Basic)) Kind = WriteKind.SparseCopy;
-            if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Overwrite))
-                Kind = WriteKind.Copied;
-            if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Security))
-                Kind = WriteKind.SecurityChange;
-            if (Step == 2 && Kind == WriteKind.Original && reason == (Create | Extend | Basic))
-                Kind = WriteKind.Timestamped;
-            if (Step == 3 && Kind == WriteKind.Copied &&
-                reason == (Create | Extend | Overwrite | Close))
-                Kind = WriteKind.Overwritten;
-            // Only the original sequence has an optional rename.
-            if (Kind == WriteKind.Original && Step == 3 && reason == (Link | Close))
+            if (Complete) return false;
+            if (AwaitingClose)
             {
-                Kind = WriteKind.Direct;
-                Step = 6;
+                if (parent != 0 || usn != Terminal || reason != (Delete | Close) ||
+                    attributes != writes.Attributes) return false;
+                stage = Stage.Deleted;
+                return true;
             }
-            var sequence = Pattern;
-            var expected = FileAttributes.Archive;
-            if (Kind == WriteKind.SparseCopy && Step is >= 1 and <= 3)
-                expected |= FileAttributes.SparseFile;
-            if (Kind == WriteKind.SecurityChange && Step >= 4)
-                expected = FileAttributes.Normal;
-            if (Step >= sequence.Length || reason != sequence[Step] || attributes != expected)
-                return false;
-            if (reason == (Link | Close)) Unlink = usn;
-            else if (reason != (Delete | Close)) Placed = usn;
-            return ++Step == sequence.Length
-                ? parent == 0 && usn == Terminal
-                : parent != 0 && parent == Parent && usn < Terminal;
+            if (!Started) Parent = parent;
+            if (parent == 0 || parent != Parent || usn >= Terminal) return false;
+            if (reason == (Link | Close))
+            {
+                if (stage is not (Stage.Writing or Stage.Renamed) ||
+                    !writes.IsClosed || !writes.HasData || attributes != writes.Attributes)
+                    return false;
+                Direct = stage == Stage.Writing && writes.Direct;
+                stage = Stage.Unlinked;
+                Unlink = usn;
+                return true;
+            }
+
+            if (stage == Stage.Writing && reason != OldName)
+            {
+                if (!writes.Accept(reason, attributes, special: true)) return false;
+            }
+            else
+            {
+                // A single in-place rename is permitted only after a
+                // direct write. It cannot establish a scoped deletion.
+                if (!writes.Direct || attributes != FileAttributes.Archive) return false;
+                if (stage == Stage.Writing && reason == OldName) stage = Stage.Old;
+                else if (stage == Stage.Old && reason == NewName) stage = Stage.New;
+                else if (stage == Stage.New && reason == (NewName | Close)) stage = Stage.Renamed;
+                else return false;
+            }
+            Placed = usn;
+            return true;
         }
     }
 
@@ -151,11 +200,11 @@ internal sealed partial class DeferredDeletes
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
-    internal bool CheckRemoved { get; private set; }
+    internal bool CheckRemoved => removed != null;
     internal GapDetailCode? RejectDetail { get; private set; }
     internal HashSet<string>? ScopedParents { get; private set; }
-    internal bool DirectOnly => files.Count != 0 &&
-        files.Values.All(file => file.Complete && file.Kind == WriteKind.Direct);
+    internal bool DirectOnly => files.Count != 0 && removed == null &&
+        files.Values.All(file => file.Complete && file.Direct);
 
     // The final close has no name. Only a direct write with no rename
     // can be confined to its original, still reachable directory.
@@ -182,15 +231,9 @@ internal sealed partial class DeferredDeletes
         parents.Clear();
         ScopedParents = null;
         MissingStart = false;
-        CheckRemoved = false;
+        removed = null;
         RejectDetail = null;
-        foreach (var file in files.Values)
-        {
-            file.Step = 0;
-            file.Observed = false;
-            file.Kind = WriteKind.Original;
-            file.Placed = file.Unlink = 0;
-        }
+        foreach (var file in files.Values) file.Reset();
     }
 
     // A LINK on a later page still needs the entire prefix, including
@@ -337,7 +380,7 @@ internal sealed partial class DeferredDeletes
     // This is a separate, bounded read. Never deliver a historical event
     // to the active worktree, index or LFS observers a second time.
     internal bool Replay(ReadOnlySpan<byte> page, ref long position, long end,
-        DeferredDeletes? closing = null)
+        DeferredDeletes? closing = null, bool collectRemoved = false)
     {
         if (page.Length <= 8 || position < 0) return false;
         long next = ReadInt64LittleEndian(page);
@@ -360,7 +403,7 @@ internal sealed partial class DeferredDeletes
             {
                 if (closing != null && closing.files.TryGetValue(child, out var terminal))
                     file.Terminal = terminal.Terminal;
-                if (!file.Observed && file.Step == 0 && reason != Create)
+                if (!file.Started && reason != Create)
                 {
                     MissingStart = true;
                     return false;
@@ -369,7 +412,7 @@ internal sealed partial class DeferredDeletes
                 if (!file.Record(usn, parent, reason, attrs))
                 {
                     // A link change on the empty file can precede any rewrite.
-                    if (file.Kind == WriteKind.Reopened && file.Step == 2 &&
+                    if (file.Empty &&
                         reason == (Link | Close) && attrs == FileAttributes.Archive &&
                         parent == file.Parent && usn < file.Terminal)
                         RejectDetail = GapDetailCode.DeleteHistoryEmptyUnlink;
@@ -388,15 +431,18 @@ internal sealed partial class DeferredDeletes
             {
                 bool directory = (attrs & FileAttributes.Directory) != 0;
                 bool knownParent = parents.Contains(child);
-                if (directory && (reason & (OldName | NewName | Reparse)) != 0 ||
+                // Only the bounded history read can prove a disappearing
+                // parent. Prefixes, cached histories and suffixes cannot.
+                if (collectRemoved && knownParent && reason == (Delete | Close) &&
+                    attrs == FileAttributes.Directory && parent != 0 && parent != child &&
+                    ReadUInt32LittleEndian(page[60..]) == 0 &&
+                    (removed ??= []).TryAdd(child, new(parent)))
+                    parents.Add(parent);
+                else if (directory && (reason & (OldName | NewName | Reparse)) != 0 ||
                     knownParent && (!directory || (reason & (Create | Delete | Link)) != 0))
                 {
                     if (knownParent)
-                    {
-                        CheckRemoved = reason == (Delete | Close) && attrs == FileAttributes.Directory &&
-                            parent != 0 && parent != child && ReadUInt32LittleEndian(page[60..]) == 0;
                         RejectDetail = GapDetailCode.DeleteHistoryParentChanged;
-                    }
                     else if ((reason & Reparse) == 0)
                         RejectDetail = GapDetailCode.DeleteHistoryDirectoryRename;
                     return false;
@@ -409,7 +455,7 @@ internal sealed partial class DeferredDeletes
     }
 
     internal bool Confirm(Func<UInt128, bool> outside) =>
-        files.Count != 0 &&
+        files.Count != 0 && removed == null &&
         files.Values.All(file => file.Complete) && parents.All(outside);
 
     internal bool RestoreIndexes(IndexObservations observed, JournalFence.Watermark end,
@@ -450,8 +496,7 @@ internal sealed partial class DeferredDeletes
         foreach (var (id, file) in files)
         {
             if (file.Parent != parent.Id) continue;
-            if (!file.Complete || file.Kind is WriteKind.SecurityChange or
-                WriteKind.Overwritten or WriteKind.Timestamped) return false;
+            if (!file.Complete || !file.CanBeIndex) return false;
             if (initial?.Matches(parent, id, file.Unlink, file.Terminal, end) != true &&
                 (observed?.Directory != parent || current == null ||
                  !observed.Matches(current.Value, id, file.Placed, file.Unlink, file.Terminal, end)))
@@ -508,37 +553,48 @@ internal sealed unsafe partial class JournalFence
             if (first == previous) continue;
             previous = first;
             deletes.Rewind();
-            if (!Replay(first, end.Next))
+            if (!Replay(first, end.Next, collectRemoved: true))
             {
                 if (deletes.MissingStart && first != end.First) continue;
-                if (!deletes.CheckRemoved || budget.Expired || _layout == null ||
-                    FileIdentity.At(_root) is not { } root ||
-                    _layout.InputAnchors(root.Volume) is not { } anchors) return false;
-                if (!deletes.VerifyRemovedParents(first, start, end, budget, anchors,
-                    position => ReadPage(_volume, end.Journal, position,
-                        buffer.AsSpan(0, PageSize), out int size)
-                        ? buffer.AsMemory(0, size) : default,
-                    OutsideWatch, () => Query(_volume), out bool timedOut))
-                {
-                    if (timedOut) GapDetail = GapDetailCode.DeleteHistoryTimeLimit;
-                    return false;
-                }
-                GapDetail = null;
-                return true;
+                return false;
             }
-            return Confirm(first);
+            if (!deletes.CheckRemoved) return Confirm(first);
+            GapDetail = GapDetailCode.DeleteHistoryParentChanged;
+            if (!InBudget() || _layout == null || FileIdentity.At(_root) is not { } root ||
+                _layout.InputAnchors(root.Volume) is not { } anchors) return false;
+            if (!deletes.VerifyRemovedParents(first, start, end, budget, maxHistory, anchors,
+                position => ReadPage(_volume, end.Journal, position,
+                    buffer.AsSpan(0, PageSize), out int size)
+                    ? buffer.AsMemory(0, size) : default,
+                ConfirmExterior, () => Query(_volume), out bool timedOut))
+            {
+                if (timedOut) GapDetail = GapDetailCode.DeleteHistoryTimeLimit;
+                else if (deletes.MissingStart && first != end.First) continue;
+                return false;
+            }
+            GapDetail = null;
+            return true;
         }
         // The start of the unlink predates this read's history budget.
         GapDetail = GapDetailCode.DeleteHistoryWindowExhausted;
         return false;
 
+        // Resolve every parent by ID first, then compare the entire
+        // batch with one reading of the Git and input directories.
+        bool CheckBatch(DeferredDeletes? scoped) =>
+            batch is not { Count: > 0 } || InBudget() &&
+            CheckDeleteScope(CollectionsMarshal.AsSpan(batch), scoped);
+
+        bool ConfirmExterior(HashSet<UInt128> survivors)
+        {
+            foreach (var parent in survivors)
+                if (!InBudget() || !ResolveDeleteParent(parent, batch)) return false;
+            return CheckBatch(null);
+        }
+
         bool Confirm(long first)
         {
-            if (!deletes.Confirm(ConfirmParent)) return false;
-            // Resolve every parent by ID first, then compare the entire
-            // batch with one reading of the Git and input directories.
-            if (batch is { Count: > 0 } && (!InBudget() ||
-                !CheckDeleteScope(CollectionsMarshal.AsSpan(batch), local))) return false;
+            if (!deletes.Confirm(ConfirmParent) || !CheckBatch(local)) return false;
 
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
@@ -600,7 +656,7 @@ internal sealed unsafe partial class JournalFence
             return false;
         }
 
-        bool Replay(long position, long through)
+        bool Replay(long position, long through, bool collectRemoved = false)
         {
             // Leave room for the current drain and page alignment.
             if (through - position > maxHistory + 1024 * 1024)
@@ -613,7 +669,8 @@ internal sealed unsafe partial class JournalFence
                 if (!InBudget() || !ReadPage(_volume, end.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)) return false;
                 historyBytes += size - 8;
-                if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through))
+                if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through,
+                    collectRemoved: collectRemoved))
                 {
                     if (!deletes.MissingStart)
                         GapDetail = deletes.RejectDetail ?? GapDetailCode.DeleteHistoryMismatch;

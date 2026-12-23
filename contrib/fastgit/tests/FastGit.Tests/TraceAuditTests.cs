@@ -87,6 +87,45 @@ public sealed class TraceAuditTests
     }
 
     [Fact]
+    public void StagingAndOpeningListingsDoNotCountAsExactHits()
+    {
+        var result = TraceAudit.Read([
+            .. Start(), Data("rebuild_bypass", 1), Data("tracked/hits", 0), Data("tracked/checked", 14),
+            Data("tracked/handoff_listings", 5), Data("tracked/handoff_listing_bytes", 98),
+            Data("tracked/handoff", 9), Exit(),
+            .. Start(), Region("region_enter"), Data("directory/listings_available", 4, 2, repo: null),
+            Data("directory/reused", 0, 2, repo: null), Data("directory/checks", 0, 2, repo: null),
+            Data("directory/listings_reused", 6, 2, repo: null), Region("region_leave"), Exit()
+        ]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(9, result.StagedEntries);
+        Assert.Equal(5, result.StagedListings);
+        Assert.Equal(98, result.StagedListingBytes);
+        Assert.Equal(4, result.ListingsAvailable);
+        Assert.Equal(6, result.ListingsReused);
+        Assert.Equal(0, result.TrackedHits + result.DirectoryHits + result.DirectoryReused);
+    }
+
+    [Fact]
+    public void CheckHandoffBoundsAndRequireTheSameWalkToSupplyListings()
+    {
+        string[] prefix = [.. Start(), Data("rebuild_bypass", 1),
+            Data("tracked/hits", 0), Data("tracked/checked", 3)];
+        Assert.Equal(0, TraceAudit.Read([.. prefix, Data("tracked/handoff", 3), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. prefix, Data("tracked/handoff", 4), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. prefix, Data("tracked/handoff_listings", 1),
+            Data("tracked/handoff_listing_bytes", 64 * 1024 * 1024 - 19),
+            Data("tracked/handoff", 1), Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. prefix, Data("tracked/handoff_listings", 2),
+            Data("tracked/handoff_listing_bytes", 50, repo: 2), Data("tracked/handoff", 1), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), Region("region_enter"),
+            Data("directory/listings_available", 1, 2, repo: null), Region("region_leave"),
+            Region("region_enter"), Data("directory/reused", 0, 2, repo: null),
+            Data("directory/checks", 0, 2, repo: null), Data("directory/listings_reused", 1, 2, repo: null),
+            Region("region_leave"), Exit()]).ExitCode);
+    }
+
+    [Fact]
     public void RebuildProgressCountsOnlyActualTrackedReuse()
     {
         var result = TraceAudit.Read([

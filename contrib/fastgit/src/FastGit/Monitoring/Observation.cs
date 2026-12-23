@@ -328,14 +328,14 @@ internal sealed class Observation : IDisposable
         if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
             VolumeFormat == "ReFS" && edits.Rotation == null && !edits.UnsafeDirectory &&
             edits.LinkParents == null && edits.ScopedDeletes == null &&
-            (edits.UnmatchedTree != null || journal is { LinksChanged: false }) &&
-            imports?.RecoverBoundaries(journal!, layout.Root, parents, paths,
+            (edits.UnmatchedTree != null || deleted != null || journal is { LinksChanged: false }) &&
+            imports?.RecoverBoundaries(journal!, layout.Root, RootIdentity, parents, paths,
                 deleted != null || edits.UnmatchedTree != null) is { } boundary)
         {
             boundary.Apply(paths, ObserveFile);
-            // An exterior link may have lost an earlier local name.
-            // ParsePage withdrew its ID. Retire every directory view too.
-            rules |= journal!.LinksChanged;
+            // An exterior link may have lost an earlier local name. A
+            // top-level removal can affect every rule and directory view.
+            rules |= boundary.RootChanged || journal!.LinksChanged;
             // A different sibling can be the only notification for a
             // change to a rule or nested repository. Keep the same relist
             // obligation as the precise deletion path.
@@ -344,7 +344,8 @@ internal sealed class Observation : IDisposable
             rules |= ignoreInputs.Changed(layout.Root, RootIdentity.Volume, paths);
             // A late close can stand for an earlier name. Force another
             // index read and revisit every descendant, including rules.
-            return new(true, rules, paths) { ScopedParents = boundary.Scopes.Count };
+            return new(true, rules, paths)
+                { ScopedParents = boundary.Scopes.Count + (boundary.RootChanged ? 1 : 0) };
         }
         return new(index, rules, paths, gap is { } reason
             ? DrainResult.Lost(reason, detail) : DrainResult.Complete)

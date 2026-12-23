@@ -15,7 +15,7 @@ internal sealed record RebuildOutcome(string Version, string? Trigger, string Re
 	string? TriggerKind, string? TriggerPlan, string? TriggerCommand, int? WorkerExitCode, int? OwnerExitCode,
 	int Tasks, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
 	ActivityTiming Startup, ActivityTiming Queue, ActivityTiming Worker, ActivityTiming Validation,
-	long? ProgressBatches, ActivityTiming FirstVerified);
+	long? ProgressBatches, ActivityTiming FirstVerified, long? HandoffEntries);
 
 internal sealed record RebuildReport(int Tasks, int Queued, int Started, int Completed,
 	int Failed, int Cancelled, int MissingQueue, int MissingStart, int MissingEnd,
@@ -35,7 +35,7 @@ internal sealed partial class ActivityReport
 		public bool Queued, Started;
 		public string? Trigger, Kind, Plan, Command, End, Detail;
 		public int? WorkerExitCode, OwnerExitCode;
-		public long? ProgressBatches;
+		public long? ProgressBatches, HandoffEntries;
 		public decimal? Elapsed, Startup, Queue, Worker, Validation, FirstVerified;
 
 		public void Observe(string reason, string? trigger, string? kind, string? plan, string? command,
@@ -53,6 +53,8 @@ internal sealed partial class ActivityReport
 			FirstVerified ??= LogCommand.Milliseconds(entry, "firstVerifiedMs");
 			if (LogCommand.Counter(entry, "progressBatches") is { } batches)
 				ProgressBatches = Math.Max(ProgressBatches ?? 0, batches);
+			if (LogCommand.Counter(entry, "handoffEntries") is { } entries)
+				HandoffEntries = Math.Max(HandoffEntries ?? 0, entries);
 			Trigger = Merge(Trigger, trigger);
 			Kind = Merge(Kind, kind);
 			Plan = Merge(Plan, plan);
@@ -193,7 +195,8 @@ internal sealed partial class ActivityReport
 						g.Count(), t.Timed, t.MedianMs, t.P95Ms, t.MaxMs,
 						Timing(g.Select(j => j.Startup)), Timing(g.Select(j => j.Queue)),
 						Timing(g.Select(j => j.Worker)), Timing(g.Select(j => j.Validation)),
-						Total(g.Select(j => j.ProgressBatches)), Timing(g.Select(j => j.FirstVerified)));
+						Total(g.Select(j => j.ProgressBatches)), Timing(g.Select(j => j.FirstVerified)),
+						Total(g.Select(j => j.HandoffEntries)));
 				})
 				.OrderBy(g => g.Trigger, StringComparer.Ordinal)
 				.ThenBy(g => g.Reason, StringComparer.Ordinal)
@@ -255,6 +258,7 @@ internal sealed partial class ActivityReport
 				(g.TriggerCommand == null ? "" : $"  {g.TriggerCommand}") +
 				(g.TriggerPlan == null ? "" : $"  plan={g.TriggerPlan}") +
 				(g.ProgressBatches == null ? "" : $"  batches={g.ProgressBatches}") +
+				(g.HandoffEntries == null ? "" : $"  handoff={g.HandoffEntries}") +
 				(g.FirstVerified.Timed == 0 ? "" : $"  first verified P95={Ms(g.FirstVerified.P95Ms)} ms") +
 				(g.WorkerExitCode == null ? "" : $"  worker exit={g.WorkerExitCode}") +
 				(g.OwnerExitCode == null ? "" : $"  owner exit={g.OwnerExitCode}"));

@@ -90,6 +90,7 @@ internal static unsafe partial class NativeClient
     private static int activityEntries = -1;
     private static bool receivedTicket;
     private static ForegroundSamples.Tag activityTag;
+    private static TrackedHandoff? handoff;
 
     // Called once at Git's normal exit, only for sampled or slow commands.
     // No pipe, file, JSON serialization or quota lock on this path.
@@ -122,11 +123,13 @@ internal static unsafe partial class NativeClient
             string root = CacheRoot(worktree);
             string DirectoryPath(byte* path) => Path.TrimEndingDirectorySeparator(
                 Path.GetFullPath(Argument(path), root));
+            bool offer = (kind & 0xffff) == (0x600 | (int)CacheKind.Tracked) &&
+                !receivedTicket && handoff == null;
             var request = new CacheRequest(root, DirectoryPath(gitDir),
                 DirectoryPath(commonDir), Path.GetFullPath(Argument(index), root),
                 CacheProtocol.ReadVersion(new(version, CacheProtocol.VersionSize)),
-                (CacheKind)(kind & 0xfcff), new ReadOnlySpan<byte>(key, keyLength).ToArray())
-                { Command = kind >> 16 };
+                (CacheKind)(kind & 0xf8ff), new ReadOnlySpan<byte>(key, keyLength).ToArray())
+                { Command = kind >> 16, Handoff = offer ? Guid.NewGuid() : default };
             rebuildWorker = (kind & 0x100) != 0;
             (string Name, ulong Volume) endpoint = default;
             CacheReply? cache;
@@ -148,6 +151,19 @@ internal static unsafe partial class NativeClient
             if (cache?.Code == CacheHeader.Rebuilding)
             {
                 activityTag = receivedTicket ? cache.Job with { Phase = ForegroundSamples.Phase.Transition } : cache.Job;
+                // Only this job's triggering Git can contribute. The gate
+                // is borrowed until CachePublish, never a hit or a buffer
+                // to free. A late reader keeps the normal bypass behavior.
+                if (offer && activityTag.Phase == ForegroundSamples.Phase.Trigger &&
+                    activityTag.Owner == Environment.ProcessId && request.Version.Id.Volume == endpoint.Volume &&
+                    TrackedHandoff.Open(request, activityTag) is { } transfer)
+                {
+                    handoff = transfer;
+                    transfer.Id.TryWriteBytes(output);
+                    WriteUInt64LittleEndian(output[16..], (ulong)transfer.Gate);
+                    WriteUInt64LittleEndian(output[40..], endpoint.Volume);
+                    return 3;
+                }
                 return receivedTicket ? -3 : -1;
             }
             if (cache?.Code == CacheHeader.IndexOnly) return -2;
@@ -188,12 +204,22 @@ internal static unsafe partial class NativeClient
     {
         try
         {
-            if (worktree == null || token == null ||
-                (uint)length > CacheProtocol.DataLimit || (uint)extraLength > CacheProtocol.ExtraLimit ||
-                data == null && length != 0 || extra == null && extraLength != 0)
+            if (worktree == null || token == null || (uint)length > CacheProtocol.DataLimit ||
+                data == null && length != 0)
                 return 0;
             Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
             if (ticket == default) return 0;
+            if (handoff is { } transfer && ticket == transfer.Id)
+            {
+                handoff = null;
+                // Only this mapping can carry raw directory pages here.
+                // Ordinary publications still use the smaller rule limit.
+                var pages = extra == null || (uint)extraLength > CacheProtocol.DataLimit
+                    ? default : new ReadOnlySpan<byte>(extra, extraLength);
+                using (transfer)
+                    return transfer.Stage(new(data, length), pages) ? 1 : 0;
+            }
+            if ((uint)extraLength > CacheProtocol.ExtraLimit || extra == null && extraLength != 0) return 0;
             using var body = new BorrowedBuffer(data, length);
             using var rules = new BorrowedBuffer(extra, extraLength);
             // Only the private helper submits intermediate batches. Never

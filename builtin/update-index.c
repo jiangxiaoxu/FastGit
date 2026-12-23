@@ -747,13 +747,12 @@ static int refresh(struct refresh_params *o, unsigned int flag)
 	setup_work_tree(the_repository);
 	repo_read_index(the_repository);
 #ifdef WITH_FASTGIT
-	/* Only reuse evidence for the index we locked and read. Earlier
-	 * callbacks may have changed its entries. --really-refresh can
-	 * itself change CE_VALID when core.ignoreStat is enabled. */
-	if (fastgit_cache_enabled(the_repository->index) &&
+	/* --really-refresh depends on which CE_VALID entries Git's own
+	 * preload marked uptodate, even with core.ignoreStat disabled.
+	 * Other callbacks may have changed the index we locked and read. */
+	if (!(flag & REFRESH_REALLY) && fastgit_cache_enabled(the_repository->index) &&
 	    !(the_repository->index->cache_changed &
-	      (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)) &&
-	    (!(flag & REFRESH_REALLY) || !assume_unchanged))
+	      (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED)))
 		fastgit_enable_preload(the_repository);
 #endif
 	*o->has_errors |= refresh_index(the_repository->index, o->flags | flag, NULL,

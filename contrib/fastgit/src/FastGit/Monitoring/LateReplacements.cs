@@ -120,11 +120,16 @@ internal sealed unsafe partial class JournalFence
         return file.IsInvalid && Marshal.GetLastPInvokeError() == 87;
     }
 
-    internal bool ConfirmLateBatch(Watermark start, IReadOnlySet<UInt128> members, ReadBudget budget)
+    internal bool ConfirmLateBatch(Watermark start, IReadOnlySet<UInt128> members, ReadBudget budget,
+        FileIdentity? watchedRoot = null)
     {
         if (_cursor is not { } end || FileIdentity.At(_root) is not { } root ||
-            _layout?.InputAnchors(root.Volume) is not { } anchors ||
-            members.Overlaps(anchors)) return false;
+            _layout?.InputAnchors(root.Volume) is not { } anchors) return false;
+        // Only the reverified watch root may also be an input anchor.
+        // Keep it in the suffix set so any new child still vetoes this read.
+        if (watchedRoot != null && (root != watchedRoot || !members.Contains(root.Id) ||
+            !anchors.Remove(root.Id))) return false;
+        if (members.Overlaps(anchors)) return false;
         byte[]? buffer = null;
         try
         {

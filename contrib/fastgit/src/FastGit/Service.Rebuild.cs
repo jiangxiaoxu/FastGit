@@ -19,6 +19,10 @@ internal static partial class Service
         private string? root;
         private CacheRequest? request;
         private Process? worker;
+        private bool offerPending;
+        private TrackedHandoff? handoff;
+        private Guid ownerToken;
+        private int? handoffEntries;
         private ReadLease? rootLease;
         private (FileIdentity Id, long ChangeTime) rootVersion;
         private long initialReadAt;
@@ -200,12 +204,13 @@ internal static partial class Service
             };
             firstVerifiedMs = null;
             ownerExitCode = null;
+            handoffEntries = null;
             progressBatches = 0;
             ClearSample();
             moving = 0;
             workerAt = validationAt = 0;
-            // Do not race the triggering command's own traversal or its
-            // optional index update. Never hold the foreground pipe here.
+            // Never race the owner's traversal with another scanner.
+            // Its observed subset can be collected while we await exit.
             var owner = pid > 0 ? new ProcessExit(pid, initialReadAt) : null;
             initialReadAt = 0;
             if (owner == null || !owner.Matches)
@@ -214,6 +219,10 @@ internal static partial class Service
                 Signal = new ManualResetEvent(true);
             }
             else Signal = owner;
+            // A gap can use a plan remembered from another command. Its
+            // nonce must never arm a transfer for the current reader.
+            offerPending = query is { Kind: CacheKind.Tracked } && query.Handoff != default &&
+                ReferenceEquals(reader, query) && Signal is ProcessExit;
             root = worktree;
             request = query;
             started = Stopwatch.GetTimestamp();
@@ -224,6 +233,34 @@ internal static partial class Service
             samples?.SetJob(Job);
             ready.Reset();
             Record("queued", 0, null);
+        }
+
+        // Run only in the service loop, after releasing any triggering
+        // pipe. Git never waits for startup, index parsing or the watch.
+        internal void WatchTrigger(Repository repository, FileIdentity attached)
+        {
+            if (!offerPending) return;
+            offerPending = false;
+            handoffEntries = 0;
+            if (request == null || root == null || Signal is not ProcessExit owner ||
+                Expired || owner.WaitOne(0) ||
+                FileIdentity.VersionAt(root, directory: true) is not { } identity ||
+                identity.Id != attached) return;
+            rootVersion = identity;
+            ownerToken = repository.BeginHandoff(triggerPid, request, attached);
+            if (ownerToken == default) return;
+            handoff = TrackedHandoff.Open(request, Job);
+            if (handoff != null && !Expired && !owner.WaitOne(0) && StableRoot() && handoff.Arm()) return;
+            repository.CancelFill(triggerPid, ownerToken);
+            CloseHandoff();
+        }
+
+        private void CloseHandoff()
+        {
+            offerPending = false;
+            handoff?.Dispose();
+            handoff = null;
+            ownerToken = default;
         }
 
         internal bool Accepts(int pid, CacheRequest query)
@@ -322,6 +359,17 @@ internal static partial class Service
                         Finish(repository, "installation changed");
                         return;
                     }
+                    // No progress or directory publication can derive
+                    // from this transfer alone. The helper must first
+                    // read the live index and finish its own ticket.
+                    if (handoff != null)
+                    {
+                        if (identity == rootVersion && Signal is ProcessExit owner && owner.WaitOne(0) &&
+                            handoff.Read(out var pages) is { } data)
+                            handoffEntries = repository.ImportHandoff(triggerPid, ownerToken, request!, data, pages);
+                        else repository.CancelFill(triggerPid, ownerToken);
+                        CloseHandoff();
+                    }
                     rootVersion = identity;
                     workerAt = Stopwatch.GetTimestamp();
                     worker = Process.Start(StartInfo(root));
@@ -405,6 +453,7 @@ internal static partial class Service
                 TriggerKind = triggerKind, TriggerPlan = triggerPlan, TriggerCommand = triggerCommand,
                 OwnerExitCode = ownerExitCode, WorkerExitCode = done ? WorkerExitCode() : null,
                 ProgressBatches = done && worker != null ? progressBatches : null,
+                HandoffEntries = handoffEntries,
                 FirstVerifiedMs = firstVerifiedMs,
                 QueueMs = phase == "queued" ? null : queue,
                 WorkerMs = done && workerAt != 0 ? Math.Round(before - queue, 2) : null,
@@ -423,6 +472,7 @@ internal static partial class Service
 
         private void Release(string? failure, Repository? repository = null, bool stopping = false)
         {
+            CloseHandoff();
             WithdrawProgress();
             if (worker == null) ownerExitCode ??= (Signal as ProcessExit)?.ExitCode;
             Signal?.Dispose();

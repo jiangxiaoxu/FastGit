@@ -230,14 +230,18 @@ public sealed class LogCommandTests
 	{
 		ActivityEntry[] events =
 		[
-			new("service", "watch", 0, "started") { ServiceDetail = "cold start", TriggerPid = 21, RebuildId = 1 },
+			new("service", "watch", 0, "started")
+			{
+				ServiceDetail = "cold start", TriggerPid = 21, RebuildId = 1,
+				ServiceId = 1234567890123456, SystemUptimeMs = 5000000000, JobObject = "kill on close"
+			},
 			new("rebuild", "watch", 12, "failed")
 			{
 				RebuildId = 1, TriggerKind = "tracked", TriggerPlan = "tracked only",
 				TriggerCommand = ForegroundSamples.CommandName(2), WorkerExitCode = -1073741819,
-				OwnerExitCode = 0, ProgressBatches = 2, FirstVerifiedMs = 0
+				OwnerExitCode = 0, ProgressBatches = 2, FirstVerifiedMs = 0, HandoffEntries = 0
 			},
-			new("service", "watch", 13, "stopped") { ServiceDetail = "retire" }
+			new("service", "watch", 13, "stopped") { ServiceDetail = "retire", ServiceId = 1234567890123456 }
 		];
 		var lines = events.Select(e => JsonSerializer.Serialize(e, ActivityJson.Default.ActivityEntry)).ToArray();
 		Assert.Equal(string.Join('\n', lines) + "\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
@@ -246,6 +250,9 @@ public sealed class LogCommandTests
 		Assert.Contains("serviceDetail=cold start", rows[0]);
 		Assert.Contains("rebuildId=1", rows[0]);
 		Assert.Contains("triggerPid=21", rows[0]);
+		Assert.Contains("systemUptimeMs=5000000000", rows[0]);
+		Assert.Contains("jobObject=kill on close", rows[0]);
+		Assert.Contains("serviceId=1234567890123456", rows[0]);
 		Assert.Contains("triggerKind=tracked", rows[1]);
 		Assert.Contains("triggerPlan=tracked only", rows[1]);
 		Assert.Contains("triggerCommand=ls-files", rows[1]);
@@ -253,9 +260,22 @@ public sealed class LogCommandTests
 		Assert.Contains("ownerExitCode=0", rows[1]);
 		Assert.Contains("progressBatches=2", rows[1]);
 		Assert.Contains("firstVerifiedMs=0", rows[1]);
+		Assert.Contains("handoffEntries=0", rows[1]);
 		Assert.Contains("service watch  stopped", rows[2]);
 		Assert.Contains("serviceDetail=retire", rows[2]);
+		Assert.Contains("serviceId=1234567890123456", rows[2]);
 		Assert.DoesNotContain("rebuildId", rows[2]);
+	}
+
+	[Fact]
+	public void OnlyTypedServiceAndHandoffEvidenceIsEmitted()
+	{
+		var visible = LogCommand.Format([
+			"""{"kind":"service","reason":"started","jobObject":"private","serviceId":0,"systemUptimeMs":-1,"handoffEntries":1}""",
+			"""{"kind":"service","reason":"stopped","jobObject":"none","systemUptimeMs":21,"serviceId":"private"}""",
+			"""{"kind":"rebuild","handoffEntries":-1,"systemUptimeMs":0,"serviceId":23,"jobObject":"member"}"""
+		], LogFormat.Json).Utf8.Trim();
+		Assert.Equal("""[{"kind":"service","reason":"started"},{"kind":"service","reason":"stopped"},{"kind":"rebuild"}]""", visible);
 	}
 
 	[Fact]

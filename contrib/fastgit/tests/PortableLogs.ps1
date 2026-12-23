@@ -336,6 +336,11 @@ try {
 	$jobs = @($events | Where-Object kind -eq 'rebuild')
 	$samples = @($events | Where-Object kind -eq 'foreground')
 	$life = @($events | Where-Object { $_.kind -eq 'service' -and $_.pid -eq $hot.pid })
+	if ($life.Count -ne 2 -or $life[0].serviceId -le 0 -or
+		$life[0].serviceId -ne $life[1].serviceId -or $life[0].systemUptimeMs -lt 0 -or
+		$life[0].jobObject -notin 'none','member','kill on close') {
+		throw 'Service start and stop must identify the same run.'
+	}
 	if (($life.reason -join ',') -ne 'started,stopped' -or
 		$life[0].serviceDetail -notin 'cold start', 'start' -or
 		$life[1].serviceDetail -ne 'stop' -or $life[1].elapsedMs -le 0) {

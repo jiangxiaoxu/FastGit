@@ -217,6 +217,27 @@ public sealed class FillTimingTests
     }
 
     [Fact]
+    public void RawListingsMeasureOpensIndependentlyOfExactSubtreeHits()
+    {
+        var row = new ActivityEntry("foreground", "ls-files", 600, "slow command");
+        var work = new FillTiming(30_000_000, 20_000_000, FillMode.Cold, FillFlags.Listings | FillFlags.Walk,
+            Reused: 9, ReusedChecks: 11, Query: FillQuery.Present | FillQuery.Listing);
+        Span<byte> bytes = stackalloc byte[FillTiming.Size];
+        work.Write(bytes);
+        row.DirectoryWork(FillTiming.Read(bytes), 600_000_000);
+        Assert.Equal(0, row.DirectoriesReused);
+        Assert.Equal(0, row.ChecksReused);
+        var line = JsonSerializer.Serialize(row, ActivityJson.Default.ActivityEntry);
+        var text = LogCommand.Format([line], LogFormat.Text).Utf8;
+        Assert.Contains("listingsAvailable=9", text);
+        Assert.Contains("listingsReused=11", text);
+        using var json = JsonDocument.Parse(ActivityReport.Format([line], 1, true).Output);
+        var group = json.RootElement.GetProperty("foregroundDirectories")[0];
+        Assert.Equal(9, group.GetProperty("listingsAvailable").GetInt32());
+        Assert.Equal(11, group.GetProperty("listingsReused").GetInt32());
+    }
+
+    [Fact]
     public void APartialFillCanRecheckEverythingOrSkipOnlySomeSubtrees()
     {
         var timing = new FillTiming(1_000_000, 800_000, FillMode.Partial,

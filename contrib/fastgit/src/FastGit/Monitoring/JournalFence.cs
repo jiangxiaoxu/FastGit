@@ -371,6 +371,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public bool LinkChanged { get; init; }
         public bool NameChanged { get; init; }
         public bool UnsafeDirectory { get; init; }
+        public bool TransientEnd { get; init; }
         public RewriteStage Rewrite { get; init; }
 
         public bool SameFile(UInt128 child, FileAttributes attributes)
@@ -583,7 +584,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
         finally
         {
-            locations.EndBatch(outcome);
+            locations.EndBatch(outcome, _cursor);
             if (outcome == DrainOutcome.Lost)
             {
                 pendingNtfs = null;
@@ -619,6 +620,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (previous is not { } start || _cursor is not { } end ||
             !end.Covers(start))
             return Lost(GapReason.JournalDiscontinuity);
+        locations.BeginBatch(start);
         if (pending != null && pending.First < end.First) pending = null;
         if (pendingNtfs?.First < end.First) pendingNtfs = null;
         if (ntfsDestination is { } seed && (!seed.CoveredBy(start) || !seed.CoveredBy(end)))
@@ -767,7 +769,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     deleted = candidate;
                     edits = files;
                     directories.UnionWith(changed);
-                    capture?.Complete(this, importBudget, start);
+                    capture?.Complete(this, importBudget, start, locations);
                     OutsideParentHits += progress.OutsideHits - previousHits;
                     MatchedWriteParents += matchedWrites;
                     TransientDirectories += transient;
@@ -909,6 +911,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         changed.Add("");
                     }
                     else if (budget.Expired) return Lost(GapReason.TimeLimit);
+                    else if (capture != null && deferred == null && id.Extended &&
+                        id.DeletedSubtree && VolumeFormat == "ReFS")
+                    {
+                        // No name can be inferred from the root ID. Keep
+                        // every branch for one physical and watch proof.
+                        files.UnmatchedTree = GapDetailCode.RootDeletion;
+                        changed.Add("");
+                    }
                     else GapDetail = GapDetailCode.RootDeletion;
                     progress.Stage = ReadStage.Parents;
                 }
@@ -965,18 +975,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
             transient = missing.Count;
             capture = null;
         }
-        if (mixed != null)
+        if (mixed != null || files.UnmatchedTree != null)
         {
             progress.Stage = ReadStage.History;
             budget.Extend(busy: true);
             bool probe = candidate is [{ TransientProbe: true }];
-            if (candidate != null && !probe) GapDetail = GapDetailCode.MixedCandidate;
+            if (files.UnmatchedTree != null) GapDetail = files.UnmatchedTree;
+            else if (candidate != null && !probe) GapDetail = GapDetailCode.MixedCandidate;
             else if (moving == null && files.UnsafeDirectory) GapDetail = GapDetailCode.MixedOrigin;
             else if (capture == null || deferred != null || moving == null && LinksChanged)
                 GapDetail = GapDetailCode.MixedCapture;
             else
             {
-                files.Rotation = ConfirmRotation(capture, moving, mixed, probe,
+                files.Rotation = ConfirmRotation(capture, moving, mixed!, probe,
                     start, end, buffer, budget);
                 if (files.Rotation == null) GapDetail = capture.RotationFailure;
             }
@@ -986,7 +997,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 // one physical boundary proof after the watch drains.
                 // Neither can supply a missing deletion or directory move.
                 if (capture == null || deferred != null || probe || files.UnsafeDirectory ||
-                    LinksChanged && (candidate != null || files.LinkParents != null) ||
+                    LinksChanged && files.LinkParents != null ||
                     GapDetail == GapDetailCode.MixedSuffix)
                     return Lost(budget.Expired ? GapReason.TimeLimit : GapReason.DeletedDirectory);
                 // A probe may run out of time before the boundary proof.
@@ -1020,8 +1031,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal static GapDetailCode? TransientBlocker(ParentId id)
     {
         if (!id.Extended) return GapDetailCode.TransientUnsupportedId;
-        if (id.DeletedSubtree || id.Ambiguous || id.Edits.Pending != 0 ||
-            id.Edits is not { Unsafe: false, Created: 0 or 1, Removed: 1 })
+        // Only spend a replay on an observed terminal directory event.
+        // Aggregate file counts cannot prove or disprove separate lifetimes.
+        if (!id.TransientEnd || id.DeletedSubtree || id.LinkChanged || id.UnsafeDirectory)
             return GapDetailCode.TransientMixedEdits;
         return null;
     }
@@ -1171,7 +1183,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 (!extended || !seed.Allows(id.Value, child.Value, reason,
                     ReadUInt32LittleEndian(data[(offset + 4)..]), attrs)))
                 source.ntfsDestination = null;
-            if (directory) source?.locations.Observe(child, reason);
+            if (directory) source?.locations.Observe(child, reason, id.Value, usn);
             const uint closedDelete = 0x80000200;
             const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
             bool removed = reason == closedDelete && (attrs & special) == 0;
@@ -1279,6 +1291,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 directory && (reason & (create | delete | rename)) != 0)
                 current = current with { Ambiguous = true };
 
+            // A folder can vanish after LINK | CLOSE without a directory
+            // delete. This is only a hint to replay, never evidence by itself.
+            if (reason == (hardLink | close) && attrs == FileAttributes.Directory)
+            {
+                int ended = FindId(parents[..count], child, positions);
+                if (ended >= 0) parents[ended] = parents[ended] with { TransientEnd = true };
+            }
             // A directory removed in this batch cannot be opened by ID.
             // Roll up the entire chain. A prior rename, link or other
             // edit must still disqualify the surviving parent.

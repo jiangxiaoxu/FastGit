@@ -1195,6 +1195,12 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 	 * though, so let's use the `NOT_CONSTANT()` trick to suppress that error.
 	 */
 	if (NOT_CONSTANT(is_fscache_enabled(fname))) {
+#ifdef WITH_FASTGIT
+		if ((flags & PATTERN_VERIFY_OID) && fastgit_missing_exclude(fname, baselen)) {
+			errno = ENOENT;
+			fd = -1;
+		} else
+#endif
 		if (lstat(fname, &st) < 0) {
 #ifdef WITH_FASTGIT
 			if (!is_missing_file_error(errno))
@@ -3001,9 +3007,9 @@ static int open_cached_dir(struct cached_dir *cdir,
 	}
 	c_path = path->len ? path->buf : ".";
 #ifdef WITH_FASTGIT
-	if (dir->internal.fastgit_listing_prefetch)
-		cdir->fdir = fscache_open_prefetched(dir->internal.fastgit_listing_prefetch, c_path);
-	if (!cdir->fdir)
+	if (dir->internal.fastgit || dir->internal.fastgit_listing_prefetch)
+		cdir->fdir = fastgit_open_directory(dir, c_path, path->len);
+	else
 #endif
 		cdir->fdir = opendir(c_path);
 	if (!cdir->fdir) {

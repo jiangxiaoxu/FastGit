@@ -28,6 +28,9 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
 {
     // An allowlisted command number is diagnostic only, never a cache key.
     internal int Command { get; init; }
+    // A parallel preload can offer its own post-watch stat records. This
+    // nonce names the transfer only, never a cache key or a fill ticket.
+    internal Guid Handoff { get; init; }
     // A status can present its previous tracked ticket after the walk
     // keys. The ticket lives for one handoff and never identifies a view.
     internal bool DirectoryPair => Kind == CacheKind.Directory &&
@@ -58,7 +61,10 @@ internal enum FillFlags
 {
     Preloaded = 1, Prefetch = 2, Untracked = 4, NativeUntracked = 8,
     Prepare = 16, Walk = 32, Hooks = 64, Encode = 128, Verify = 256, Write = 512,
-    PrefetchChanged = 1024, PrefetchError = 2048, PrefetchScoped = 4096
+    PrefetchChanged = 1024, PrefetchError = 2048, PrefetchScoped = 4096,
+    // A listing-only reply uses Reused/ReusedChecks for available pages
+    // and page opens. It cannot also restore exact subtrees.
+    Listings = 8192
 }
 
 [Flags]
@@ -222,6 +228,7 @@ internal static class CacheProtocol
     internal const int ExtraLimit = 4 * 1024 * 1024;
     internal const int DirtyLimit = 16 * 1024 * 1024;
     internal const int KeySize = SHA256.HashSizeInBytes;
+    private const int HandoffOffset = 12;
     internal const int DirectoryPairSize = 2 * KeySize;
     internal const int PreloadedKeySize = KeySize + 16;
     internal const int PreloadedPairSize = DirectoryPairSize + 16;
@@ -269,9 +276,13 @@ internal static class CacheProtocol
         int count = Utf8.GetBytes(paths, bytes.AsSpan(Prefix));
         request.Key.CopyTo(bytes, Prefix + count);
         // A running v3 daemon must still decode Begin before replying
-        // Retire on a build mismatch. Use the last reserved stat byte on
-        // the wire only, never in the stat key or worker's rebuild plan.
-        if (request.Kind == CacheKind.Tracked) bytes[^1] = (byte)request.Command;
+        // Retire on a build mismatch. Use reserved stat bytes on the
+        // wire only, never in the stat key or worker's rebuild plan.
+        if (request.Kind == CacheKind.Tracked)
+        {
+            request.Handoff.TryWriteBytes(bytes.AsSpan(length - KeySize + HandoffOffset));
+            bytes[^1] = (byte)request.Command;
+        }
         return bytes;
     }
 
@@ -286,7 +297,9 @@ internal static class CacheProtocol
             NextPath(ref bytes), NextPath(ref bytes), version, kind, bytes.ToArray());
         if (kind == CacheKind.Tracked && request.Key.Length == KeySize)
         {
-            request = request with { Command = request.Key[^1] };
+            var handoff = request.Key.AsSpan(HandoffOffset, 16);
+            request = request with { Command = request.Key[^1], Handoff = new(handoff) };
+            handoff.Clear();
             request.Key[^1] = 0;
         }
         Validate(request);
@@ -306,12 +319,14 @@ internal static class CacheProtocol
     {
         var version = request.Version;
         var key = request.Key;
-        if ((uint)request.Command > 9 || !Absolute(request.Root) || !Absolute(request.GitDir) ||
+        if ((uint)request.Command > 9 || request.Handoff != default && request.Kind != CacheKind.Tracked ||
+            !Absolute(request.Root) || !Absolute(request.GitDir) ||
             !Absolute(request.CommonDir) || !Absolute(request.IndexPath) ||
             version.HashLength is not (20 or 32) || version.Length < 0 ||
             version.Entries < -1 || (request.Kind switch
             {
-                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize || key[^1] != 0,
+                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize || key[^1] != 0 ||
+                    key.AsSpan(HandoffOffset, 16).ContainsAnyExcept((byte)0),
                 CacheKind.Directory => version.Entries < 0 ||
                     key.Length is not (KeySize or DirectoryPairSize) && request.PreloadToken == default,
                 CacheKind.Seed => key.Length != 0 || version.Entries < 0,

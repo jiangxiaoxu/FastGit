@@ -47,6 +47,64 @@ public sealed class DirectoryLocationsTests
     }
 
     [Fact]
+    public void DeferredRemovalsRequireTheSameCursorAndPhysicalEvent()
+    {
+        const uint deleted = 0x80000200;
+        var cursor = new Watermark(5, 80, 100);
+        UInt128 parent = ((UInt128)1 << 88) | 7;
+        var id = new ParentId(parent, true) { FirstChild = First.Value };
+        DirectoryLocations Replay(Watermark mark)
+        {
+            var cache = new DirectoryLocations();
+            cache.RememberLocal(First, "earlier");
+            cache.EndBatch();
+            cache.BeginBatch(cursor);
+            cache.Observe(First, deleted, parent, 120);
+            Assert.Equal("earlier", cache.RemovedName(id));
+            cache.RememberLocal(Second, "provisional");
+            cache.EndBatch(DrainOutcome.Deferred, cursor);
+            cache.BeginBatch(mark);
+            Assert.False(cache.WasLocal(First));
+            Assert.False(cache.WasLocal(Second));
+            Assert.Null(cache.RemovedName(id));
+            return cache;
+        }
+
+        var valid = Replay(cursor);
+        valid.Observe(Second, deleted, parent, 119);
+        valid.Observe(First, deleted, parent, 120);
+        Assert.Null(valid.RemovedName(id));
+        var names = valid.TakeRemovedNames();
+        Assert.NotNull(names);
+        var matched = Assert.Single(names);
+        Assert.Equal(First.Key, matched.Key);
+        Assert.Equal(new DirectoryLocations.Removal("earlier", parent, 120, true), matched.Value);
+        foreach (var mark in new[] { cursor with { First = 81 }, cursor with { Next = 101 },
+            cursor with { Journal = 6 } })
+        {
+            var changed = Replay(mark);
+            changed.Observe(First, deleted, parent, 120);
+            Assert.Null(changed.TakeRemovedNames());
+        }
+        foreach (Action<DirectoryLocations> conflict in new Action<DirectoryLocations>[]
+        {
+            c => c.Observe(First, deleted, parent, 119),
+            c => c.Observe(First, deleted, 7, 120),
+            c => c.Observe(First, 0x100, parent, 115),
+            c => c.Observe(Second, 0x2000),
+            c => c.Clear(),
+            c => c.EndBatch(DrainOutcome.Lost),
+            c => c.EndBatch()
+        })
+        {
+            var stale = Replay(cursor);
+            conflict(stale);
+            stale.Observe(First, deleted, parent, 120);
+            Assert.Null(stale.TakeRemovedNames());
+        }
+    }
+
+    [Fact]
     public void EstimationAndDeferredReadsDoNotEvictTheOlderGeneration()
     {
         var cache = new DirectoryLocations();

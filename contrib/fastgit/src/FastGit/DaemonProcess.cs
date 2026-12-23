@@ -15,6 +15,38 @@ internal static unsafe partial class DaemonProcess
         int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture,
             out int ms) ? ms : 0;
 
+    // An enclosing Windows job can end the daemon without running its
+    // shutdown code. Observe the current job once and leave it unchanged.
+    internal static string? JobMembership()
+    {
+        const int basicLimitInformation = 2;
+        const uint killOnJobClose = 0x2000;
+        if (!OperatingSystem.IsWindows() || IsProcessInJob(-1, 0, out int member) == 0)
+            return null;
+        if (member == 0) return "none";
+        return QueryInformationJobObject(0, basicLimitInformation, out var limits,
+            sizeof(JobLimits), out int read) != 0 && read >= sizeof(JobLimits) &&
+            (limits.Flags & killOnJobClose) != 0 ? "kill on close" : "member";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobLimits
+    {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public nuint MinimumWorkingSet, MaximumWorkingSet;
+        public uint ActiveProcessLimit;
+        public nuint Affinity;
+        public uint Priority, Scheduling;
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int IsProcessInJob(nint process, nint job, out int member);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int QueryInformationJobObject(nint job, int kind, out JobLimits limits,
+        int size, out int read);
+
     // Only request a priority class when explicitly configured. Without
     // a flag, Windows can inherit BelowNormal or Idle from the caller.
     // Match fastgit_priority() in compat/win32/fastgit.c.

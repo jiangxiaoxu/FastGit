@@ -23,8 +23,13 @@ public sealed class TraceAudit
     public int DirectoryBatches { get; private set; }
     public long TrackedHits { get; private set; }
     public long TrackedChecked { get; private set; }
+    public long StagedEntries { get; private set; }
+    public long StagedListings { get; private set; }
+    public long StagedListingBytes { get; private set; }
     public long DirectoryHits { get; private set; }
     public long DirectoryReused { get; private set; }
+    public long ListingsAvailable { get; private set; }
+    public long ListingsReused { get; private set; }
     public long IndexWrites { get; private set; }
     public int StatusCommands { get; private set; }
     public int StatusPrintedOnce { get; private set; }
@@ -42,7 +47,7 @@ public sealed class TraceAudit
     private sealed class Walk
     {
         public int Repo;
-        public bool Full, Scanned, Directories, Paths;
+        public bool Full, Scanned, Directories, Paths, HasListings;
     }
 
     private sealed class Sample
@@ -52,6 +57,8 @@ public sealed class TraceAudit
         public int Start, TrackedBatches, DirectoryBatches;
         public bool Partial, RebuildBypass, RebuildTransition, RebuildPartial;
         public long Hits, Checked, Full, Reused;
+        public long StagedEntries, StagedListings, StagedListingBytes;
+        public long ListingsAvailable, ListingsReused;
         public int Writes, Prints;
         public string Command = "";
     }
@@ -177,11 +184,14 @@ public sealed class TraceAudit
             field is not ("directories-visited" or "paths-visited")) return;
         if (category == "fastgit" && field is not ("rebuild_bypass" or "rebuild_transition" or "rebuild_partial"
             or "tracked/hits" or "tracked/checked"
+            or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
+            or "directory/listings_available" or "directory/listings_reused"
             or "directory/reused" or "directory/checks")) return;
         bool invalidRepo = field switch
         {
-            "directory/reused" or "directory/checks" => item.TryGetProperty("repo", out _),
+            "directory/reused" or "directory/checks" or "directory/listings_available" or
+                "directory/listings_reused" => item.TryGetProperty("repo", out _),
             // A later Begin includes the repo, while Publish omits it.
             "rebuild_transition" => repo <= 0 && item.TryGetProperty("repo", out _),
             _ => repo <= 0
@@ -247,6 +257,39 @@ public sealed class TraceAudit
                 sample.Checked += n;
                 sample.TrackedBatches++;
                 break;
+            case "tracked/handoff_listings":
+                sample.Pairs[thread] = new(repo, depth, "tracked/handoff_listing_bytes", n);
+                break;
+            case "tracked/handoff_listing_bytes":
+                if (prior == null) { sample.Partial = true; break; }
+                Check((n == 0) == (prior.Value == 0) && prior.Value <= sample.Checked &&
+                    prior.Value <= n, "Invalid directory handoff");
+                sample.StagedListings += prior.Value;
+                sample.StagedListingBytes += n;
+                sample.Pairs[thread] = new(repo, depth, "tracked/handoff", n);
+                break;
+            case "tracked/handoff":
+                if (sample.TrackedBatches == 0) { sample.Partial = true; break; }
+                // A command may stage only tracked records. A listing payload,
+                // when present, shares the same 64 MiB transfer.
+                long bytes = prior?.Value ?? 0;
+                const int limit = 64 * 1024 * 1024;
+                Check(n <= sample.Checked && bytes is >= 0 and <= limit && n <= (limit - bytes) / 20,
+                    "Invalid tracked handoff");
+                sample.StagedEntries += n;
+                break;
+            case "directory/listings_available":
+                if (walk == null) { sample.Partial = true; break; }
+                walk.HasListings = n > 0;
+                sample.ListingsAvailable += n;
+                break;
+            case "directory/listings_reused":
+                if (walk == null || !walk.Scanned) { sample.Partial = true; break; }
+                // A check-only visit and a later full visit can open the
+                // same listing twice. No upper bound follows from its count.
+                Check(n == 0 || walk.HasListings, "Directory listing used without an available page");
+                sample.ListingsReused += n;
+                break;
             case "directory/reused":
                 sample.Pairs[thread] = new(repo, depth, "directory/checks", n);
                 break;
@@ -299,8 +342,13 @@ public sealed class TraceAudit
         DirectoryBatches += sample.DirectoryBatches;
         TrackedHits += sample.Hits;
         TrackedChecked += sample.Checked;
+        StagedEntries += sample.StagedEntries;
+        StagedListings += sample.StagedListings;
+        StagedListingBytes += sample.StagedListingBytes;
         DirectoryHits += sample.Full;
         DirectoryReused += sample.Reused;
+        ListingsAvailable += sample.ListingsAvailable;
+        ListingsReused += sample.ListingsReused;
         IndexWrites += sample.Writes;
         if (sample.Command == "status")
         {

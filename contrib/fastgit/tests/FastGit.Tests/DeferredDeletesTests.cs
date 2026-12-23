@@ -1267,14 +1267,95 @@ public sealed class DeferredDeletesTests
         }
     }
 
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    [InlineData(71, false)]
+    public void CompletedRewritesAndAttributeChangesRequireAnExteriorParent(int handles, bool empty)
+    {
+        var rows = new List<Entry>(empty ? Reopened[..2] : Direct[..3]);
+        for (int i = 0; i < handles; i++)
+        {
+            // Vary the order and number of reasons, including a reopen
+            // with no truncation and a separate metadata-only handle.
+            uint[] additions = (i % 5) switch
+            {
+                0 => [2, 1],
+                1 => [4, 2],
+                2 => [1, 2, 4, 0x8000],
+                3 => [0x8000],
+                _ => [2]
+            };
+            uint reasons = 0;
+            foreach (uint added in additions)
+            {
+                reasons |= added;
+                rows.Add(new(Child, Parent, reasons));
+            }
+            rows.Add(new(Child, Parent, reasons | 0x80000000));
+        }
+        int unlink = rows.Count;
+        rows.AddRange(Direct[^2..]);
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(unlink + 1)));
+        var end = Mark(rows.Count);
+        long at = Usn(0);
+        for (int i = 0; i < rows.Count; i++)
+            Assert.True(close.Replay(Page(i, rows[i]), ref at, end.Next));
+        Check(close);
+
+        // The retained prefix makes precisely the same decision when
+        // the last close crosses a drain boundary.
+        var pending = Remember([.. rows.Take(unlink + 1)]);
+        close.Rewind();
+        Assert.True(pending.Continue(Page(unlink + 1, rows[^1]), Usn(unlink + 1),
+            end.Next, close));
+        Assert.True(close.Restore(pending, Usn(unlink + 1), end, MaxHistory));
+        Check(close);
+
+        void Check(DeferredDeletes proof)
+        {
+            Assert.True(proof.Confirm(id => id == Parent));
+            Assert.False(proof.Confirm(_ => false));
+            Assert.False(proof.TryScope(@"E:\Repo", @"E:\Repo\Work", 1));
+            var observed = new IndexUnlinks(GitDir);
+            observed.Remember(new(GitDir.Volume, Child), Mark(unlink));
+            Assert.False(proof.KnownMetadata(GitDir, null, end, observed,
+                new(GitDir.Volume, Child + 2)));
+        }
+    }
+
     [Fact]
-    public void ReopenedAndCopiedFilesRequireTheExactWriteAndNoOtherLinkOrMove()
+    public void RepeatedWritesNeedContinuousReasonsAndOneLossAfterEveryWriterClosed()
+    {
+        Entry[] opened = [.. Direct[..3], new(Child, Parent, 4), new(Child, Parent, 6)];
+        Entry[] complete = [.. opened, new(Child, Parent, 0x80000006)];
+        Assert.True(Accepts([.. complete, .. Direct[^2..]]));
+        foreach (uint reason in new uint[]
+        {
+            0, 2, 6, 8, 0x100, 0x106, 0x206, 0x806, 0x1006,
+            0x2006, 0x10006, 0x100006, 0x80000000, 0x80000002, 0x80000007
+        })
+            Assert.False(Accepts([.. opened, new(Child, Parent, reason), .. Direct[^2..]]));
+        foreach (var edit in new Entry[]
+        {
+            new(Child, Parent, 0x80000006), new(Child, Parent, 0x80010000),
+            new(Child, Parent, 0x1000), new(Child, Parent, 2, Source: 4),
+            new(Child, Parent, 1, Attributes: 0x420), new(Child, Parent + 1, 2),
+            new(Child, 0, 1), new(Parent, Child, 0x100)
+        })
+            Assert.False(Accepts([.. complete, edit, .. Direct[^2..]]));
+        Assert.False(Accepts([.. complete, Direct[^2], .. complete[3..], Direct[^1]]));
+        Assert.False(Accepts([.. opened, .. Direct[^2..]]));
+        Assert.False(Accepts([.. complete, new(Child, Parent, 1), .. Direct[^2..]]));
+        Assert.False(Accepts([.. complete, .. Direct[^2..], Direct[0]], terminal: complete.Length + 1));
+    }
+
+    [Fact]
+    public void ReopenedAndCopiedFilesRequireEveryWriteAndNoOtherLinkOrMove()
     {
         foreach (var records in new Entry[][]
         {
-            // FileMode.Truncate on an empty file reports a different write.
-            [.. Reopened[..2], new(Child, Parent, 2), new(Child, Parent, 3),
-                new(Child, Parent, 0x80000003), .. Reopened[^2..]],
             // Step three cannot skip a partially observed rewrite.
             [.. Reopened[..3], .. Reopened[^2..]],
             [.. Reopened[..3], .. History[3..]],

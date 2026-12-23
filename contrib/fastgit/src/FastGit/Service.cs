@@ -542,6 +542,7 @@ internal static partial class Service
     {
         private readonly Action<ActivityEntry> log;
         private readonly long started = Stopwatch.GetTimestamp();
+        private readonly long id = ForegroundSamples.IdAt(DateTime.UtcNow);
         internal string? Reason { get; set; }
 
         internal Lifetime(Action<ActivityEntry> log, (int Pid, long IssuedAt) owner)
@@ -549,6 +550,8 @@ internal static partial class Service
             this.log = log;
             log(new ActivityEntry("service", "watch", 0, "started")
             {
+                ServiceId = id, SystemUptimeMs = Environment.TickCount64,
+                JobObject = DaemonProcess.JobMembership(),
                 ServiceDetail = owner.Pid == 0 ? "start" : "cold start",
                 TriggerPid = owner.Pid > 0 ? owner.Pid : null,
                 RebuildId = owner.Pid > 0 ? ForegroundSamples.IdAt(DateTime.FromFileTimeUtc(owner.IssuedAt)) : null
@@ -557,7 +560,7 @@ internal static partial class Service
 
         public void Dispose() => log(new ActivityEntry("service", "watch",
             Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2), "stopped")
-        { ServiceDetail = Reason ?? "error" });
+        { ServiceId = id, ServiceDetail = Reason ?? "error" });
     }
 
     public static int Run(string root, bool prepare)
@@ -653,6 +656,7 @@ internal static partial class Service
             try
             {
                 var connected = pipe.WaitForConnectionAsync();
+                rebuild.WatchTrigger(repository, rootId);
                 var incoming = ((IAsyncResult)connected).AsyncWaitHandle;
                 WaitHandle[] foreground = samples?.Signal is { } posted ?
                     [incoming, stop, published, posted] : [incoming, stop, published];

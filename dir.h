@@ -399,6 +399,8 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 			   struct fastgit_fill *fallback);
 void fastgit_finish_directory(struct dir_struct *dir, int restored, struct fastgit_fill *fallback);
 int fastgit_directory_refreshing(struct dir_struct *dir);
+DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len);
+int fastgit_missing_exclude(const char *path, int baselen);
 int fastgit_may_visit(const char *path, int len, const struct pathspec *ps);
 int fastgit_reuse_subtree(struct dir_struct *dir, const char *prefix,
 			  struct untracked_cache_dir *untracked,

@@ -122,6 +122,47 @@ public sealed class TransientDirectoryTests
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    [InlineData(11)]
+    public void InterleavedChildrenCanReopenAndRenameInsideOneExteriorDirectory(int start)
+    {
+        UInt128 second = Leaf + 1, third = Leaf + 2;
+        Entry[] rows =
+        [
+            .. Batch[..4], new(Leaf, Folder, 0x103), new(Leaf, Folder, 0x8103),
+            new(Leaf, Folder, 0x80008103), new(second, Folder, 0x100),
+            new(third, Folder, 0x100), new(second, Folder, 0x102),
+            new(second, Folder, 0x80000102), new(Leaf, Folder, 4),
+            new(Leaf, Folder, 6), new(Leaf, Folder, 0x80000006),
+            new(third, Folder, 0x102), Batch[5], new(second, Folder, 0x1000),
+            new(third, Folder, 0x80000102), new(second, Folder, 0x2000),
+            new(second, Folder, 0x80002000), new(second, Folder, 0x80000200),
+            new(third, Folder, 0x1000), new(third, Folder, 0x2000),
+            new(third, Folder, 0x80002000), new(third, Folder, 0x80000200), Batch[6]
+        ];
+        Assert.True(Accepts(rows, perPage: 8, start: start));
+        foreach (int index in new[] { 7, 10, 13, 15, 16, 18, 19, 20, 24, 25 })
+            Assert.False(Accepts([.. rows[..index], .. rows[(index + 1)..]], start: start));
+        foreach (var bad in new[]
+        {
+            rows[18] with { Parent = 8 }, rows[18] with { Child = third },
+            rows[18] with { Reason = 0x80010000 }, rows[18] with { Source = 1 },
+            rows[18] with { Attributes = 0x10 }
+        })
+            Assert.False(Accepts([.. rows[..18], bad, .. rows[19..]], start: start));
+        foreach (var conflict in new Entry[] { new(second, 7, 1), new(7, second, 1) })
+        {
+            Assert.False(Accepts([conflict, .. rows], start: start));
+            Assert.False(Accepts([.. rows, conflict], start: start, end: rows.Length,
+                expectedDetail: TransientSuffixChanged));
+        }
+        Assert.False(Accepts(rows, start: start, anchors: [third]));
+        Assert.False(Accepts([.. rows[..21], new(second, Folder, 0x100), .. rows[21..]],
+            start: start));
+    }
+
     [Fact]
     public void APreviousDrainMayContainTheBirthButNeverTheTwoTerminalEvents()
     {

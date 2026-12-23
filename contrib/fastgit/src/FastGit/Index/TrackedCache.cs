@@ -101,7 +101,8 @@ internal sealed class TrackedCache
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
-        if (data.Length % RecordSize != 0) return false;
+        if (data.Length % RecordSize != 0 || progress && (data.IsEmpty || !revoked.IsEmpty))
+            return false;
         if (!revoked.IsEmpty)
         {
             int tail = ids.Length & 7;
@@ -114,15 +115,15 @@ internal sealed class TrackedCache
         {
             int position = ReadInt32LittleEndian(data[i..]);
             if (position <= previous || position >= ids.Length) return false;
-            // With a bitmap, records must certify disjoint positions.
-            if (!revoked.IsEmpty &&
-                ((revoked[position >> 3] & (1 << (position & 7))) != 0 ||
-                ReadUInt128LittleEndian(data[(i + 4)..]) == 0))
+            // Progress extends the preview with positive matches only.
+            // A final revocation bitmap must be disjoint from the records.
+            if (!revoked.IsEmpty && (revoked[position >> 3] & (1 << (position & 7))) != 0)
                 return false;
             ref readonly var entry = ref index.Entries[position];
-            if ((entry.Stage != 0 || entry.Mode is not (0x81a4 or 0x81ed) ||
-                entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd) &&
-                ReadUInt128LittleEndian(data[(i + 4)..]) != 0)
+            if (ReadUInt128LittleEndian(data[(i + 4)..]) == 0
+                ? progress || !revoked.IsEmpty
+                : entry.Stage != 0 || entry.Mode is not (0x81a4 or 0x81ed) ||
+                    entry.AssumeValid || entry.SkipWorktree || entry.IntentToAdd)
                 return false;
             previous = position;
         }
