@@ -34,12 +34,15 @@ internal sealed partial class ImportedDirectories
         internal bool Moved;
         internal string? LiveName;
 
-        internal bool Add(Entry entry, bool allowMove = false)
+        internal bool Add(Entry entry, bool allowMove = false, bool verifiedUnlink = false)
         {
             if (Last == ClosedDelete ||
                 entry.Attributes != (Directory ? FileAttributes.Directory : FileAttributes.Archive))
                 return false;
-            uint reason = entry.Reason;
+            // A verified LINK has a separate, exact parentless DELETE.
+            // Use the latter as this node's final state. All ordinary
+            // lifetime, physical absence and suffix checks still apply.
+            uint reason = verifiedUnlink ? ClosedDelete : entry.Reason;
             if (entry.Parent != Parent)
             {
                 if (!allowMove || Moved || Last != OldName || reason != NewName) return false;
@@ -175,6 +178,7 @@ internal sealed partial class ImportedDirectories
             }
         if (missing.Count != 0) return null;
         Dictionary<UInt128, Entry>? links = null;
+        bool checkAliases = checks.Watch != null && unlinkParents == null;
         foreach (var entry in records)
         {
             if (budget.Expired) return null;
@@ -195,6 +199,15 @@ internal sealed partial class ImportedDirectories
             }
             if ((entry.Reason & HardLink) != 0)
             {
+                // The history owns these final closes. Retire their full
+                // parents even if a sibling already matched the watch.
+                // Include the other children in the same physical proof.
+                if (unlinkParents != null)
+                {
+                    if (!unlinkParents.TryGetValue(entry.Parent, out var owner)) return null;
+                    roots.TryAdd(entry.Parent, owner);
+                    continue;
+                }
                 // Only a resolved exterior parent can contribute a link.
                 // Recheck every occurrence and live alias of these IDs
                 // once the local members are known.
@@ -216,7 +229,7 @@ internal sealed partial class ImportedDirectories
                     // Invalidate both full parents, even when one already
                     // matched the watch. A deleted source or a move through
                     // metadata or outside the watch has no such boundary.
-                    if (watch == null || checks.Watch != null ||
+                    if (watch == null || checkAliases ||
                         (locations.GetValueOrDefault((entry.Parent, true)) ??
                          collapsed?.GetValueOrDefault((entry.Parent, true))) is not { } area ||
                         entry.Parent != root && !RepositoryLayout.OrdinaryPath(area)) return null;
@@ -230,7 +243,7 @@ internal sealed partial class ImportedDirectories
                 !Observation.IsMetadata(path))
                 roots.TryAdd(entry.Parent, path);
         }
-        if (roots.Count == 0 || checks.Watch != null && links == null) return null;
+        if (roots.Count == 0 || checkAliases && links == null) return null;
 
         // A new, surviving child directory may itself have children in
         // this batch. Include them even if the watch named that directory.
@@ -275,23 +288,41 @@ internal sealed partial class ImportedDirectories
                 if (directory && (entry.Reason & Create) != 0 && observed.Contains(entry.Child)) return null;
                 nodes.Add(entry.Child, child = new(entry.Parent, directory));
             }
-            if (!child.Add(entry, allowMove: true)) return null;
+            if (!child.Add(entry, allowMove: true,
+                verifiedUnlink: unlinkParents != null && entry.Reason == ClosedLink)) return null;
         }
         if (!observed.IsSupersetOf(roots.Keys)) return null;
-
-        // A conflicting earlier use outside the branch can precede its
-        // discovery. No occurrence of a child ID may escape its owner.
-        foreach (var entry in records)
-            if (budget.Expired || nodes.TryGetValue(entry.Child, out var child) &&
-                child.Parent != entry.Parent && child.Origin != entry.Parent) return null;
 
         budget = budget.ForImport(roots.Count + nodes.Count + (links?.Count ?? 0));
         if (exterior)
         {
             var outside = DeletedOutside(checks.Outside, budget, members);
             if (outside == null || members.Overlaps(outside)) return null;
+            // When combining local unlinks with folded exterior trees,
+            // prove each exterior file's lifetime as well. No exterior
+            // parent is a local root, so only confirmed losses can pass.
+            if (unlinkParents != null)
+            {
+                foreach (var entry in records)
+                {
+                    if (budget.Expired) return null;
+                    if (!outside.Contains(entry.Parent) || (entry.Attributes & FileAttributes.Directory) != 0)
+                        continue;
+                    if (Known(entry.Child) || removed.Contains(entry.Child)) return null;
+                    if (!nodes.TryGetValue(entry.Child, out var child))
+                        nodes.Add(entry.Child, child = new(entry.Parent, false));
+                    if (child.Parent != entry.Parent || !child.Add(entry)) return null;
+                }
+                budget = budget.ForImport(roots.Count + nodes.Count);
+            }
             members.UnionWith(outside);
         }
+        // A conflicting earlier use outside the branch can precede its
+        // discovery. No occurrence of a child ID may escape its owner.
+        foreach (var entry in records)
+            if (budget.Expired || nodes.TryGetValue(entry.Child, out var child) &&
+                child.Parent != entry.Parent && child.Origin != entry.Parent) return null;
+
         var changes = new List<PathChange>(scopes.Count);
         foreach (var (id, name) in roots)
         {
@@ -341,12 +372,19 @@ internal sealed partial class ImportedDirectories
         }
         if (terminals != 0 && moved == null) return null;
         if (moved != null)
+        {
+            // A move before the first CREATE need not be in the file's
+            // history. Check each live owner against the whole interval.
+            if (unlinkParents != null)
+                foreach (var id in unlinkParents.Keys)
+                    if (budget.Expired || !Stable(id, moved)) return null;
             foreach (var node in nodes.Values)
             {
                 if (budget.Expired) return null;
                 if (node.Directory && node.Moved &&
                     (!Stable(node.Origin, moved) || !Stable(node.Parent, moved))) return null;
             }
+        }
         if (root != 0 && !(watch?.Move is { } origin
                 ? nodes.TryGetValue(origin.Child, out var departing) && departing.Origin == root &&
                     departing.Directory && departing.Moved && departing.LiveName is { } target &&

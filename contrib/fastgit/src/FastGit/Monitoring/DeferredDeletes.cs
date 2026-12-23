@@ -242,6 +242,22 @@ internal sealed partial class DeferredDeletes
         verifiedMoves && DirectOnly &&
         files.Values.All(file => file.Unlink < start && start <= file.Terminal);
 
+    // Unlike a close on its own, a LINK in this interval also has a
+    // name-side effect. Give the boundary proof an obligation for every
+    // such file, with its physical parent from the complete history.
+    internal Dictionary<UInt128, UInt128>? CurrentUnlinks(long start, JournalFence.ReadBudget budget)
+    {
+        if (!verifiedMoves || ScopedParents == null || !DirectOnly ||
+            !JournalFence.ReadBudget.CanGrow(files.Count * 192L)) return null;
+        var pending = new Dictionary<UInt128, UInt128>();
+        foreach (var (id, file) in files)
+        {
+            if (budget.Expired || file.Terminal < start) return null;
+            if (file.Unlink >= start) pending.Add(id, file.Parent);
+        }
+        return pending.Count == 0 ? null : pending;
+    }
+
     // The final close has no name. A direct write and either spelling
     // of an in-place rename are covered by revoking the entire parent.
     internal bool TryScope(string root, string path, int resolved)
@@ -428,7 +444,7 @@ internal sealed partial class DeferredDeletes
     // This is a separate, bounded read. Never deliver a historical event
     // to the active worktree, index or LFS observers a second time.
     internal bool Replay(ReadOnlySpan<byte> page, ref long position, long end,
-        DeferredDeletes? closing = null, bool collectRemoved = false)
+        DeferredDeletes? closing = null, bool collectRemoved = false, long moveStart = long.MaxValue)
     {
         if (page.Length <= 8 || position < 0) return false;
         long next = ReadInt64LittleEndian(page);
@@ -474,8 +490,10 @@ internal sealed partial class DeferredDeletes
                 parents.Add(file.Parent);
             }
             // A directory or one of its ancestors could have moved out
-            // of the worktree. Its present location would be misleading.
-            if (parents.Count != 0)
+            // of the worktree. A boundary proof also covers older cached
+            // children, so it needs moves before the first file's birth
+            // in the active interval, not just those in its lifetime.
+            if (parents.Count != 0 || collectRemoved && usn >= moveStart)
             {
                 bool directory = (attrs & FileAttributes.Directory) != 0;
                 bool knownParent = parents.Contains(child);
@@ -599,7 +617,7 @@ internal sealed unsafe partial class JournalFence
     // history if available, otherwise widen a bounded journal read.
     private bool ConfirmDeletes(DeferredDeletes deletes, long start,
         Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
-        bool allowScoped, out bool probeRetry)
+        bool allowScoped, bool requireMoveHistory, out bool probeRetry)
     {
         probeRetry = false;
         GapDetail = GapDetailCode.DeleteHistoryIncomplete;
@@ -617,7 +635,9 @@ internal sealed unsafe partial class JournalFence
             RecoveredDeletesFromMemory += deletes.Count;
             return true;
         }
-        if (pending != null && deletes.Restore(pending, start, end, maxHistory))
+        // Saved file histories start at CREATE and do not retain earlier
+        // directory moves. The combined boundary needs the full interval.
+        if (!requireMoveHistory && pending != null && deletes.Restore(pending, start, end, maxHistory))
         {
             if (!Confirm(pending.First)) return false;
             RecoveredDeletesFromMemory += deletes.Count;
@@ -768,7 +788,7 @@ internal sealed unsafe partial class JournalFence
                     buffer.AsSpan(0, PageSize), out int size)) return false;
                 historyBytes += size - 8;
                 if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through,
-                    collectRemoved: collectRemoved))
+                    collectRemoved: collectRemoved, moveStart: requireMoveHistory ? start : long.MaxValue))
                 {
                     if (!deletes.MissingStart)
                         GapDetail = deletes.RejectDetail ?? GapDetailCode.DeleteHistoryMismatch;

@@ -740,9 +740,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         // deadline in this read's metrics only.
                         if (VolumeFormat == "ReFS") budget.Extend(busy: true);
                         bool allowScoped = candidate == null && files.Rotation == null && transient == 0 &&
-                            (!files.UnsafeDirectory || capture != null && !LinksChanged);
+                            (!files.UnsafeDirectory ||
+                                capture != null && (!LinksChanged || files.LinkParents != null));
                         if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
-                            allowScoped, out bool probeRetry))
+                            allowScoped, allowScoped && files.UnsafeDirectory && LinksChanged, out bool probeRetry))
                             return probeRetry && !largeRead ? DrainResult.Deferred : Lost(GapReason.MissingParent);
                         if (files.UnsafeDirectory && allowScoped)
                         {
@@ -750,9 +751,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             // the files' parents and ancestors. Prove the
                             // active moves separately after both watches.
                             var moves = capture!;
-                            bool separate = moves.VerifyTerminals(deferred, start.Next);
+                            bool separate = moves.VerifyTerminals(deferred, start.Next, files.LinkParents, budget);
                             if (deferred.ScopedParents != null)
                             {
+                                if (budget.Expired) return Lost(GapReason.TimeLimit);
                                 if (!separate)
                                     return DrainResult.Lost(GapReason.MissingParent,
                                         GapDetailCode.DeleteHistoryDirectoryRename);

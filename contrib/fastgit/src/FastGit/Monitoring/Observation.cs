@@ -345,8 +345,9 @@ internal sealed class Observation : IDisposable
         // rotation suffix enter this path. Retain every watch name.
         if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
             VolumeFormat == "ReFS" && edits.Rotation == null &&
-            (!edits.UnsafeDirectory || journal is { LinksChanged: false }) &&
-            edits.LinkParents == null && (edits.ScopedDeletes == null || edits.UnsafeDirectory) &&
+            (edits.LinkParents == null && (!edits.UnsafeDirectory || journal is { LinksChanged: false }) ||
+                imports?.HasScopedUnlinks == true) &&
+            (edits.ScopedDeletes == null || edits.UnsafeDirectory) &&
             (edits.UnmatchedTree != null || deleted != null || journal is { LinksChanged: false }) &&
             imports?.RecoverBoundaries(journal!, layout.Root, RootIdentity, parents, paths,
                 deleted != null || edits.UnmatchedTree != null) is { } boundary)

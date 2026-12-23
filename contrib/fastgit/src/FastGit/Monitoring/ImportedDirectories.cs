@@ -27,16 +27,21 @@ internal sealed partial class ImportedDirectories
     private ReadBudget readBudget;
     private long batch;
     private int lateCloses, terminals;
-    private bool rejected, invalidJournal, verifiedTerminals;
+    private bool rejected, invalidJournal;
+    private int verifiedRecords = -1;
+    private Dictionary<UInt128, string>? unlinkParents;
     private bool incompleteJournal => invalidJournal || terminals != 0;
-    private bool CanVerifyBoundaries => !invalidJournal && (terminals == 0 || verifiedTerminals);
+    private bool CanVerifyBoundaries => !invalidJournal && (terminals == 0 || verifiedRecords == records.Count);
+    internal bool HasScopedUnlinks => unlinkParents != null && CanVerifyBoundaries;
 
     internal void Begin()
     {
         source = null;
         LateWriteFailure = null;
         lateCloses = terminals = 0;
-        rejected = invalidJournal = verifiedTerminals = false;
+        rejected = invalidJournal = false;
+        verifiedRecords = -1;
+        unlinkParents = null;
         records.Clear();
         locations.Clear();
         collapsed?.Clear();
@@ -52,12 +57,54 @@ internal sealed partial class ImportedDirectories
     internal void RecordTerminal()
     {
         terminals++;
-        verifiedTerminals = false;
+        verifiedRecords = -1;
     }
 
-    internal bool VerifyTerminals(DeferredDeletes deletes, long from) =>
-        verifiedTerminals = !rejected && !invalidJournal && terminals == deletes.Count &&
-            deletes.IndependentCloses(from);
+    internal bool VerifyTerminals(DeferredDeletes deletes, long from,
+        HashSet<string>? linkParents = null, ReadBudget budget = default)
+    {
+        verifiedRecords = -1;
+        unlinkParents = null;
+        if (invalidJournal || terminals != deletes.Count) return false;
+        if (rejected)
+        {
+            // A folded exterior tree excludes ordinary imports. Keep it
+            // for the independent physical and suffix checks below.
+            if (linkParents == null || collapsed == null) return false;
+            foreach (var name in collapsed.Values)
+                if (budget.Expired || name != null) return false;
+        }
+        if (linkParents == null)
+        {
+            if (!deletes.IndependentCloses(from)) return false;
+        }
+        else
+        {
+            // Bind both views of the same interval. A terminal history
+            // can explain exactly one LINK from its own parent. Require
+            // every link (even outside the watch) and every local parent
+            // to be accounted for before combining it with a move.
+            if (deletes.CurrentUnlinks(from, budget) is not { } pending || linkParents.Count > pending.Count ||
+                deletes.ScopedParents is not { } scoped) return false;
+            var missing = new HashSet<string>(linkParents, StringComparer.Ordinal);
+            var owners = new Dictionary<UInt128, string>();
+            foreach (var row in records)
+            {
+                if (budget.Expired || pending.ContainsKey(row.Parent) ||
+                    pending.TryGetValue(row.Child, out var parent) && parent != row.Parent) return false;
+                if ((row.Reason & HardLink) == 0) continue;
+                if (row.Reason != ClosedLink || row.Attributes != FileAttributes.Archive ||
+                    !pending.Remove(row.Child, out var owner) || owner != row.Parent ||
+                    !locations.TryGetValue((owner, true), out var name) || name == null ||
+                    !scoped.TryGetValue(name, out var exact) || name != exact ||
+                    owners.TryAdd(owner, name) && !missing.Remove(name)) return false;
+            }
+            if (pending.Count != 0 || missing.Count != 0) return false;
+            unlinkParents = owners;
+        }
+        verifiedRecords = records.Count;
+        return true;
+    }
 
     internal void Record(ParentId parent, UInt128 child, uint reason,
         FileAttributes attributes, uint source = 0)
@@ -83,7 +130,7 @@ internal sealed partial class ImportedDirectories
     // from a successfully resolved exterior parent, not a vanished ID.
     internal void Locate(ParentId id, string? name)
     {
-        if (rejected && incompleteJournal) return;
+        if (rejected && invalidJournal) return;
         // An import cannot use a folded subtree. Keep the other physical
         // parents for checks that independently account for the deletion.
         if (id.DeletedSubtree)
