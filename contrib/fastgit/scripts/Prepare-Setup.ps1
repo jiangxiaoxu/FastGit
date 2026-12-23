@@ -99,8 +99,9 @@ cache across compatible editors and terminals. The cache starts on
 demand. Use **git fastgit stats** to compare the client and daemon
 versions and inspect the cache. Scripts that need every counter can
 use **git fastgit stats --full --json**. Use **git fastgit report**
-to review recent status scans. Idle snapshots are released after
-30 minutes by default. Use **git fastgit stop** to stop the daemon.
+to review recent status scans. By default the cache and watches stay
+active while the worktree is idle. Use **git fastgit cache invalidate**
+to clear them or **git fastgit stop** to stop the daemon.
 
 For compatible FastGit installations on the same Git for Windows base,
 choose **Hot update** or run this installer with **/HOTUPDATE**. Run **git update**

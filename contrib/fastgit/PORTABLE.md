@@ -275,6 +275,18 @@ journal and file identities establish which parent directories contain
 all changes, Git can recheck those subtrees and keep verified data for
 the rest of the worktree.
 
+Replacing an index can produce a delayed ReFS deletion with no parent
+ID. Services on the same volume can advertise the physical IDs of their
+indexes and parent directories. Each recipient verifies the file itself.
+Continuous journal coverage from a verified single-link observation can
+account for a delayed close even after the creation record has expired.
+Missing evidence or an intervening alias change can still force a scan.
+
+When a batch includes both local edits and hard links elsewhere on the
+volume, FastGit checks the affected file identities, directory boundaries
+and surviving names before keeping unrelated tracked entries. Directory
+views are discarded when recovering these mixed changes.
+
 After a large checkout, FastGit can match deleted directories and newly
 created siblings in the same batch. When a list of changed paths grows
 too large to send, the service can send parent directories instead.
@@ -309,6 +321,11 @@ can leave only index data or no clean files. During a rebuild,
 can borrow verified entries. Use [foreground samples](#follow-a-rebuild)
 to see how many it reused.
 
+Large parallel foreground scans and directory prefetches can ask
+background helpers on the same volume to reduce concurrent I/O.
+The helper checks again between batches. A faster foreground response
+can come at the cost of a longer rebuild.
+
 - `git fastgit start` starts the service without scanning.
 - `git fastgit cache invalidate` cancels the current rebuild and clears
   cached data and watches.
@@ -328,12 +345,17 @@ use, run `git fastgit stop` at the root and retry.
 Moving, deleting or replacing the worktree retires the old daemon.
 
 The cache stays in memory. The private executable lives under
-`%LOCALAPPDATA%\FastGit\runtime`. An idle daemon releases its data and
-watches after 30 minutes, or two hours for indexes with more than
-4,096 entries. It keeps its counters. Polling `stats` and receiving
-file notifications do not extend the timeout. Set `FASTGIT_IDLE_TIMEOUT_MS`
-before starting the daemon to change the interval in milliseconds.
-Zero disables idle eviction. Invalid values use the default.
+`%LOCALAPPDATA%\FastGit\runtime`. By default the daemon keeps the
+cache and watches across idle periods of any length. The next read
+still checks the index and changes since the previous read. A gap in
+monitoring can invalidate the cache.
+
+To release the cache and watches after inactivity, set
+`FASTGIT_IDLE_TIMEOUT_MS` to a positive number of milliseconds before
+starting the daemon. An unset, zero or invalid value disables idle
+eviction. Polling `stats` and receiving file notifications do not reset
+a configured timeout. The daemon stays running and keeps its counters
+after an idle release.
 
 ### Read the counters
 
@@ -363,7 +385,7 @@ Use [Trace2](#trace-a-git-command) to see what Git actually reused.
 | `overflows`, `lastGap`, `lastGapPhase`, `lastGapDetail` | Monitoring gaps and the most recent reason, operation and detail. |
 | `deferredProbes` | Short writer or index lookup requests declined until a full journal check can run. These are separate from monitoring gaps. |
 | `lastInvalidation` | Most recent cache reset or index update. |
-| `idleEvictions`, `idleTimeoutMs` | Idle releases and the current timeout. |
+| `idleEvictions`, `idleTimeoutMs` | Idle releases and the configured timeout in milliseconds. Zero disables idle eviction by default. |
 
 The daemon retains up to 32 sets of directory records with a combined
 limit of 256 MiB per worktree. A fixed local worktree normally uses a 16 MiB
@@ -596,7 +618,9 @@ if ($gap) {
   `failed` or `cancelled` event. Check `trigger` and `rebuildDetail`.
   `triggerKind` distinguishes a tracked request, index seed or manual
   rebuild. `triggerPlan` describes the work requested. A monitoring gap
-  can reuse an earlier plan, so `triggerCommand` can be absent.
+  can reuse an earlier plan. For a tracked request or index seed,
+  `triggerCommand` identifies the reader that found the gap, even when
+  there is no final foreground sample. Other causes can leave it absent.
   `ownerExitCode` and `workerExitCode` refer to the initiating process
   and helper respectively, when observed.
   For a cancellation, `index unavailable` means that the original

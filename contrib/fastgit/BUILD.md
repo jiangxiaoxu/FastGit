@@ -593,6 +593,20 @@ helper runs at background priority with at most four preload threads.
 It skips command dispatch, optional locks, lazy fetches and index
 writes. The trigger and helper each have three minutes to exit.
 
+Foreground parallel preload and directory prefetch use a session-local
+event named by the worktree volume. When the helper detects a reader,
+its direct and FSCache preload threads share one I/O slot per helper.
+They size the next batch from their processing rate and release the
+slot before reporting progress. Absence of a reader restores parallel
+operation. The event is advisory. Its lifetime ends when the last handle
+closes. Trace2 `scan/rebuild_yield=1` means a helper acknowledged the
+shared interval. Several concurrent readers can see one acknowledgment.
+
+Idle eviction is opt-in. The service reads `FASTGIT_IDLE_TIMEOUT_MS`
+once at startup. Only a positive 32-bit integer arms the idle deadline.
+Cache retention does not extend the validity of a watch-only observation
+or bypass journal, index or worktree identity checks.
+
 The helper resolves relative paths against `FASTGIT_REBUILD_ROOT`
 while its Windows current directory stays in the system directory.
 Before sending input, the service tries to acquire a read-handle (RH)
@@ -810,6 +824,15 @@ using the plan. Revoke the affected file IDs and parent scopes,
 including pending fills, and retire directory views. Link counts
 cannot be inferred from the number of change records.
 
+`Monitoring/ExteriorLinks.cs` separates exterior links from local
+changes in a mixed batch. Follow the affected IDs through directory
+creation and removal, verify every surviving alias and its parent, and
+reject any crossing into the worktree or its inputs. For a folded local
+deletion tree, `DirectoryBoundaries.cs` requires independently proven
+exterior links. Confirm the combined ID set against the input anchors
+and journal suffix before applying either plan. A short probe can defer
+this work without consuming the watch.
+
 `Monitoring/LateReplacements.cs` handles a same-directory file
 replacement or a temporary file created, written, closed and removed
 before the next journal read. Both need an explicit final deletion,
@@ -927,9 +950,21 @@ cannot renew the deadline. A short probe can leave a large import for
 a full read before consuming the notifications.
 
 `Monitoring/IndexUnlinks.cs` records verified single-link index files on
-ReFS. A late close after replacement needs a complete USN history, a
-matching directory and a different current index. Every other metadata
-file in the same batch still needs independent evidence.
+ReFS. `IndexHints.cs` advertises ID pairs in one session-local memory
+page per volume and journal. A recipient reopens the file, verifies its
+identity, parent and link count, then takes a journal watermark.
+`IndexObservations.cs` follows the ID across continuous reads. An
+unambiguous link loss followed by the parentless final close requires
+a different live index in the same physical directory. An exterior
+directory must also be outside this worktree and its inputs. Untrusted
+or missing hints cannot establish any of these facts. A short probe
+that defers its read also rolls back the provisional observations.
+
+Without a verified observation the original creation history is still
+required. A full read can extend its last history lookup using the
+measured read rate, the remaining time and the retained journal range.
+It reserves time for parent and suffix verification without renewing
+the original deadline. A known gap still invalidates the baseline.
 `Monitoring/DeferredDeletes.cs` checks delayed ReFS deletions. A
 security change on the creating handle followed by a separate reset
 to normal attributes needs a complete history outside the worktree.
