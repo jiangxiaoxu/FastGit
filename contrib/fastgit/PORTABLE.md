@@ -38,6 +38,29 @@ you deselected Git LFS during setup.
 The first command reports `git version 2.56.1.windows.2 (FastGit <version>)`.
 Use `git version --build-options` for build details.
 
+## Ordinary file copies on ReFS
+
+When Git needs a separate file, FastGit can share data blocks between
+the source and a newly created copy on the same ReFS volume. This is
+enabled by default for ordinary files of at least 64 KiB. Each copy
+has its own file ID. Subsequent edits affect only the edited file.
+Both copies still depend on the same storage device.
+
+Local clones keep Git's usual preference for hard links. To request
+independent files in the object database, use a local path and
+`--no-hardlinks`. For example, if `D:` is a ReFS volume, run
+`git clone --no-hardlinks D:\Repos\Source D:\Repos\Copy`.
+The file copy step can also benefit local bundle imports, directory
+comparisons that copy files, and the private index used when
+`git stash apply --index` or `git stash pop --index` replays staged changes.
+Git still handles checkout conversions, pack processing and index writes.
+
+If Git cannot exclude concurrent writes to the source, or the files
+are on different volumes, it uses the standard copy loop. A partial
+block clone can complete by copying the remaining bytes. Set
+`FASTGIT_COW=0` to disable ordinary file cloning for a comparison.
+The separate `FASTGIT_LFS_COW` setting continues to control Git LFS.
+
 ## Git LFS on ReFS
 
 The included Git LFS 3.8.1 identifies this build as `FastGit/<version>`.
@@ -190,13 +213,19 @@ same invocation. The daemon never replays your command, caches its
 output or writes the index.
 
 On a cold request for tracked files, Git can check the worktree while
-the daemon starts. After the triggering Git process exits, the daemon
-can rebuild the cache with a low-priority, read-only helper from the
-same installation. A monitoring gap can also trigger a rebuild.
-This costs an extra scan. Only one rebuild can run per worktree.
-Other commands need not wait for the scan. As the helper verifies
-tracked files in batches, a matching Git preload can borrow verified
-entries read-only. This requires a continuous journal, a stable
+the daemon starts. Once monitoring is ready, a parallel preload can
+pass verified single-link matches to the daemon. When Git uses FSCache,
+threads that have finished their own work can verify matches while
+other threads finish. Git never waits for monitoring to start.
+
+After the triggering process exits, the daemon checks the index and
+intervening changes. A low-priority, read-only helper from the same
+installation checks the remaining files. If the first command finished
+too early or the evidence was lost, this can still cost a full scan.
+A monitoring gap can also trigger a rebuild. Only one rebuild can run
+per worktree. Other commands need not wait. Once the helper has read the
+live index, matching Git preloads can borrow the verified subset and
+subsequent batches read-only. This requires a continuous journal, a stable
 worktree root, the same index on the worktree volume and matching
 stat settings. Git checks the remaining files and walks directories
 itself. Writers receive no cache hints and Git LFS skips cached clean
@@ -240,6 +269,12 @@ normal cache service resumes.
   Narrow queries can skip prefetch. After a change, only independently
   watched, unchanged branches can still supply directory listings.
   Git reads any other directories itself.
+  Separate queries on the same worktree can also reuse complete
+  listings of names and types from an earlier verified walk. A cold
+  `status -uno` can contribute listings from its parallel FSCache
+  after monitoring starts. A new query still evaluates its own ignore
+  rules, pathspecs and directory folding decisions. Two first readers
+  that see no published listings can both fetch the same directory.
 - **Index entries.** An index listing such as `ls-files --stage` can
   load the index into the service. A later `git show :README.md`,
   `git cat-file -s :README.md` or `git rev-parse :README.md` can look up
@@ -281,6 +316,14 @@ indexes and parent directories. Each recipient verifies the file itself.
 Continuous journal coverage from a verified single-link observation can
 account for a delayed close even after the creation record has expired.
 Missing evidence or an intervening alias change can still force a scan.
+
+An unrelated temporary file can be rewritten several times, lose its
+name and close after its parent directories disappear. For these
+delayed ReFS events the service follows file and directory identities
+back to surviving parents outside the worktree. A missing part of the
+history or a possible move across the boundary requires a fresh check.
+For removals inside the worktree, a match between names, identities
+and deletion records can limit tracked checks to affected subtrees.
 
 When a batch includes both local edits and hard links elsewhere on the
 volume, FastGit checks the affected file identities, directory boundaries
@@ -623,6 +666,12 @@ if ($gap) {
   there is no final foreground sample. Other causes can leave it absent.
   `ownerExitCode` and `workerExitCode` refer to the initiating process
   and helper respectively, when observed.
+  `handoffEntries` counts tracked matches retained from the triggering
+  Git after checking intervening changes. Zero can mean monitoring
+  started too late. Compare the helper's `trackedHits` and
+  `trackedChecked` on its `cache` row to see how many entries it
+  actually reused and checked. The helper can also warm a directory
+  listing once per parent even when all its entries have proofs.
   For a cancellation, `index unavailable` means that the original
   index could no longer be verified. `ticket invalidated` means that
   the original observation was lost before the tracked fill completed.
@@ -679,14 +728,20 @@ Manual rebuilds and writer probes alone produce no foreground sample.
 
 Check `kind`, `command` and `reason` together.
 
-- For repeated cold starts, match `service` events by version, daemon
+- For repeated cold starts, match `service` events by version and
+  `serviceId` within the worktree. Older logs have only the daemon
   `pid` and time. `serviceDetail` distinguishes `cold start` from
   `start`. A `stopped` event reports the lifetime in `elapsedMs` and
   a reason such as `stop` (stop request), `detached` (worktree changed),
   `retire` (build changed) or `error`. In the `service` report,
   `withRebuildId` counts starts with an ID and `unlinked` counts those
-  without a matching rebuild in the window. A daemon with no recorded
-  stop may still be running or its stop may fall outside the window.
+  without a matching rebuild in the window. `earlierStartsWithoutStop`
+  counts starts with an ID and a later start of that version but no
+  matching stop in the window. The latest process may still be running.
+  `systemUptimeMs` records system uptime at startup. `jobObject` can
+  show membership in a Windows job, including a job configured to
+  terminate its processes on close. `killOnClose` counts these starts.
+  Neither a missing stop nor job membership proves why a process exited.
 - `invalidate` summarizes the effect of a batch of worktree changes
   (`watch`), an index update (`index`) or a cache reset. A monitoring
   gap is recorded separately as `gap`.
@@ -700,8 +755,9 @@ Check `kind`, `command` and `reason` together.
 - For `cache`, `command` identifies the data requested (`tracked`,
   `directory` or `index`). `clientPid` identifies the Git process.
   For a background fill this is the helper's PID.
-  `reason` distinguishes a cold fill, a slow partial fill or a slow
-  request. A fill runs from ticket issue to the service accepting
+  `reason` distinguishes a cold fill, a partial fill or a slow
+  request. Partial fills are logged for tracked rebuilds and slow
+  requests. A fill runs from ticket issue to the service accepting
   the result. The initial request has its own timer.
 - For `gap`, `command=watch` indicates a loss of monitoring
   coverage. Check `gap` and `gapDetail` for the cause and `gapPhase` for
@@ -759,6 +815,12 @@ partial walk. `checksReused` counts the subset needing only a decision
 about directory contents. `preloaded` marks a preload handoff and
 `prefetched` counts successful prefetches. `untrackedCandidates`,
 `untrackedHits` and `untrackedNodes` show Git's use of UNTR.
+
+On a new query, `listingsAvailable` counts distinct directory listings
+left after filtering dirty paths. `listingsReused` counts directory
+opens served from those listings. A check followed by a full walk can
+open the same directory twice. These opens still count as visits.
+They do not constitute a full directory hit or a skipped subtree.
 
 If few directories were visited but the command was slow, compare
 these times on a foreground, directory fill or rejection row.
@@ -962,8 +1024,8 @@ traces can leave the entire call as `unattributedMs`.
 
 Set `FASTGIT_BYPASS=1` to use the same Git executable without the
 FastGit data cache, management commands, lock waiting, stale lock
-recovery or extra LFS block cloning. The special value `client` keeps
-the LFS optimization active. Other processes can still identify this
+recovery or extra block cloning. The special value `client` keeps
+ordinary file and LFS block cloning available. Other processes can still identify this
 Git's active index transactions. The first query below keeps Git's
 own cache settings. The second disables FSMonitor, the untracked
 cache and FSCache for a disk comparison.

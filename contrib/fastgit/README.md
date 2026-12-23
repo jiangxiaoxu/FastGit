@@ -22,7 +22,9 @@ git --no-optional-locks status -sb
 git fastgit stats --wait --full --json
 ```
 
-首次查询已跟踪文件时, Git 可在服务启动的同时自行检查工作树. 首次查询和监控缺口都可能触发后台重建. 服务等触发命令退出后再扫描, 每个工作树同时最多运行一次重建. 其他命令无需等它完成. 服务分批核实文件后, 符合条件的 Git 预加载可以只读借用已核实的条目, 自行检查其余文件. 目录记录仍须等重建通过最终核验.
+首次查询已跟踪文件时, Git 可在服务启动的同时自行检查工作树. 服务建立监控后, Git 可把并行预加载中核实的单链接文件交给后台. 使用 FSCache 时, 先完成预加载的线程只在等待其他线程的空档做额外核验. 触发命令退出后, 服务复查期间的变化和索引, 后台 Git 补查没有可靠记录的文件. 若没有可用记录, 后台仍需全量检查.
+
+首次查询和监控缺口都可能触发重建, 每个工作树同时最多运行一次. 其他命令无需等它完成. 后台 Git 读入当前索引后, 符合条件的预加载可以只读借用已核实的条目, 自行检查其余文件. 目录记录仍须等重建通过最终核验.
 
 首次只读索引的 `git ls-files --stage` 也可把预热交给后台. 服务自行读取并核实索引, 不启动工作树扫描. 需要调用者路径参数或忽略规则的目录记录, 由实际查询时的 Git 按需提供.
 
@@ -44,22 +46,34 @@ git fastgit stats --wait --full --json
 
 `status --ignored=matching` 查询整棵工作树或重复使用同一组通配符时, Git 可以分别复用未跟踪项和忽略项. 首次查询或重建中没有可用目录视图时, 宽范围查询可并行预取目录. 例如一个输出目录正在写入时, Git 仍能读取其他独立监控且未变动的顶层目录下的预取结果. 需要重新判定折叠、忽略规则或目录身份时, 由 Git 重新检查.
 
+显示模式或路径条件改变时, 宽范围查询仍可共享同一工作树中已核实的目录列表. 即使前一次 `status -uno` 只检查了跟踪文件, 并行检查时读过的列表也可能可用. 列表只含文件名和类型. Git 按本次参数和忽略规则重新筛选, 变化的目录由 Git 重新读取. 目录列表不能证明文件内容未变, 也不能替代索引写入核验.
+
 每个工作树有独立的服务. 即使 linked worktree 和主仓位于不同卷, FastGit 也能用工作树所在卷的 USN 日志和文件 ID 复用已跟踪文件的 stat 信息. 服务单独监控外置索引目录, 按 Git 实际打开的索引核对版本.
 
 在 ReFS 上, 一个仓库替换索引时, 旧文件可能等到最后一个读者退出才产生删除记录. 同卷服务可以交换索引文件和父目录的 ID, 各自打开文件核实, 并用连续的 USN 记录跟踪它. 即使创建记录已轮换, 核验通过的工作树仍可保留无关缓存. 仓内外硬链接同时变化时, 也要核对所有相关名称、父目录和仍在写入的文件.
 
+仓外文件经过多次改写, 甚至父目录先被删除时, 服务可沿文件和目录 ID 追溯到仍能核实的仓外祖先. 工作树内删除多棵目录时, 服务核对监控通知和卷日志, 撤销受影响的文件与子树. 无法确认别名、路径归属或日志连续性时仍会回退.
+
 同卷前台查询正在并行读取文件或预取目录时, 后台重建会收窄并行读取范围, 按近期处理速度调整每批工作量. 前台读完后, 后台可以恢复并行. 这可能延长后台重建时间.
 
 缺少 USN 时, NTFS 目录记录最多复用 30 秒, ReFS 只复用索引数据. 监控有缺口, 使用替代索引, 数据不匹配或服务不可用时, Git 在本次调用中自行检查所需数据. 详见[工作树缓存](PORTABLE.md#worktree-cache).
+
+## ReFS 普通文件复制
+
+在同一 ReFS 卷上, Git 复制至少 64 KiB 的普通文件到新文件时, FastGit 可让两份独立文件先共享数据块. 改写其中一份时, ReFS 为修改的内容分配新的存储空间.
+
+- 本地 `git clone` 仍优先使用硬链接. 需要独立文件时可用 `git clone --no-hardlinks D:\Repos\Source D:\Repos\Copy`. 要用块克隆, 两个路径须位于同一 ReFS 卷. 这种副本仍依赖同一存储设备.
+- 读取本地 bundle 的临时副本、目录比较中的普通文件副本, 以及 `git stash apply --index` 或 `git stash pop --index` 重放暂存改动前的私有索引, 也可使用相同的复制路径. 普通索引改写、对象解压和工作树内容转换仍由 Git 处理.
+- 跨卷、源文件仍有写入者或系统不支持时, Git 继续正常复制. `FASTGIT_COW=0` 可单独关闭普通文件块克隆. Git LFS 仍用 `FASTGIT_LFS_COW` 控制. 详见[使用指南](PORTABLE.md#ordinary-file-copies-on-refs).
 
 ## 怎样确认缓存命中
 
 在工作树根目录运行 `git fastgit report`, 可直接查看最近 1000 条[活动日志](PORTABLE.md#activity-logs). 排查卡顿时, 在 `git fastgit report --json` 中选同一版本和命令的样本.
 
 1. 在 `foreground` 中按触发原因比较重建前后的样本数、中位耗时和 P95. `rebuild in progress` 期间看 `trackedHits` 和 `trackedChecked`, 分别是复用和实查的条目数. `rebuild during command` 表示拿到票据后才遇到重建. 前台 `elapsedMs` 从原生 Git 入口计到退出回调, 包含 `cacheBegin` 和 `cachePublish`, 不含启动器、进入 Git 前的系统加载和末尾清理.
-2. 在 [`foregroundDirectories`](PORTABLE.md#inspect-directory-queries) 中比较相同显示模式和路径条件的查询. `directoryRestore` 和 `directoryFallback` 说明复用情况和回退原因. 局部刷新看 `directoriesVisited` 和 `directoriesReused`. 只访问少量目录却仍很慢时, 看 `directoryPrepare` 和 `directoryEncode`, 其中已包含 UNTR 核验和编码.
-3. 在 `rebuilds.outcomes` 中看触发计划、退出码和重建结果. `firstVerified` 从入队计到首批已核实条目可借用. `completed` 只表示通过最终核验. 后台耗时与前台可重叠. 用 `git fastgit logs --jsonl --limit 1000` 按同一工作树、版本和 [`rebuildId`](PORTABLE.md#follow-a-rebuild) 关联监控缺口、回填和前台命令.
-4. 反复冷启动时, 看 `rebuilds.queuedOnly` 是否有只记录了入队的任务, 再按 `pid` 和时间核对 `service` 事件的 `serviceDetail`. 检查 `sampleDrops`、`queueDrops` 和 `rebuilds.missingEnd`. 异步日志可能延迟或缺失, 也会省略普通快速命中、路径和命令参数, 不能据此推算整体命中率.
+2. 在 [`foregroundDirectories`](PORTABLE.md#inspect-directory-queries) 中比较相同显示模式和路径条件的查询. `directoryRestore` 和 `directoryFallback` 说明复用情况和回退原因. 局部刷新看 `directoriesVisited` 和 `directoriesReused`. 只访问少量目录却仍很慢时, 看 `directoryPrepare` 和 `directoryEncode`, 其中已包含 UNTR 核验和编码. 跨查询复用看 `listingsAvailable` 和 `listingsReused`. 同一目录可能打开多次. Git 仍会遍历这些列表, 访问目录数不等于磁盘读取次数.
+3. 在 `rebuilds.outcomes` 中看触发计划、退出码和重建结果. `handoffEntries` 是服务接收的条目数. 看后台 `cache` 行的 `trackedHits` 和 `trackedChecked` 确认实际复用和核验量. `firstVerified` 从入队计到首批已核实条目可借用. `completed` 只表示通过最终核验. 后台耗时与前台可重叠. 用 `git fastgit logs --jsonl --limit 1000` 按同一工作树、版本和 [`rebuildId`](PORTABLE.md#follow-a-rebuild) 关联监控缺口、回填和前台命令.
+4. 反复冷启动时, 查看 `rebuilds.queuedOnly` 和 `service` 中的 `earlierStartsWithoutStop`. 按 `serviceId` 配对启停, 结合系统运行时间和 Windows 作业信息排查. 不能仅凭缺少停止记录判断进程崩溃. 检查 `sampleDrops`、`queueDrops` 和 `rebuilds.missingEnd`. 异步日志可能延迟或缺失, 也会省略普通快速命中、路径和命令参数, 不能据此推算整体命中率.
 
 在 FastGit 源码根目录, 可按目的选用两种离线检查. 都不需要构建或重放 Git 命令.
 
