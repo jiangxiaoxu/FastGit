@@ -218,14 +218,19 @@ pass verified single-link matches to the daemon. When Git uses FSCache,
 threads that have finished their own work can verify matches while
 other threads finish. Git never waits for monitoring to start.
 
-After the triggering process exits, the daemon checks the index and
-intervening changes. A low-priority, read-only helper from the same
-installation checks the remaining files. If the first command finished
-too early or the evidence was lost, this can still cost a full scan.
-A monitoring gap can also trigger a rebuild. Only one rebuild can run
-per worktree. Other commands need not wait. Once the helper has read the
-live index, matching Git preloads can borrow the verified subset and
-subsequent batches read-only. This requires a continuous journal, a stable
+When the transfer contains only file checks, the daemon can validate
+the index and intervening changes while the triggering Git is still
+walking directories. Other Git processes can already borrow those
+verified matches read-only. Transfers with directory listings wait
+for the triggering Git to exit.
+
+After that exit a low-priority, read-only helper from the same
+installation reads the live index and checks the remaining files.
+If the first command finished too early or the evidence was lost,
+this can still cost a full scan. A monitoring gap can also trigger
+a rebuild. Only one rebuild can run per worktree. Other commands need
+not wait. Matching Git preloads can borrow subsequent batches too.
+This requires a continuous journal, a stable
 worktree root, the same index on the worktree volume and matching
 stat settings. Git checks the remaining files and walks directories
 itself. Writers receive no cache hints and Git LFS skips cached clean
@@ -272,7 +277,11 @@ normal cache service resumes.
   Separate queries on the same worktree can also reuse complete
   listings of names and types from an earlier verified walk. A cold
   `status -uno` can contribute listings from its parallel FSCache
-  after monitoring starts. A new query still evaluates its own ignore
+  after monitoring starts. Independent watches on large top-level
+  directories can keep these listings usable when another directory
+  changes. If many listings expire during parallel prefetch, Git can
+  prefetch those directories once more under a fresh watch.
+  A new query still evaluates its own ignore
   rules, pathspecs and directory folding decisions. Two first readers
   that see no published listings can both fetch the same directory.
 - **Index entries.** An index listing such as `ls-files --stage` can
@@ -308,7 +317,12 @@ their directory notifications. It can also recognize the creation,
 renaming and cleanup of files inside a temporary directory. When the
 journal and file identities establish which parent directories contain
 all changes, Git can recheck those subtrees and keep verified data for
-the rest of the worktree.
+the rest of the worktree. This includes a move between verified
+directories even when other directories were created or removed
+during the same interval. A delayed deletion elsewhere on the volume
+can be checked independently if the file's original parent and its
+ancestors stayed in place. If any of these checks fail, Git can
+still need a full scan.
 
 Replacing an index can produce a delayed ReFS deletion with no parent
 ID. Services on the same volume can advertise the physical IDs of their
@@ -673,7 +687,10 @@ if ($gap) {
   actually reused and checked. The helper can also warm a directory
   listing once per parent even when all its entries have proofs.
   For a cancellation, `index unavailable` means that the original
-  index could no longer be verified. `ticket invalidated` means that
+  index could no longer be verified. If a replacement passed a new
+  check after the helper exited, `cleanEntries` shows how many verified
+  matches survived the index change. The old ticket stays invalid.
+  `ticket invalidated` means that
   the original observation was lost before the tracked fill completed.
   Even a completed rebuild can leave `index only`, `directory only`
   or `empty` results. Look at `cleanEntries` and `directoryViews`.
@@ -693,8 +710,10 @@ loading before entry and final cleanup. `cacheBeginMs` and
 runs from queuing to the outcome. Check `queueMs`, `workerMs` and
 `validationMs` for the split. `startupMs` covers the earlier handoff.
 `firstVerifiedMs` runs from queuing until tracked entries first became
-available to borrow. This can happen at final publication even with
-zero intermediate `progressBatches`. Use the reader's `trackedHits` to
+available to borrow. It can be shorter than `queueMs` when the trigger
+shares file matches before it exits. Entries can also first become
+available at final publication with zero intermediate `progressBatches`.
+Use the reader's `trackedHits` to
 see how many entries it actually reused.
 
 In `report --json`, `foreground` groups samples by version, reason,
@@ -821,6 +840,12 @@ left after filtering dirty paths. `listingsReused` counts directory
 opens served from those listings. A check followed by a full walk can
 open the same directory twice. These opens still count as visits.
 They do not constitute a full directory hit or a skipped subtree.
+If the worktree watch stopped protecting the shared listings,
+`listingsDetail` distinguishes a change (`changed`), continued use
+under independent watches (`scoped reuse`), an additional parallel
+prefetch (`retry`) or both (`scoped reuse and retry`). This field is
+independent of `prefetchDetail`, which describes the current walk's
+own predictions. Missing fields in older logs are inconclusive.
 
 If few directories were visited but the command was slow, compare
 these times on a foreground, directory fill or rejection row.

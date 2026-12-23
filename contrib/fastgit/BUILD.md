@@ -638,8 +638,13 @@ optional complete directory listings. Tracked-only plans with eligible
 FSCache listings have a budget of 128 bytes per index entry, capped at
 64 MiB. Tracked records take priority. Other plans allow only the
 20 bytes per entry up to the same total cap. A single release store
-marks the transfer complete. On process exit the service checks the
-original ticket and removes all affected paths and IDs. An index
+marks the transfer complete. For a stats-only transfer Git then signals
+the mapping's `.staged` event. The service can claim this frame before
+the owner exits, including while Git is walking directories. Owner
+exit covers a missing notification and all transfers eligible for
+directory listings. A compare-and-exchange limits consumption to one
+reader. The service checks the original ticket and removes all
+affected paths and IDs before allowing read-only access. An index
 replacement retains only matching persisted entries. Listings require
 the original index and cannot survive a directory reset. They confer
 no tracked hit or write permission. The helper still reads the actual
@@ -678,11 +683,15 @@ clean entries. When tracked reuse is unavailable, an explicit index-only
 reply can still allow a separate directory request on NTFS. The helper
 derives directory keys from its own walk settings and ignore inputs.
 
-During a cold preload each helper thread can send completed ranges of
-16K to 128K entries. When another thread is sending a batch, the next
+During a cold preload each helper thread can send completed ranges at
+intervals of 16K to 128K entries. With at least 16K entries and no
+initial bitmap, threads can compete to send one additional nonempty
+frame after checking their first 1,024 positions. Regular checkpoints
+stay aligned. When another thread is sending a batch, the next
 attempt can include the previous range up to the same 128K limit.
-An initial subset from the triggering Git becomes readable when the
-helper acquires its ticket. The helper continues to send new matches.
+The service withdraws the owner's early preview when launching the
+helper. Verified entries become readable again when the helper acquires
+its own ticket. It continues to send new matches.
 `fastgit_rebuild_progress` calls Publish with a null timing pointer.
 The DLL sends `RebuildProgress` with positive matches only, up to 4 MiB.
 The service rechecks the worker PID, tracked ticket, monitoring and
@@ -692,7 +701,7 @@ nor increment `trackedPublishes`.
 
 When `.tracked` is signaled, the reader tries one immediate `RebuildRead`
 connection with a 50 ms probe timeout. `Repository.BorrowProgress` checks the
-active worker, root version, journal coverage, repository layout,
+live owner preview or worker ticket, root version, journal coverage, repository layout,
 same-volume index version and stat key again. A sampled hit with an
 all-zero token gives Git a read-only bitmap. The native preload skips
 only eligible positions after its pathspec, timestamp and FSMonitor
@@ -700,9 +709,16 @@ checks. When a status walk will need the native FSCache, each thread
 keeps the first metadata lookup for each parent to warm its listing.
 Git handles the rest locally without a directory request or publication.
 A confirmed index replacement or loss of the original tracked ticket
-revokes the preview and cancels that helper. A failed preview transfer
-alone does not cancel the full publication. After the helper exits, the service drains changes and
-rereads the index before resuming normal requests. Failed validation
+revokes the preview and cancels that helper. During an active preview
+the background collector checks new notifications for the actual index
+name. A different file ID can end the obsolete scan before the next
+progress frame. The queued changes still go through the full drain.
+A failed preview transfer
+alone does not cancel the full publication. If the index changed and
+the helper exited, the daemon can keep previously published matches
+whose persisted fields survived the transition. It drains the original
+watch, checks the root and journal, rereads the replacement index and
+discards directory views. Loss of coverage or a failed validation still
 discards the cache.
 
 ### Native cache users
@@ -803,8 +819,17 @@ discards the cache.
   child names and types. A page never supplies stat data or UNTR validity.
   Git excludes local ignore files and metadata, validates every page,
   removes dirty ancestors and descendants, and checks a worktree watch
-  armed before Begin. A change ends use of that snapshot. Git still
-  applies its own patterns, rules and output ordering.
+  armed before Begin. Sampling every 32nd index entry identifies large
+  top-level branches for separate watches. A sample only suggests a
+  watch to install. If the recursive worktree watch fires, reuse needs
+  an exact prefix match and uninterrupted protection from both the
+  nonrecursive root watch and that branch's recursive watch. These
+  checks cover directory opens and evidence of a missing ignore file.
+  Git still applies its own patterns, rules and output ordering.
+  The first parallel prefetch excludes directories already covered
+  by verified listings. If those listings expire during prefetch,
+  at least 512 affected predictions can trigger one additional pass
+  with fresh watches. Later invalidations fall back to ordinary reads.
   The worktree keeps one listing snapshot with its own invalidations,
   within the directory byte budget. A late publisher cannot cross a
   newer publication or reset. The 64 MiB frame always preserves exact
@@ -969,13 +994,16 @@ subtree, including pending fills.
 
 When ReFS notifications and USN records are complete but fail to match,
 `Monitoring/DirectoryBoundaries.cs` can bound the changes by parent.
-It checks each ID's ordered history independently, including any
-deleted trees and separate rename branches. Each affected child needs
-one physical parent and a closed history. Verify surviving parents,
-single-link files, explicit deletions and the journal suffix. Keep the
-watch paths and invalidate the enclosing subtrees, including in-flight
-fills. Recheck rules and the index. A lost interval, directory move,
-link change or conflicting ID cannot use this fallback.
+It checks each ID's ordered history independently, including deleted
+trees and separate rename branches. A move needs a complete rename
+sequence and verified physical parents at both ends. A departure from
+the worktree root also needs a previously observed name, a matching
+removal notification and an independent check that the old name is
+gone. Keep the watch paths and invalidate the enclosing subtrees,
+including in-flight fills. Recheck rules and the index. Verify live
+names, single-link files, explicit deletions and the journal suffix.
+Unresolved moves, missing records and conflicting IDs invalidate the
+whole observation.
 
 For a directory link probe at the worktree root,
 `Monitoring/TransientRootProbe.cs` requires a complete create/remove
@@ -1003,7 +1031,7 @@ If only the 12 ms USN probe budget expires, the caller gets no reusable
 answer. The service preserves the cursor and unlink evidence, discards
 tentative exterior parent locations, keeps collecting notifications
 and defers more probes until a full read.
-For a top-level directory deletion, a deferred read can retain the
+For a top-level directory deletion or move, a deferred read can retain the
 old name for a single full boundary check. It must replay the same
 journal interval, record USN, parent ID and full child ID. A name
 alone cannot authorize a count-only match or a directory import.
@@ -1051,9 +1079,19 @@ the original deadline. A known gap still invalidates the baseline.
 security change on the creating handle followed by a separate reset
 to normal attributes needs a complete history outside the worktree.
 It cannot stand in for an index replacement. Inside the worktree a
-direct write, unlink and final close with no rename can be traced to
-one stable, non-root parent. The service invalidates its whole subtree
-and all directory views. It still checks every other notification.
+direct write, optional same-parent rename, unlink and final close can
+be traced to a stable, non-root parent. The service invalidates its
+whole subtree and all directory views. It checks every other notification.
+During a complete replay, a separate directory rename can coexist
+with a delayed deletion. `Monitoring/DirectoryAncestry.cs` checks each
+surviving parent and its ancestors against the moved directory IDs.
+The active journal interval and the extra lookback share a deadline,
+but only the lookback counts against the history window. If a short
+probe lacks the beginning of a file history, it can defer to a full
+read when the same journal still holds an earlier range. A local
+directory move can share a batch with unrelated final deletions
+only after each unlink is proved to predate the active interval and
+the directory moves pass their own boundary checks.
 `Monitoring/RemovedParents.cs` handles batches with both surviving and
 deleted parents. It follows each file and directory lifetime back to
 a verified exterior parent and checks for concurrent changes without
@@ -1063,6 +1101,12 @@ an index or worktree proof. For directory removals inside the worktree,
 the service matches the watch and journal by physical identity, confirms
 the deleted names and removes affected subtrees. Unresolved moves,
 ambiguous aliases and incomplete histories still force a fresh baseline.
+`Monitoring/TransientDirectory.cs` also checks deletions reported on
+the same handle as a file's creation and writes. The final record must
+match the accumulated reasons and the directory's complete lifetime.
+When the enclosing directory was newly created and later renamed
+outside the worktree, the service verifies its parent and the other
+rename parents against the worktree and input ancestors.
 `Monitoring/InitialUnlinks.cs` can use a filtered journal read at
 startup to locate an earlier unlink. It must replay the unfiltered
 range and verify the file identity and deletion state before reuse.
@@ -1371,7 +1415,12 @@ Use `TrackedHits` to check how many entries Git actually skipped.
 the trigger's transfer before service validation. `ListingsAvailable`
 counts distinct pages per walk and `ListingsReused` counts opens,
 including repeated visits. Neither contributes to `DirectoryHits` or
-`DirectoryReused`.
+`DirectoryReused`. `ListingScopes` counts independent branch watches
+reported with shared listings. `ListingWatchChanges` counts worktree
+watches that stopped protecting those listings. `ScopedListingOpens`
+counts the subset of opens protected by branch watches after that
+point. `ListingRetryCandidates` counts directories selected for an
+additional prefetch pass.
 Check `TrackedBatches` and `DirectoryBatches` before interpreting a
 zero. A missing category has no measured hit rate. In particular, a
 shallow trace can omit directory data. `IndexWrites` counts Git's
@@ -1416,6 +1465,12 @@ include paths and arguments.
   `tracked/revoked_bytes` reports the size of a separate revocation bitmap.
   `pathspec/literals` counts literal arguments handled by the index bitmap.
   `directory/prefetch_attempted` counts speculative enumerations.
+  `directory/listings_watch_us` measures watch setup before lookup,
+  including on an exact hit. `directory/listings_scopes`,
+  `directory/listings_changed`, `directory/listings_scoped_used` and
+  `directory/listings_prefetch_retry` describe protection and recovery
+  for shared directory listings. The final prefetch totals include both
+  passes, while `directory/prefetch_candidates` is per pass.
   Subtract `directory/prefetch_unused` from `directory/prefetched` for
   the number of listings Git consumed. `directory/prefetch_changed`
   marks an observed change and reports the unused total, possibly zero.
