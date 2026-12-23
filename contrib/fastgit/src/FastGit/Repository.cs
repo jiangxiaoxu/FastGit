@@ -111,7 +111,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             }
             bool foreground = !worker && rebuild != null && request.Kind == CacheKind.Tracked;
             if (foreground) lastTracked = request;
-            if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin, pid))
+            if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin, pid, worker ? null : request))
             {
                 // A late reader may still name the index used before a
                 // .git file changed. Do not reattach it after the reset.
@@ -464,7 +464,6 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         fills.Clear();
         RevokePreloads("reset");
         DropDirectories();
-        if (index != null) lastIndexCount = index.Entries.Length;
         index = spare = null;
         tracked = null;
         statKey = null;

@@ -68,9 +68,8 @@ static void *preload_thread(void *_data)
 	/* A rejected FSMN baseline still needs verification. Do that in
 	 * Git's preload workers instead of leaving every bit to refresh. */
 	int recheck = !p->scan && fastgit_direct_stat(index);
-	int step = fastgit_progress_step(p->scan);
-	int next = step ? p->nr - step : -1;
-	unsigned int reported = p->offset;
+	struct fastgit_rebuild_batch batch = { 0 };
+	int next = fastgit_rebuild_key ? p->nr : -1;
 
 	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
 		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
@@ -96,10 +95,8 @@ static void *preload_thread(void *_data)
 		if (nr == next) {
 			uint64_t start = getnanotime();
 
-			reported = fastgit_progress_preload(p->scan, reported,
-							    cep - index->cache - 1);
+			next -= (int)fastgit_rebuild_batch(p->scan, &batch, cep - index->cache - 1);
 			p->verify_ns += getnanotime() - start;
-			next -= step;
 		}
 #endif
 
@@ -164,6 +161,9 @@ static void *preload_thread(void *_data)
 #endif
 		mark_fsmonitor_valid(index, ce);
 	} while (--nr > 0);
+#ifdef WITH_FASTGIT
+	fastgit_end_rebuild_batch(p->scan, &batch);
+#endif
 	if (p->progress) {
 		struct progress_data *pd = p->progress;
 
@@ -192,6 +192,7 @@ void preload_index(struct index_state *index,
 	unsigned int entries = index->cache_nr;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan, *borrowed = NULL;
+	HANDLE reader = NULL;
 	unsigned int by_parent = 0;
 	unsigned int borrowed_hits = 0;
 	uint64_t last_finished = 0, verify_ns = 0;
@@ -247,6 +248,11 @@ void preload_index(struct index_state *index,
 #endif
 	if (threads > MAX_PARALLEL)
 		threads = MAX_PARALLEL;
+#ifdef WITH_FASTGIT
+	if (threads > 1 && (scan || fastgit_rebuild_bypass) &&
+	    (!pathspec || !pathspec->nr) && entries >= 2 * THREAD_COST)
+		reader = fastgit_parallel_preload(scan ? scan : borrowed, 2 * THREAD_COST);
+#endif
 	offset = 0;
 	if (threads > MAX_PARALLEL)
 		ALLOC_ARRAY(data, threads);
@@ -299,6 +305,7 @@ void preload_index(struct index_state *index,
 	}
 	stop_progress(&pd.progress);
 #ifdef WITH_FASTGIT
+	fastgit_end_foreground_scan(reader);
 	if (by_parent)
 		trace2_data_intmax("fastgit", index->repo, "tracked/by_parent", by_parent);
 	if (scan)

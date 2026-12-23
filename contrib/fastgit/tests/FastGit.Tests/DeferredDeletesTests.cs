@@ -134,6 +134,223 @@ public sealed class DeferredDeletesTests
 
     private static JournalFence.Watermark Mark(int next) => new((1UL << 48) + 5, Usn(0), Usn(next));
 
+    private static IndexObservations Observed(int start = 0)
+    {
+        var observed = new IndexObservations(GitDir.Volume, Mark(start));
+        observed.Remember(GitDir, new(GitDir.Volume, Child), Mark(start));
+        return observed;
+    }
+
+    private static void Observe(IndexObservations observations, int usn, Entry record,
+        bool valid = true) => observations.Observe(Usn(usn), record.Child, record.Parent,
+            record.Reason, record.Source, (FileAttributes)record.Attributes, valid);
+
+    [Fact]
+    public void SingleNameRemainsProvedAcrossDrainsAfterBirthHasRolledOff()
+    {
+        const int far = 1 << 18;
+        var observations = Observed();
+        Observe(observations, 0, new(9, 8, 1));
+        Assert.True(observations.Advance(Mark(0), Mark(far)));
+        var held = Mark(far + 1) with { First = Usn(far) };
+        Observe(observations, far, History[^2]);
+        Assert.True(observations.Advance(Mark(far), held));
+        var next = new FileIdentity(GitDir.Volume, Parent + 1);
+        observations.Remember(GitDir, next, held);
+        var end = held with { Next = Usn(far + 2) };
+        foreach (var reader in new[] { observations.Copy(), observations })
+        {
+            var closes = new DeferredDeletes();
+            Assert.True(closes.Add(Child, Usn(far + 1)));
+            Assert.False(closes.RestoreIndexes(reader, end, out _));
+            Observe(reader, far + 1, History[^1]);
+            Assert.True(reader.Advance(held, end));
+            Assert.True(closes.RestoreIndexes(reader, end, out long unlink));
+            Assert.Equal(Usn(far), unlink);
+            Assert.True(closes.Confirm(id => id == Parent));
+            Assert.False(closes.DirectOnly);
+            Assert.True(closes.IsSuccessor(next, GitDir.Volume));
+            Assert.False(closes.IsSuccessor(next with { Id = Child }, GitDir.Volume));
+            Assert.False(closes.IsSuccessor(next with { Volume = 0 }, GitDir.Volume));
+            Assert.False(closes.IsSuccessor(GitDir, GitDir.Volume));
+            closes.ForgetIndexes(reader);
+            Assert.False(reader.Closed(Child, Usn(far + 1), end, out _, out _));
+            long position = end.Next;
+            Assert.False(closes.Replay(Page(far + 2, History[0]), ref position, Usn(far + 3)));
+        }
+    }
+
+    [Fact]
+    public void AHintAloneCannotCoverAnotherCloseOrBridgeAJournalGap()
+    {
+        var observed = Observed();
+        var other = Child + ((UInt128)1 << 64);
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Child, Usn(2)));
+        Assert.True(closes.Add(other, Usn(3)));
+        var end = Mark(4);
+        Assert.False(observed.Advance(Mark(1), end));
+        Assert.False(observed.Advance(Mark(0), end with { Journal = 2 }));
+        Assert.False(observed.Advance(Mark(0), end with { First = Usn(1) }));
+        observed.Remember(CommonDir, new(1, other), Mark(0));
+        observed.Remember(CommonDir, new(GitDir.Volume, other), Mark(0) with { Journal = 5 });
+        var both = observed.Copy();
+        both.Remember(CommonDir, new(GitDir.Volume, other), Mark(0));
+        foreach (var reader in new[] { observed, both })
+        {
+            Observe(reader, 0, History[^2]);
+            Observe(reader, 1, History[^2] with { Child = other, Parent = CommonDir.Id });
+            Observe(reader, 2, History[^1]);
+            Observe(reader, 3, History[^1] with { Child = other });
+            Assert.True(reader.Advance(Mark(0), end));
+            Assert.False(reader.Closed(Child, Usn(3), end, out _, out _));
+            Assert.False(reader.Closed(Child, Usn(2), end with { Journal = 2 }, out _, out _));
+        }
+        Assert.False(closes.RestoreIndexes(observed, end, out _));
+        Assert.False(closes.Confirm(_ => true));
+        Assert.True(closes.RestoreIndexes(both, end, out _));
+        HashSet<UInt128> expected = [Parent, CommonDir.Id];
+        Assert.True(closes.Confirm(expected.Remove));
+        Assert.Empty(expected);
+        long position = end.Next;
+        Assert.False(closes.Replay(Page(4, new Entry(7, 8, 0x1000, Attributes: 0x10)),
+            ref position, Usn(5)));
+    }
+
+    [Fact]
+    public void ObservedSingleNameStillRejectsOtherLinksWritesMovesAndReuse()
+    {
+        var link = History[^2];
+        var terminal = History[^1];
+        foreach (var conflict in new Entry[]
+        {
+            link, link with { Parent = 8 }, link with { Source = 1 },
+            link with { Attributes = 0x420 }, link with { Reason = 1 },
+            link with { Reason = 0x1000 }, History[0], terminal,
+            new(9, Child, 1), new(Parent, 8, 0x80000200, Attributes: 0x10),
+            new(9, 8, 0x2000, Attributes: 0x10), new(9, 8, 0x100000, Attributes: 0x10)
+        })
+        {
+            for (int at = 0; at < 3; at++)
+            {
+                var observed = Observed();
+                var events = new List<Entry> { link, terminal };
+                events.Insert(at, conflict);
+                for (int i = 0; i < events.Count; i++) Observe(observed, i, events[i]);
+                Assert.True(observed.Advance(Mark(0), Mark(3)));
+                Assert.False(observed.Closed(Child, Usn(at == 2 ? 1 : 2), Mark(3), out _, out _));
+            }
+        }
+        var invalid = Observed();
+        Observe(invalid, 0, link, valid: false);
+        Observe(invalid, 1, terminal);
+        Assert.True(invalid.Advance(Mark(0), Mark(2)));
+        Assert.False(invalid.Closed(Child, Usn(1), Mark(2), out _, out _));
+    }
+
+    [Fact]
+    public void ALinkRacingTheSingleNameInspectionCannotSupplyTheLoss()
+    {
+        var observed = new IndexObservations(GitDir.Volume, Mark(0));
+        observed.Remember(GitDir, new(GitDir.Volume, Child), Mark(1));
+        Observe(observed, 0, History[^2]);
+        Observe(observed, 1, History[^1]);
+        Assert.True(observed.Advance(Mark(0), Mark(2)));
+        Assert.False(observed.Closed(Child, Usn(1), Mark(2), out _, out _));
+    }
+
+    [Fact]
+    public void AnAncestorMoveNeedsAFreshSingleNameSampleEvenWithoutANewHint()
+    {
+        var original = Observed();
+        var probe = original.Copy();
+        Observe(probe, 0, new(9, 8, 0x1000, Attributes: 0x10));
+        Assert.True(probe.Advance(Mark(0), Mark(1)));
+        Assert.True(probe.Refresh);
+        Assert.False(original.Refresh);
+        var refreshed = probe.Copy();
+        refreshed.Refreshed();
+        refreshed.Remember(GitDir, new(GitDir.Volume, Child), Mark(1));
+        foreach (var reader in new[] { probe, refreshed })
+        {
+            Observe(reader, 1, History[^2]);
+            Observe(reader, 2, History[^1]);
+            Assert.True(reader.Advance(Mark(1), Mark(3)));
+            Assert.Equal(reader == refreshed, reader.Closed(Child, Usn(2), Mark(3), out _, out _));
+        }
+    }
+
+    [Fact]
+    public void ExtraHistoryUsesMeasuredThroughputAndOneForegroundDeadline()
+    {
+        var clock = new Clock();
+        var budget = new JournalFence.ReadBudget(clock, largeRead: true);
+        var probe = new JournalFence.ReadBudget(clock);
+        Assert.Equal(MaxHistory, budget.BeginHistory());
+        probe.BeginHistory();
+        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, long.MaxValue));
+        clock.Now = 10;
+        const int retained = 2 * MaxHistory;
+        Assert.Equal(retained, budget.EstimateDeleteHistory(MaxHistory, default, retained));
+        Assert.Equal(0, probe.EstimateDeleteHistory(MaxHistory, default, retained));
+        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, MaxHistory));
+        clock.Now = budget.LimitMs;
+        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, retained));
+    }
+
+    [Fact]
+    public void BudgetedHintReadsCanResumeAtTheFirstUnsampledDirectory()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        ulong journal = BitConverter.ToUInt64(Guid.NewGuid().ToByteArray());
+        using var receiver = Assert.IsType<IndexHints>(IndexHints.Open(GitDir.Volume, journal));
+        using var first = Assert.IsType<IndexHints>(IndexHints.Open(GitDir.Volume, journal));
+        using var second = Assert.IsType<IndexHints>(IndexHints.Open(GitDir.Volume, journal));
+        first.Publish(Parent, Child);
+        second.Publish(CommonDir.Id, Child + 2);
+        receiver.Sample(false, (parent, _) => parent != Parent);
+        Assert.True(receiver.Changed);
+        List<UInt128> retried = [];
+        receiver.Sample(false, (parent, _) =>
+        {
+            retried.Add(parent);
+            return true;
+        });
+        Assert.Equal(Parent, Assert.Single(retried));
+        Assert.False(receiver.Changed);
+    }
+
+    [Fact]
+    public void PeerHintsAreJournalSpecificAndOnlyAdvertiseLivePublishers()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        ulong journal = BitConverter.ToUInt64(Guid.NewGuid().ToByteArray());
+        using var receiver = Assert.IsType<IndexHints>(IndexHints.Open(GitDir.Volume, journal));
+        using var other = Assert.IsType<IndexHints>(IndexHints.Open(GitDir.Volume, ~journal));
+        List<(UInt128, UInt128)> hints = [];
+        bool Visit(UInt128 parent, UInt128 child)
+        {
+            hints.Add((parent, child));
+            return true;
+        }
+        using (var sender = Assert.IsType<IndexHints>(IndexHints.Open(GitDir.Volume, journal)))
+        {
+            sender.Publish(Parent, Child);
+            Assert.True(receiver.Changed);
+            Assert.False(other.Changed);
+            receiver.Sample(false, Visit);
+            Assert.Equal((Parent, Child), Assert.Single(hints));
+            Assert.False(receiver.Changed);
+            hints.Clear();
+            sender.Publish(Parent, Child + 2);
+            receiver.Sample(true, Visit);
+            Assert.Equal((Parent, Child + 2), Assert.Single(hints));
+        }
+        hints.Clear();
+        receiver.Sample(true, Visit);
+        Assert.Empty(hints);
+    }
+
     private static InitialUnlinks? Capture(Entry[] records,
         Func<UInt128, UInt128, long, bool>? confirm = null, FileIdentity? common = null,
         Func<JournalFence.Watermark?>? query = null, Clock? clock = null) =>

@@ -53,6 +53,8 @@ struct fastgit_listing {
 	HANDLE root;
 	volatile LONG by_name, unverified;
 	SRWLOCK progress_lock;
+	SRWLOCK background_io;
+	char reader_name[64];
 	int progress_failed;
 	struct tracked_entry *entries;
 	size_t alloc;
@@ -576,6 +578,56 @@ static void finish_traversal(struct fastgit_listing *scan, uint64_t fastgit_ns)
 	}
 }
 
+/* Only the lifetime of a handle matters. A terminated reader leaves no
+ * counter to repair. A helper acknowledges overlap by setting the event,
+ * but neither its presence nor its state is evidence about any path. */
+static void reader_name(char *name, size_t len, uint64_t volume)
+{
+	snprintf(name, len, "Local\\FastGit.scan.v1.%016" PRIX64, volume);
+}
+
+HANDLE fastgit_foreground_scan(uint64_t volume)
+{
+	char name[64];
+
+	if (!volume) {
+		/* A rebuild bypass has no reply. Use the directory Git is
+		 * scanning, never the possibly remote linked-worktree index. */
+		FILE_ID_INFO id;
+		int saved_errno = errno;
+		int ok = fastgit_index_parent_id(".", 1, &id, NULL);
+
+		errno = saved_errno;
+		if (!ok)
+			return NULL;
+		volume = id.VolumeSerialNumber;
+	}
+	reader_name(name, sizeof(name), volume);
+	return CreateEventA(NULL, TRUE, FALSE, name);
+}
+
+HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum)
+{
+	if (fastgit_rebuild_key) {
+		reader_name(scan->reader_name, sizeof(scan->reader_name), scan->view.volume);
+		return NULL;
+	}
+	/* Direct scans already have a filtered queue. With exact-name
+	 * FSCache the threads still cover the entire index, even on hits. */
+	if (scan && scan->use_fscache && scan->full_nr - scan->hits < minimum)
+		return NULL;
+	return fastgit_foreground_scan(scan ? scan->view.volume : 0);
+}
+
+void fastgit_end_foreground_scan(HANDLE reader)
+{
+	if (!reader)
+		return;
+	if (WaitForSingleObject(reader, 0) == WAIT_OBJECT_0)
+		trace2_data_intmax("fastgit", NULL, "scan/rebuild_yield", 1);
+	CloseHandle(reader);
+}
+
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload,
@@ -698,15 +750,8 @@ int fastgit_preload_uses_fscache(const struct fastgit_listing *scan)
 /* Each worker thread reports only its own completed, contiguous range.
  * Coalesce busy ranges up to one bounded frame. The final publication
  * includes all records and uses the original observation window. */
-unsigned int fastgit_progress_step(const struct fastgit_listing *scan)
-{
-	if (!fastgit_rebuild_key || !scan || scan->view.hit)
-		return 0;
-	return min(128u * 1024, max(16u * 1024, scan->nr / 32));
-}
-
-unsigned int fastgit_progress_preload(struct fastgit_listing *scan, unsigned int start,
-				      unsigned int end)
+static unsigned int progress_preload(struct fastgit_listing *scan, unsigned int start,
+				     unsigned int end)
 {
 	struct tracked_entry *batch;
 	unsigned int added = 0;
@@ -729,6 +774,59 @@ unsigned int fastgit_progress_preload(struct fastgit_listing *scan, unsigned int
 	ReleaseSRWLockExclusive(&scan->progress_lock);
 	errno = saved_errno;
 	return end;
+}
+
+void fastgit_end_rebuild_batch(struct fastgit_listing *scan, struct fastgit_rebuild_batch *batch)
+{
+	if (batch->limited)
+		ReleaseSRWLockExclusive(&scan->background_io);
+}
+
+/* Workers retain their disjoint ranges, local FSCache and publication
+ * cadence. Limit only their I/O, never the reader or the progress pipe.
+ * Size each batch by observed throughput: grow while several batches
+ * fit in one system clock tick, shrink when a batch spans a tick. */
+unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
+				   struct fastgit_rebuild_batch *batch, unsigned int pos)
+{
+	unsigned int step = min(128u * 1024, max(16u * 1024, scan->nr / 32));
+	HANDLE reader;
+
+	fastgit_end_rebuild_batch(scan, batch);
+	if (!batch->size) {
+		batch->size = 64;
+		batch->reported = pos;
+		batch->until_report = scan->view.hit ? UINT_MAX : step;
+	} else {
+		if (GetTickCount() == batch->started)
+			batch->size = min(step, batch->size * 2);
+		else
+			batch->size = max(1u, batch->size / 2);
+		if (!batch->until_report) {
+			batch->reported = progress_preload(scan, batch->reported, pos);
+			batch->until_report = step;
+		}
+	}
+	if (scan->reader_name[0]) {
+		/* Probe after taking the local gate. Workers queued behind a
+		 * reader's last batch can all resume as soon as it leaves. */
+		AcquireSRWLockExclusive(&scan->background_io);
+		reader = OpenEventA(EVENT_MODIFY_STATE, FALSE, scan->reader_name);
+		batch->limited = !!reader;
+		if (reader) {
+			SetEvent(reader);
+			CloseHandle(reader);
+		} else {
+			ReleaseSRWLockExclusive(&scan->background_io);
+		}
+	} else {
+		/* A serial worker needs publication checkpoints only. */
+		batch->size = step;
+	}
+	batch->started = GetTickCount();
+	batch->size = min(batch->size, batch->until_report);
+	batch->until_report -= batch->size;
+	return batch->size;
 }
 
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
@@ -846,9 +944,8 @@ void fastgit_end_serial(struct index_state *istate)
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count)
 {
-	unsigned int step = fastgit_progress_step(scan);
-	unsigned int next = step ? offset + step : UINT_MAX;
-	unsigned int reported = offset;
+	struct fastgit_rebuild_batch batch = { 0 };
+	unsigned int next = fastgit_rebuild_key ? offset : UINT_MAX;
 	struct cache_def cache = CACHE_DEF_INIT;
 	struct fastgit_lookup lookup = { 0 };
 	int checked = 0, local_fscache = 0;
@@ -858,10 +955,8 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 	if (count > scan->nr - offset)
 		count = scan->nr - offset;
 	for (unsigned int i = offset; i < offset + count; i++) {
-		if (i == next) {
-			reported = fastgit_progress_preload(scan, reported, i);
-			next += step;
-		}
+		if (i == next)
+			next += fastgit_rebuild_batch(scan, &batch, i);
 		/* Direct workers normally need no cache. Create a thread-local
 		 * one only when a pending name requires Git's spelling check. */
 		if (core_fscache && !local_fscache &&
@@ -872,6 +967,7 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 		}
 		checked += check_entry(scan, &cache, scan->entries + i, &lookup);
 	}
+	fastgit_end_rebuild_batch(scan, &batch);
 	if (local_fscache)
 		disable_fscache();
 	if (lookup.by_name)

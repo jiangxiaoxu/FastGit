@@ -52,15 +52,16 @@ internal sealed partial class ImportedDirectories
     }
 
     internal BoundaryPlan? RecoverBoundaries(JournalFence journal, string root,
-        HashSet<string> unmatched, bool deletion)
+        HashSet<string> unmatched, List<PathChange> paths, bool deletion)
     {
-        if (source != journal || batch != journal.Batch || journal.LinksChanged ||
-            !journal.Watches(root)) return null;
+        if (source != journal || batch != journal.Batch || !journal.Watches(root)) return null;
         var budget = readBudget;
         budget.Extend(busy: true);
         return CheckBoundaries(unmatched, deletion, journal.ResolveChild,
             new(journal.ConfirmedGone, journal.ConfirmLateParent, journal.CheckExterior,
-                ConfirmLateBatch), budget);
+                journal.LinksChanged ? ConfirmPhysicalBatch : ConfirmLateBatch,
+                journal.LinksChanged ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
+            budget);
     }
 
     internal BoundaryPlan? CheckBoundaries(HashSet<string> unmatched, bool deletion,
@@ -102,9 +103,21 @@ internal sealed partial class ImportedDirectories
                 roots.Add(id, path);
             }
         if (missing.Count != 0 || roots.Count == 0) return null;
+        Dictionary<UInt128, Entry>? links = null;
         foreach (var entry in records)
         {
-            if (budget.Expired || (entry.Reason & HardLink) != 0) return null;
+            if (budget.Expired) return null;
+            if ((entry.Reason & HardLink) != 0)
+            {
+                // Only a resolved exterior parent can contribute a link.
+                // Recheck every occurrence and live alias of these IDs
+                // once the local members are known.
+                if (!deletion || checks.Watch == null || entry.Reason != ClosedLink ||
+                    entry.Attributes != FileAttributes.Archive ||
+                    !locations.TryGetValue((entry.Parent, true), out var parent) ||
+                    parent != null) return null;
+                (links ??= []).TryAdd(entry.Child, default);
+            }
             if ((entry.Attributes & FileAttributes.Directory) != 0)
             {
                 // A moved ancestor could have changed the scope of even
@@ -120,6 +133,7 @@ internal sealed partial class ImportedDirectories
                 !Observation.IsMetadata(path))
                 roots.TryAdd(entry.Parent, path);
         }
+        if (checks.Watch != null && links == null) return null;
 
         // A new, surviving child directory may itself have children in
         // this batch. Include them even if the watch named that directory.
@@ -172,7 +186,7 @@ internal sealed partial class ImportedDirectories
             if (budget.Expired || nodes.TryGetValue(entry.Child, out var child) &&
                 child.Parent != entry.Parent) return null;
 
-        budget = budget.ForImport(roots.Count + nodes.Count);
+        budget = budget.ForImport(roots.Count + nodes.Count + (links?.Count ?? 0));
         if (exterior)
         {
             var outside = DeletedOutside(checks.Outside, budget, members);
@@ -212,6 +226,7 @@ internal sealed partial class ImportedDirectories
                 (roots.TryGetValue(id, out var known) ? name != known : !names.Add(name)))
                 return null;
         }
+        if (links != null && !CheckExteriorLinks(links, null, members, checks, budget)) return null;
         return !budget.Expired && checks.Confirm(members, budget) && !budget.Expired
             ? new(changes, unseen) : null;
 

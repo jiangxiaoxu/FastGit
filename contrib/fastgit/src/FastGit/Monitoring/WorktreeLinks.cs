@@ -16,71 +16,98 @@ internal static unsafe partial class WorktreeLinks
         SafeFileHandle file, List<PathChange> notifications, bool localOnly = false,
         JournalFence.ReadBudget budget = default)
     {
-        if (Path.GetPathRoot(root) is not { Length: 3 } || write.Parent == null ||
-            write.Child == 0 || write.ParentId == 0 || write.ParentId == write.Child ||
-            file.IsInvalid || FileIdentity.Inspect(file, out uint count) !=
-            FileIdentity.Links.Multiple || count is < 2 or > 64) return null;
+        if (write.Parent == null || write.ParentId == 0 || write.ParentId == write.Child)
+            return null;
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        if (!CheckNames(root, write.Child, file, budget, localOnly, names, null,
+                out var identity, out var count) ||
+            !notifications.TrueForAll(item =>
+                item.Kind == ChangeKind.Modified && names.Contains(item.Path)) ||
+            !names.Any(name => write.Parent.Length == 0 ? !name.Contains('/') :
+                name.LastIndexOf('/') == write.Parent.Length &&
+                name.StartsWith(write.Parent, StringComparison.Ordinal)) ||
+            FileIdentity.At(Path.Combine(root, write.Parent)) !=
+                new FileIdentity(identity.Volume, write.ParentId) ||
+            FileIdentity.Inspect(file, out uint final) != FileIdentity.Links.Multiple ||
+            final != count) return null;
+        return [.. names];
+    }
+
+    // An unlink can leave just the original exterior name. Verify it
+    // like every other alias and retain only the physical parent IDs.
+    internal static bool Outside(string root, UInt128 id, SafeFileHandle file,
+        HashSet<UInt128> parents, JournalFence.ReadBudget budget) =>
+        CheckNames(root, id, file, budget, false, null, parents, out _, out var count) &&
+        FileIdentity.Inspect(file, out uint final) != FileIdentity.Links.Unknown && final == count;
+
+    private static bool CheckNames(string root, UInt128 id, SafeFileHandle file,
+        JournalFence.ReadBudget budget, bool localOnly, HashSet<string>? names,
+        HashSet<UInt128>? exterior, out FileIdentity identity, out uint count)
+    {
+        identity = default;
+        count = 0;
+        if (Path.GetPathRoot(root) is not { Length: 3 } || id == 0 || file.IsInvalid)
+            return false;
+        var kind = FileIdentity.Inspect(file, out count);
+        if (count is 0 or > 64 || kind != FileIdentity.Links.Multiple && exterior == null)
+            return false;
         char* buffer = stackalloc char[Capacity];
         int size = GetFinalPathNameByHandleW(file, buffer, Capacity, 0);
-        if (size <= 7 || size >= Capacity) return null;
+        if (size <= 7 || size >= Capacity) return false;
         var canonical = new ReadOnlySpan<char>(buffer, size);
         if (!canonical.StartsWith(@"\\?\" + root[..3],
-            StringComparison.OrdinalIgnoreCase)) return null;
+            StringComparison.OrdinalIgnoreCase)) return false;
         string path = canonical[4..].ToString();
         string prefix = root[2..].TrimEnd('\\') + "\\";
         int length = Capacity;
         nint search = FindFirstFileNameW(path, 0, ref length, buffer);
-        if (search == -1) return null;
+        if (search == -1) return false;
         try
         {
-            var identity = FileIdentity.Read(file);
-            if (identity.Id != write.Child || FileIdentity.At(root)?.Volume != identity.Volume)
-                return null;
+            identity = FileIdentity.Read(file);
+            if (identity.Id != id || FileIdentity.At(root)?.Volume != identity.Volume)
+                return false;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var names = new HashSet<string>(StringComparer.Ordinal);
             do
             {
                 if (budget.Expired || seen.Count >= count || length is < 3 or > Capacity ||
-                    buffer[length - 1] != '\0') return null;
+                    buffer[length - 1] != '\0') return false;
                 var link = new ReadOnlySpan<char>(buffer, length - 1);
-                if (link[0] != '\\' || link.Contains('/')) return null;
+                if (link[0] != '\\' || link.Contains('/')) return false;
                 string full = string.Concat(path.AsSpan(0, 2), link);
-                if (!seen.Add(full)) return null;
+                if (!seen.Add(full)) return false;
                 bool local = link.StartsWith(prefix, StringComparison.Ordinal);
-                if (!local && (localOnly || link.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
-                    return null;
+                if (local ? exterior != null : localOnly ||
+                    link.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
                 string name = link[(local ? prefix.Length : 1)..].ToString().Replace('\\', '/');
-                if (!ValidName(name)) return null;
-                if (local) names.Add(name);
+                if (!ValidName(name)) return false;
+                if (local) names!.Add(name);
 
                 // Verify the full set, including external names. Only the
                 // relative worktree paths ever leave this method.
                 using var other = FileIdentity.OpenLink(full);
                 if (other.IsInvalid || FileIdentity.Read(other) != identity ||
-                    FileIdentity.Inspect(other, out uint actual) !=
-                    FileIdentity.Links.Multiple || actual != count) return null;
+                    FileIdentity.Inspect(other, out uint actual) != kind || actual != count)
+                    return false;
                 size = GetFinalPathNameByHandleW(other, buffer, Capacity, 0);
                 if (size <= 0 || size >= Capacity ||
                     !new ReadOnlySpan<char>(buffer, size).SequenceEqual(
-                        @"\\?\" + full)) return null;
+                        @"\\?\" + full)) return false;
+                if (exterior != null)
+                {
+                    if (Path.GetDirectoryName(full) is not { } parent ||
+                        FileIdentity.At(parent) is not { } folder || folder.Volume != identity.Volume ||
+                        folder.Id == 0) return false;
+                    exterior.Add(folder.Id);
+                }
                 length = Capacity;
             } while (FindNextFileNameW(search, ref length, buffer) != 0);
 
             const int handleEof = 38;
-            if (Marshal.GetLastPInvokeError() != handleEof || budget.Expired ||
-                seen.Count != count || !seen.Contains(path) ||
-                !notifications.TrueForAll(item =>
-                    item.Kind == ChangeKind.Modified && names.Contains(item.Path)) ||
-                !names.Any(name => write.Parent.Length == 0 ? !name.Contains('/') :
-                    name.LastIndexOf('/') == write.Parent.Length &&
-                    name.StartsWith(write.Parent, StringComparison.Ordinal)) ||
-                FileIdentity.At(Path.Combine(root, write.Parent)) !=
-                    new FileIdentity(identity.Volume, write.ParentId) ||
-                FileIdentity.Inspect(file, out uint final) !=
-                    FileIdentity.Links.Multiple || final != count) return null;
-            return [.. names];
+            return Marshal.GetLastPInvokeError() == handleEof && !budget.Expired &&
+                seen.Count == count && seen.Contains(path);
         }
-        catch (Win32Exception) { return null; }
+        catch (Win32Exception) { return false; }
         finally { FindClose(search); }
     }
 

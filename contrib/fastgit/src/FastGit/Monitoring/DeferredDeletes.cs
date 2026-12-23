@@ -6,8 +6,8 @@ namespace FastGit;
 
 // ReFS can remove the name of an open file long before the final handle
 // closes. The latter record has no parent. A link change alone cannot tell
-// us whether the last name was removed or another name was added. Require
-// the complete history of a new, single-directory file, including its birth.
+// us whether the last name was removed or another name was added. Start
+// at a verified single name or require the file's complete history.
 internal sealed partial class DeferredDeletes
 {
     internal static bool IsDetail(string? detail) => detail is
@@ -91,6 +91,7 @@ internal sealed partial class DeferredDeletes
         internal UInt128 Parent;
         internal int Step, PrefixBytes;
         internal WriteKind Kind;
+        internal bool Observed;
         private ReadOnlySpan<uint> Pattern => Kind switch
         {
             WriteKind.Reopened => ReopenedSequence,
@@ -101,13 +102,14 @@ internal sealed partial class DeferredDeletes
             WriteKind.Timestamped => TimestampedSequence,
             _ => Sequence
         };
-        internal bool Complete => Step == Pattern.Length;
+        internal bool Complete => Observed || Step == Pattern.Length;
         internal bool AwaitingClose => Step == Pattern.Length - 1;
 
         internal History Copy() => (History)MemberwiseClone();
 
         internal bool Record(long usn, UInt128 parent, uint reason, FileAttributes attributes)
         {
+            if (Observed) return false;
             if (Step == 0) Parent = parent;
             if (Step == 1 && reason == (Create | Close)) Kind = WriteKind.Reopened;
             if (Step == 1 && reason == (Create | Basic)) Kind = WriteKind.SparseCopy;
@@ -185,6 +187,7 @@ internal sealed partial class DeferredDeletes
         foreach (var file in files.Values)
         {
             file.Step = 0;
+            file.Observed = false;
             file.Kind = WriteKind.Original;
             file.Placed = file.Unlink = 0;
         }
@@ -357,7 +360,7 @@ internal sealed partial class DeferredDeletes
             {
                 if (closing != null && closing.files.TryGetValue(child, out var terminal))
                     file.Terminal = terminal.Terminal;
-                if (file.Step == 0 && reason != Create)
+                if (!file.Observed && file.Step == 0 && reason != Create)
                 {
                     MissingStart = true;
                     return false;
@@ -409,6 +412,35 @@ internal sealed partial class DeferredDeletes
         files.Count != 0 &&
         files.Values.All(file => file.Complete) && parents.All(outside);
 
+    internal bool RestoreIndexes(IndexObservations observed, JournalFence.Watermark end,
+        out long first)
+    {
+        first = end.Next;
+        foreach (var (id, file) in files)
+        {
+            if (!observed.Closed(id, file.Terminal, end, out var parent, out long unlink))
+            {
+                Rewind();
+                return false;
+            }
+            first = Math.Min(first, unlink);
+            file.Observed = true;
+            file.Parent = parent;
+            file.Unlink = unlink;
+            parents.Add(parent);
+        }
+        return files.Count != 0;
+    }
+
+    internal bool IsSuccessor(FileIdentity current, ulong volume) =>
+        current.Volume == volume && current.Id != 0 && !files.ContainsKey(current.Id) &&
+        !parents.Contains(current.Id);
+
+    internal void ForgetIndexes(IndexObservations observed)
+    {
+        foreach (var id in files.Keys) observed.Forget(id);
+    }
+
     // An older metadata unlink and a more recent index replacement
     // may close together. Each ID needs its own independent proof.
     internal bool KnownMetadata(FileIdentity parent, InitialUnlinks? initial,
@@ -443,19 +475,36 @@ internal sealed unsafe partial class JournalFence
         int maxHistory = budget.BeginHistory();
         var local = allowScoped ? deletes : null;
         List<(string Location, FileIdentity Id)>? batch = deletes.Count > 1 ? [] : null;
+        long historyBytes = 0;
+        bool witnessed = false;
+        if (indexObservations is { } observations &&
+            deletes.RestoreIndexes(observations, end, out long unlink))
+        {
+            witnessed = true;
+            if (!Confirm(Math.Min(start, unlink))) return false;
+            RecoveredDeletesFromMemory += deletes.Count;
+            return true;
+        }
         if (pending != null && deletes.Restore(pending, start, end, maxHistory))
         {
             if (!Confirm(pending.First)) return false;
             RecoveredDeletesFromMemory += deletes.Count;
             return true;
         }
-        ReadOnlySpan<int> distances = [512 * 1024, 4 * 1024 * 1024, maxHistory];
+        var began = budget.Elapsed;
+        Span<int> distances = [512 * 1024, 4 * 1024 * 1024, maxHistory, 0];
         long previous = -1;
-        foreach (int distance in distances)
+        for (int i = 0; i < distances.Length; i++)
         {
+            if (i == distances.Length - 1)
+            {
+                int estimate = budget.EstimateDeleteHistory(historyBytes, began, deletes.First - end.First);
+                if (estimate <= maxHistory) break;
+                distances[i] = maxHistory = estimate;
+            }
             // The drain can already span several lookback windows.
             // Only retry a missing birth if the next read reaches farther.
-            long first = deletes.ReplayStart(start, end, distance);
+            long first = deletes.ReplayStart(start, end, distances[i]);
             if (first == previous) continue;
             previous = first;
             deletes.Rewind();
@@ -513,6 +562,18 @@ internal sealed unsafe partial class JournalFence
         bool ConfirmParent(UInt128 id)
         {
             if (!InBudget()) return false;
+            if (witnessed)
+            {
+                var directory = new FileIdentity(indexObservations!.Volume, id);
+                if (IndexIn(directory) is not { } next ||
+                    !deletes.IsSuccessor(next, directory.Volume)) return false;
+                if (FileIdentity.At(_layout!.GitDir) == directory ||
+                    _layout.CommonDir != _layout.GitDir &&
+                    FileIdentity.At(_layout.CommonDir) == directory) return true;
+                // Another daemon can only suggest where to look. Its
+                // directory must be outside this watch and its inputs.
+                return ResolveDeleteParent(id, batch);
+            }
             if (indexUnlinks is { } observed && id == observed.Directory.Id &&
                 _layout != null && FileIdentity.At(_layout.GitDir) == observed.Directory &&
                 deletes.KnownMetadata(observed.Directory, initialUnlinks, end,
@@ -551,6 +612,7 @@ internal sealed unsafe partial class JournalFence
             {
                 if (!InBudget() || !ReadPage(_volume, end.Journal, position,
                     buffer.AsSpan(0, PageSize), out int size)) return false;
+                historyBytes += size - 8;
                 if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through))
                 {
                     if (!deletes.MissingStart)

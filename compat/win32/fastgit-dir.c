@@ -975,11 +975,12 @@ static void *prefetch_worker(void *arg)
  * which ones to visit and reads the ignore files during its own walk.
  * With no ticket, lend raw directory pages to this one walk only. */
 static struct fscache *prefetch_directories(struct index_state *istate, const struct pathspec *ps,
-					    struct fastgit_fill *fill, int refs)
+					    struct fastgit_fill *fill, const struct fastgit_view *view)
 {
 	struct prefetch_worker workers[16];
 	struct fscache_path *paths = NULL;
 	struct fscache *prefetch = NULL;
+	HANDLE reader;
 	const char *previous = "";
 	size_t alloc = 0, nr = 0, count, started = 0, attempted = 0, done = 0;
 	int preload = 1, saved_errno = errno;
@@ -1057,7 +1058,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	count = min(nr / 256, ARRAY_SIZE(workers));
 	/* Preserve the existing ReFS and full-status I/O budget. Broad
 	 * listing and scoped reads missed the native parallel preload. */
-	if (require_clean || refs || fastgit_rebuild_bypass)
+	if (require_clean || (view && view->refs) || fastgit_rebuild_bypass)
 		count = min(count, 4);
 	else
 		count = min(count, (size_t)online_cores());
@@ -1076,6 +1077,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	}
 	trace2_region_enter("fastgit", "directory-prefetch", istate->repo);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_candidates", nr);
+	reader = fastgit_foreground_scan(view ? view->volume : 0);
 	for (; started < count; started++) {
 		struct prefetch_worker *worker = workers + started;
 		size_t begin = nr * started / count;
@@ -1089,6 +1091,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	for (size_t i = 0; i < started; i++)
 		if (pthread_join(workers[i].thread, NULL))
 			die("unable to join directory prefetch");
+	fastgit_end_foreground_scan(reader);
 	for (size_t i = 0; i < started; i++)
 		done += fscache_accept_prefetch(prefetch, workers[i].batch, &attempted);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_workers", started);
@@ -1329,7 +1332,7 @@ reread:
 	    (dir->untracked ?
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
 	     !cache->view.hit || (cache->borrowed && !cache->names))) {
-		cache->prefetch = prefetch_directories(istate, ps, fill, cache->view.refs);
+		cache->prefetch = prefetch_directories(istate, ps, fill, &cache->view);
 		if (cache->listing)
 			dir->internal.fastgit_listing_prefetch = cache->prefetch;
 	}
@@ -1378,7 +1381,7 @@ native:
 		    ((fallback->query & FASTGIT_QUERY_LISTING) ||
 		     ((fallback->query & FASTGIT_QUERY_MATCHING) && ps->has_wildcard))) {
 			dir->internal.fastgit_listing_prefetch =
-				prefetch_directories(istate, ps, fallback, 0);
+				prefetch_directories(istate, ps, fallback, NULL);
 			if (fallback->prefetch_ns) {
 				fallback->flags |= FASTGIT_FILL_PREPARE;
 				fallback->prepare_ns = fallback->prefetch_ns;

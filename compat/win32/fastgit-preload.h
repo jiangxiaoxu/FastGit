@@ -13,6 +13,18 @@ struct fastgit_lookup {
 	unsigned int warm_len;
 };
 
+struct fastgit_rebuild_batch {
+	unsigned int size, reported, until_report;
+	DWORD started;
+	int limited;
+};
+
+HANDLE fastgit_foreground_scan(uint64_t volume);
+HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum);
+void fastgit_end_foreground_scan(HANDLE reader);
+unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
+				   struct fastgit_rebuild_batch *batch, unsigned int pos);
+void fastgit_end_rebuild_batch(struct fastgit_listing *scan, struct fastgit_rebuild_batch *batch);
 void fastgit_note_fsmonitor(struct index_state *istate, unsigned int pos);
 void fastgit_before_filter(void);
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
@@ -22,9 +34,6 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     struct fastgit_listing **borrowed);
 int fastgit_borrow_clean(const struct fastgit_listing *scan, unsigned int pos,
 			 const struct cache_entry *ce, struct fastgit_lookup *lookup);
-unsigned int fastgit_progress_step(const struct fastgit_listing *scan);
-unsigned int fastgit_progress_preload(struct fastgit_listing *scan, unsigned int start,
-				      unsigned int end);
 int fastgit_preload_uses_fscache(const struct fastgit_listing *scan);
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 			    const unsigned char id[16], struct fastgit_lookup *lookup);

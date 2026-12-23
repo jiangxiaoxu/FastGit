@@ -2,13 +2,11 @@ namespace FastGit;
 
 internal sealed partial class Repository
 {
-    private readonly string? idleSetting = Environment.GetEnvironmentVariable("FASTGIT_IDLE_TIMEOUT_MS");
-    private int lastIndexCount;
     private long openedAt, retryJournalAt, blockedAt;
     private bool warmJournal;
 
-    public int IdleTimeoutMs => DaemonProcess.IdleTimeout(idleSetting,
-        index?.Entries.Length ?? lastIndexCount);
+    public int IdleTimeoutMs { get; } = DaemonProcess.IdleTimeout(
+        Environment.GetEnvironmentVariable("FASTGIT_IDLE_TIMEOUT_MS"));
 
     public bool IsAttached(FileIdentity rootId) => watch == null
         ? FileIdentity.At(root) == rootId
@@ -34,7 +32,7 @@ internal sealed partial class Repository
     // directory queue. Every data kind sees the same invalidations.
     private enum WatchRead { Begin, Publish, Lookup, Writer, Prefetch, Background }
 
-    private bool Drain(WatchRead phase, int? pid = null)
+    private bool Drain(WatchRead phase, int? pid = null, CacheRequest? reader = null)
     {
         if (watch == null) return false;
         if (!watch.HasJournal && Environment.TickCount64 - openedAt >= Observation.WatchOnlyLifetimeMs)
@@ -72,7 +70,7 @@ internal sealed partial class Repository
                 blockedAt = now;
             }
             Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase, cleanBefore,
-                (changes.GapContext ?? new GapContext()) with { ClientPid = pid });
+                (changes.GapContext ?? new GapContext()) with { ClientPid = pid }, reader);
             return false;
         }
         bypassed &= ~Bypass.Probe;
@@ -112,14 +110,14 @@ internal sealed partial class Repository
     }
 
     private void Lost(string reason, string? detail, WatchRead phase, int? cleanBefore = null,
-        GapContext? context = null)
+        GapContext? context = null, CacheRequest? reader = null)
     {
         lastGap = ActivityEntry.SafeReason(reason);
         lastGapDetail = ActivityEntry.SafeGapDetail(detail);
         lastGapPhase = phase.ToString().ToLowerInvariant();
         overflows++;
         if (rebuild is { Active: false } && lastTracked is { } request)
-            rebuild.Queue(context?.ClientPid ?? 0, request, "monitoring gap");
+            rebuild.QueueGap(context?.ClientPid ?? 0, request, reader);
         Reset(lastGap ?? "watcher overflow", context ?? new(), cleanBefore);
     }
 

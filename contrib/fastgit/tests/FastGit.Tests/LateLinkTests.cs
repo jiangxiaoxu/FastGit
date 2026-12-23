@@ -96,7 +96,7 @@ public sealed partial class JournalFenceTests
             Gone = id => deleted && id == LinkedId,
             Watch = new(paths, (_, _) => ["cache/alias", "cache/item", "cache/third"]),
             Confirm = (members, _) => members.SetEquals([1, 2, 3, LinkedId, 12])
-        }, localLinks: true));
+        }, checkLinks: true));
         plan.Apply(paths, _ => Assert.Fail("The journal already withdrew each changed ID."));
         Assert.Contains(new("cache", ChangeKind.Removed), paths);
         Assert.Contains(new("late/1", ChangeKind.Modified), paths);
@@ -143,7 +143,7 @@ public sealed partial class JournalFenceTests
                 {
                     Watch = new(paths, (file, _) => file.Child == LinkedId ? links : null),
                     Confirm = (members, _) => members.SetEquals(expected)
-                }, localLinks: true);
+                }, checkLinks: true);
             var single = Assert.NotNull(Check(false));
             var siblings = Check(true);
             if (missing.Contains("cache"))
@@ -176,7 +176,7 @@ public sealed partial class JournalFenceTests
         var added = aliases.Select(name => new PathChange(name, ChangeKind.Added)).ToList();
         LateWritePlan? Check(string[]? names, List<PathChange> paths, bool ordinary = true) =>
             batch.CheckWrites(["late"], (file, _) => file.Child == 1 && ordinary ? "late/item" : null,
-                checks: LinkChecks with { Watch = new(paths, (_, _) => names) }, localLinks: true);
+                checks: LinkChecks with { Watch = new(paths, (_, _) => names) }, checkLinks: true);
 
         Assert.Null(Check(null, added));
         Assert.Equal(GapDetailCode.LateLinkIdentity, batch.LateWriteFailure);
@@ -204,7 +204,7 @@ public sealed partial class JournalFenceTests
     {
         static LateWritePlan? Check(ImportedDirectories batch, string? name = "cache/live",
             LateWriteChecks? checks = null) => batch.CheckWrites(["cache"], (_, _) => name,
-                checks: checks ?? LinkChecks, localLinks: true);
+                checks: checks ?? LinkChecks, checkLinks: true);
         var valid = LinkBatch();
         Assert.NotNull(Check(valid));
         foreach (string? path in new[] { null, "Cache/live", "other/new", "cache/sub/live", "cache/.gitignore" })
@@ -259,20 +259,20 @@ public sealed partial class JournalFenceTests
             Confirm = (members, _) => members.SetEquals([12, LinkedId, 22, 23, 24])
         };
         static string? Live(FileWrite file, bool _) => file.Child == 24 ? "cache/item" : null;
-        var plan = Assert.NotNull(batch.CheckWrites(["cache"], Live, checks: checks, localLinks: true));
+        var plan = Assert.NotNull(batch.CheckWrites(["cache"], Live, checks: checks, checkLinks: true));
         List<PathChange> paths = [];
         plan.Apply(paths, _ => Assert.Fail("The temporary IDs were already withdrawn."));
         Assert.Equal(new PathChange("cache", ChangeKind.Removed), Assert.Single(paths));
         foreach (UInt128 live in new UInt128[] { LinkedId, 22, 23 })
             Assert.Null(batch.CheckWrites(["cache"], Live,
-                checks: checks with { Gone = id => id != live }, localLinks: true));
+                checks: checks with { Gone = id => id != live }, checkLinks: true));
         var clock = new TestClock();
         var budget = new ReadBudget(clock);
         budget.Extend();
         Assert.Null(batch.CheckWrites(["cache"], Live, budget, checks with
         {
             Confirm = (_, _) => { clock.Milliseconds = 100; return true; }
-        }, localLinks: true));
+        }, checkLinks: true));
         Assert.Equal(GapDetailCode.LateWriteTimeLimit, batch.LateWriteFailure);
     }
 
@@ -297,7 +297,7 @@ public sealed partial class JournalFenceTests
             (file, _) => file.Parent + "/" + file.Child, checks: LinkChecks with
             {
                 Confirm = (members, _) => members.SetEquals([1, 2, 12, LinkedId, 23])
-            }, localLinks: true);
+            }, checkLinks: true);
         Assert.NotNull(Check(Sample(LinkReasons, 1)));
         Assert.Null(Check(Sample([0x100, 0x80000102, 0x102, LinkClose, LinkClose], 1)));
         Assert.Null(Check(Sample([0x100, 0x102, 0x80000102], 1)));
@@ -331,7 +331,7 @@ public sealed partial class JournalFenceTests
             LateWritePlan? Check() => batch.CheckWrites(["cache"], journal.ResolveChild,
                 checks: new(journal.ConfirmedGone, journal.ConfirmLateParent,
                     journal.CheckExterior, (ids, _) => ids.SetEquals([parent.Value, child])),
-                localLinks: true);
+                checkLinks: true);
 
             Assert.NotEqual(0, CreateHardLinkW(local, file, 0));
             Assert.NotEqual(0, CreateHardLinkW(outside, file, 0));

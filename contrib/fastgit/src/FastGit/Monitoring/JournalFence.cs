@@ -255,10 +255,27 @@ internal sealed unsafe partial class JournalFence : IDisposable
             children < ProbeMs && clock.GetElapsedTime(started) <
                 TimeSpan.FromMilliseconds(ProbeMs - children);
 
+        internal readonly bool CanSampleIndex => Elapsed < TimeSpan.FromMilliseconds(ProbeMs);
+
         public int BeginHistory()
         {
             Extend(busy: true);
             return limitMs >= LargeReadMs ? MaxHistoryBytes : MaxHistoryBytes / 2;
+        }
+
+        // One last lookback can fit on a fast volume. Estimate it from
+        // the bytes actually returned so far and the same running clock,
+        // leaving the cost of the initial drain for parent/suffix checks.
+        internal readonly int EstimateDeleteHistory(long bytes, TimeSpan began, long available)
+        {
+            if (!largeRead || limitMs < LargeReadMs || available <= MaxHistoryBytes ||
+                bytes <= 0) return 0;
+            var now = Elapsed;
+            long spent = (now - began).Ticks;
+            long left = (TimeSpan.FromMilliseconds(limitMs) - now - began).Ticks;
+            if (spent <= 0 || left <= 0) return 0;
+            return (int)Math.Min(Math.Min(available, int.MaxValue - 1024 * 1024),
+                (double)bytes * left / spent);
         }
 
         // The deadline bounds ordinary growth. For larger arrays, leave
@@ -512,6 +529,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
     public void Dispose()
     {
         TakeJournalCache()?.Dispose();
+        indexHints?.Dispose();
+        indexHints = null;
         _volume.Dispose();
     }
 
@@ -545,7 +564,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         // A writer or :path probe has less time than a foreground scan.
         // Decline a probe without consuming any part of the interval.
         // A later read must cover the original cursor.
-        var saved = (_cursor, pendingDeletes, pendingNtfs, ntfsDestination);
+        var saved = (_cursor, pendingDeletes, pendingNtfs, ntfsDestination, indexObservations);
         var outcome = DrainOutcome.Lost;
         LastRead = null;
         try
@@ -559,7 +578,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (!largeRead) result = result.ForProbe();
             outcome = result.Outcome;
             if (outcome == DrainOutcome.Deferred)
-                (_cursor, pendingDeletes, pendingNtfs, ntfsDestination) = saved;
+                (_cursor, pendingDeletes, pendingNtfs, ntfsDestination, indexObservations) = saved;
             return lastRead = result;
         }
         finally
@@ -569,6 +588,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 pendingNtfs = null;
                 ntfsDestination = null;
+                indexObservations = null;
             }
         }
     }
@@ -606,6 +626,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (start.Next == end.Next)
         {
             pendingDeletes = pending;
+            if (largeRead && (indexObservations?.Refresh == true || indexHints?.Changed == true))
+                SampleIndexes(end, new(clock));
             return DrainResult.Complete;
         }
 
@@ -626,6 +648,15 @@ internal sealed unsafe partial class JournalFence : IDisposable
             {
                 budget.Extend();
                 pending = pending.CopyExcept();
+            }
+            if (!largeRead && indexObservations != null)
+            {
+                indexObservations = indexObservations.Copy();
+                if (!budget.CanSampleIndex)
+                {
+                    budget.Extend();
+                    return Lost(GapReason.TimeLimit);
+                }
             }
             var changed = new List<string>();
             long position = start.Next;
@@ -697,6 +728,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 progress.Resolve += budget.Elapsed - resolution;
                 if (result.Outcome == DrainOutcome.Complete)
                 {
+                    if (indexObservations?.Advance(start, consumed) == false)
+                        indexObservations = null;
                     var importBudget = budget;
                     if (deferred != null)
                     {
@@ -715,6 +748,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             files.ScopedDeletes = scopes;
                         }
                         RecoveredDeletes += deferred.Count;
+                        if (indexObservations != null) deferred.ForgetIndexes(indexObservations);
                         pending = pending?.CopyExcept(deferred);
                     }
                     // Defer costly identity lookups before either the
@@ -723,8 +757,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     else if (!largeRead && capture != null && (files.UnsafeDirectory
                         ? CanCheckImport(capture) && capture.NeedsFullRead(budget)
                         : changed.Count != 0 && VolumeFormat == "ReFS" &&
-                            (files.UnmatchedTree != null || capture.NeedsFullCloseRead(budget)) &&
-                            CanCheckImport(capture)))
+                            (files.UnmatchedTree != null ||
+                             capture.NeedsFullCloseRead(budget) && CanCheckImport(capture))))
                         return DrainResult.Deferred;
                     _cursor = consumed;
                     if (pending != null && pending.First >= consumed.First)
@@ -740,6 +774,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     ntfsDestination = ntfs.Verified ?? ntfsDestination;
                     NtfsUnlinks += ntfs.Unlinks;
                     NtfsUnlinksFromHistory += ntfs.FromHistory;
+                    if (largeRead) SampleIndexes(consumed, budget);
                     return DrainResult.Complete;
                 }
                 // ReFS can report ERROR_INVALID_PARAMETER for a parent
@@ -947,10 +982,17 @@ internal sealed unsafe partial class JournalFence : IDisposable
             }
             if (GapDetail != null)
             {
-                if (budget.Expired) return Lost(GapReason.TimeLimit);
+                // A folded tree and independent exterior links can share
+                // one physical boundary proof after the watch drains.
+                // Neither can supply a missing deletion or directory move.
                 if (capture == null || deferred != null || probe || files.UnsafeDirectory ||
-                    LinksChanged || GapDetail == GapDetailCode.MixedSuffix)
-                    return Lost(GapReason.DeletedDirectory);
+                    LinksChanged && (candidate != null || files.LinkParents != null) ||
+                    GapDetail == GapDetailCode.MixedSuffix)
+                    return Lost(budget.Expired ? GapReason.TimeLimit : GapReason.DeletedDirectory);
+                // A probe may run out of time before the boundary proof.
+                // A link in the batch alone is not conflicting evidence.
+                if (budget.Expired && !(LinksChanged && GapDetail == GapDetailCode.MixedCapture))
+                    return Lost(GapReason.TimeLimit);
                 files.UnmatchedTree = GapDetail;
                 GapDetail = null;
             }
@@ -1107,8 +1149,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
             int size = RecordSize(data, previous, next, out long usn, out bool extended);
             if (size == 0) return false;
             budget.Records++;
-            if (usn == previous && data.Length != firstLength ||
-                ReadUInt16LittleEndian(data[6..]) != 0)
+            bool invalid = usn == previous && data.Length != firstLength ||
+                ReadUInt16LittleEndian(data[6..]) != 0;
+            if (invalid)
                 source?.capture?.RejectIncompleteJournal();
             previous = usn;
             var id = ReadId(data[(extended ? 24 : 16)..], extended);
@@ -1118,6 +1161,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             var attrs = (FileAttributes)ReadUInt32LittleEndian(
                 data[(offset + 12)..]);
             bool directory = (attrs & FileAttributes.Directory) != 0;
+            source?.indexObservations?.Observe(usn, child.Value, id.Value, reason,
+                ReadUInt32LittleEndian(data[(offset + 4)..]), attrs, extended && !invalid);
             source?.writes?.Observe(id, child.Value, reason, attrs);
             if (source?.pendingNtfs is { } saved &&
                 saved.Conflicts(id.Value, child.Value, usn, reason))

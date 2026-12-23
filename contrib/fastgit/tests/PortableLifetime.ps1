@@ -248,7 +248,7 @@ try {
 	$null = Invoke-Program $git @('fastgit', 'start') $repo $longProfile
 	$idle = Get-WorktreeStats $repo
 	if (!$idle.running -or $idle.watching -or $idle.indexPath -or
-		$idle.idleTimeoutMs -ne 1800000 -or $idle.idleEvictions -ne 0 -or
+		$idle.idleTimeoutMs -ne 0 -or $idle.idleEvictions -ne 0 -or
 		$idle.hits -or $idle.misses -or $idle.baselineStarts -or $idle.generation -or
 		$idle.indexEntries -or $idle.cleanEntries -or $idle.directoryViews) {
 		$info = $idle | ConvertTo-Json -Compress
@@ -274,6 +274,9 @@ try {
 
 	# Unrelated volume activity must not make every lookup scan the tree.
 	$initial = Get-WorktreeStats $repo
+	if ($initial.idleTimeoutMs -ne 0 -or $initial.idleEvictions -ne 0) {
+		throw "Loading the index enabled idle eviction. $initial"
+	}
 	if ($initial.journal) {
 		Write-VolumeStats 'before volume load' $initial
 		$noise = Get-TestWorktree 'outside'
@@ -341,12 +344,19 @@ try {
 		throw 'Linked worktrees must have independent daemons'
 	}
 	Test-IdleEviction $linked $other.Id $timeout
+	# The default service stays warm while the linked worktree expires.
+	$retained = Get-WorktreeStats $repo
+	if (!$retained.watching -or $retained.pid -ne $first.Id -or
+		$retained.idleTimeoutMs -ne 0 -or $retained.idleEvictions -ne 0 -or
+		$retained.indexEntries -ne 1) {
+		throw "Unexpected eviction in the original worktree. $retained"
+	}
 	[Directory]::Delete($linked, $true)
 	if (!$other.WaitForExit(10000) -or $first.HasExited) {
 		throw 'Deleting a linked worktree must retire only its daemon'
 	}
 
-	# Swap two directories without waiting for the next idle check.
+	# Replacing the directory must retire a daemon even without an idle timeout.
 	[Directory]::Move($repo, $moved)
 	[Directory]::Move($ready, $repo)
 	$result = Invoke-Program $git $query $repo $isolated

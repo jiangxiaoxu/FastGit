@@ -148,6 +148,35 @@ public sealed class RebuildTests
         });
 
     [Fact]
+    public void GapRecordsTheCurrentReaderIndependentlyOfTheSavedPlan() =>
+        RepositoryFixture.WithIndex((_, view) =>
+        {
+            var events = new List<ActivityEntry>();
+            using var job = new Service.Rebuild(Guid.NewGuid().ToString("N"), log: events.Add);
+            var plan = Tracked(view) with { Command = 1 };
+            Check(plan with { Command = 3 }, "diff");
+            Check(view with { Kind = CacheKind.Seed, Key = [] }, "ls-files");
+            Check(view, null);
+            Check(null, null);
+
+            void Check(CacheRequest? reader, string? name)
+            {
+                events.Clear();
+                job.QueueGap(reader == null ? 0 : Environment.ProcessId, plan, reader);
+                Assert.Equal("queued", Assert.Single(events).Reason);
+                job.Cancel();
+                Assert.Equal("cancelled", events[^1].Reason);
+                Assert.All(events, row =>
+                {
+                    Assert.Equal("monitoring gap", row.Trigger);
+                    Assert.Equal("tracked", row.TriggerKind);
+                    Assert.Equal("all", row.TriggerPlan);
+                    Assert.Equal(name, row.TriggerCommand);
+                });
+            }
+        });
+
+    [Fact]
     public void ColdStartReservesOneSlotUntilTheDaemonTakesOver() =>
         RepositoryFixture.WithIndex((unused, view) =>
         {

@@ -11,9 +11,9 @@ internal static unsafe partial class DaemonProcess
     private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint CreateNoWindow = 0x08000000;
 
-    internal static int IdleTimeout(string? value, int entries) =>
+    internal static int IdleTimeout(string? value) =>
         int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture,
-            out int ms) ? ms : (entries > 4096 ? 120 : 30) * 60 * 1000;
+            out int ms) ? ms : 0;
 
     // Only request a priority class when explicitly configured. Without
     // a flag, Windows can inherit BelowNormal or Idle from the caller.

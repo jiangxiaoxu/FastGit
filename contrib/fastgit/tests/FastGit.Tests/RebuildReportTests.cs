@@ -8,6 +8,23 @@ public sealed class RebuildReportTests
 		JsonDocument.Parse(ActivityReport.Format(lines, lines.Length, true).Output);
 
 	[Fact]
+	public void GapKeepsTheInitiatingCommandWhenNoForegroundSampleArrives()
+	{
+		using var doc = Report([
+			"""{"kind":"rebuild","command":"watch","reason":"queued","rebuildId":8,"trigger":"monitoring gap","triggerCommand":"diff","triggerPlan":"all"}""",
+			"""{"kind":"rebuild","command":"watch","reason":"started","rebuildId":8,"ownerExitCode":-1073741819}""",
+			"""{"kind":"rebuild","command":"watch","reason":"cancelled","rebuildId":8,"ownerExitCode":-1073741819,"workerExitCode":-1,"rebuildDetail":"index unavailable"}"""
+		]);
+		var jobs = doc.RootElement.GetProperty("rebuilds");
+		Assert.Equal(1, jobs.GetProperty("tasks").GetInt32());
+		var outcome = Assert.Single(jobs.GetProperty("outcomes").EnumerateArray());
+		Assert.Equal("diff", outcome.GetProperty("triggerCommand").GetString());
+		Assert.Equal("all", outcome.GetProperty("triggerPlan").GetString());
+		Assert.Equal(-1073741819, outcome.GetProperty("ownerExitCode").GetInt32());
+		Assert.Equal(-1, outcome.GetProperty("workerExitCode").GetInt32());
+	}
+
+	[Fact]
 	public void SeparatesVersionsAndCountsOnlyObservedProgressAndTrackedReuse()
 	{
 		const string end = """

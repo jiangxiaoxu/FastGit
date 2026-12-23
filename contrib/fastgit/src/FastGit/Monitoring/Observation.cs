@@ -328,10 +328,14 @@ internal sealed class Observation : IDisposable
         if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
             VolumeFormat == "ReFS" && edits.Rotation == null && !edits.UnsafeDirectory &&
             edits.LinkParents == null && edits.ScopedDeletes == null &&
-            imports?.RecoverBoundaries(journal!, layout.Root, parents,
+            (edits.UnmatchedTree != null || journal is { LinksChanged: false }) &&
+            imports?.RecoverBoundaries(journal!, layout.Root, parents, paths,
                 deleted != null || edits.UnmatchedTree != null) is { } boundary)
         {
             boundary.Apply(paths, ObserveFile);
+            // An exterior link may have lost an earlier local name.
+            // ParsePage withdrew its ID. Retire every directory view too.
+            rules |= journal!.LinksChanged;
             // A different sibling can be the only notification for a
             // change to a rule or nested repository. Keep the same relist
             // obligation as the precise deletion path.

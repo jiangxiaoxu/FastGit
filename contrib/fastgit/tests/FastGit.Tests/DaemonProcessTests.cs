@@ -17,20 +17,17 @@ public sealed class DaemonProcessTests
     }
 
     [Theory]
-    [InlineData(null, 1800000, 7200000)]
-    [InlineData("", 1800000, 7200000)]
-    [InlineData("-1", 1800000, 7200000)]
-    [InlineData("2147483648", 1800000, 7200000)]
-    [InlineData("0", 0, 0)]
-    [InlineData("12000", 12000, 12000)]
-    [InlineData("1800000", 1800000, 1800000)]
-    [InlineData("2147483647", int.MaxValue, int.MaxValue)]
-    public void IdleTimeoutUsesNonNegativeMilliseconds(string? value,
-        int small, int large)
-    {
-        Assert.Equal(small, DaemonProcess.IdleTimeout(value, 4096));
-        Assert.Equal(large, DaemonProcess.IdleTimeout(value, 4097));
-    }
+    [InlineData(null, 0)]
+    [InlineData("", 0)]
+    [InlineData("invalid", 0)]
+    [InlineData("-1", 0)]
+    [InlineData("2147483648", 0)]
+    [InlineData("0", 0)]
+    [InlineData("1", 1)]
+    [InlineData("12000", 12000)]
+    [InlineData("2147483647", int.MaxValue)]
+    public void IdleEvictionRequiresAnExplicitPositiveTimeout(string? value, int expected) =>
+        Assert.Equal(expected, DaemonProcess.IdleTimeout(value));
 
     [Theory]
     [InlineData(null)]

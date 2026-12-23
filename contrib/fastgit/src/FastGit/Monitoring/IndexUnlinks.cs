@@ -49,17 +49,71 @@ internal sealed class IndexUnlinks(FileIdentity directory)
 internal sealed unsafe partial class JournalFence
 {
     private IndexUnlinks? indexUnlinks;
+    private IndexObservations? indexObservations;
+    private IndexHints? indexHints;
 
     internal void RecordIndex(FileIdentity file)
     {
-        // Sample the cursor before reopening the exact name. A later
-        // rename, write or second link disqualifies this observation.
+        // The original creation-based proof binds placement to the
+        // pre-open mark. The live proof also takes a post-inspection mark.
         if (_layout == null || _cursor is not { } start ||
             Query(_volume) is not { } mark || !mark.Covers(start) ||
             FileIdentity.At(_layout.GitDir) is not { } parent ||
-            parent.Volume != file.Volume || IndexUnlinks.SingleFile(_layout.IndexPath) != file)
+            parent.Volume != file.Volume || IndexUnlinks.SingleFile(_layout.IndexPath) != file ||
+            FileIdentity.At(Path.GetDirectoryName(_layout.IndexPath)!) != parent)
             return;
         if (indexUnlinks?.Directory != parent) indexUnlinks = new(parent);
         indexUnlinks.Remember(file, mark);
+        indexObservations ??= new(parent.Volume, start);
+        indexHints ??= IndexHints.Open(parent.Volume, start.Journal);
+        indexHints?.Publish(parent.Id, file.Id);
+        SampleIndexes(mark, new(TimeProvider.System), file);
+    }
+
+    // Reopen the corresponding default index name under the actual
+    // directory handle. Verify both IDs locally before keeping anything.
+    private FileIdentity? IndexIn(FileIdentity directory)
+    {
+        if (_layout == null) return null;
+        using var folder = OpenById(directory.Id, true);
+        Span<char> path = stackalloc char[4096];
+        int length = ReadPath(folder, path);
+        if (length < 7 || !path[..length].StartsWith(_root.AsSpan(0, 6),
+            StringComparison.OrdinalIgnoreCase)) return null;
+        string location = path[..length].ToString();
+        return FileIdentity.At(location) == directory
+            ? IndexUnlinks.SingleFile(Path.Combine(location, Path.GetFileName(_layout.IndexPath)))
+            : null;
+    }
+
+    private void SampleIndexes(Watermark mark, ReadBudget budget, FileIdentity? loaded = null)
+    {
+        if (indexObservations is not { } observed || indexUnlinks is not { } own) return;
+        bool refresh = observed.Refresh;
+        List<(FileIdentity Directory, FileIdentity Index)>? peers = null;
+        if ((refresh || indexHints?.Changed == true) && budget.CanSampleIndex)
+        {
+            observed.Refreshed();
+            if (loaded == null && refresh && FileIdentity.At(_layout!.GitDir) == own.Directory)
+                loaded = IndexIn(own.Directory);
+            HashSet<UInt128>? visited = null;
+            indexHints?.Sample(refresh, (parent, child) =>
+            {
+                if (!budget.CanSampleIndex) return false;
+                if (parent == own.Directory.Id || !(visited ??= []).Add(parent)) return true;
+                var directory = new FileIdentity(own.Directory.Volume, parent);
+                if (IndexIn(directory) is { } index && index.Id == child)
+                    (peers ??= []).Add((directory, index));
+                return true;
+            });
+        }
+        // A link may have been removed just before we counted names.
+        // Require the actual loss to follow the single-name sample. Any
+        // racing event for that ID is a veto in the next active drain.
+        if (loaded == null && peers == null ||
+            Query(_volume) is not { } after || !after.Covers(mark)) return;
+        if (loaded != null) observed.Remember(own.Directory, loaded.Value, after);
+        if (peers != null)
+            foreach (var (directory, index) in peers) observed.Remember(directory, index, after);
     }
 }

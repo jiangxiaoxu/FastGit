@@ -7,7 +7,8 @@ internal sealed partial class ImportedDirectories
     private const uint HardLink = 0x10000, ClosedLink = HardLink | Close;
     private enum LinkStep : byte { None, Created, Written, Closed, Linked, Deleted }
     internal readonly record struct LinkWatch(List<PathChange> Paths,
-        Func<FileWrite, ReadBudget, string[]?> Resolve);
+        Func<FileWrite, ReadBudget, string[]?> Resolve,
+        Func<UInt128, HashSet<UInt128>, ReadBudget, bool>? Outside = null);
 
     // ReFS can report the name that survived a link operation, even if
     // another directory received the notification. Collect all affected
@@ -15,28 +16,40 @@ internal sealed partial class ImportedDirectories
     // The caller must confirm the combined IDs against input anchors and
     // the journal suffix, retire these parents, and discard directory views.
     internal bool CheckLateLinks(HashSet<UInt128> members, HashSet<string> parents,
-        Func<FileWrite, bool, string?> resolveChild, LateWriteChecks checks, ReadBudget budget)
+        Func<FileWrite, bool, string?> resolveChild, LateWriteChecks checks, ReadBudget budget,
+        IReadOnlySet<UInt128>? folded = null)
     {
         if (incompleteJournal || !ReadBudget.CanGrow((long)records.Count * 160)) return false;
         LateWriteFailure = GapDetailCode.LateLinkHistory;
         var linked = new Dictionary<UInt128, FileWrite>();
+        Dictionary<UInt128, Entry>? exterior = null;
         foreach (var entry in records)
         {
             if (budget.Expired) return false;
             if ((entry.Reason & HardLink) == 0) continue;
             if (entry.Reason != ClosedLink || entry.Attributes != FileAttributes.Archive ||
-                !locations.TryGetValue((entry.Parent, true), out var parent) ||
-                parent == null || !RepositoryLayout.OrdinaryPath(parent)) return false;
+                !locations.TryGetValue((entry.Parent, true), out var parent) &&
+                folded?.Contains(entry.Parent) != true) return false;
+            if (parent == null)
+            {
+                (exterior ??= []).TryAdd(entry.Child, default);
+                continue;
+            }
+            if (!RepositoryLayout.OrdinaryPath(parent)) return false;
             if (linked.TryAdd(entry.Parent, new(parent, entry.Child, entry.Parent, true)) &&
                 (!members.Add(entry.Parent) || !parents.Add(parent))) return false;
         }
-        if (linked.Count == 0) return false;
+        if (linked.Count == 0 && exterior == null) return false;
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var parent in locations.Values)
             if (budget.Expired || parent != null && !names.Add(parent)) return false;
         if (collapsed != null)
             foreach (var parent in collapsed.Values)
                 if (budget.Expired || parent != null && !names.Add(parent)) return false;
+        if (exterior != null &&
+            !CheckExteriorLinks(exterior, folded, members, checks, budget)) return false;
+        if (linked.Count == 0) return !budget.Expired;
+        LateWriteFailure = GapDetailCode.LateLinkHistory;
 
         // Other files can interleave freely. Keep each ID's complete
         // create/write/close sequence and reject any use after deletion.

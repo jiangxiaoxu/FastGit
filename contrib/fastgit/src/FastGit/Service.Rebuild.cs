@@ -170,11 +170,14 @@ internal static partial class Service
         }
 
         internal void Queue(int pid, CacheRequest query, string cause = "cold cache") =>
-            Queue(query.Root, pid, query, cause);
+            Queue(query.Root, pid, query, cause, query);
 
-        internal void Queue(string worktree) => Queue(worktree, 0, null, "manual");
+        internal void QueueGap(int pid, CacheRequest plan, CacheRequest? reader) =>
+            Queue(plan.Root, pid, plan, "monitoring gap", reader);
 
-        private void Queue(string worktree, int pid, CacheRequest? query, string cause)
+        internal void Queue(string worktree) => Queue(worktree, 0, null, "manual", null);
+
+        private void Queue(string worktree, int pid, CacheRequest? query, string cause, CacheRequest? reader)
         {
             if (Active) return;
             var now = DateTime.UtcNow;
@@ -186,10 +189,15 @@ internal static partial class Service
             triggerKind = query == null ? "manual" : query.Kind == CacheKind.Seed ? "seed" : "tracked";
             triggerPlan = query == null ? "configured" : query.Kind == CacheKind.Seed ? "index only" :
                 query.Key[10] switch { 0 => "tracked only", 1 => "normal", 2 => "all", _ => null };
-            // A gap can reuse an earlier reader's plan without that
-            // reader being the process which observed the gap.
-            triggerCommand = query == null || cause == "monitoring gap" ? null :
-                query.Kind == CacheKind.Seed ? "ls-files" : ForegroundSamples.CommandName(query.Command);
+            // Record the caller before waiting for its exit. A gap can
+            // reuse a different reader's plan, even when the caller dies
+            // without sending a final foreground sample.
+            triggerCommand = reader?.Kind switch
+            {
+                CacheKind.Tracked => ForegroundSamples.CommandName(reader.Command),
+                CacheKind.Seed => "ls-files",
+                _ => null
+            };
             firstVerifiedMs = null;
             ownerExitCode = null;
             progressBatches = 0;

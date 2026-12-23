@@ -44,11 +44,12 @@ internal sealed partial class ImportedDirectories
         }
         var budget = readBudget;
         budget.Extend(busy: true);
-        bool localLinks = !journal.CanCheckImport(this);
+        bool checkLinks = !journal.CanCheckImport(this);
         return CheckWrites(unmatched, journal.ResolveChild, budget,
             new(journal.ConfirmedGone, journal.ConfirmLateParent, journal.CheckExterior,
-                localLinks ? ConfirmPhysicalBatch : ConfirmLateBatch,
-                localLinks ? new(paths, journal.ResolveLocalLinks) : null), localLinks);
+                checkLinks ? ConfirmPhysicalBatch : ConfirmLateBatch,
+                checkLinks ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
+            checkLinks);
     }
 
     internal readonly record struct LateChild(FileWrite File, bool Directory, uint Reason, int First);
@@ -116,11 +117,11 @@ internal sealed partial class ImportedDirectories
     // Recover every child of every missing parent from this one batch.
     internal LateWritePlan? CheckWrites(HashSet<string> unmatched,
         Func<FileWrite, bool, string?> resolveChild, ReadBudget budget = default,
-        LateWriteChecks? checks = null, bool localLinks = false)
+        LateWriteChecks? checks = null, bool checkLinks = false)
     {
         // Keep the failing stage, never the names or IDs of journal entries.
         LateWriteFailure = GapDetailCode.LateWriteCapture;
-        var plan = BuildWritePlan(unmatched, resolveChild, ref budget, checks, localLinks);
+        var plan = BuildWritePlan(unmatched, resolveChild, ref budget, checks, checkLinks);
         if (plan != null) LateWriteFailure = null;
         else if (budget.Expired)
         {
@@ -132,7 +133,7 @@ internal sealed partial class ImportedDirectories
 
     private LateWritePlan? BuildWritePlan(HashSet<string> unmatched,
         Func<FileWrite, bool, string?> resolveChild, ref ReadBudget budget,
-        LateWriteChecks? checks, bool localLinks)
+        LateWriteChecks? checks, bool checkLinks)
     {
         if (incompleteJournal || unmatched.Count == 0 ||
             !ReadBudget.CanGrow((long)records.Count * 160)) return null;
@@ -143,8 +144,8 @@ internal sealed partial class ImportedDirectories
             (exterior = DeletedOutside(checks.Value.Outside, budget)) == null)) return null;
         HashSet<UInt128>? linkMembers = null;
         HashSet<string>? links = null;
-        if (localLinks && (checks == null || !CheckLateLinks(linkMembers = [],
-            links = new(StringComparer.Ordinal), resolveChild, checks.Value, budget))) return null;
+        if (checkLinks && (checks == null || !CheckLateLinks(linkMembers = [],
+            links = new(StringComparer.Ordinal), resolveChild, checks.Value, budget, exterior))) return null;
         LateWriteFailure = GapDetailCode.LateWriteHistory;
         if (linkMembers != null && exterior?.Overlaps(linkMembers) == true) return null;
         Dictionary<UInt128, Temporary?>? scopes = null;
