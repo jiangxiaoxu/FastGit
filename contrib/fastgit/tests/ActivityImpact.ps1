@@ -215,16 +215,17 @@ try {
 
 	@'
 {"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetchDetail":"changed","prefetched":8,"prefetchUnused":8}
-{"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetchDetail":"scoped change","prefetched":8,"prefetchUnused":3}
+{"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetchDetail":"scoped change","listingsDetail":"scoped reuse and retry","prefetched":8,"prefetchUnused":3}
 {"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetchDetail":"watch error"}
 {"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetched":8,"prefetchUnused":0}
-{"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetchDetail":"private"}
+{"version":"0.5.31","kind":"foreground","command":"ls-files","directoryQuery":"ls-files","directoryFallback":"rebuild","prefetchDetail":"private","listingsDetail":"private"}
 '@ | Set-Content -LiteralPath $raw
 	$groups = (& $measure -Path $raw | ConvertFrom-Json).groups[0].foregroundDirectories
 	$plain, $changed, $scoped, $failed = $groups
 	if ($groups.Count -ne 4 -or $null -ne $plain.prefetchDetail -or $plain.samples -ne 2 -or $plain.prefetchUsed -ne 8 -or
 		$changed.prefetchDetail -ne 'changed' -or $changed.prefetchUsed -ne 0 -or
 		$scoped.prefetchDetail -ne 'scoped change' -or $scoped.prefetchUsed -ne 5 -or
+		$scoped.listingsDetail -ne 'scoped reuse and retry' -or $null -ne $plain.listingsDetail -or
 		$failed.prefetchDetail -ne 'watch error' -or $null -ne $failed.prefetchUnused) {
 		throw 'Unexpected prefetch watch classification or usage totals.'
 	}

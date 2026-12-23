@@ -64,7 +64,7 @@ internal enum FillFlags
     PrefetchChanged = 1024, PrefetchError = 2048, PrefetchScoped = 4096,
     // A listing-only reply uses Reused/ReusedChecks for available pages
     // and page opens. It cannot also restore exact subtrees.
-    Listings = 8192
+    Listings = 8192, ListingsChanged = 16384, ListingsScoped = 32768, ListingsRetry = 65536
 }
 
 [Flags]

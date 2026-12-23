@@ -117,6 +117,86 @@ function Test-DistributedCloses([string]$Repo, [string[]]$Query) {
     Write-Host "ReFS delayed closes and 129 edits retained $($after.cleanEntries) clean entries."
 }
 
+function Test-ListingChanges([string[]]$Listing) {
+    # A level-one oplock holds Git's first read of the root ignore file
+    # until the edit is complete. No timing assumptions about the walk.
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public static class ListingGate
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr security, FileMode mode, int flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle file, int code,
+        IntPtr input, int inputSize, IntPtr output, int outputSize,
+        IntPtr returned, ref NativeOverlapped operation);
+
+    public static void Run(string path, Action<WaitHandle, IDisposable> read)
+    {
+        using var ready = new ManualResetEvent(false);
+        // Keep this event-only OVERLAPPED out of the managed I/O completion port.
+        using var file = CreateFileW(path, 0x80000000, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, 0x40000000, IntPtr.Zero);
+        if (file.IsInvalid) throw new System.ComponentModel.Win32Exception();
+        var request = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
+        request[0].EventHandle = ready.SafeWaitHandle.DangerousGetHandle();
+        const int requestLevel1 = 0x90000, pending = 997;
+        if (DeviceIoControl(file, requestLevel1, IntPtr.Zero, 0, IntPtr.Zero, 0,
+                IntPtr.Zero, ref request[0]) || Marshal.GetLastWin32Error() != pending)
+            throw new System.ComponentModel.Win32Exception();
+        try { read(ready, file); }
+        finally
+        {
+            file.Dispose();
+            ready.WaitOne(); // Closing the handle also completes a pending request.
+            GC.KeepAlive(request);
+        }
+    }
+}
+'@
+    $leaf = "$repo/Assets/Models/Group-2"
+    foreach ($change in 'outside', 'root', 'inside') {
+        $command = $Listing + '-x', "*.$change"
+        [IO.File]::WriteAllText($trace, '')
+        $result = @{}
+        [ListingGate]::Run("$repo/.gitignore", {
+            param($reading, $lease)
+            $result.actual = Invoke-Program $client $command -Environment @{ GIT_TRACE2_EVENT = $trace } -OnStarted {
+                try {
+                    if (!$reading.WaitOne(5000)) { throw "No ignore read before the $change edit" }
+                    switch ($change) {
+                        outside { [IO.File]::AppendAllText("$repo/output.tmp/log", 'new') }
+                        root { [IO.Directory]::Move("$repo/output.tmp", "$repo/moved.tmp") }
+                        inside {
+                            [IO.File]::WriteAllText("$leaf/.gitignore", "hidden`n")
+                            [IO.File]::WriteAllText("$leaf/hidden", 'ignored')
+                            [IO.File]::WriteAllText("$leaf/visible", 'new')
+                        }
+                    }
+                } finally { $lease.Dispose() }
+            }
+        })
+        Assert-ProgramEqual $result.actual (Invoke-Native $command) "listing after $change edit"
+        $scoped = Get-FastGitTraceValue $trace 'directory/listings_scoped_used'
+        $reused = Get-FastGitTraceValue $trace 'directory/listings_reused'
+        if ((Get-FastGitTraceValue $trace 'directory/listings_available') -lt 511 -or
+            (Get-FastGitTraceValue $trace 'directory/listings_scopes') -ne 1 -or
+            (Get-FastGitTraceValue $trace 'directory/listings_changed') -ne 1 -or
+            $scoped -ne $reused -or ($change -eq 'outside' -and $scoped -lt 511) -or
+            ($change -ne 'outside' -and $scoped -ne 0)) {
+            throw "Unexpected listings after $change edit. Reused $reused, scoped $scoped"
+        }
+    }
+    foreach ($name in '.gitignore', 'visible', 'hidden') { [IO.File]::Delete("$leaf/$name") }
+}
+
 function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
     $query = @('-c', 'core.fscache=true') + $readOnly
     $index = "$repo/.git/index"
@@ -124,6 +204,12 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
     $mtime = [IO.File]::GetLastWriteTimeUtc($index)
     $extra = "$repo/Assets/Models/Group-1/new.uasset"
     $edited = "$repo/Assets/Models/Group-1/edited.uasset"
+    $changes = !$Shared -and [IO.DriveInfo]::new($repo).DriveFormat -eq 'NTFS'
+    if ($changes) {
+        [IO.File]::WriteAllText("$repo/.gitignore", "*.tmp`n")
+        [void][IO.Directory]::CreateDirectory("$repo/output.tmp")
+        [IO.File]::WriteAllText("$repo/output.tmp/log", 'base')
+    }
     if (!$Shared) {
         # A matching glob does not seed a directory view. The cold
         # command can still prefetch for its own traversal while the
@@ -239,6 +325,7 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
         $settings = @{ GIT_TEST_FSCACHE = 'bogus' }
         $expected = Invoke-Program $Git $options -Environment $settings
         Assert-ProgramEqual (Invoke-Program $client $options -Environment $settings) $expected 'listing FSCache option'
+        if ($changes -and $before.journal) { Test-ListingChanges $listing }
         if ($mtime -ne [IO.File]::GetLastWriteTimeUtc($index) -or
             ![Linq.Enumerable]::SequenceEqual($initial, [IO.File]::ReadAllBytes($index))) {
             throw 'Directory queries changed the index'
@@ -289,6 +376,12 @@ function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
         }
     }
     $null = Invoke-Program $client @('fastgit', 'stop')
+    if ($changes) {
+        [IO.File]::Delete("$repo/.gitignore")
+        $output = if ($before.journal) { "$repo/moved.tmp" } else { "$repo/output.tmp" }
+        [IO.File]::Delete("$output/log")
+        [IO.Directory]::Delete($output)
+    }
     if ($Shared -and $before.journal) { Assert-RebuildPreload $before $sharedTrace 1026 }
 }
 

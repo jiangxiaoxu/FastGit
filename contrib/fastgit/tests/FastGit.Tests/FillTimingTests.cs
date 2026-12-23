@@ -238,6 +238,36 @@ public sealed class FillTimingTests
     }
 
     [Fact]
+    public void ListingProtectionIsReportedSeparatelyFromPrefetch()
+    {
+        const FillFlags watch = FillFlags.Listings | FillFlags.Walk | FillFlags.ListingsChanged;
+        var sample = new FillTiming(30_000_000, 20_000_000, FillMode.Cold,
+            watch | FillFlags.PrefetchChanged, Reused: 9, ReusedChecks: 4,
+            Query: FillQuery.Present | FillQuery.Listing);
+        Span<byte> bytes = stackalloc byte[FillTiming.Size];
+        foreach (var (flags, detail) in new (FillFlags, string)[]
+        {
+            (0, "changed"), (FillFlags.ListingsScoped, "scoped reuse"),
+            (FillFlags.ListingsRetry, "retry"), (FillFlags.ListingsScoped | FillFlags.ListingsRetry, "scoped reuse and retry")
+        })
+        {
+            var row = new ActivityEntry("foreground", "ls-files", 600, "slow command");
+            (sample with { Flags = sample.Flags | flags }).Write(bytes);
+            row.DirectoryWork(FillTiming.Read(bytes), 600_000_000);
+            Assert.Equal("changed", row.PrefetchDetail);
+            Assert.Equal(detail, row.ListingsDetail);
+            var line = JsonSerializer.Serialize(row, ActivityJson.Default.ActivityEntry);
+            Assert.Contains($"listingsDetail={detail}", LogCommand.Format([line], LogFormat.Text).Utf8);
+            using var json = JsonDocument.Parse(ActivityReport.Format([line], 1, true).Output);
+            var group = json.RootElement.GetProperty("foregroundDirectories")[0];
+            Assert.Equal(detail, group.GetProperty("listingsDetail").GetString());
+        }
+        var unprotected = new ActivityEntry("foreground", "ls-files", 600, "slow command");
+        unprotected.DirectoryWork(sample with { Flags = watch | FillFlags.ListingsScoped, ReusedChecks = 0 }, 600_000_000);
+        Assert.Equal("changed", unprotected.ListingsDetail);
+    }
+
+    [Fact]
     public void APartialFillCanRecheckEverythingOrSkipOnlySomeSubtrees()
     {
         var timing = new FillTiming(1_000_000, 800_000, FillMode.Partial,
@@ -290,7 +320,7 @@ public sealed class FillTimingTests
             {"kind":"cache","command":"tracked","reason":"partial fill",
              "trackedMode":"private-path","trackedHits":-1,"trackedChecked":11,
              "pathspecItems":["private"],"directoryRestore":"private","checksReused":4294967296,
-             "preloaded":"private","untrackedNodes":1.5,"prefetched":null,"prefetchDetail":"private"}
+             "preloaded":"private","untrackedNodes":1.5,"prefetched":null,"prefetchDetail":"private","listingsDetail":"private"}
             """;
         foreach (var format in new[] { LogFormat.Text, LogFormat.Json, LogFormat.JsonLines })
         {

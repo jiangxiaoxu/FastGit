@@ -60,7 +60,10 @@ enum fastgit_fill_flags {
 	FASTGIT_FILL_PREFETCH_SCOPED = 4096,
 	/* A listing-only reply and an exact subtree restore are exclusive.
 	 * The two reuse counters hold pages available and opens served. */
-	FASTGIT_FILL_LISTINGS = 8192
+	FASTGIT_FILL_LISTINGS = 8192,
+	FASTGIT_FILL_LISTINGS_CHANGED = 16384,
+	FASTGIT_FILL_LISTINGS_SCOPED = 32768,
+	FASTGIT_FILL_LISTINGS_RETRY = 65536
 };
 
 /* Categories only. No pattern, path or key crosses the logging boundary. */

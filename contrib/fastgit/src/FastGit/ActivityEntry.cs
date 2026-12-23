@@ -46,6 +46,7 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? ChecksReused { get; private set; }
     public int? ListingsAvailable { get; private set; }
     public int? ListingsReused { get; private set; }
+    public string? ListingsDetail { get; private set; }
     public bool? Preloaded { get; private set; }
     public int? Prefetched { get; private set; }
     public int? PrefetchUnused { get; private set; }
@@ -225,6 +226,15 @@ internal sealed class ActivityEntry(string kind, string command,
             {
                 ListingsAvailable = work.Reused;
                 ListingsReused = work.ReusedChecks;
+                // The borrowed listings and the parallel prefetch have
+                // independent watches and can respond differently.
+                if (flags.HasFlag(FillFlags.ListingsChanged))
+                {
+                    bool scoped = flags.HasFlag(FillFlags.ListingsScoped) && work.ReusedChecks > 0;
+                    ListingsDetail = flags.HasFlag(FillFlags.ListingsRetry)
+                        ? scoped ? "scoped reuse and retry" : "retry"
+                        : scoped ? "scoped reuse" : "changed";
+                }
                 DirectoriesReused = ChecksReused = 0;
             }
         }
@@ -354,6 +364,9 @@ internal sealed class ActivityEntry(string kind, string command,
 
     internal static string? SafePrefetchDetail(string? value) =>
         value is "changed" or "scoped change" or "watch error" ? value : null;
+
+    internal static string? SafeListingsDetail(string? value) =>
+        value is "changed" or "scoped reuse" or "retry" or "scoped reuse and retry" ? value : null;
 
     internal static string? SafeServiceDetail(string? value) =>
         value is "cold start" or "start" or "stop" or "detached" or "retire" or "error" ? value : null;

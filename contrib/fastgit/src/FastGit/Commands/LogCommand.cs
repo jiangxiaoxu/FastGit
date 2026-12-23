@@ -163,6 +163,7 @@ internal static class LogCommand
 			"directoryDisplay" => ActivityEntry.SafeDirectoryDisplay(Text()) != null,
 			"directoryFallback" => ActivityEntry.SafeDirectoryFallback(Text()) != null,
 			"prefetchDetail" => ActivityEntry.SafePrefetchDetail(Text()) != null,
+			"listingsDetail" => ActivityEntry.SafeListingsDetail(Text()) != null,
 			"pathspecKind" => ActivityEntry.SafePathspecKind(Text()) != null,
 			"preloaded" or "directoryPrefix" or "directoryWritable" or "directoryUntracked" =>
 				value.ValueKind is JsonValueKind.True or JsonValueKind.False,

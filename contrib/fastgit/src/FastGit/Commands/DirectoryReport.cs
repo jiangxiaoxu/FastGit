@@ -4,7 +4,7 @@ namespace FastGit;
 
 internal sealed record DirectoryGroup(string Version, string Command, string DirectoryQuery,
 	string? DirectoryDisplay, string? DirectoryRestore, string? DirectoryFallback, string? PathspecKind,
-	string? PrefetchDetail, bool? DirectoryPrefix, bool? DirectoryWritable, bool? DirectoryUntracked,
+	string? PrefetchDetail, string? ListingsDetail, bool? DirectoryPrefix, bool? DirectoryWritable, bool? DirectoryUntracked,
 	int Samples, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
 	ActivityTiming DirectoryWalk, ActivityTiming DirectoryPrepare, ActivityTiming DirectoryPrefetch, ActivityTiming UntrackedVerify,
 	ActivityTiming DirectoryHooks, ActivityTiming DirectoryEncode, ActivityTiming UntrackedEncode,
@@ -15,7 +15,7 @@ internal sealed record DirectoryGroup(string Version, string Command, string Dir
 internal sealed partial class ActivityReport
 {
 	private sealed record DirectorySample(string Version, string Command, string Query, string? Display,
-		string? Restore, string? Fallback, string? Pathspec, string? PrefetchDetail,
+		string? Restore, string? Fallback, string? Pathspec, string? PrefetchDetail, string? ListingsDetail,
 		bool? Prefix, bool? Writable, bool? Untracked,
 		decimal? Elapsed, decimal? Walk, decimal? Prepare, decimal? Prefetch, decimal? Verify, decimal? Hooks,
 		decimal? Encode, decimal? Write, long? Visited, long? Reused, long? Verified, long? Encoded,
@@ -41,6 +41,7 @@ internal sealed partial class ActivityReport
 			ActivityEntry.SafeDirectoryFallback(Text(entry, "directoryFallback")),
 			ActivityEntry.SafePathspecKind(Text(entry, "pathspecKind")),
 			ActivityEntry.SafePrefetchDetail(Text(entry, "prefetchDetail")),
+			ActivityEntry.SafeListingsDetail(Text(entry, "listingsDetail")),
 			Flag("directoryPrefix"), Flag("directoryWritable"), Flag("directoryUntracked"), elapsed,
 			LogCommand.Milliseconds(entry, "directoryWalkMs"), LogCommand.Milliseconds(entry, "directoryPrepareMs"),
 			LogCommand.Milliseconds(entry, "directoryPrefetchMs"),
@@ -54,13 +55,13 @@ internal sealed partial class ActivityReport
 
 	public DirectoryGroup[] ForegroundDirectories => directories.GroupBy(d =>
 		(d.Version, d.Command, d.Query, d.Display, d.Restore, d.Fallback, d.Pathspec, d.PrefetchDetail,
-		 d.Prefix, d.Writable, d.Untracked))
+		 d.ListingsDetail, d.Prefix, d.Writable, d.Untracked))
 		.Select(g =>
 		{
 			var k = g.Key;
 			var t = Timing(g.Select(d => d.Elapsed));
 			return new DirectoryGroup(k.Version, k.Command, k.Query, k.Display, k.Restore, k.Fallback,
-				k.Pathspec, k.PrefetchDetail, k.Prefix, k.Writable, k.Untracked,
+				k.Pathspec, k.PrefetchDetail, k.ListingsDetail, k.Prefix, k.Writable, k.Untracked,
 				g.Count(), t.Timed, t.MedianMs, t.P95Ms, t.MaxMs,
 				Timing(g.Select(d => d.Walk)), Timing(g.Select(d => d.Prepare)),
 				Timing(g.Select(d => d.Prefetch)), Timing(g.Select(d => d.Verify)),
@@ -78,6 +79,7 @@ internal sealed partial class ActivityReport
 		.ThenBy(g => g.DirectoryDisplay, StringComparer.Ordinal)
 		.ThenBy(g => g.DirectoryRestore, StringComparer.Ordinal)
 		.ThenBy(g => g.PrefetchDetail, StringComparer.Ordinal)
+		.ThenBy(g => g.ListingsDetail, StringComparer.Ordinal)
 		.ThenBy(g => g.DirectoryPrefix).ThenBy(g => g.DirectoryWritable).ThenBy(g => g.DirectoryUntracked).ToArray();
 
 	private void AddDirectorySummary(List<string> lines)
@@ -118,6 +120,7 @@ internal sealed partial class ActivityReport
 			if (g.DirectoriesReused != null) details.Add($"reused {g.DirectoriesReused}");
 			if (g.ListingsAvailable != null) details.Add($"listings available {g.ListingsAvailable}");
 			if (g.ListingsReused != null) details.Add($"listing opens served {g.ListingsReused}");
+			if (g.ListingsDetail != null) details.Add($"listings {g.ListingsDetail}");
 			if (g.UntrackedVerified != null) details.Add($"verified {g.UntrackedVerified}");
 			if (g.UntrackedEncoded != null) details.Add($"encoded {g.UntrackedEncoded}");
 			if (g.UntrackedCopied != null) details.Add($"copied {g.UntrackedCopied}");

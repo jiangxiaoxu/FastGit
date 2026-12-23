@@ -30,6 +30,10 @@ public sealed class TraceAudit
     public long DirectoryReused { get; private set; }
     public long ListingsAvailable { get; private set; }
     public long ListingsReused { get; private set; }
+    public long ListingScopes { get; private set; }
+    public long ListingWatchChanges { get; private set; }
+    public long ScopedListingOpens { get; private set; }
+    public long ListingRetryCandidates { get; private set; }
     public int FileCopies { get; private set; }
     public long CopyBytes { get; private set; }
     public long ClonedBytes { get; private set; }
@@ -51,6 +55,7 @@ public sealed class TraceAudit
     {
         public int Repo;
         public bool Full, Scanned, Directories, Paths, HasListings;
+        public long Opens, ScopedOpens, Scopes;
     }
 
     private sealed class Sample
@@ -62,6 +67,7 @@ public sealed class TraceAudit
         public long Hits, Checked, Full, Reused;
         public long StagedEntries, StagedListings, StagedListingBytes;
         public long ListingsAvailable, ListingsReused;
+        public long ListingScopes, ListingWatchChanges, ScopedListingOpens, ListingRetryCandidates;
         public int Copies;
         public long CopyBytes, ClonedBytes;
         public int Writes, Prints;
@@ -178,10 +184,16 @@ public sealed class TraceAudit
                 if (sample.Walks.ContainsKey(scope)) sample.Partial = true;
                 sample.Walks[scope] = new Walk { Repo = repo };
             }
-            else if (kind == "region_leave" &&
-                (!sample.Walks.Remove(scope, out var finished) || finished.Repo != repo ||
-                 (finished.Full && (!finished.Directories || !finished.Paths))))
-                sample.Partial = true;
+            else if (kind == "region_leave")
+            {
+                if (!sample.Walks.Remove(scope, out var finished) || finished.Repo != repo ||
+                    (finished.Full && (!finished.Directories || !finished.Paths)))
+                    sample.Partial = true;
+                else
+                    Check(finished.ScopedOpens <= finished.Opens &&
+                        (finished.ScopedOpens == 0 || finished.Scopes > 0),
+                        "Scoped listing opens exceed protected reuse");
+            }
             return;
         }
         if (kind != "data" || category is not ("fastgit" or "read_directory")) return;
@@ -193,11 +205,15 @@ public sealed class TraceAudit
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
             or "directory/listings_available" or "directory/listings_reused"
+            or "directory/listings_scopes" or "directory/listings_changed"
+            or "directory/listings_scoped_used" or "directory/listings_prefetch_retry"
             or "directory/reused" or "directory/checks")) return;
         bool invalidRepo = field switch
         {
-            "cow/bytes" or "cow/cloned" or "directory/reused" or "directory/checks" or "directory/listings_available" or
-                "directory/listings_reused" => item.TryGetProperty("repo", out _),
+            "cow/bytes" or "cow/cloned" or "directory/reused" or "directory/checks" or
+                "directory/listings_available" or "directory/listings_reused" or "directory/listings_scopes" or
+                "directory/listings_changed" or "directory/listings_scoped_used" or
+                "directory/listings_prefetch_retry" => item.TryGetProperty("repo", out _),
             // A later Begin includes the repo, while Publish omits it.
             "rebuild_transition" => repo <= 0 && item.TryGetProperty("repo", out _),
             _ => repo <= 0
@@ -304,7 +320,28 @@ public sealed class TraceAudit
                 // A check-only visit and a later full visit can open the
                 // same listing twice. No upper bound follows from its count.
                 Check(n == 0 || walk.HasListings, "Directory listing used without an available page");
+                walk.Opens += n;
                 sample.ListingsReused += n;
+                break;
+            case "directory/listings_scopes":
+                if (walk == null) { sample.Partial = true; break; }
+                walk.Scopes += n;
+                sample.ListingScopes += n;
+                break;
+            case "directory/listings_changed":
+                // A poll can also occur inside a nested traversal region.
+                Check(n == 1, "Invalid directory listing watch change");
+                sample.ListingWatchChanges += n;
+                break;
+            case "directory/listings_scoped_used":
+                if (walk == null) { sample.Partial = true; break; }
+                walk.ScopedOpens += n;
+                sample.ScopedListingOpens += n;
+                break;
+            case "directory/listings_prefetch_retry":
+                if (walk == null) { sample.Partial = true; break; }
+                Check(walk.HasListings && n > 0, "Empty directory listing retry");
+                sample.ListingRetryCandidates += n;
                 break;
             case "directory/reused":
                 sample.Pairs[thread] = new(repo, depth, "directory/checks", n);
@@ -368,6 +405,10 @@ public sealed class TraceAudit
         DirectoryReused += sample.Reused;
         ListingsAvailable += sample.ListingsAvailable;
         ListingsReused += sample.ListingsReused;
+        ListingScopes += sample.ListingScopes;
+        ListingWatchChanges += sample.ListingWatchChanges;
+        ScopedListingOpens += sample.ScopedListingOpens;
+        ListingRetryCandidates += sample.ListingRetryCandidates;
         IndexWrites += sample.Writes;
         if (sample.Command == "status")
         {

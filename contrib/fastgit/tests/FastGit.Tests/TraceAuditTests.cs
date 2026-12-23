@@ -128,6 +128,32 @@ public sealed class TraceAuditTests
     }
 
     [Fact]
+    public void ListingScopesProtectOpensOnlyWithinTheirOwnWalk()
+    {
+        string[] enter = [.. Start(), Region("region_enter"),
+            Data("directory/listings_available", 8, 2, repo: null),
+            Data("directory/listings_scopes", 2, 2, repo: null),
+            Data("directory/listings_changed", 1, 3, repo: null),
+            Data("directory/listings_prefetch_retry", 3, 2, repo: null),
+            Data("directory/reused", 0, 2, repo: null), Data("directory/checks", 0, 2, repo: null),
+            Data("directory/listings_reused", 5, 2, repo: null)];
+        var audit = TraceAudit.Read([.. enter, Data("directory/listings_scoped_used", 4, 2, repo: null),
+            Region("region_leave"), Exit()]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(2, audit.ListingScopes);
+        Assert.Equal(1, audit.ListingWatchChanges);
+        Assert.Equal(4, audit.ScopedListingOpens);
+        Assert.Equal(3, audit.ListingRetryCandidates);
+        Assert.Equal(5, audit.ListingsReused);
+        Assert.Equal(1, TraceAudit.Read([.. enter, Data("directory/listings_scoped_used", 6, 2, repo: null),
+            Region("region_leave"), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. enter, Region("region_leave"), Region("region_enter"),
+            Data("directory/listings_scoped_used", 1, 2, repo: null), Region("region_leave"), Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. enter, Data("directory/listings_scopes", 2, 2),
+            Region("region_leave"), Exit()]).ExitCode);
+    }
+
+    [Fact]
     public void CheckHandoffBoundsAndRequireTheSameWalkToSupplyListings()
     {
         string[] prefix = [.. Start(), Data("rebuild_bypass", 1),

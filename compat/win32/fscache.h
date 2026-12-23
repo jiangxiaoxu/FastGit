@@ -46,18 +46,34 @@ struct fscache_path {
 	unsigned int scope;
 };
 
+struct fscache_notification {
+	HANDLE handle;
+	volatile LONG stopped;
+};
+
+struct fscache_watch {
+	struct fscache_notification tree, *scopes;
+	unsigned int scope_nr;
+};
+
+#define FSCACHE_SCOPE_MIN 64
+int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *paths,
+			   size_t nr, int sampled);
+int fscache_watch_current(struct fscache_watch *watch, unsigned int scope);
+LONG fscache_close_watch(struct fscache_watch *watch);
+
 struct fscache_batch;
-HANDLE fscache_watch_worktree(void);
 int fscache_copy_listing(DIR *dir, const char *path, size_t len,
 			 struct strbuf *out, size_t limit);
 int fscache_can_open(const char *dirname);
 struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr);
 DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname);
+int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path, size_t baselen);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
 				      const struct fscache_path *paths, size_t nr);
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
 			      size_t *attempted);
-size_t fscache_end_prefetch(struct fscache *cache, uint32_t *flags);
+size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32_t *flags);
 #endif
 
 void fscache_merge(struct fscache *dest);

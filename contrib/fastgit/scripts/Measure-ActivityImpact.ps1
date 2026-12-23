@@ -33,6 +33,7 @@ $directoryLabels = [ordered]@{
 		'nested','invalid','rebuild','unavailable','unsafe','unsupported'
 	pathspecKind = 'none','plain','literal','glob','icase','exclude','other'
 	prefetchDetail = 'changed','scoped change','watch error'
+	listingsDetail = 'changed','scoped reuse','retry','scoped reuse and retry'
 }
 $directoryPhases = 'directoryWalk','directoryPrepare','directoryPrefetch','untrackedVerify',
 	'directoryHooks','directoryEncode','untrackedEncode'
@@ -196,7 +197,7 @@ function Complete-ActivityGroup($group) {
 	$group.foregroundDirectories = @(Complete-ActivityBuckets $group.foregroundDirectories $directoryPhases ($directoryCounts + 'prefetchUsed') |
 		Sort-Object @{ Expression = 'p95Ms'; Descending = $true }, @{ Expression = 'samples'; Descending = $true },
 			command,directoryFallback,pathspecKind,directoryQuery,directoryDisplay,directoryRestore,prefetchDetail,
-			directoryPrefix,directoryWritable,directoryUntracked)
+			listingsDetail,directoryPrefix,directoryWritable,directoryUntracked)
 	$buckets = @{}
 	foreach ($sample in $group.foreground) {
 		$task = $r.tasks[$sample.id]
