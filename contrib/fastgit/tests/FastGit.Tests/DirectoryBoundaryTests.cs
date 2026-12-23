@@ -1,4 +1,3 @@
-using System.Numerics;
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.ImportedDirectories;
 using static FastGit.IndexFixture;
@@ -42,13 +41,12 @@ public sealed partial class JournalFenceTests
         string[] roots = separateParents ? ["a", "b"] : ["a"];
         UInt128[] members = separateParents ? [2, 3, other, 5] : [2, 3, other];
         // All 20 merges of two triples, preserving order only within each identity.
-        for (uint mask = 0; mask < 64; mask++)
+        foreach (var order in EventOrders.Merge("LLL", "RRR"))
         {
-            if (BitOperations.PopCount(mask) != 3) continue;
             var batch = new ImportedDirectories();
             int left = 0, right = 0;
-            for (int i = 0; i < 6; i++)
-                if ((mask & (1u << i)) != 0)
+            foreach (char step in order)
+                if (step == 'L')
                     batch.Record(new(2, true), 3, rename[left++], FileAttributes.Archive);
                 else
                     batch.Record(new(separateParents ? 5u : 2u, true), other,
