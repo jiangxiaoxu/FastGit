@@ -121,6 +121,7 @@ internal static class LogCommand
 			!value.TryGetInt64(out long count) || count < 0)
 			return null;
 		if (name is "rebuildId" or "serviceId") return count > 0 ? count : null;
+		if (name == "limitedScans" && count == 0) return null;
 		if (name == "prefetchUnused") return count <= Counter(entry, "prefetched") ? count : null;
 		if (name == "untrackedCopied") return count <= Counter(entry, "untrackedEncoded") ? count : null;
 		return count <= int.MaxValue || name is "generation" or "queueDrops" or "sampleDrops" or
@@ -131,8 +132,13 @@ internal static class LogCommand
 		entry.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number &&
 		value.TryGetInt32(out int code) ? code : null;
 
-	internal static decimal? Milliseconds(JsonElement entry, string name) =>
-		entry.TryGetProperty(name, out var value) ? Milliseconds(value) : null;
+	internal static decimal? Milliseconds(JsonElement entry, string name)
+	{
+		if (!entry.TryGetProperty(name, out var value)) return null;
+		decimal? time = Milliseconds(value);
+		if (name == "preloadMs" && !(time <= Milliseconds(entry, "elapsedMs"))) return null;
+		return time;
+	}
 
 	private static decimal? Milliseconds(JsonElement value) =>
 		value.ValueKind == JsonValueKind.Number &&
@@ -218,8 +224,9 @@ internal static class LogCommand
 			"startupMs" or "workerMs" or "validationMs" or "firstVerifiedMs" => rebuild && Milliseconds(value) != null,
 			"cleanEntries" or "directoryViews" or "progressBatches" or "handoffEntries" =>
 				rebuild && Counter(entry, name) != null,
-			"cacheBeginMs" or "cachePublishMs" => foreground && Milliseconds(entry, name) != null,
-			"preloadLstat" or "refreshLstat" => foreground && Counter(entry, name) != null,
+			"cacheBeginMs" or "cachePublishMs" or "preloadMs" => foreground && Milliseconds(entry, name) != null,
+			"preloadRoute" => foreground && ActivityEntry.SafePreloadRoute(Text()) != null,
+			"preloadLstat" or "refreshLstat" or "limitedScans" => foreground && Counter(entry, name) != null,
 			"directoryHit" => foreground && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
 			_ when !sample && !service => ActivityEntry.IsSafeRenewalField(entry, field) &&
 				ValidWatchField(entry, field) && ValidFillField(entry, field) != false &&

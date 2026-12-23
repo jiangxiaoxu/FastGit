@@ -495,7 +495,7 @@ static void watch_pages(struct directory_pages *pages, struct index_state *istat
 		paths[nr].name = name;
 		paths[nr++].len = slash - name;
 	}
-	if (fscache_watch_worktree(&pages->watch, paths, nr, 1)) {
+	if (fscache_watch_worktree(&pages->watch, paths, nr, 1, NULL)) {
 		/* Branch slots may be assigned in size order. Keep the lookup
 		 * table in byte order, with one entry per watched prefix. */
 		for (size_t i = 0; i < nr; i++)
@@ -1392,23 +1392,101 @@ static void *prefetch_worker(void *arg)
 	return NULL;
 }
 
-struct prefetch_totals {
+struct prefetch_work {
+	struct pattern_list *exclude;
+	int require_clean;
 	size_t attempted, done;
 };
 
+/* Only a scheduling hint. A retry often covers different branches and
+ * observes different writes from the first pass in the very same walk. */
+static uint32_t prefetch_bucket(struct repository *repo, uint32_t query, int retry)
+{
+	const char *root = repo_get_work_tree(repo);
+	const uint32_t fields[] = { root ? strhash(root) : 0, query, retry };
+
+	return memhash(fields, sizeof(fields));
+}
+
+/* The same broad query can now need every previously unused directory.
+ * Only cut speculative reads if the current command-line rules cover
+ * every candidate branch. Use the groups already found when arming the
+ * watches, including small groups with only the worktree watch. Bound
+ * matching work and leave the full plan intact if the evidence runs out.
+ * DT_DIR makes this a pure pattern lookup, without a stat or index probe. */
+static int excluded_roots(struct index_state *istate, struct pattern_list *exclude,
+			  const struct fscache_roots *roots)
+{
+	char prefix[MAX_PATH * 3 + 1];
+
+	if (!roots->nr || roots->nr > ARRAY_SIZE(roots->paths) ||
+	    exclude->use_cone_patterns || exclude->nr <= 0 ||
+	    (size_t)exclude->nr > 8192 / roots->nr)
+		return 0;
+	for (size_t i = 0; i < roots->nr; i++) {
+		const struct fscache_path *root = roots->paths + i;
+		int dtype = DT_DIR;
+
+		if (!root->len || root->len >= sizeof(prefix))
+			return 0;
+		memcpy(prefix, root->name, root->len);
+		prefix[root->len] = 0;
+		if (path_matches_pattern_list(prefix, root->len, prefix, &dtype,
+					      exclude, istate) != MATCHED)
+			return 0;
+	}
+	return 1;
+}
+
+/* After repeated use below 1/8, sample a quarter of the sorted predictions
+ * across the whole tree. Keep at least one parallel batch to measure
+ * recovery. These paths already carry the original branch watch slots.
+ * Git opens omitted directories on demand, just as for an I/O miss. */
+static size_t sample_prefetch(struct fscache_path *paths, size_t nr, uint64_t volume,
+			      uint32_t bucket)
+{
+	size_t planned, step, rem, offset[2], first = 0, carry = 0;
+	uint32_t phase;
+
+	planned = max(FSCACHE_PREFETCH_MIN, nr / 4);
+	step = nr / planned;
+	rem = nr % planned;
+	/* Rotate within each interval [floor(i*nr/planned), floor((i+1)*nr/planned)).
+	 * A fixed stride could miss the same useful directories indefinitely.
+	 * Distribute the remainder without multiplying large path counts. */
+	phase = fastgit_prefetch_phase(volume, bucket);
+	offset[0] = phase % step;
+	offset[1] = phase % (step + 1);
+	for (size_t i = 0; i < planned; i++) {
+		int wider;
+
+		carry += rem;
+		wider = carry >= planned;
+		if (wider)
+			carry -= planned;
+		paths[i] = paths[first + offset[wider]];
+		first += step + wider;
+	}
+	return planned;
+}
+
 static struct fscache *prefetch_paths(struct index_state *istate, const struct fastgit_view *view,
-				      struct fastgit_fill *fill, struct prefetch_totals *totals,
-				      struct fscache_path *paths, size_t nr, int require_clean, int retry)
+				      struct fastgit_fill *fill, struct prefetch_work *work,
+				      struct fscache_path *paths, size_t nr, int retry)
 {
 	struct prefetch_worker workers[16];
+	struct fastgit_scan_budget budget = { 0 };
+	struct fscache_roots roots;
 	struct fscache *prefetch;
 	HANDLE reader;
-	size_t count, started = 0;
+	size_t count, started = 0, attempted = 0, candidates = nr;
+	uint64_t volume, start, elapsed;
+	uint32_t bucket, history;
 
-	count = min(nr / 256, ARRAY_SIZE(workers));
+	count = min(nr / FSCACHE_PREFETCH_PER_WORKER, ARRAY_SIZE(workers));
 	/* Preserve the existing ReFS and full-status I/O budget. Broad
 	 * listing and scoped reads missed the native parallel preload. */
-	if (require_clean || (view && view->refs) || fastgit_rebuild_bypass)
+	if (work->require_clean || (view && view->refs) || fastgit_rebuild_bypass)
 		count = min(count, 4);
 	else
 		count = min(count, (size_t)online_cores());
@@ -1419,7 +1497,7 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	are_wsl_compatible_mode_bits_enabled();
 	is_inside_windows_container();
 	prefetch = fscache_begin_prefetch(retry || (fill->query & FASTGIT_QUERY_LISTING) ||
-					  fastgit_rebuild_bypass, paths, nr);
+					  fastgit_rebuild_bypass, paths, nr, work->exclude ? &roots : NULL);
 	if (!prefetch) {
 		fill->flags |= FASTGIT_FILL_PREFETCH_ERROR;
 		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_watch_error",
@@ -1431,8 +1509,22 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 		trace2_data_intmax("fastgit", NULL, "directory/listings_prefetch_retry", nr);
 	}
 	trace2_region_enter("fastgit", "directory-prefetch", istate->repo);
+	volume = fastgit_worktree_volume(view ? view->volume : 0);
+	bucket = prefetch_bucket(istate->repo, fill->query, retry);
+	history = fastgit_scan_cost(volume, FASTGIT_COST_PREFETCH_USED, bucket);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_candidates", nr);
-	reader = fastgit_foreground_scan(view ? view->volume : 0);
+	if (history && history <= 1001)
+		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_previous_permille",
+				   history - 1);
+	/* Preserve the concurrency of the original batch. Cutting worker
+	 * count in proportion to directory count can cost the entire saving. */
+	if (history && history - 1 < 125 && nr > FSCACHE_PREFETCH_MIN &&
+	    work->exclude && excluded_roots(istate, work->exclude, &roots))
+		nr = sample_prefetch(paths, nr, volume, bucket);
+	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_planned", nr);
+	reader = fastgit_foreground_scan(volume);
+	count = fastgit_scan_workers(&budget, volume, count, nr < candidates);
+	start = getnanotime();
 	for (; started < count; started++) {
 		struct prefetch_worker *worker = workers + started;
 		size_t begin = nr * started / count;
@@ -1446,9 +1538,14 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	for (size_t i = 0; i < started; i++)
 		if (pthread_join(workers[i].thread, NULL))
 			die("unable to join directory prefetch");
+	elapsed = getnanotime() - start;
+	fastgit_release_workers(&budget);
 	fastgit_end_foreground_scan(reader);
 	for (size_t i = 0; i < started; i++)
-		totals->done += fscache_accept_prefetch(prefetch, workers[i].batch, &totals->attempted);
+		work->done += fscache_accept_prefetch(prefetch, workers[i].batch, &attempted);
+	work->attempted += attempted;
+	if (started == count)
+		fscache_measure_prefetch(prefetch, volume, bucket, attempted, elapsed);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_workers", started);
 	trace2_region_leave("fastgit", "directory-prefetch", istate->repo);
 	return prefetch;
@@ -1463,17 +1560,18 @@ struct skipped_range {
  * which ones to visit and reads the ignore files during its own walk.
  * With no ticket, lend raw directory pages to this one walk only. */
 static struct fscache *prefetch_directories(struct index_state *istate, const struct pathspec *ps,
-					    struct fastgit_fill *fill, struct fastgit_directory *cache)
+					    struct fastgit_fill *fill, struct dir_struct *dir)
 {
+	struct fastgit_directory *cache = dir->internal.fastgit;
+	struct exclude_list_group *cmd = &dir->internal.exclude_list_group[EXC_CMDL];
 	const struct fastgit_view *view = cache ? &cache->view : NULL;
 	struct fscache_path *paths = NULL;
 	struct fscache *prefetch;
-	struct prefetch_totals totals = { 0 };
 	const char *previous = "";
 	size_t alloc = 0, nr = 0;
 	int preload = 1, saved_errno = errno;
 	int listing = !!(fill->query & FASTGIT_QUERY_LISTING);
-	int require_clean = !listing && !ps->nr;
+	struct prefetch_work work = { .require_clean = !listing && !ps->nr };
 	uint64_t start = getnanotime();
 
 	/* A plain listing need not parse preload settings. An invalid value
@@ -1499,6 +1597,9 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	if (repo_config_get_maybe_bool(istate->repo, "core.preloadindex", &preload) < 0 ||
 	    !preload)
 		return NULL;
+	if (listing && !(fill->query & (FASTGIT_QUERY_IGNORED | FASTGIT_QUERY_KILLED)) &&
+	    cmd->nr == 1 && cmd->pl->nr)
+		work.exclude = cmd->pl;
 	for (unsigned int i = 0; i < istate->cache_nr; i++) {
 		const struct cache_entry *ce = istate->cache[i];
 		const char *p = ce->name;
@@ -1506,7 +1607,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 
 		/* A listing doesn't stat tracked files. Use their names only
 		 * to predict directories, never as evidence of a clean file. */
-		if ((require_clean && !ce_uptodate(ce)) || !S_ISREG(ce->ce_mode) || ce_stage(ce) ||
+		if ((work.require_clean && !ce_uptodate(ce)) || !S_ISREG(ce->ce_mode) || ce_stage(ce) ||
 		    ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE | CE_INTENT_TO_ADD |
 				    CE_REMOVE | CE_UPDATE | CE_ADDED))
 			continue;
@@ -1574,7 +1675,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 			ranges[groups - 1].count++;
 			paths[skipped++] = paths[i];
 		}
-		prefetch = prefetch_paths(istate, view, fill, &totals, missing, needed, require_clean, 0);
+		prefetch = prefetch_paths(istate, view, fill, &work, missing, needed, 0);
 		/* At most one extra parallel pass, only over previously omitted
 		 * names whose protection expired. Its fresh watches can lend
 		 * listings to opendir, never stat data to the original cache. */
@@ -1588,19 +1689,18 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 			}
 		}
 		if (needed)
-			pages->retry = prefetch_paths(istate, view, fill, &totals, missing, needed,
-						      require_clean, 1);
+			pages->retry = prefetch_paths(istate, view, fill, &work, missing, needed, 1);
 		free(ranges);
 		free(missing);
 	} else {
-		prefetch = prefetch_paths(istate, view, fill, &totals, paths, nr, require_clean, 0);
+		prefetch = prefetch_paths(istate, view, fill, &work, paths, nr, 0);
 	}
 	if (prefetch || (cache && cache->pages.retry)) {
-		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_attempted", totals.attempted);
-		trace2_data_intmax("fastgit", istate->repo, "directory/prefetched", totals.done);
-		if (totals.done <= INT_MAX) {
+		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_attempted", work.attempted);
+		trace2_data_intmax("fastgit", istate->repo, "directory/prefetched", work.done);
+		if (work.done <= INT_MAX) {
 			fill->flags |= FASTGIT_FILL_PREFETCH;
-			fill->prefetched = (uint32_t)totals.done;
+			fill->prefetched = (uint32_t)work.done;
 		}
 	}
 	free(paths);
@@ -1841,7 +1941,7 @@ reread:
 	    (dir->untracked ?
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
 	     !cache->view.hit || (cache->borrowed && !cache->names))) {
-		cache->prefetch = prefetch_directories(istate, ps, fill, cache);
+		cache->prefetch = prefetch_directories(istate, ps, fill, dir);
 		if (cache->listing)
 			dir->internal.fastgit_listing_prefetch = cache->prefetch;
 	}
@@ -1890,7 +1990,7 @@ native:
 		    ((fallback->query & FASTGIT_QUERY_LISTING) ||
 		     ((fallback->query & FASTGIT_QUERY_MATCHING) && ps->has_wildcard))) {
 			dir->internal.fastgit_listing_prefetch =
-				prefetch_directories(istate, ps, fallback, NULL);
+				prefetch_directories(istate, ps, fallback, dir);
 			if (fallback->prefetch_ns) {
 				fallback->flags |= FASTGIT_FILL_PREPARE;
 				fallback->prepare_ns = fallback->prefetch_ns;

@@ -212,10 +212,12 @@ void preload_index(struct index_state *index,
 	unsigned int entries = index->cache_nr;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan, *borrowed = NULL;
+	struct fastgit_scan_budget budget = { 0 };
 	HANDLE reader = NULL;
 	unsigned int by_parent = 0;
 	unsigned int borrowed_hits = 0;
 	uint64_t last_finished = 0, verify_ns = 0;
+	uint64_t started, elapsed_ns;
 #endif
 
 	repo_config_get_bool(index->repo, "core.preloadindex", &core_preload_index);
@@ -229,7 +231,7 @@ void preload_index(struct index_state *index,
 	/* Even a serial foreground command can request a stat-only rebuild.
 	 * Never fall through to a second, unpublishable walk in the worker. */
 	scan = fastgit_begin_preload(index, pathspec, threads >= 2 || fastgit_rebuild_key,
-				     &entries, &borrowed);
+				     2 * THREAD_COST, &entries, &borrowed);
 	if (fastgit_rebuild_key) {
 		if (!scan)
 			return;
@@ -240,9 +242,11 @@ void preload_index(struct index_state *index,
 		pathspec = NULL;
 		threads = entries / THREAD_COST;
 		if (threads < 2) {
+			started = getnanotime();
 			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries);
-			fastgit_end_preload(scan, t2_sum_lstat, 0);
-			fastgit_note_preload(t2_sum_lstat);
+			elapsed_ns = getnanotime() - started;
+			fastgit_end_preload(scan, t2_sum_lstat, 0, elapsed_ns);
+			fastgit_note_preload(t2_sum_lstat, elapsed_ns);
 			trace2_data_intmax("index", NULL, "preload/sum_lstat", t2_sum_lstat);
 			return;
 		}
@@ -263,7 +267,6 @@ void preload_index(struct index_state *index,
 		/* The worker can read a smaller index than its caller did. */
 		if (fastgit_rebuild_key)
 			threads = min(threads, min((int)entries, 4));
-		trace2_data_intmax("fastgit", index->repo, "tracked/workers", threads);
 	} else
 #endif
 	if (threads > MAX_PARALLEL)
@@ -271,7 +274,10 @@ void preload_index(struct index_state *index,
 #ifdef WITH_FASTGIT
 	if (threads > 1 && (scan || fastgit_rebuild_bypass) &&
 	    (!pathspec || !pathspec->nr) && entries >= 2 * THREAD_COST)
-		reader = fastgit_parallel_preload(scan ? scan : borrowed, 2 * THREAD_COST);
+		reader = fastgit_parallel_preload(scan ? scan : borrowed, 2 * THREAD_COST,
+						 &budget, &threads);
+	if (scan)
+		trace2_data_intmax("fastgit", index->repo, "tracked/workers", threads);
 #endif
 	offset = 0;
 	if (threads > MAX_PARALLEL)
@@ -286,6 +292,9 @@ void preload_index(struct index_state *index,
 		pthread_mutex_init(&pd.mutex, NULL);
 	}
 
+#ifdef WITH_FASTGIT
+	started = getnanotime();
+#endif
 	for (i = 0; i < threads; i++) {
 		struct thread_data *p = data+i;
 		int err;
@@ -324,20 +333,27 @@ void preload_index(struct index_state *index,
 		}
 #endif
 	}
+#ifdef WITH_FASTGIT
+	elapsed_ns = getnanotime() - started;
+	fastgit_release_workers(&budget);
+#endif
 	stop_progress(&pd.progress);
 #ifdef WITH_FASTGIT
 	fastgit_end_foreground_scan(reader);
 	if (by_parent)
 		trace2_data_intmax("fastgit", index->repo, "tracked/by_parent", by_parent);
+	/* Keep the full wall time for diagnostics. Only an uncontended
+	 * scan can teach the planner what this route normally costs. */
 	if (scan)
-		fastgit_end_preload(scan, t2_sum_lstat, verify_ns);
+		fastgit_end_preload(scan, t2_sum_lstat, verify_ns,
+				    budget.contended ? 0 : elapsed_ns);
 	if (borrowed) {
 		fastgit_note_tracked(borrowed_hits, t2_sum_lstat);
 		trace2_data_intmax("fastgit", index->repo, "tracked/hits", borrowed_hits);
 		trace2_data_intmax("fastgit", index->repo, "tracked/checked", t2_sum_lstat);
 		fastgit_end_listing(borrowed);
 	}
-	fastgit_note_preload(t2_sum_lstat);
+	fastgit_note_preload(t2_sum_lstat, elapsed_ns);
 #endif
 
 	if (pathspec) {

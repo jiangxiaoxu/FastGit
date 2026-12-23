@@ -9,7 +9,9 @@ internal sealed record ForegroundGroup(string Version, string Reason, string Com
 	int Slow, int Over10s, int ReuseSamples, int Reused, int Unlinked,
 	int TrackedSamples, int TrackedReused, long? TrackedHits, long? TrackedChecked,
 	long? PreloadLstat, long? RefreshLstat,
-	ActivityTiming CacheBegin, ActivityTiming CachePublish);
+	ActivityTiming CacheBegin, ActivityTiming CachePublish, ActivityTiming Preload,
+	int DirectRoutes, int FsCacheRoutes, int MixedRoutes, long? LimitedScans,
+	int LongDirectory, int LongPreload, int LongBoth);
 
 internal sealed record RebuildOutcome(string Version, string? Trigger, string Reason, string? RebuildDetail,
 	string? TriggerKind, string? TriggerPlan, string? TriggerCommand, int? WorkerExitCode, int? OwnerExitCode,
@@ -25,7 +27,8 @@ internal sealed partial class ActivityReport
 {
 	private sealed record Sample(string Version, long Id, string Reason, string Command, string? Trigger,
 		decimal? Elapsed, bool? Reused, decimal? Begin, decimal? Publish,
-		long? Hits, long? Checked, long? Preload, long? Refresh);
+		long? Hits, long? Checked, long? Preload, long? Refresh,
+		decimal? PreloadTime, string? Route, long? LimitedScans, bool LongDirectory, bool LongPreload);
 
 	// Events can arrive out of order. Count a task once even when a stage
 	// repeats, and don't pick a winner between conflicting terminal records.
@@ -111,10 +114,24 @@ internal sealed partial class ActivityReport
 			bool? reused = hits == null && directory == null ? null : hits > 0 || directory == true;
 			string name = ActivityEntry.SafeCommand(command ?? "");
 			AddDirectory(entry, version, name, elapsed);
+			long? preload = LogCommand.Counter(entry, "preloadLstat");
+			bool longDirectory = false, longPreload = false;
+			if (elapsed is >= 10000)
+			{
+				// Screen individual samples before aggregating. Prefetch is
+				// inside prepare. The two rounded phases can be 1 us over.
+				decimal work = (LogCommand.Milliseconds(entry, "directoryWalkMs") ?? 0) +
+					(LogCommand.Milliseconds(entry, "directoryPrefetchMs") ?? 0);
+				long? entries = LogCommand.Counter(entry, "indexEntries");
+				longDirectory = work * 2 >= elapsed && work <= elapsed + 0.001m;
+				// lstat calls can repeat. This is a work count, not a timer.
+				longPreload = entries > 0 && preload * 2 >= entries;
+			}
 			samples.Add(new(version, id, reason, name, trigger, elapsed, reused,
 				LogCommand.Milliseconds(entry, "cacheBeginMs"), LogCommand.Milliseconds(entry, "cachePublishMs"),
-				hits, LogCommand.Counter(entry, "trackedChecked"),
-				LogCommand.Counter(entry, "preloadLstat"), LogCommand.Counter(entry, "refreshLstat")));
+				hits, LogCommand.Counter(entry, "trackedChecked"), preload, LogCommand.Counter(entry, "refreshLstat"),
+				LogCommand.Milliseconds(entry, "preloadMs"), ActivityEntry.SafePreloadRoute(Text(entry, "preloadRoute")),
+				LogCommand.Counter(entry, "limitedScans"), longDirectory, longPreload));
 			return;
 		}
 
@@ -168,7 +185,10 @@ internal sealed partial class ActivityReport
 				g.Count(s => s.Hits.HasValue), g.Count(s => s.Hits > 0),
 				Total(g.Select(s => s.Hits)), Total(g.Select(s => s.Checked)),
 				Total(g.Select(s => s.Preload)), Total(g.Select(s => s.Refresh)),
-				Timing(g.Select(s => s.Begin)), Timing(g.Select(s => s.Publish)));
+				Timing(g.Select(s => s.Begin)), Timing(g.Select(s => s.Publish)), Timing(g.Select(s => s.PreloadTime)),
+				g.Count(s => s.Route == "direct"), g.Count(s => s.Route == "fscache"), g.Count(s => s.Route == "mixed"),
+				Total(g.Select(s => s.LimitedScans)), g.Count(s => s.LongDirectory), g.Count(s => s.LongPreload),
+				g.Count(s => s.LongDirectory && s.LongPreload));
 		})
 		.OrderBy(g => g.Reason switch
 		{
@@ -233,6 +253,15 @@ internal sealed partial class ActivityReport
 					(g.Trigger == null ? "" : $" / {g.Trigger}") + VersionLabel(g.Version));
 				if (g.Slow > 0 || g.Unlinked > 0)
 					lines.Add($"             Slow {g.Slow}   >=10s {g.Over10s}   unlinked {g.Unlinked}");
+				if (g.LongDirectory + g.LongPreload > 0)
+					lines.Add($"             >=10s with directory time >=50% {g.LongDirectory}" +
+						$"   preload calls >=50% of index {g.LongPreload}   both {g.LongBoth}");
+				if (g.Preload.Timed > 0)
+					lines.Add($"             Preload P95 {Ms(g.Preload.P95Ms)} ms (n={g.Preload.Timed})");
+				if (g.DirectRoutes + g.FsCacheRoutes + g.MixedRoutes > 0)
+					lines.Add($"             Preload routes   direct {g.DirectRoutes}   FSCache {g.FsCacheRoutes}   mixed {g.MixedRoutes}");
+				if (g.LimitedScans != null)
+					lines.Add($"             Scans with reduced parallelism {g.LimitedScans}");
 				if (g.TrackedSamples > 0 || g.TrackedChecked != null)
 					lines.Add($"             Tracked reuse {g.TrackedReused}/{g.TrackedSamples} samples" +
 						$"   hits {g.TrackedHits?.ToString() ?? "-"}   checked {g.TrackedChecked?.ToString() ?? "-"}");

@@ -136,6 +136,7 @@ void fastgit_bind_index(struct index_state *istate, const char *path,
 void fastgit_end_index(void);
 int fastgit_verify_index(const struct index_state *istate, int fd);
 int fastgit_cache_enabled(struct index_state *istate);
+int fastgit_preload_reader(void);
 int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind,
 			const unsigned char *key, size_t key_len, struct fastgit_view *view,
 			unsigned int flags);
@@ -152,11 +153,40 @@ void fastgit_wait_interactive(struct repository *repo);
 void fastgit_lock_index_before_read(struct repository *repo,
 				    struct lock_file *lock, int dry_run);
 
+/* Scheduling hints only. The coordinating thread acquires the budget
+ * before splitting the full scan and releases it after all workers join. */
+struct fastgit_scan_budget {
+	uint64_t *lanes, ticket;
+	HANDLE owner;
+	unsigned int nr;
+	int contended; /* Overlap observed by release, even if no reduction. */
+};
+
+enum fastgit_scan_metric {
+	FASTGIT_COST_DIRECT_NS,
+	FASTGIT_COST_PARENT_NS,
+	FASTGIT_COST_PREFETCH_USED, /* 1 + permille, so zero always means unknown */
+	FASTGIT_COST_DEFERRED
+};
+
+uint64_t fastgit_worktree_volume(uint64_t volume);
+unsigned int fastgit_scan_workers(struct fastgit_scan_budget *budget,
+				  uint64_t volume, unsigned int requested,
+				  int speculative);
+void fastgit_release_workers(struct fastgit_scan_budget *budget);
+uint32_t fastgit_prefetch_phase(uint64_t volume, uint32_t bucket);
+uint32_t fastgit_scan_cost(uint64_t volume, enum fastgit_scan_metric metric,
+			   uint32_t bucket);
+void fastgit_note_scan_cost(uint64_t volume, enum fastgit_scan_metric metric,
+			    uint32_t bucket, uint64_t value);
+
 void fastgit_initialize(void);
 extern uint64_t fastgit_command_start;
 extern void (*fastgit_command_exit)(void);
 void fastgit_note_tracked(unsigned int hits, unsigned int checked);
-void fastgit_note_preload(unsigned int nr_lstat);
+void fastgit_note_preload(unsigned int nr_lstat, uint64_t elapsed_ns);
+void fastgit_note_preload_route(int use_fscache);
+void fastgit_note_limited_scan(void);
 void fastgit_note_refresh(unsigned int nr_lstat);
 void fastgit_note_directory(unsigned int visited, int restored, const struct fastgit_fill *fill);
 int fastgit_rebuild(struct repository *repo);

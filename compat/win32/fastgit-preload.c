@@ -4,6 +4,7 @@
 #include "../../environment.h"
 #include "../../ewah/ewok.h"
 #include "../../fsmonitor.h"
+#include "../../hashmap.h"
 #include "../../preload-index.h"
 #include "../../pretty.h"
 #include "../../read-cache.h"
@@ -61,6 +62,10 @@ struct fastgit_listing {
 	unsigned int full_nr, next_pos, finished_workers;
 	unsigned int nr, hits, checked;
 	int filtered, use_fscache, warm_fscache, collect_pages;
+	struct {
+		unsigned int pending, parents, bucket;
+		int deferred;
+	} route;
 	struct cache_def leading;
 };
 
@@ -607,33 +612,35 @@ HANDLE fastgit_foreground_scan(uint64_t volume)
 {
 	char name[64];
 
-	if (!volume) {
-		/* A rebuild bypass has no reply. Use the directory Git is
-		 * scanning, never the possibly remote linked-worktree index. */
-		FILE_ID_INFO id;
-		int saved_errno = errno;
-		int ok = fastgit_index_parent_id(".", 1, &id, NULL);
-
-		errno = saved_errno;
-		if (!ok)
-			return NULL;
-		volume = id.VolumeSerialNumber;
-	}
+	if (!volume)
+		return NULL;
 	reader_name(name, sizeof(name), volume);
 	return CreateEventA(NULL, TRUE, FALSE, name);
 }
 
-HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum)
+HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum,
+			       struct fastgit_scan_budget *budget, int *workers)
 {
-	if (fastgit_rebuild_key) {
-		reader_name(scan->reader_name, sizeof(scan->reader_name), scan->view.volume);
-		return NULL;
-	}
+	uint64_t volume;
+
 	/* Direct scans already have a filtered queue. With exact-name
 	 * FSCache the threads still cover the entire index, even on hits. */
-	if (scan && scan->use_fscache && scan->full_nr - scan->hits < minimum)
+	if (!fastgit_rebuild_key && scan && scan->use_fscache &&
+	    scan->full_nr - scan->hits < minimum)
 		return NULL;
-	return fastgit_foreground_scan(scan ? scan->view.volume : 0);
+	volume = fastgit_worktree_volume(scan ? scan->view.volume : 0);
+	if (!volume)
+		return NULL;
+	/* Splitting one large parent across many private caches can make
+	 * every worker enumerate all of its children. */
+	if (scan && scan->route.deferred && scan->route.parents < (unsigned int)*workers)
+		*workers = scan->route.parents;
+	*workers = fastgit_scan_workers(budget, volume, *workers, 0);
+	if (fastgit_rebuild_key) {
+		reader_name(scan->reader_name, sizeof(scan->reader_name), volume);
+		return NULL;
+	}
+	return fastgit_foreground_scan(volume);
 }
 
 void fastgit_end_foreground_scan(HANDLE reader)
@@ -645,9 +652,66 @@ void fastgit_end_foreground_scan(HANDLE reader)
 	CloseHandle(reader);
 }
 
+/* Estimate only the work left after the ordinary hit/racy/path checks.
+ * A parent that occurs in several runs is counted more than once: Git
+ * may split the runs between workers with independent directory caches.
+ * These prices are advisory. Neither the history nor this loop can
+ * create a hit, a file ID or a directory observation. */
+static int prefer_fscache(struct fastgit_listing *scan)
+{
+	struct repository *repo = scan->index->repo;
+	struct fastgit_lookup lookup = { 0 };
+	unsigned int parents = 0, density, bucket = strihash(scan->view.root);
+	uint32_t direct_ns, parent_ns;
+	uint64_t direct_us, fscache_us, volume = scan->view.volume;
+	int prefer;
+
+	for (unsigned int i = 0; i < scan->nr; i++) {
+		unsigned int pos = scan->entries[i].pos;
+
+		parents += fastgit_first_in_parent(scan->index->cache[pos], &lookup);
+	}
+	/* Separate sparse, dense and very dense groups on the same volume.
+	 * Only stable recent observations can replace the cold estimates. */
+	for (density = scan->nr / parents; density > 1; density >>= 1)
+		bucket++;
+	direct_ns = fastgit_scan_cost(volume, FASTGIT_COST_DIRECT_NS, bucket);
+	parent_ns = fastgit_scan_cost(volume, FASTGIT_COST_PARENT_NS, bucket);
+	/* Cold priors allow 16 direct checks per listing. Also charge for
+	 * walking the whole physical index, including skip-worktree slots.
+	 * Require a twofold margin before changing the existing route. */
+	direct_us = (uint64_t)scan->nr * (direct_ns ? direct_ns : 8000) / 1000;
+	fscache_us = max((uint64_t)parents * (parent_ns ? parent_ns : 128000) / 1000,
+			 (uint64_t)scan->full_nr * 64 / 1000);
+	prefer = direct_us > 2 * fscache_us;
+	if (prefer) {
+		uint32_t prior = fastgit_scan_cost(volume, FASTGIT_COST_DEFERRED, bucket);
+
+		/* A lone worker has no spare time to verify a dense listing.
+		 * After repeated deferrals with nearly the same queue, spend
+		 * one scan on direct checks. Consume the hint even if this
+		 * scan later contends or the publication is rejected. */
+		if (prior >= scan->nr - scan->nr / 16 && prior <= scan->nr + scan->nr / 16) {
+			fastgit_note_scan_cost(volume, FASTGIT_COST_DEFERRED, bucket, 1);
+			trace2_data_intmax("fastgit", repo, "tracked/route_stalled", prior);
+			prefer = 0;
+		}
+	}
+	scan->route.pending = scan->nr;
+	scan->route.parents = parents;
+	scan->route.bucket = bucket;
+	trace2_data_intmax("fastgit", repo, "tracked/route_pending", scan->nr);
+	trace2_data_intmax("fastgit", repo, "tracked/route_parents", parents);
+	trace2_data_intmax("fastgit", repo, "tracked/route_direct_us", direct_us);
+	trace2_data_intmax("fastgit", repo, "tracked/route_fscache_us", fscache_us);
+	trace2_data_intmax("fastgit", repo, "tracked/route_fscache", prefer);
+	fastgit_note_preload_route(prefer);
+	return prefer;
+}
+
 struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
-					     int preload,
+					     int preload, unsigned int minimum,
 					     unsigned int *pending,
 					     struct fastgit_listing **borrowed)
 {
@@ -771,9 +835,26 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		}
 		append_entry(scan, &entry);
 	}
-	*pending = scan->nr;
 	if (!scan->view.handoff)
 		prepare_relative_stat(scan);
+	if (scan->nr >= minimum && scan->hits && scan->relative_stat &&
+	    local_fscache && (!pathspec || !pathspec->nr) && !fastgit_rebuild_key &&
+	    fastgit_preload_reader() && is_fscache_enabled(".") && prefer_fscache(scan)) {
+		/* Keep the already marked hits. Git's enumerator needs physical
+		 * index slots, not our compact queue. Unverified IDs are never
+		 * eligible for publication, even on a successful directory read. */
+		scan->use_fscache = scan->route.deferred = 1;
+		scan->view.fill.mode = FASTGIT_TRACKED_FSCACHE;
+		direct = NULL;
+		scan->nr = scan->full_nr;
+		ALLOC_GROW(scan->entries, scan->nr, scan->alloc);
+		for (unsigned int i = 0; i < scan->nr; i++)
+			scan->entries[i] = (struct tracked_entry){
+				.pos = ce_uptodate(istate->cache[i]) ? UINT_MAX : i
+			};
+		scan->git_start = getnanotime();
+	}
+	*pending = scan->nr;
 	return scan;
 }
 
@@ -901,7 +982,8 @@ static void verify_preload_entry(struct fastgit_listing *scan, unsigned int pos,
 	if (query_relative(scan, lookup, ce, &info)) {
 		if (lookup->parent)
 			lookup->by_name++;
-	} else if (scan->view.handoff || !query_by_name(scan, ce->name, &info)) {
+	} else if (scan->view.handoff || scan->route.deferred ||
+		   !query_by_name(scan, ce->name, &info)) {
 		/* An earlier local listing may have supplied a leading path.
 		 * Only a fresh non-reparsing lookup from the observed root
 		 * independently certifies every component of a handoff. */
@@ -920,9 +1002,13 @@ void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 
 	if (!regular_entry(scan->index->cache[pos]) || !memcmp(id, zero, sizeof(zero)))
 		return;
-	if (scan->view.handoff) {
-		/* Directory IDs alone cannot be published. Leave the position
-		 * invalid unless the worker later has time to verify the ID. */
+	if (scan->view.handoff ||
+	    (scan->route.deferred && !bit_set(scan, pos) &&
+	     !fastgit_first_in_parent(scan->index->cache[pos], lookup))) {
+		/* On a dense partial hit, verify the first candidate per parent
+		 * now, plus every prior bit that may have to be revoked. Defer
+		 * the rest exactly like handoff candidates: the ID from a
+		 * directory alone must never become publishable. */
 		scan->entries[pos].pos = UINT_MAX;
 		memcpy(scan->entries[pos].id, id, sizeof(scan->entries[pos].id));
 	} else {
@@ -930,7 +1016,7 @@ void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 	}
 }
 
-/* Only spare workers spend time on additional handoff checks. Each owns
+/* Only spare workers spend time on additional checks. Each owns
  * its original range. The last Git worker stops the rest after at most
  * their current lookup. The merged FSCache no longer lends any handles. */
 void fastgit_finish_preload_worker(struct fastgit_listing *scan, unsigned int offset,
@@ -938,14 +1024,20 @@ void fastgit_finish_preload_worker(struct fastgit_listing *scan, unsigned int of
 {
 	struct fastgit_lookup lookup = { 0 };
 
-	if (!scan->view.handoff ||
+	if ((!scan->view.handoff && !scan->route.deferred) ||
 	    __atomic_add_fetch(&scan->finished_workers, 1, __ATOMIC_RELEASE) == workers)
 		return;
 	for (unsigned int i = offset; i < offset + count; i++) {
+		struct tracked_entry *entry = scan->entries + i;
+
 		if (__atomic_load_n(&scan->finished_workers, __ATOMIC_ACQUIRE) == workers)
 			break;
-		if (scan->entries[i].pos == UINT_MAX)
-			verify_preload_entry(scan, i, scan->entries[i].id, &lookup);
+		if (entry->pos == UINT_MAX && has_id(entry)) {
+			verify_preload_entry(scan, i, entry->id, &lookup);
+			/* An unsuccessful check is not deferred work. */
+			if (entry->pos == UINT_MAX)
+				memset(entry->id, 0, sizeof(entry->id));
+		}
 	}
 }
 
@@ -1087,9 +1179,9 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 }
 
 void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
-			 uint64_t verify_ns)
+			 uint64_t verify_ns, uint64_t sample_ns)
 {
-	unsigned int added = 0;
+	unsigned int added = 0, deferred = 0;
 
 	finish_traversal(scan, verify_ns);
 	if (scan->unverified)
@@ -1102,7 +1194,7 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 	}
 
 	if (scan->use_fscache) {
-		if (scan->view.handoff) {
+		if (scan->view.handoff || scan->route.deferred) {
 			preloaded.native_entries = scan->index->cache;
 		} else if (!scan->view.hit || fastgit_rebuild_key) {
 			preloaded.index = scan->index;
@@ -1114,13 +1206,30 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 	for (unsigned int i = 0; i < scan->nr; i++) {
 		struct tracked_entry *entry = scan->entries + i;
 
-		if (entry->pos == UINT_MAX)
+		if (entry->pos == UINT_MAX) {
+			if (scan->route.deferred && has_id(entry))
+				deferred++;
 			continue;
+		}
 		/* Native preload is enabled only with FSMN disabled. */
 		if (!scan->use_fscache)
 			update_monitor(scan, scan->index->cache[entry->pos]);
 		if (has_id(entry) || bit_set(scan, entry->pos))
 			scan->entries[added++] = *entry;
+	}
+	if (scan->route.pending && sample_ns && nr_lstat) {
+		enum fastgit_scan_metric metric = scan->route.deferred ?
+			FASTGIT_COST_PARENT_NS : FASTGIT_COST_DIRECT_NS;
+		unsigned int units = scan->route.deferred ? scan->route.parents : scan->route.pending;
+
+		fastgit_note_scan_cost(scan->view.volume, metric, scan->route.bucket,
+				       sample_ns / units);
+		/* Store comparable queue sizes only if most of the work could
+		 * still be verified. Dirty files and failed checks do not count.
+		 * A sample of one resets the history of large deferrals. */
+		fastgit_note_scan_cost(scan->view.volume, FASTGIT_COST_DEFERRED,
+				       scan->route.bucket,
+				       deferred > scan->route.pending / 2 ? scan->route.pending : 1);
 	}
 	scan->nr = added;
 	fastgit_end_listing(scan);
@@ -1308,7 +1417,7 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 			}
 			strbuf_release(&pages);
 
-			if (ok && scan->use_fscache && !handoff)
+			if (ok && scan->use_fscache && !handoff && !scan->route.deferred)
 				memcpy(preloaded.token, scan->view.token, sizeof(preloaded.token));
 			trace2_data_intmax("fastgit", scan->index->repo,
 					   handoff ? "tracked/handoff" : "tracked/published",

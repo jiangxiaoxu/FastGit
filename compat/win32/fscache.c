@@ -31,6 +31,9 @@ struct fscache {
 	struct hashmap prefetched;
 	struct fscache_watch watch;
 	size_t prefetch_remaining, scoped_used;
+	size_t prefetch_attempted, prefetch_done;
+	uint64_t prefetch_volume;
+	uint32_t prefetch_bucket;
 	int standalone;
 	int collect_file_ids, collect_listings;
 	struct fsentry *first_observed, *last_observed;
@@ -565,7 +568,7 @@ static int larger_branch_first(const void *a, const void *b)
  * Small or inaccessible branches still have the original worktree watch.
  */
 int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *paths,
-			   size_t nr, int sampled)
+			   size_t nr, int sampled, struct fscache_roots *roots)
 {
 	struct prefetch_branch *branches;
 	size_t count = 0, failed = 0;
@@ -582,6 +585,8 @@ int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *pat
 	/* RAW1 samples every half-group of index names before Begin. Local
 	 * prefetch already has the full predictions. Keep the largest
 	 * branches if there are more than the byte-sized slot can address. */
+	if (roots)
+		roots->nr = 0;
 	ALLOC_ARRAY(branches, nr / minimum);
 	for (size_t i = 0, next; i < nr; i = next) {
 		const char *name = paths[i].name;
@@ -595,6 +600,11 @@ int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *pat
 				break;
 		for (size_t j = i; j < next; j++)
 			paths[j].scope = 0;
+		if (roots) {
+			if (roots->nr < ARRAY_SIZE(roots->paths))
+				roots->paths[roots->nr] = (struct fscache_path){ name, len, 0 };
+			roots->nr++;
+		}
 		if (next - i >= minimum && len && len < MAX_LONG_PATH)
 			branches[count++] = (struct prefetch_branch){ i, next - i, len };
 	}
@@ -641,12 +651,13 @@ out:
 	return 1;
 }
 
-struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr)
+struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths,
+				       size_t nr, struct fscache_roots *roots)
 {
 	struct fscache *cache;
 	struct fscache_watch watch = { 0 };
 
-	if (!fscache_watch_worktree(&watch, paths, nr, 0))
+	if (!fscache_watch_worktree(&watch, paths, nr, 0, roots))
 		return NULL;
 	/* A listing-only reader normally uses the native lstat and opendir.
 	 * Do not enable a process-wide FSCache just to lend it enumerations. */
@@ -766,6 +777,19 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 	return count;
 }
 
+/* The last worker has joined. Save this pass's I/O cost before Git
+ * consumes any lists. Ignore incomplete samples and sub-ms batches. */
+void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
+			      size_t attempted, uint64_t elapsed_ns)
+{
+	if (!volume || attempted < FSCACHE_PREFETCH_MIN || elapsed_ns < 1000000)
+		return;
+	cache->prefetch_volume = volume;
+	cache->prefetch_bucket = bucket;
+	cache->prefetch_attempted = attempted;
+	cache->prefetch_done = cache->prefetch_remaining;
+}
+
 LONG fscache_close_watch(struct fscache_watch *watch)
 {
 	LONG error = watch->tree.stopped;
@@ -799,6 +823,17 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32
 
 		if (!source)
 			continue;
+		/* Train only on completed walks, separately for the first pass
+		 * and any retry. Count failed and invalidated reads as I/O, but
+		 * not predictions we never attempted. Reserve zero for unknown. */
+		if (flags && source->prefetch_attempted) {
+			size_t used = source->prefetch_done - source->prefetch_remaining;
+
+			fastgit_note_scan_cost(source->prefetch_volume, FASTGIT_COST_PREFETCH_USED,
+					       source->prefetch_bucket,
+					       1 + 1000ULL * used / source->prefetch_attempted);
+		}
+		source->prefetch_attempted = 0;
 		unused += source->prefetch_remaining;
 		scopes += source->watch.scope_nr;
 		scoped_used += source->scoped_used;

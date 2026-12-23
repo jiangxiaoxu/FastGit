@@ -12,6 +12,8 @@ internal struct CommandActivity
     internal ulong ElapsedNs, BeginNs, PublishNs;
     internal int TrackedHits, TrackedChecked, PreloadLstat, RefreshLstat, DirectoriesVisited, DirectoryHit;
     internal FillTiming Directory;
+    internal ulong PreloadNs;
+    internal int PreloadRoutes, LimitedScans;
 }
 
 // The front end can leave before the daemon has even opened its pipe.
@@ -94,7 +96,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     internal static ForegroundSamples? Open(string name, bool create = false, Action<ActivityEntry>? log = null)
     {
         const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
-        string key = @"Local\" + name + ".samples-v2";
+        string key = @"Local\" + name + ".samples-v3";
         int size = HeaderBytes + Capacity * sizeof(Row);
         MemoryMappedFile? map = null;
         MemoryMappedViewAccessor? view = null;
@@ -205,6 +207,9 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             IndexEntries = Count(row.Entries), CacheBeginMs = Ms(data.BeginNs), CachePublishMs = Ms(data.PublishNs),
             TrackedHits = Count(data.TrackedHits), TrackedChecked = Count(data.TrackedChecked),
             PreloadLstat = Count(data.PreloadLstat), RefreshLstat = Count(data.RefreshLstat),
+            PreloadMs = data.PreloadLstat >= 0 && data.PreloadNs <= data.ElapsedNs ? Ms(data.PreloadNs) : null,
+            PreloadRoute = data.PreloadRoutes switch { 1 => "direct", 2 => "fscache", 3 => "mixed", _ => null },
+            LimitedScans = data.LimitedScans > 0 ? data.LimitedScans : null,
             DirectoriesVisited = Count(data.DirectoriesVisited),
             DirectoryHit = data.DirectoryHit is 0 or 1 ? data.DirectoryHit == 1 : null
         };

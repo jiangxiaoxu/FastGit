@@ -41,6 +41,8 @@ struct fastgit_command_activity {
 	int32_t tracked_hits, tracked_checked, preload_lstat, refresh_lstat;
 	int32_t directories_visited, directory_hit;
 	struct fastgit_fill directory;
+	uint64_t preload_ns;
+	int32_t preload_routes, limited_scans;
 };
 
 typedef void (__cdecl *activity_fn)(const char *, const struct fastgit_command_activity *);
@@ -93,6 +95,7 @@ static DWORD command_thread;
 static HMODULE command_client;
 static const char *command_name;
 static unsigned int command_id;
+static int command_reader;
 static int sample_requested;
 static struct fastgit_command_activity activity = {
 	.tracked_hits = -1, .tracked_checked = -1,
@@ -115,9 +118,28 @@ void fastgit_note_tracked(unsigned int hits, unsigned int checked)
 	add_activity_count(&activity.tracked_checked, checked);
 }
 
-void fastgit_note_preload(unsigned int nr_lstat)
+int fastgit_preload_reader(void)
+{
+	return command_reader;
+}
+
+void fastgit_note_preload(unsigned int nr_lstat, uint64_t elapsed_ns)
 {
 	add_activity_count(&activity.preload_lstat, nr_lstat);
+	if (fastgit_command_exit)
+		activity.preload_ns += elapsed_ns;
+}
+
+void fastgit_note_preload_route(int use_fscache)
+{
+	/* Several eligible preloads can make different choices in one Git. */
+	if (fastgit_command_exit)
+		activity.preload_routes |= use_fscache ? 2 : 1;
+}
+
+void fastgit_note_limited_scan(void)
+{
+	add_activity_count(&activity.limited_scans, 1);
 }
 
 void fastgit_note_refresh(unsigned int nr_lstat)
@@ -143,14 +165,14 @@ static void finish_activity(void)
 	int saved_errno = errno;
 	DWORD error = GetLastError();
 
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 176);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 192);
 	if (GetCurrentThreadId() != command_thread)
 		return;
 	fastgit_command_exit = NULL;
 	activity.elapsed_ns = getnanotime() - fastgit_command_start;
 	if (sample_requested || activity.elapsed_ns >= 500000000) {
 		activity_fn report = (activity_fn)(FARVOIDPROC)
-			GetProcAddress(command_client, "fastgit_command_activity_v2");
+			GetProcAddress(command_client, "fastgit_command_activity_v3");
 
 		if (report)
 			report(command_name, &activity);
@@ -634,6 +656,7 @@ int fastgit_prepare(int global_argc, const char **global_argv,
 		 * Neither management commands nor the worker enter here. */
 		command_name = cmd;
 		command_client = module;
+		command_reader = reader;
 		command_thread = GetCurrentThreadId();
 	}
 	if (reader) {

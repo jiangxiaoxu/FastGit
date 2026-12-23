@@ -56,17 +56,29 @@ struct fscache_watch {
 	unsigned int scope_nr;
 };
 
+/* A bounded set of top-level prefixes for scheduling. nr counts all
+ * groups, including those beyond the table and those without a watch. */
+struct fscache_roots {
+	size_t nr;
+	struct fscache_path paths[64];
+};
+
 #define FSCACHE_SCOPE_MIN 64
 int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *paths,
-			   size_t nr, int sampled);
+			   size_t nr, int sampled, struct fscache_roots *roots);
 int fscache_watch_current(struct fscache_watch *watch, unsigned int scope);
 LONG fscache_close_watch(struct fscache_watch *watch);
 
 struct fscache_batch;
+#define FSCACHE_PREFETCH_PER_WORKER 256u
+#define FSCACHE_PREFETCH_MIN (2 * FSCACHE_PREFETCH_PER_WORKER)
 int fscache_copy_listing(DIR *dir, const char *path, size_t len,
 			 struct strbuf *out, size_t limit);
 int fscache_can_open(const char *dirname);
-struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths, size_t nr);
+struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths,
+				       size_t nr, struct fscache_roots *roots);
+void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
+			      size_t attempted, uint64_t elapsed_ns);
 DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname);
 int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path, size_t baselen);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,

@@ -2127,6 +2127,7 @@ ifneq ($(uname_S),MINGW)
 endif
 	BASIC_CFLAGS += -DWITH_FASTGIT
 	LIB_OBJS += compat/win32/fastgit.o
+	LIB_OBJS += compat/win32/fastgit-volume.o
 	LIB_OBJS += compat/win32/fastgit-dir.o
 	LIB_OBJS += compat/win32/fastgit-preload.o
 	LIB_OBJS += compat/win32/fastgit-copy.o

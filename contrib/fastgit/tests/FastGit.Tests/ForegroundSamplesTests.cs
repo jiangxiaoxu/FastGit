@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using static FastGit.ForegroundSamples;
@@ -13,8 +14,8 @@ public sealed class ForegroundSamplesTests
     {
         if (!OperatingSystem.IsWindows()) return;
         // struct fastgit_command_activity in compat/win32/fastgit.c
-        Assert.Equal(176, Marshal.SizeOf<CommandActivity>());
-        Span<byte> bytes = stackalloc byte[176];
+        Assert.Equal(192, Marshal.SizeOf<CommandActivity>());
+        Span<byte> bytes = stackalloc byte[192];
         ReadOnlySpan<ulong> times = [12_345_678_900, 5_000_123_000, 123_000];
         ReadOnlySpan<int> counts = [7, 0, 3, 4, 5, 1];
         MemoryMarshal.AsBytes(times).CopyTo(bytes);
@@ -24,6 +25,9 @@ public sealed class ForegroundSamplesTests
             PathspecItems: 1, Checked: 99, Reused: 18, ReusedChecks: 12, Prefetched: 3,
             Query: FillQuery.Present | FillQuery.Listing | FillQuery.Glob,
             Fallback: FillFallback.Pathspec, PrepareNs: 100_000).Write(bytes[48..]);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes[176..], 1_234_567);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[184..], 3);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[188..], 2);
 
         var entries = new List<ActivityEntry>();
         using var inbox = Open(Guid.NewGuid().ToString("N"), create: true, log: entries.Add)!;
@@ -42,6 +46,9 @@ public sealed class ForegroundSamplesTests
         Assert.Equal(7, row.TrackedHits);
         Assert.Equal(0, row.TrackedChecked);
         Assert.Equal(3, row.PreloadLstat);
+        Assert.Equal(1.235, row.PreloadMs);
+        Assert.Equal("mixed", row.PreloadRoute);
+        Assert.Equal(2, row.LimitedScans);
         Assert.Equal(4, row.RefreshLstat);
         Assert.Equal(5, row.DirectoriesVisited);
         Assert.True(row.DirectoryHit);
@@ -159,7 +166,8 @@ public sealed class ForegroundSamplesTests
         var json = JsonSerializer.SerializeToElement(trigger, ActivityJson.Default.ActivityEntry);
         Assert.DoesNotContain("private", json.GetRawText());
         foreach (string name in new[] { "trigger", "indexEntries", "trackedHits", "trackedChecked",
-            "preloadLstat", "refreshLstat", "directoriesVisited", "directoryHit", "directoryQuery",
+            "preloadLstat", "preloadMs", "preloadRoute", "limitedScans", "refreshLstat",
+            "directoriesVisited", "directoryHit", "directoryQuery",
             "directoryDisplay", "directoryPrefix", "pathspecItems", "directoryWalkMs", "directoryPrepareMs" })
             Assert.False(json.TryGetProperty(name, out _), name);
     }

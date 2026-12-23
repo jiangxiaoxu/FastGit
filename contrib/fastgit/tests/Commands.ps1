@@ -132,11 +132,36 @@ function Assert-RebuildTrace([string]$Path) {
     $count = 0
     $unexpected = $null
     $tracked = @{}
+    $budgetKeys = 'scan/requested_workers', 'scan/granted_workers', 'scan/contention'
+    $budget = @()
+    $candidates = $null
     foreach ($line in [IO.File]::ReadLines($Path)) {
         if (!$sid) { $sid = ($line | ConvertFrom-Json).sid }
         if (!$line.Contains('"fastgit"')) { continue }
         $event = $line | ConvertFrom-Json
         if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit') { continue }
+        # The tracked scan and a private directory prefetch can each
+        # request workers. Older builds emit no budget records.
+        if (!$budget.Count -and $event.key -ceq 'scan/rebuild_yield' -and [long]$event.value -eq 1) { continue }
+        if ($budget.Count -or $event.key -clike 'scan/*') {
+            if ($event.key -cne $budgetKeys[$budget.Count]) { throw "Unexpected scan field in $Path. $line" }
+            $budget += [long]$event.value
+            if ($budget.Count -eq 3) {
+                $requested, $granted, $limited = $budget
+                if ($requested -lt 2 -or $granted -lt 1 -or $granted -gt $requested -or
+                    $limited -ne [int]($granted -lt $requested)) {
+                    throw "Invalid scan budget in $Path. Requested $requested, granted $granted, contention $limited"
+                }
+                $budget = @()
+            }
+            continue
+        }
+        if ($event.key -ceq 'directory/prefetch_candidates') { $candidates = [long]$event.value }
+        if (($event.key -ceq 'directory/prefetch_previous_permille' -and [long]$event.value -gt 1000) -or
+            ($event.key -ceq 'directory/prefetch_planned' -and
+                ([long]$event.value -lt 512 -or [long]$event.value -gt $candidates))) {
+            throw "Invalid directory prefetch plan in $Path. $line"
+        }
         # A monitored prefetch is private to this Git. It is not a
         # daemon hit, subtree restore or publication.
         if (($event.key -ceq 'directory/fallback' -and $event.value -eq 10) -or
@@ -155,6 +180,7 @@ function Assert-RebuildTrace([string]$Path) {
         }
         $count++
     }
+    if ($budget.Count) { throw "Incomplete scan budget in $Path. $budget" }
     if ($unexpected) { throw "Unexpected FastGit data during native fallback in $Path. $unexpected" }
     if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
     if ($tracked.ContainsKey('handoff_listings') -or $tracked.ContainsKey('handoff_listing_bytes')) {

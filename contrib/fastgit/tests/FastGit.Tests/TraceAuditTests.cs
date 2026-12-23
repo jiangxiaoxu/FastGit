@@ -23,9 +23,9 @@ public sealed class TraceAuditTests
         JsonSerializer.Serialize(new { @event = "exit", sid, thread = "main", code });
 
     private static string Region(string @event, string category = "dir", string label = "read_directory",
-        int? repo = 1) =>
+        int? repo = 1, int nesting = 1) =>
         JsonSerializer.Serialize(new { @event, sid = "a", thread = "main", repo,
-            nesting = 1, category, label }, Options);
+            nesting, category, label }, Options);
 
     private static string Data(string key, int value, int nesting = 1, string category = "fastgit",
         string sid = "a", int? repo = 1, string thread = "main") =>
@@ -280,6 +280,204 @@ public sealed class TraceAuditTests
         ]);
         Assert.Equal(1, result.ExitCode);
         Assert.Equal(1, result.Violations);
+    }
+
+    private static string[] Route(int fscache, int parents = 32) =>
+    [
+        Data("tracked/route_pending", 2048), Data("tracked/route_parents", parents),
+        Data("tracked/route_direct_us", 16384), Data("tracked/route_fscache_us", parents * 128),
+        Data("tracked/route_fscache", fscache)
+    ];
+
+    [Fact]
+    public void RouteDecisionsAreNotTrackedChecks()
+    {
+        string begin = Region("region_enter", "index", "preload", null);
+        string end = Region("region_leave", "index", "preload", null);
+        var audit = TraceAudit.Read([
+            .. Start(), .. Route(1), begin, Data("tracked/fscache", 2046, 2),
+            Data("tracked/hits", 10, 2), Data("tracked/checked", 2046, 2), end,
+            .. Route(0, 128), begin, Data("tracked/by_name", 0, 2),
+            Data("tracked/hits", 1, 2), Data("tracked/checked", 2048, 2), end,
+            begin, Data("tracked/by_name", 1, 2), Data("tracked/hits", 0, 2),
+            Data("tracked/checked", 1, 2), end, Exit()
+        ]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(2, audit.PreloadRoutes);
+        Assert.Equal(1, audit.FsCacheRoutes);
+        Assert.Equal(3, audit.TrackedBatches);
+        Assert.Equal(11, audit.TrackedHits);
+        Assert.Equal(4095, audit.TrackedChecked);
+    }
+
+    [Fact]
+    public void ShallowRouteStillNeedsBothPreloadBoundaries()
+    {
+        string[] start = [.. Start(), Data("tracked/hits", 0), Data("tracked/checked", 1), .. Route(1)];
+        string begin = Region("region_enter", "index", "preload", null);
+        string end = Region("region_leave", "index", "preload", null);
+        var shallow = TraceAudit.Read([.. start, begin, end, Exit()]);
+        Assert.Equal(0, shallow.ExitCode);
+        Assert.Equal(1, shallow.FsCacheRoutes);
+        Assert.Equal(1, shallow.TrackedBatches);
+        var missing = TraceAudit.Read([.. start, Exit()]);
+        Assert.Equal(2, missing.ExitCode);
+        Assert.Equal(0, missing.Covered);
+        Assert.Equal(0, missing.PreloadRoutes);
+        Assert.Equal(2, TraceAudit.Read([.. start, end, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. start, begin, Data("tracked/fscache", 2, 2),
+            Data("tracked/hits", 1, 2), Data("tracked/checked", 2, 2), Exit()]).ExitCode);
+        // A later event proves this command's depth limit allowed the counters.
+        Assert.Equal(2, TraceAudit.Read([.. start, begin, end,
+            Data("write/cache_nr", 1, 2, "index"), Exit()]).ExitCode);
+    }
+
+    [Fact]
+    public void StalledHistoryMustImmediatelyPrecedeADirectDecision()
+    {
+        string[] start = [.. Start(), Data("rebuild_partial", 1), Data("tracked/route_stalled", 2049)];
+        string begin = Region("region_enter", "index", "preload", null);
+        string end = Region("region_leave", "index", "preload", null);
+        var audit = TraceAudit.Read([.. start, .. Route(0), begin, Data("tracked/by_name", 2048, 2),
+            Data("tracked/hits", 3, 2), Data("tracked/checked", 2048, 2), end, Exit()]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(1, audit.StalledRoutes);
+        Assert.Equal(0, audit.FsCacheRoutes);
+        Assert.Equal(1, TraceAudit.Read([.. start, .. Route(1), begin, end, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. start, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. start, Data("tracked/workers", 2),
+            .. Route(0), begin, end, Exit()]).ExitCode);
+    }
+
+    [Fact]
+    public void IncompleteRoutesAndContradictionsAreDistinct()
+    {
+        string[] route = Route(1);
+        string[] batch = [Data("tracked/hits", 1, 2), Data("tracked/checked", 2, 2),
+            Region("region_leave", "index", "preload", null), Exit()];
+        string begin = Region("region_enter", "index", "preload", null);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), .. route, begin,
+            Data("tracked/by_name", 2, 2), .. batch]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), .. route, begin, .. batch]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), .. Route(0, 128), begin, .. batch]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), .. Route(0, 128), begin,
+            Data("tracked/by_name", 2, 2), .. batch]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), .. route, begin, Data("tracked/fscache", 2, 2),
+            Data("tracked/hits", 0, 2), .. batch[1..]]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), .. Route(0, 2049), Exit()]).ExitCode);
+        var missing = TraceAudit.Read([.. Start(), .. route[..2], .. route[3..],
+            Data("rebuild_bypass", 1), Exit()]);
+        Assert.Equal(2, missing.ExitCode);
+        Assert.Equal(0, missing.PreloadRoutes);
+        Assert.Equal(0, missing.Covered);
+    }
+
+    private static string[] Budget(int grant, int contention, int depth = 2) =>
+    [
+        Data("scan/requested_workers", 4, depth, repo: null),
+        Data("scan/granted_workers", grant, depth, repo: null),
+        Data("scan/contention", contention, depth, repo: null)
+    ];
+
+    [Fact]
+    public void WorkerGrantsRequireMatchingContentionAndCompleteCounters()
+    {
+        var audit = TraceAudit.Read([.. Start(), .. Budget(4, 0), .. Budget(2, 1), Exit()]);
+        Assert.Equal(2, audit.ExitCode);
+        Assert.Equal(2, audit.ScanBudgets);
+        Assert.Equal(1, audit.LimitedScans);
+        Assert.Equal(0, audit.Covered);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), .. Budget(5, 0), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), .. Budget(2, 0), Exit()]).ExitCode);
+        var missing = TraceAudit.Read([.. Start(), Data("rebuild_bypass", 1),
+            .. Budget(2, 1)[..2], Data("scan/contention", 1, 2), Exit()]);
+        Assert.Equal(2, missing.ExitCode);
+        Assert.Equal(0, missing.ScanBudgets);
+    }
+
+    private static string[] Prefetch(int? planned, int? previous = null, int workers = 2)
+    {
+        string[] history = previous.HasValue
+            ? [Data("directory/prefetch_previous_permille", previous.Value, 3)] : [];
+        string[] plan = planned.HasValue
+            ? [Data("directory/prefetch_planned", planned.Value, 3), .. Budget(2, 1, 3)] : [];
+        return [
+            Region("region_enter", "fastgit", "directory-prefetch", nesting: 2),
+            Data("directory/prefetch_candidates", 4096, 3), .. history, .. plan,
+            Data("directory/prefetch_workers", workers, 3),
+            Region("region_leave", "fastgit", "directory-prefetch", nesting: 2)
+        ];
+    }
+
+    [Fact]
+    public void PrefetchPlansDistinguishMissingHistoryFromZeroUseAndCombineRetries()
+    {
+        var audit = TraceAudit.Read([
+            .. Start(), Data("rebuild_bypass", 1), Region("region_enter"),
+            .. Prefetch(null), Data("directory/prefetch_attempted", 4096, 2), Region("region_leave"), Exit(),
+            .. Start(), Region("region_enter"), Data("directory/listings_available", 4096, 2, repo: null),
+            .. Prefetch(1024, 0), Data("directory/listings_prefetch_retry", 4096, 2, repo: null),
+            .. Prefetch(4096), Data("directory/prefetch_attempted", 5120, 2),
+            Data("directory/reused", 0, 2, repo: null), Data("directory/checks", 0, 2, repo: null),
+            Region("region_leave"), Exit()
+        ]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(2, audit.PrefetchPlans);
+        Assert.Equal(3072, audit.PrefetchOmitted);
+        Assert.Equal(2, audit.LimitedScans);
+        Assert.Equal(1, audit.DirectoryBatches);
+        Assert.Equal(0, audit.DirectoryHits);
+    }
+
+    [Fact]
+    public void OnlyLegacySinglePassCanReportAttemptsInsidePrefetch()
+    {
+        string[] start = [.. Start(), Data("rebuild_bypass", 1), Region("region_enter")];
+        string[] end = [Region("region_leave"), Exit()];
+        string[] legacy = Prefetch(null), planned = Prefetch(4096);
+        string attempts = Data("directory/prefetch_attempted", 128, 3);
+        var audit = TraceAudit.Read([.. start, .. legacy[..^1], attempts,
+            Data("directory/prefetched", 128, 3), legacy[^1], .. end]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(0, audit.PrefetchPlans);
+        Assert.Equal(2, TraceAudit.Read([.. start, .. planned[..^1], attempts,
+            planned[^1], Data("directory/prefetch_attempted", 128, 2), .. end]).ExitCode);
+    }
+
+    [Fact]
+    public void ShallowPrefetchAndMissingRetryPlanAreDifferent()
+    {
+        string[] shallow = [
+            Region("region_enter", "fastgit", "directory-prefetch", nesting: 2),
+            Region("region_leave", "fastgit", "directory-prefetch", nesting: 2)
+        ];
+        string[] start = [.. Start(), Data("rebuild_bypass", 1), Region("region_enter")];
+        string[] end = [Data("directory/prefetch_attempted", 4096, 2), Region("region_leave"), Exit()];
+        var audit = TraceAudit.Read([.. start, .. shallow, .. end]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(0, audit.PrefetchPlans);
+        Assert.Equal(2, TraceAudit.Read([.. start, shallow[0], Data("directory/prefetch_candidates", 4096, 3),
+            shallow[1], .. end]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. start, shallow[0], Data("directory/prefetch_workers", 2, 3),
+            shallow[1], .. end]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. start, .. Prefetch(1024, 0), .. Prefetch(null), .. end]).ExitCode);
+    }
+
+    [Theory]
+    [InlineData(1024, null, 2, 1024, 2)]
+    [InlineData(1024, 0, 2, 1025, 1)]
+    [InlineData(1024, 0, 3, 1024, 1)]
+    [InlineData(4096, 1001, 2, 4096, 1)]
+    [InlineData(4097, null, 2, 4096, 1)]
+    public void PrefetchChecksAreBoundToTheCurrentPass(int plan, int? previous, int workers,
+        int attempted, int expected)
+    {
+        var audit = TraceAudit.Read([
+            .. Start(), Data("rebuild_bypass", 1), Region("region_enter"),
+            .. Prefetch(plan, previous, workers), Data("directory/prefetch_attempted", attempted, 2),
+            Region("region_leave"), Exit()
+        ]);
+        Assert.Equal(expected, audit.ExitCode);
     }
 
     [Theory]

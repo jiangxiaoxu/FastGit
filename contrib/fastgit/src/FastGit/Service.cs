@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
 
@@ -563,6 +565,19 @@ internal static partial class Service
         { ServiceId = id, ServiceDetail = Reason ?? "error" });
     }
 
+    // Keep native per-volume timing hints alive between commands. The
+    // service never interprets the data or uses it to validate a request.
+    private static MemoryMappedFile? KeepScanHints(ulong volume)
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return identity.User is { } sid ? MemoryMappedFile.CreateOrOpen(
+                $@"Local\FastGit.volume.v1.{volume:X16}.{sid.Value}", 16 * 1024) : null;
+        }
+        catch (Exception) { return null; }
+    }
+
     public static int Run(string root, bool prepare)
     {
         string marker = Path.Combine(root, ".git");
@@ -604,6 +619,7 @@ internal static partial class Service
             if (!entry.Save(root, rootId)) throw new IOException("Activity log unavailable.");
         });
         using var lifetime = new Lifetime(activity.Enqueue, owner);
+        using var hints = KeepScanHints(rootId.Volume);
         using var samples = ForegroundSamples.Open(name, create: true, log: activity.Enqueue);
         using var rebuild = new Rebuild(name, owner.IssuedAt, activity.Enqueue, samples);
         using var repository = new Repository(root, activity.Enqueue, rebuild);

@@ -87,6 +87,9 @@ internal sealed class ActivityEntry(string kind, string command,
     public double? CacheBeginMs { get; init; }
     public double? CachePublishMs { get; init; }
     public int? PreloadLstat { get; init; }
+    public double? PreloadMs { get; init; }
+    public string? PreloadRoute { get; init => field = SafePreloadRoute(value); }
+    public int? LimitedScans { get; init; }
     public int? RefreshLstat { get; init; }
     public bool? DirectoryHit { get; init; }
     public long? SampleDrops { get; internal set; }
@@ -394,6 +397,9 @@ internal sealed class ActivityEntry(string kind, string command,
         "owner timeout" or "launch" or "worker failed" or "no publication" or
         "validation" or "installation changed" or "index unavailable" or "ticket invalidated" or
         "error" ? value : null;
+
+    internal static string? SafePreloadRoute(string? value) =>
+        value is "direct" or "fscache" or "mixed" ? value : null;
 
     internal static string? SafePreloadDetail(string? value) => value is
         "unknown" or "client" or "generation" or "expired" or "pending" or "rules" or

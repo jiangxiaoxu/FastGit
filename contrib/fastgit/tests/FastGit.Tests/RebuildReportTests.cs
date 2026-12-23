@@ -8,6 +8,38 @@ public sealed class RebuildReportTests
 		JsonDocument.Parse(ActivityReport.Format(lines, lines.Length, true).Output);
 
 	[Fact]
+	public void CountsLongQueriesPerRowAndKeepsMeasuredPreloadTimesSeparateFromEstimates()
+	{
+		string[] lines =
+		[
+			"""{"kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":4000,"directoryPrefetchMs":1000,"directoryPrepareMs":2500,"indexEntries":9,"preloadLstat":5,"preloadMs":0,"preloadRoute":"direct","limitedScans":1}""",
+			"""{"kind":"foreground","command":"status","elapsedMs":10001,"directoryWalkMs":4500,"directoryPrepareMs":4000,"indexEntries":9,"preloadLstat":18,"preloadMs":413.725,"preloadRoute":"fscache","limitedScans":2}""",
+			"""{"kind":"foreground","command":"status","elapsedMs":11000,"directoryWalkMs":5500,"preloadLstat":10000}""",
+			"""{"kind":"foreground","command":"status","elapsedMs":9999,"directoryPrefetchMs":6000,"indexEntries":10,"preloadLstat":10,"preloadRoute":"mixed"}""",
+			"""{"kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":9000,"directoryPrefetchMs":3000,"indexEntries":0,"preloadLstat":1,"preloadMs":10001,"preloadRoute":"private/path","limitedScans":0}"""
+		];
+		using var doc = Report(lines);
+		var group = Assert.Single(doc.RootElement.GetProperty("foreground").EnumerateArray());
+		Assert.Equal(4, group.GetProperty("over10s").GetInt32());
+		Assert.Equal(2, group.GetProperty("longDirectory").GetInt32());
+		Assert.Equal(2, group.GetProperty("longPreload").GetInt32());
+		Assert.Equal(1, group.GetProperty("longBoth").GetInt32());
+		Assert.Equal(2, group.GetProperty("preload").GetProperty("timed").GetInt32());
+		Assert.Equal(413.725m, group.GetProperty("preload").GetProperty("p95Ms").GetDecimal());
+		Assert.Equal(3, group.GetProperty("limitedScans").GetInt32());
+		foreach (var key in new[] { "directRoutes", "fsCacheRoutes", "mixedRoutes" })
+			Assert.Equal(1, group.GetProperty(key).GetInt32());
+		var text = ActivityReport.Format(lines, lines.Length, false).Utf8;
+		Assert.Contains("Preload P95", text);
+		Assert.Contains("direct 1   FSCache 1   mixed 1", text);
+		using var logs = JsonDocument.Parse(LogCommand.Format([lines[^1]], LogFormat.Json).Output);
+		var bad = logs.RootElement[0];
+		Assert.False(bad.TryGetProperty("preloadMs", out _));
+		Assert.False(bad.TryGetProperty("limitedScans", out _));
+		Assert.False(bad.TryGetProperty("preloadRoute", out _));
+	}
+
+	[Fact]
 	public void GapKeepsTheInitiatingCommandWhenNoForegroundSampleArrives()
 	{
 		using var doc = Report([

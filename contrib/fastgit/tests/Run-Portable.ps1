@@ -36,6 +36,7 @@ $cases = [ordered]@{
 	StatusOptions       = 'status',  $exe
 	PathQueries         = 'status',  $exe
 	Listings            = 'status',  $exe
+	AdaptiveScans       = 'status',  $pair
 	WarmStatus          = 'status',  $exe
 	PortableLockScope   = 'locks',   $pair
 	PortableIndexQueue  = 'locks',   $pair

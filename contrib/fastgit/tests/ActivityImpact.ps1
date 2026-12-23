@@ -229,6 +229,32 @@ try {
 		$failed.prefetchDetail -ne 'watch error' -or $null -ne $failed.prefetchUnused) {
 		throw 'Unexpected prefetch watch classification or usage totals.'
 	}
+
+	@'
+{"version":"0.5.34","kind":"foreground","command":"status","elapsedMs":10000,"directoryPrefetchMs":5000,"indexEntries":6,"preloadLstat":3}
+{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":3000,"directoryPrefetchMs":2000,"indexEntries":5,"preloadLstat":2,"preloadMs":0,"preloadRoute":"direct","limitedScans":2}
+{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":4999.999,"indexEntries":5,"preloadLstat":3,"preloadMs":10000.001,"preloadRoute":"fscache","limitedScans":3}
+{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":10000.001,"preloadMs":10000,"preloadRoute":"mixed"}
+{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":10000.002,"indexEntries":0,"preloadLstat":1,"preloadMs":"1","preloadRoute":"private","limitedScans":1.5}
+{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":9999.999,"directoryWalkMs":5000,"indexEntries":2,"preloadLstat":1,"preloadMs":-1,"preloadRoute":"DIRECT","limitedScans":-1}
+{"version":"0.5.35","kind":"foreground","command":"diff","preloadMs":0,"limitedScans":0}
+'@ | Set-Content -LiteralPath $raw
+	$json = & $measure -Path $raw -SlowMs 5
+	$old, $g = ($json | ConvertFrom-Json).groups
+	$legacy = $old.foreground[0]
+	$missing, $s = $g.foreground
+	if ($legacy.longDirectory -ne 1 -or $legacy.longPreload -ne 1 -or $legacy.longBoth -ne 1 -or
+		$legacy.preload.timed -or $null -ne $legacy.preload.medianMs -or $null -ne $legacy.limitedScans -or
+		$g.foreground.Count -ne 2 -or $s.samples -ne 5 -or $s.over10s -ne 4 -or
+		$s.longDirectory -ne 2 -or $s.longPreload -ne 1 -or $s.longBoth) {
+		throw 'Unexpected long foreground sample counts or overlap.'
+	}
+	if ($json -match 'private' -or $missing.preload.timed -or $null -ne $missing.limitedScans -or
+		$s.preload.timed -ne 2 -or $s.preload.medianMs -ne 5000 -or $s.preload.p95Ms -ne 10000 -or
+		$s.preload.maxMs -ne 10000 -or $s.limitedScans -ne 5 -or
+		$s.directRoutes -ne 1 -or $s.fsCacheRoutes -ne 1 -or $s.mixedRoutes -ne 1) {
+		throw 'Unexpected preload timing, route or scan counts.'
+	}
 } finally {
 	[IO.File]::Delete($events)
 	[IO.File]::Delete($raw)

@@ -39,7 +39,7 @@ $directoryPhases = 'directoryWalk','directoryPrepare','directoryPrefetch','untra
 	'directoryHooks','directoryEncode','untrackedEncode'
 $directoryCounts = 'directoriesVisited','directoriesReused','listingsAvailable','listingsReused',
 	'untrackedVerified','untrackedEncoded','untrackedCopied','prefetchUnused'
-$trackedCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat'
+$foregroundCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat','limitedScans'
 $details = 'ready','index only','empty','directory only','stop','invalidate','superseded','root changed',
 	'worker timeout','owner timeout','launch','worker failed','no publication','validation','installation changed',
 	'index unavailable','ticket invalidated','error'
@@ -207,19 +207,31 @@ function Complete-ActivityGroup($group) {
 			version = $group.version; reason = $sample.reason; command = $sample.command; trigger = $trigger
 			samples = 0; slow = 0; over10s = 0; reused = 0; reuseSamples = 0; unlinked = 0
 			trackedSamples = 0; trackedReused = 0
+			directRoutes = 0; fsCacheRoutes = 0; mixedRoutes = 0
+			longDirectory = 0; longPreload = 0; longBoth = 0
 			rows = [Collections.Generic.List[object]]::new()
 		}
 		$b.rows.Add($sample)
 		$b.samples++
 		if ($sample.elapsedMs -ge 500) { $b.slow++ }
-		if ($sample.elapsedMs -ge 10000) { $b.over10s++ }
+		if ($sample.elapsedMs -ge 10000) {
+			$b.over10s++
+			if ($sample.longDirectory) { $b.longDirectory++ }
+			if ($sample.longPreload) { $b.longPreload++ }
+			if ($sample.longDirectory -and $sample.longPreload) { $b.longBoth++ }
+		}
+		switch ($sample.preloadRoute) {
+			'direct' { $b.directRoutes++ }
+			'fscache' { $b.fsCacheRoutes++ }
+			'mixed' { $b.mixedRoutes++ }
+		}
 		if ($sample.reused) { $b.reused++ }
 		if ($sample.reuseObserved) { $b.reuseSamples++ }
 		if ($null -ne $sample.trackedHits) { $b.trackedSamples++ }
 		if ($sample.trackedHits -gt 0) { $b.trackedReused++ }
 		if (!$task -and $sample.reason -in $linkedReasons) { $b.unlinked++ }
 	}
-	$group.foreground = @(Complete-ActivityBuckets $buckets cacheBegin,cachePublish $trackedCounts |
+	$group.foreground = @(Complete-ActivityBuckets $buckets cacheBegin,cachePublish,preload $foregroundCounts |
 		Sort-Object { $foregroundReasons.IndexOf($_.reason) },command,trigger)
 
 	$buckets = @{}
@@ -339,8 +351,22 @@ try {
 				elapsedMs = Get-ActivityTime $e.elapsedMs
 				cacheBeginMs = Get-ActivityTime $e.cacheBeginMs
 				cachePublishMs = Get-ActivityTime $e.cachePublishMs
+				preloadMs = Get-ActivityTime $e.preloadMs
+				preloadRoute = Get-ActivityLabel $e.preloadRoute 'direct','fscache','mixed'
 			}
-			foreach ($field in $trackedCounts) { $sample[$field] = Get-ActivityCounter $e[$field] }
+			foreach ($field in $foregroundCounts) { $sample[$field] = Get-ActivityCounter $e[$field] }
+			if ($sample.limitedScans -eq 0) { $sample.limitedScans = $null }
+			if ($null -eq $sample.elapsedMs -or $sample.preloadMs -gt $sample.elapsedMs) { $sample.preloadMs = $null }
+			if ($sample.elapsedMs -ge 10000) {
+				# Older rows can lack preload timing or a classified directory query.
+				$entries = Get-ActivityCounter $e.indexEntries
+				$sample.longPreload = $entries -gt 0 -and $null -ne $sample.preloadLstat -and
+					$sample.preloadLstat * 2 -ge $entries
+				$directoryMs = ((Get-ActivityTime $e.directoryWalkMs) ?? 0D) +
+					((Get-ActivityTime $e.directoryPrefetchMs) ?? 0D)
+				$sample.longDirectory = $directoryMs * 2 -ge $sample.elapsedMs -and
+					$directoryMs -le $sample.elapsedMs + 0.001D
+			}
 			$sample.reuseObserved = $null -ne $sample.trackedHits -or $directory
 			$sample.reused = $sample.trackedHits -gt 0 -or ($directory -and $e.directoryHit)
 			$g.foreground.Add($sample)
@@ -412,6 +438,6 @@ try {
 
 [ordered]@{
 	slowMs = $SlowMs; largeEntries = $LargeEntries; skippedLines = $skipped
-	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. Reused requires tracked hits or a directory hit. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. Counts sum recorded values only. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
+	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. For samples >=10 s, longDirectory counts those where walk and prefetch took at least half the elapsed time. LongPreload counts those where preload lstat calls reached at least half the number of index entries. LongBoth counts their overlap. Reused requires tracked hits or a directory hit. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. Counts sum recorded values only. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
 	groups = @($groups.Values | Sort-Object -Property @{ Expression = 'nextSlowFills'; Descending = $true }, file, version)
 } | ConvertTo-Json -Depth 8
