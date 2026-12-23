@@ -243,6 +243,12 @@ normal cache service resumes.
   index. On supported Windows versions, Git can check a file's
   metadata and ID in one lookup relative to the worktree root.
   Git handles uncertain timestamps, conflicts and submodules itself.
+  On a partial hit with many unchecked entries under a few parents,
+  Git can use FSCache to list those directories during parallel preload.
+  This choice uses recent timings and the distribution of missing
+  entries. A directory listing alone cannot establish a clean match for
+  another command. When repeated listings leave most entries unverified,
+  a later query can check the remaining files by name.
 - **Directories.** Git can reuse records from its own directory walks
   for `status` and `ls-files --others --exclude-standard`. Changes to
   ignore rules, pathspecs or traversal options can require a new walk.
@@ -281,6 +287,11 @@ normal cache service resumes.
   directories can keep these listings usable when another directory
   changes. If many listings expire during parallel prefetch, Git can
   prefetch those directories once more under a fresh watch.
+  If comparable queries repeatedly use very few prefetched directories
+  and the current command still excludes the predicted top-level
+  directories, Git can prefetch a rotating subset. It watches the full set of
+  candidates and reads omitted directories as needed. The initial pass
+  and the retry use separate estimates.
   A new query still evaluates its own ignore
   rules, pathspecs and directory folding decisions. Two first readers
   that see no published listings can both fetch the same directory.
@@ -298,6 +309,14 @@ watches the index directory separately and checks the index before
 reusing data. Explicit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`
 or `GIT_INDEX_FILE` settings disable these read requests. Split and
 sparse indexes can also limit reuse.
+
+Concurrent readers on the same volume share a soft worker budget.
+When two other foreground scans overlap, a reader can use fewer
+threads for an already reduced speculative prefetch. File checks and
+full directory passes keep their usual parallelism. No reader waits
+for another command to finish. Background workers have a separate
+budget and still yield to foreground reads. Timing hints expire after
+five minutes and confer no permission to reuse data.
 
 The daemon collects Windows directory notifications and checks the
 volume's USN change journal where available. Reusing tracked file
@@ -338,6 +357,11 @@ back to surviving parents outside the worktree. A missing part of the
 history or a possible move across the boundary requires a fresh check.
 For removals inside the worktree, a match between names, identities
 and deletion records can limit tracked checks to affected subtrees.
+When delayed closes coincide with an independent directory move, the
+service checks each unlink against its file history, physical parent
+and the two ends of the move. It invalidates affected subtrees and
+pending fills together. Moving an ancestor out and back can still
+require a fresh scan, even if the final name and file ID are unchanged.
 
 When a batch includes both local edits and hard links elsewhere on the
 volume, FastGit checks the affected file identities, directory boundaries
@@ -671,6 +695,12 @@ if ($gap) {
   encountered a rebuild on a later request or publication. It may
   already have reused data. Compare `preloadLstat`, `refreshLstat`
   and `directoriesVisited` to see which checks Git performed.
+  `preloadMs` measures elapsed time across the preload workers. It
+  excludes cache lookup and publication. `preloadRoute` appears only
+  when a partial hit led to a choice between direct checks (`direct`)
+  and enumeration (`fscache`). `mixed` means the command used both
+  choices. `limitedScans` counts parallel scans that received fewer
+  workers because another scan was using the same volume.
 - `rebuild` records `queued`, `started` and a final `completed`,
   `failed` or `cancelled` event. Check `trigger` and `rebuildDetail`.
   `triggerKind` distinguishes a tracked request, index seed or manual
@@ -728,6 +758,15 @@ inside the client calls. Their P95 values can come from different
 commands and should not be added together.
 Other commands that queried the cache are sampled as `slow command`
 only at 500 ms or more. These samples cannot give an overall hit rate.
+
+In each foreground group, `preload` summarizes measured preload times.
+`directRoutes`, `fsCacheRoutes` and `mixedRoutes` count samples with
+the corresponding decision. For commands taking at least 10 seconds,
+`longDirectory` counts samples where prefetch and traversal accounted
+for at least half the duration. `longPreload` counts samples where
+preload stat calls reached at least half the index size. Calls can
+repeat. Check `preloadMs` before attributing time to those calls.
+`longBoth` counts the overlap, already included in both totals.
 
 `rebuilds.outcomes` counts each task once in the selected window.
 The `startup`, `queue`, `worker`, `validation` and `firstVerified`

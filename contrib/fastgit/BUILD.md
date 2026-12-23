@@ -541,11 +541,15 @@ PID and two 16-bit codes for the trigger and phase into 16 bytes.
 Only sampled hits and rebuild refusals carry this tag immediately
 after the reply header. A reader skipping the pipe checks the job
 in shared memory against the readiness signal instead.
-`fastgit_command_activity_v2` takes a command label and a 176-byte
+`fastgit_command_activity_v3` takes a command label and a 192-byte
 record. The first 48 bytes hold three 64-bit nanosecond durations and
 six 32-bit command counters. A negative count means unobserved. The
-embedded `fastgit_fill` describes the longest directory query by client
-time. The client posts a sample to one of 256 slots in `.samples-v2`
+128-byte `fastgit_fill` describes the longest directory query by client
+time. The last 16 bytes hold elapsed preload nanoseconds, a 32-bit mask
+of dynamic route decisions (1 for direct checks, 2 for FSCache) and
+the number of scans given fewer threads. Preload timing is present
+when the preload stat count is present, including a measured zero.
+The client posts a sample to one of 256 slots in `.samples-v3`
 without waiting for the daemon or writing a file.
 `ForegroundSamples.cs` validates the records and hands them to
 the 128-event activity queue. Neither the samples nor the rebuild IDs
@@ -662,6 +666,30 @@ operation. The event is advisory. Its lifetime ends when the last handle
 closes. Trace2 `scan/rebuild_yield=1` means a helper acknowledged the
 shared interval. Several concurrent readers can see one acknowledgment.
 
+For overlapping foreground scans or overlapping helpers,
+`compat/win32/fastgit-volume.c` shares a 16 KiB page-file mapping per
+session, account and worktree volume. Each scan claims extra worker
+slots without waiting. Foreground file checks and full directory
+passes always keep their requested parallelism. If two other scans
+of the same kind are active, the budget can reduce the worker count
+for a helper or for an already reduced speculative prefetch. Retain
+at least two workers and half the requested parallelism for a parallel
+scan. The budget is advisory and set at the start of each scan.
+Foreground and helper slots are separate so a yielding helper does not also
+reduce that reader's budget. A scan's event disappears on exit, even
+after an interruption. Reclaim stale slots by comparing the full
+ticket. No cache data or permission to reuse it travels this way.
+The service just keeps the mapping open between Git processes.
+
+The same mapping holds recent cost samples. Each metric has its own
+table. Worktree and workload tags distinguish directory passes and
+preload densities. An estimate needs two samples within a factor of
+two. Average with ties rounded toward the new sample, restart on an
+outlier and discard estimates after five minutes. A collision or an
+unavailable mapping can lose a hint. Preload timing excludes observed
+contention. A single worker can observe other reservations but does
+not take extra slots.
+
 Idle eviction is opt-in. The service reads `FASTGIT_IDLE_TIMEOUT_MS`
 once at startup. Only a positive 32-bit integer arms the idle deadline.
 Cache retention does not extend the validity of a watch-only observation
@@ -734,6 +762,20 @@ discards the cache.
   notifications and possible 8.3 directory aliases require fresh checks.
   `update-index --really-refresh` keeps Git's native preload because
   the set of entries marked up to date affects `CE_VALID` handling.
+- After a partial hit, an unscoped foreground read with parallel
+  preload, FSCache enabled and Git FSMonitor disabled can compare
+  direct verification of the remaining files with enumeration of
+  their parents. Require a twofold estimated advantage for enumeration.
+  The cold estimates charge 8 microseconds per file or 128 per parent
+  run, with a floor of 64 nanoseconds per physical index entry for
+  enumeration. These estimates never decide whether an entry is clean.
+  Git can use the listings locally. Verify the first candidate per
+  parent and recheck any prior bits that may require revocation.
+  Spare workers check more candidates until the last worker finishes.
+  Only independently verified matches can be published. If two
+  comparable enumerations leave more than half the candidates awaiting
+  verification and the next queue differs from their estimate by at
+  most 1/16 of its size, try one direct pass to complete the checks.
 - An unscoped `status` that shows untracked files and omits ignored
   files can request a directory walk after the tracked rebuild. With
   FSCache and threaded preload enabled and Git FSMonitor disabled,
@@ -852,6 +894,17 @@ discards the cache.
   or listing can prefetch even without a ticket. As with a standalone
   listing, it lends pages only to this walk's `opendir` calls. No daemon
   view is restored or published.
+- Account for initial prefetch and retry separately. A completed
+  parallel pass with at least 512 attempts and at least 1 ms of work
+  measures pages consumed per thousand attempts. A stable estimate
+  below 125 can reduce an ordinary `ls-files` batch only when Git's
+  parsed command-line exclusions cover all predicted top-level
+  directories. Check at most 64 groups and 8,192 group-pattern pairs.
+  Keep the full plan if the evidence or matching budget is insufficient.
+  When reducing, prefetch a quarter of the predictions, with a floor
+  of 512. Arm the watches before selecting the subset. Take one path
+  per consecutive interval and rotate its offset across passes so the same
+  paths cannot be skipped indefinitely. Git reads the rest on demand.
 - Git skips predictions for parents of tracked `.gitignore` files.
   It accepts only complete, exact-name listings that fit in one buffer
   and contain no `.gitignore`. The worktree watch covers every page.
@@ -1004,6 +1057,17 @@ including in-flight fills. Recheck rules and the index. Verify live
 names, single-link files, explicit deletions and the journal suffix.
 Unresolved moves, missing records and conflicting IDs invalidate the
 whole observation.
+
+When a delayed ReFS deletion spans an independent move, bind each
+file's last link change to its physical parent and parentless close.
+If the unlink is in this batch, require a matching record for each
+such file and complete coverage of the affected local parents.
+Check moves throughout the interval, including before a file's
+creation. A saved file history alone cannot prove that interval.
+External deleted trees also need verified ownership of every removed
+child. Recheck all affected IDs in the suffix before combining the
+revocations. Keep the full fallback for a moved ancestor, an
+unexplained additional alias or an unverified boundary.
 
 For a directory link probe at the worktree root,
 `Monitoring/TransientRootProbe.cs` requires a complete create/remove
@@ -1262,6 +1326,35 @@ a missing identity and a fill started before the changes. The
 [short probe test](tests/FastGit.Tests/ObservationTests.cs) checks
 the watch queues and journal cursor across repeated probes.
 
+Use `just test 'FullyQualifiedName~JournalInterleaving'` to interleave
+independent changes while preserving each file's event order.
+[The model](tests/FastGit.Tests/JournalInterleavingReplay.cs) varies
+page boundaries, the query cut, missing evidence and conflicting
+identities. A stale match or a late fill restoring an invalidated
+entry fails the test. A query cut can change the available evidence.
+The detailed test output lists such cost differences separately.
+On failure the reducer reports a shortest legal subsequence with the
+same failure. To replay one case in PowerShell, use the printed value.
+
+```powershell
+$env:FASTGIT_TEST_INTERLEAVING = 'None:|UONEDR'
+try { just test 'FullyQualifiedName~JournalInterleavingReplay' }
+finally { $env:FASTGIT_TEST_INTERLEAVING = $null }
+```
+
+`|` marks the start of the final drain. `UD` removes an open file's
+name and closes it. `ONR` moves a directory and closes it. `E` edits
+a tracked file and `L` changes another link. `CWF` interleaves the
+file's creation, write and first close with the move. Use
+`just test-portable AdaptiveScans` to check prefetch reduction and
+immediate recovery when a previously excluded branch becomes visible.
+
+`just test 'FullyQualifiedName~CacheInterleaving'` applies the same
+event ordering and failure reduction to a tracked read, a directory
+read, an index replacement, an ignore-file change through another
+name and a worktree edit. It checks all 1,260 orders with a cold and
+a warm directory cache, including publication after a change.
+
 For comparisons with stock Git, run `just prepare` once and put the
 matching Git first on the test process's PATH.
 
@@ -1421,6 +1514,12 @@ watches that stopped protecting those listings. `ScopedListingOpens`
 counts the subset of opens protected by branch watches after that
 point. `ListingRetryCandidates` counts directories selected for an
 additional prefetch pass.
+`PreloadRoutes` counts cost-based decisions and `FsCacheRoutes`
+the ones that chose enumeration. `StalledRoutes` counts direct passes
+after repeated deferral. `ScanBudgets` counts parallel worker
+requests and `LimitedScans` the subset that received fewer workers.
+`PrefetchPlans` counts passes that reported a plan. `PrefetchOmitted`
+counts predictions left for Git to read on demand.
 Check `TrackedBatches` and `DirectoryBatches` before interpreting a
 zero. A missing category has no measured hit rate. In particular, a
 shallow trace can omit directory data. `IndexWrites` counts Git's
@@ -1464,6 +1563,13 @@ include paths and arguments.
   `tracked/published` counts accepted positions, including revocations.
   `tracked/revoked_bytes` reports the size of a separate revocation bitmap.
   `pathspec/literals` counts literal arguments handled by the index bitmap.
+  `tracked/route_pending` and `tracked/route_parents` give the remaining
+  entries and parent runs. `tracked/route_direct_us` and
+  `tracked/route_fscache_us` are estimates. `tracked/route_fscache=1`
+  selects enumeration. `tracked/route_stalled` reports a recent queue
+  size that prompted a direct pass. `scan/requested_workers`,
+  `scan/granted_workers` and `scan/contention` describe a worker request
+  and whether the volume budget reduced it.
   `directory/prefetch_attempted` counts speculative enumerations.
   `directory/listings_watch_us` measures watch setup before lookup,
   including on an exact hit. `directory/listings_scopes`,
@@ -1471,6 +1577,9 @@ include paths and arguments.
   `directory/listings_prefetch_retry` describe protection and recovery
   for shared directory listings. The final prefetch totals include both
   passes, while `directory/prefetch_candidates` is per pass.
+  `directory/prefetch_planned` is the selected subset size.
+  `directory/prefetch_previous_permille` gives the previous stable
+  estimate when available. A reported zero includes ratios below 1/1000.
   Subtract `directory/prefetch_unused` from `directory/prefetched` for
   the number of listings Git consumed. `directory/prefetch_changed`
   marks an observed change and reports the unused total, possibly zero.
