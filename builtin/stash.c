@@ -489,7 +489,7 @@ static int apply_cached(struct strbuf *out, struct object_id *result)
 	if (!tmp)
 		return error_errno(_("could not create temporary index"));
 	fd = open(repo_get_index_file(the_repository), O_RDONLY);
-	if (fd < 0 || copy_fd(fd, get_tempfile_fd(tmp)) ||
+	if (fd < 0 || copy_file_fd(fd, get_tempfile_fd(tmp)) ||
 	    close_tempfile_gently(tmp))
 		ret = error_errno(_("could not copy index"));
 	if (fd >= 0)

@@ -24,7 +24,7 @@ namespace FastGit.Tests
             uint code, ref long start, int size, [Out] byte[] data,
             int capacity, out int returned, IntPtr overlapped);
 
-        static byte[] FileId(FileStream file)
+        public static byte[] FileId(FileStream file)
         {
             const int FileIdInfo = 18;
             var id = new byte[24]; // Volume serial and 128-bit file ID.

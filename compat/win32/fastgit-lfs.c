@@ -8,8 +8,8 @@
 #include "../../run-command.h"
 #include "../../trace.h"
 #include "fastgit.h"
+#include "fastgit-copy.h"
 #include "fastgit-lfs.h"
-#include <winioctl.h>
 
 /* fastgit-file-v1: 24 little-endian bytes, ':', decimal int64, NUL. */
 #define ID_HEX_LEN (2 * sizeof(FILE_ID_INFO))
@@ -317,64 +317,12 @@ int fastgit_lfs_receive(struct child_process *process,
 	return 0;
 }
 
-static int64_t clone_prefix(HANDLE dst, const struct fastgit_lfs_file *file,
-			    HANDLE lanes)
-{
-	DUPLICATE_EXTENTS_DATA range = { .FileHandle = file->handle };
-	LARGE_INTEGER end = { .QuadPart = file->size };
-	FILE_BASIC_INFO info;
-	int64_t offset = 0, limit = file->size;
-	int tried_64k = 0;
-	DWORD bytes;
-
-	/* ReFS can clone the last partial cluster when both EOFs match.
-	 * Preserve sparse allocation before extending the new file. */
-	if (GetFileInformationByHandleEx(file->handle, FileBasicInfo, &info,
-					 sizeof(info)) &&
-	    (info.FileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
-	    !DeviceIoControl(dst, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &bytes, NULL))
-		return 0;
-	if (!SetFileInformationByHandle(dst, FileEndOfFileInfo, &end, sizeof(end)))
-		return 0;
-	if (limit <= INT64_MAX - 4095)
-		limit = (limit + 4095) & ~4095LL;
-	if (lanes && WaitForSingleObject(lanes, INFINITE) != WAIT_OBJECT_0)
-		return 0;
-	while (offset < limit) {
-		int64_t len = limit - offset;
-		if (len > (64 << 20))
-			len = 64 << 20;
-		range.SourceFileOffset.QuadPart = offset;
-		range.TargetFileOffset.QuadPart = offset;
-		range.ByteCount.QuadPart = len;
-		if (!DeviceIoControl(dst, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-				     &range, sizeof(range), NULL, 0, &bytes,
-				     NULL)) {
-			/* Try a 64 KiB cluster volume before giving up the tail.
-			 * Never extend past EOF; only the requested range rounds up. */
-			if (!tried_64k && (len & 65535) && limit <= INT64_MAX - 65535) {
-				limit = (limit + 65535) & ~65535LL;
-				tried_64k = 1;
-			} else if (offset + len > file->size)
-				limit = file->size & ~4095LL;
-			else if (len & 65535)
-				limit &= ~65535LL;
-			else
-				break;
-			continue;
-		}
-		offset += len;
-	}
-	if (lanes)
-		ReleaseSemaphore(lanes, 1, NULL);
-	return offset > file->size ? file->size : offset;
-}
-
 int fastgit_lfs_write_bounded(const struct fastgit_lfs_file *file, int fd,
 			      HANDLE lanes, int64_t *cloned)
 {
 	HANDLE dst = (HANDLE)_get_osfhandle(fd);
-	LARGE_INTEGER pos = { .QuadPart = clone_prefix(dst, file, lanes) };
+	LARGE_INTEGER pos = { .QuadPart = fastgit_clone_prefix(file->handle, dst,
+							      file->size, lanes) };
 	int64_t left = file->size - pos.QuadPart;
 	char buf[65536];
 

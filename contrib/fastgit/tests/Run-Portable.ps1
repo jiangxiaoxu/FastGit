@@ -47,6 +47,7 @@ $cases = [ordered]@{
 	PortableWriter      = 'write',   $pair
 	PortableWriterRoutes = 'write',  $bundle
 	PortableWriterModes = 'write',   $pair
+	PortableFileCopy    = 'write',   $pair
 	PortableSequencer   = 'write',   $bundle
 	PortableLifetime    = 'service', $bundle
 	PortablePriority    = 'service', $bundle

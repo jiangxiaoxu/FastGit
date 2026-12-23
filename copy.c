@@ -45,7 +45,7 @@ int copy_file(struct repository *repo,
 		close(fdi);
 		return fdo;
 	}
-	status = copy_fd(fdi, fdo);
+	status = copy_file_fd(fdi, fdo);
 	switch (status) {
 	case COPY_READ_ERROR:
 		error_errno("copy-fd: read returned");

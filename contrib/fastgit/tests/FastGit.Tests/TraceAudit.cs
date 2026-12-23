@@ -30,6 +30,9 @@ public sealed class TraceAudit
     public long DirectoryReused { get; private set; }
     public long ListingsAvailable { get; private set; }
     public long ListingsReused { get; private set; }
+    public int FileCopies { get; private set; }
+    public long CopyBytes { get; private set; }
+    public long ClonedBytes { get; private set; }
     public long IndexWrites { get; private set; }
     public int StatusCommands { get; private set; }
     public int StatusPrintedOnce { get; private set; }
@@ -59,6 +62,8 @@ public sealed class TraceAudit
         public long Hits, Checked, Full, Reused;
         public long StagedEntries, StagedListings, StagedListingBytes;
         public long ListingsAvailable, ListingsReused;
+        public int Copies;
+        public long CopyBytes, ClonedBytes;
         public int Writes, Prints;
         public string Command = "";
     }
@@ -183,6 +188,7 @@ public sealed class TraceAudit
         if (category == "read_directory" &&
             field is not ("directories-visited" or "paths-visited")) return;
         if (category == "fastgit" && field is not ("rebuild_bypass" or "rebuild_transition" or "rebuild_partial"
+            or "cow/bytes" or "cow/cloned"
             or "tracked/hits" or "tracked/checked"
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
@@ -190,7 +196,7 @@ public sealed class TraceAudit
             or "directory/reused" or "directory/checks")) return;
         bool invalidRepo = field switch
         {
-            "directory/reused" or "directory/checks" or "directory/listings_available" or
+            "cow/bytes" or "cow/cloned" or "directory/reused" or "directory/checks" or "directory/listings_available" or
                 "directory/listings_reused" => item.TryGetProperty("repo", out _),
             // A later Begin includes the repo, while Publish omits it.
             "rebuild_transition" => repo <= 0 && item.TryGetProperty("repo", out _),
@@ -239,6 +245,16 @@ public sealed class TraceAudit
         sample.Walks.TryGetValue((thread, depth), out var walk);
         switch (field)
         {
+            case "cow/bytes":
+                sample.Pairs[thread] = new(repo, depth, "cow/cloned", n);
+                break;
+            case "cow/cloned":
+                if (prior == null) { sample.Partial = true; break; }
+                Check(n <= prior.Value, "Cloned range exceeds source length");
+                sample.CopyBytes += prior.Value;
+                sample.ClonedBytes += n;
+                sample.Copies++;
+                break;
             case "tracked/by_name":
             case "tracked/fscache":
                 sample.Pairs[thread] = new(repo, depth, "tracked/hits", 0, field, n);
@@ -336,8 +352,11 @@ public sealed class TraceAudit
         if (sample.RebuildBypass) RebuildBypasses++;
         if (sample.RebuildTransition) RebuildTransitions++;
         if (sample.RebuildPartial) RebuildPartials++;
-        if (sample.RebuildBypass || sample.RebuildTransition || sample.RebuildPartial ||
+        if (sample.Copies != 0 || sample.RebuildBypass || sample.RebuildTransition || sample.RebuildPartial ||
             sample.TrackedBatches != 0 || sample.DirectoryBatches != 0) Covered++;
+        FileCopies += sample.Copies;
+        CopyBytes += sample.CopyBytes;
+        ClonedBytes += sample.ClonedBytes;
         TrackedBatches += sample.TrackedBatches;
         DirectoryBatches += sample.DirectoryBatches;
         TrackedHits += sample.Hits;

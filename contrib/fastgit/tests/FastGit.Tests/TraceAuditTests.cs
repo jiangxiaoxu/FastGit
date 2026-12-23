@@ -33,6 +33,27 @@ public sealed class TraceAuditTests
             category, key, value = value.ToString() }, Options);
 
     [Fact]
+    public void OrdinaryCopyCountsSeparateClonedPrefixesAndFallbacks()
+    {
+        var result = TraceAudit.Read([
+            .. Start(name: "clone"), Data("cow/bytes", 65539, repo: null),
+            Data("cow/bytes", 100000, repo: null, thread: "worker"),
+            Data("cow/cloned", 65536, repo: null),
+            Data("cow/cloned", 0, repo: null, thread: "worker"), Exit()
+        ]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(1, result.Covered);
+        Assert.Equal(2, result.FileCopies);
+        Assert.Equal(165539, result.CopyBytes);
+        Assert.Equal(65536, result.ClonedBytes);
+        Assert.Equal(0, result.DirectoryBatches + result.TrackedBatches);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), Data("cow/bytes", 65536, repo: null),
+            Data("cow/cloned", 65537, repo: null), Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), Data("cow/bytes", 65536, repo: null),
+            Data("cow/cloned", 0, repo: null, thread: "worker"), Exit()]).ExitCode);
+    }
+
+    [Fact]
     public void InterleavedCommandsCanHaveMultipleTrackedBatches()
     {
         var result = TraceAudit.Read([
