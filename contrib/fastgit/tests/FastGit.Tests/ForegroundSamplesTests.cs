@@ -14,8 +14,8 @@ public sealed class ForegroundSamplesTests
     {
         if (!OperatingSystem.IsWindows()) return;
         // struct fastgit_command_activity in compat/win32/fastgit.c
-        Assert.Equal(192, Marshal.SizeOf<CommandActivity>());
-        Span<byte> bytes = stackalloc byte[192];
+        Assert.Equal(256, Marshal.SizeOf<CommandActivity>());
+        Span<byte> bytes = stackalloc byte[256];
         ReadOnlySpan<ulong> times = [12_345_678_900, 5_000_123_000, 123_000];
         ReadOnlySpan<int> counts = [7, 0, 3, 4, 5, 1];
         MemoryMarshal.AsBytes(times).CopyTo(bytes);
@@ -24,10 +24,13 @@ public sealed class ForegroundSamplesTests
             FillFlags.Prepare | FillFlags.Walk | FillFlags.Hooks | FillFlags.Prefetch,
             PathspecItems: 1, Checked: 99, Reused: 18, ReusedChecks: 12, Prefetched: 3,
             Query: FillQuery.Present | FillQuery.Listing | FillQuery.Glob,
-            Fallback: FillFallback.Pathspec, PrepareNs: 100_000).Write(bytes[48..]);
-        BinaryPrimitives.WriteUInt64LittleEndian(bytes[176..], 1_234_567);
-        BinaryPrimitives.WriteInt32LittleEndian(bytes[184..], 3);
-        BinaryPrimitives.WriteInt32LittleEndian(bytes[188..], 2);
+            Fallback: FillFallback.Pathspec, PrepareNs: 100_000,
+            PrefetchCandidates: 8, PrefetchPlanned: 6, PrefetchAttempted: 4,
+            PrefetchAccepted: 3, PrefetchSkipped: 2, PrefetchCovered: 5,
+            PrefetchScopes: 3, PrefetchInvalidated: 1, PrefetchStage: 1).Write(bytes[48..]);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes[240..], 1_234_567);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[248..], 3);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[252..], 2);
 
         var entries = new List<ActivityEntry>();
         using var inbox = Open(Guid.NewGuid().ToString("N"), create: true, log: entries.Add)!;
@@ -64,6 +67,12 @@ public sealed class ForegroundSamplesTests
         Assert.Equal(0, row.DirectoryPrefetchMs);
         Assert.Equal(3, row.Prefetched);
         Assert.Equal(0, row.PrefetchUnused);
+        Assert.Equal(8, row.PrefetchCandidates);
+        Assert.Equal(4, row.PrefetchAttempted);
+        Assert.Equal(2, row.PrefetchSkipped);
+        Assert.Equal(0, row.PrefetchExpired);
+        Assert.Equal(0, row.PrefetchRechecked);
+        Assert.Equal("read", row.PrefetchStage);
         Assert.Equal(0.7, row.DirectoryWalkMs);
         Assert.Equal(0, row.DirectoryHooksMs);
         Assert.Null(row.DirectoryEncodeMs);

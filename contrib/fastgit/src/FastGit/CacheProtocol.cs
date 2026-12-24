@@ -88,9 +88,14 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
     FillQuery Query = default, FillFallback Fallback = default,
     int VerifiedNodes = 0, int EncodedNodes = 0, ulong PrepareNs = 0,
     ulong VerifyNs = 0, ulong HooksNs = 0, ulong EncodeNs = 0, ulong WriteNs = 0,
-    int PrefetchUnused = 0, int UntrackedCopied = 0, ulong PrefetchNs = 0)
+    int PrefetchUnused = 0, int UntrackedCopied = 0, ulong PrefetchNs = 0,
+    int PrefetchCandidates = 0, int PrefetchPlanned = 0, int PrefetchAttempted = 0,
+    int PrefetchAccepted = 0, int PrefetchSkipped = 0, int PrefetchExpired = 0,
+    int PrefetchCovered = 0, int PrefetchScopes = 0, int PrefetchInvalidated = 0,
+    int ListingsCovered = 0, int ListingsScopes = 0, int ListingsInvalidated = 0,
+    int ListingsExpired = 0, int PrefetchStage = 0, int PrefetchRechecked = 0, int ListingsRechecked = 0)
 {
-    internal const int Size = 128;
+    internal const int Size = 192;
 
     internal void Write(Span<byte> bytes)
     {
@@ -118,6 +123,22 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
         WriteInt32LittleEndian(bytes[112..], PrefetchUnused);
         WriteInt32LittleEndian(bytes[116..], UntrackedCopied);
         WriteUInt64LittleEndian(bytes[120..], PrefetchNs);
+        WriteInt32LittleEndian(bytes[128..], PrefetchCandidates);
+        WriteInt32LittleEndian(bytes[132..], PrefetchPlanned);
+        WriteInt32LittleEndian(bytes[136..], PrefetchAttempted);
+        WriteInt32LittleEndian(bytes[140..], PrefetchAccepted);
+        WriteInt32LittleEndian(bytes[144..], PrefetchSkipped);
+        WriteInt32LittleEndian(bytes[148..], PrefetchExpired);
+        WriteInt32LittleEndian(bytes[152..], PrefetchCovered);
+        WriteInt32LittleEndian(bytes[156..], PrefetchScopes);
+        WriteInt32LittleEndian(bytes[160..], PrefetchInvalidated);
+        WriteInt32LittleEndian(bytes[164..], ListingsCovered);
+        WriteInt32LittleEndian(bytes[168..], ListingsScopes);
+        WriteInt32LittleEndian(bytes[172..], ListingsInvalidated);
+        WriteInt32LittleEndian(bytes[176..], ListingsExpired);
+        WriteInt32LittleEndian(bytes[180..], PrefetchStage);
+        WriteInt32LittleEndian(bytes[184..], PrefetchRechecked);
+        WriteInt32LittleEndian(bytes[188..], ListingsRechecked);
     }
 
     internal static FillTiming Read(ReadOnlySpan<byte> bytes) =>
@@ -132,7 +153,15 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
             ReadUInt64LittleEndian(bytes[72..]), ReadUInt64LittleEndian(bytes[80..]),
             ReadUInt64LittleEndian(bytes[88..]), ReadUInt64LittleEndian(bytes[96..]),
             ReadUInt64LittleEndian(bytes[104..]), ReadInt32LittleEndian(bytes[112..]),
-            ReadInt32LittleEndian(bytes[116..]), ReadUInt64LittleEndian(bytes[120..]));
+            ReadInt32LittleEndian(bytes[116..]), ReadUInt64LittleEndian(bytes[120..]),
+            ReadInt32LittleEndian(bytes[128..]), ReadInt32LittleEndian(bytes[132..]),
+            ReadInt32LittleEndian(bytes[136..]), ReadInt32LittleEndian(bytes[140..]),
+            ReadInt32LittleEndian(bytes[144..]), ReadInt32LittleEndian(bytes[148..]),
+            ReadInt32LittleEndian(bytes[152..]), ReadInt32LittleEndian(bytes[156..]),
+            ReadInt32LittleEndian(bytes[160..]), ReadInt32LittleEndian(bytes[164..]),
+            ReadInt32LittleEndian(bytes[168..]), ReadInt32LittleEndian(bytes[172..]),
+            ReadInt32LittleEndian(bytes[176..]), ReadInt32LittleEndian(bytes[180..]),
+            ReadInt32LittleEndian(bytes[184..]), ReadInt32LittleEndian(bytes[188..]));
 }
 
 // No user command line crosses this pipe. Publish has two independently

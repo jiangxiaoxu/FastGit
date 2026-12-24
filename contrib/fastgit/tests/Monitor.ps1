@@ -118,49 +118,7 @@ function Test-DistributedCloses([string]$Repo, [string[]]$Query) {
 }
 
 function Test-ListingChanges([string[]]$Listing) {
-    # A level-one oplock holds Git's first read of the root ignore file
-    # until the edit is complete. No timing assumptions about the walk.
-    Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Threading;
-using Microsoft.Win32.SafeHandles;
-
-public static class ListingGate
-{
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
-        IntPtr security, FileMode mode, int flags, IntPtr template);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool DeviceIoControl(SafeFileHandle file, int code,
-        IntPtr input, int inputSize, IntPtr output, int outputSize,
-        IntPtr returned, ref NativeOverlapped operation);
-
-    public static void Run(string path, Action<WaitHandle, IDisposable> read)
-    {
-        using var ready = new ManualResetEvent(false);
-        // Keep this event-only OVERLAPPED out of the managed I/O completion port.
-        using var file = CreateFileW(path, 0x80000000, FileShare.ReadWrite | FileShare.Delete,
-            IntPtr.Zero, FileMode.Open, 0x40000000, IntPtr.Zero);
-        if (file.IsInvalid) throw new System.ComponentModel.Win32Exception();
-        var request = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
-        request[0].EventHandle = ready.SafeWaitHandle.DangerousGetHandle();
-        const int requestLevel1 = 0x90000, pending = 997;
-        if (DeviceIoControl(file, requestLevel1, IntPtr.Zero, 0, IntPtr.Zero, 0,
-                IntPtr.Zero, ref request[0]) || Marshal.GetLastWin32Error() != pending)
-            throw new System.ComponentModel.Win32Exception();
-        try { read(ready, file); }
-        finally
-        {
-            file.Dispose();
-            ready.WaitOne(); // Closing the handle also completes a pending request.
-            GC.KeepAlive(request);
-        }
-    }
-}
-'@
+    Initialize-ListingGate
     $leaf = "$repo/Assets/Models/Group-2"
     foreach ($change in 'outside', 'root', 'inside') {
         $command = $Listing + '-x', "*.$change"

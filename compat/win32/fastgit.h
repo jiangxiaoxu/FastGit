@@ -109,6 +109,14 @@ struct fastgit_fill {
 	uint64_t prepare_ns, verify_ns, hooks_ns, encode_ns, write_ns;
 	uint32_t prefetch_unused, untracked_copied;
 	uint64_t prefetch_ns;
+	/* Scope counters are per query, including any supplementary pass. */
+	uint32_t prefetch_candidates, prefetch_planned, prefetch_attempted;
+	uint32_t prefetch_accepted, prefetch_skipped, prefetch_expired;
+	uint32_t prefetch_covered, prefetch_scopes, prefetch_invalidated;
+	uint32_t listings_covered, listings_scopes, listings_invalidated, listings_expired;
+	uint32_t prefetch_stage;
+	/* Policy rechecks and stale notification scopes have separate causes. */
+	uint32_t prefetch_rechecked, listings_rechecked;
 };
 
 /* Borrowed until fastgit_cache_release(). A miss can still carry a

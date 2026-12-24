@@ -6,8 +6,13 @@
 #include "../../abspath.h"
 #include "../../trace.h"
 #ifdef WITH_FASTGIT
+#include "../../environment.h"
+#include "../../name-hash.h"
+#include "../../read-cache-ll.h"
 #include "../../trace2.h"
+#include "../../utf8.h"
 #include "fastgit.h"
+#include "lazyload.h"
 #endif
 #include "config.h"
 #include "../../mem-pool.h"
@@ -32,6 +37,8 @@ struct fscache {
 	struct fscache_watch watch;
 	size_t prefetch_remaining, scoped_used;
 	size_t prefetch_attempted, prefetch_done;
+	size_t prefetch_covered, prefetch_skipped, prefetch_accepted, prefetch_expired;
+	unsigned int prefetch_stage;
 	uint64_t prefetch_volume;
 	uint32_t prefetch_bucket;
 	int standalone;
@@ -548,7 +555,14 @@ static int compare_prefetch(void *unused UNUSED, const struct fsentry *a,
 	FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_SECURITY)
 
 struct prefetch_branch {
-	size_t first, count, len;
+	size_t first, count;
+	unsigned int len, parent_len;
+};
+
+struct branch_plan {
+	struct prefetch_branch *branches;
+	size_t nr, alloc, minimum;
+	struct fscache_roots *roots;
 };
 
 static int larger_branch_first(const void *a, const void *b)
@@ -557,24 +571,248 @@ static int larger_branch_first(const void *a, const void *b)
 
 	if (x->count != y->count)
 		return x->count > y->count ? -1 : 1;
-	return (x->first > y->first) - (x->first < y->first);
+	if (x->first != y->first)
+		return x->first < y->first ? -1 : 1;
+	/* A single child can account for every sample in its parent. */
+	return (x->len > y->len) - (x->len < y->len);
 }
 
 /*
- * A change under an unrelated build or output directory need not waste
- * a whole parallel walk. Protect large top-level branches independently.
- * The non-recursive parent watch covers replacement of the branch itself,
- * which a watch on its contents cannot see. Arm it first and never rearm.
- * Small or inaccessible branches still have the original worktree watch.
+ * The index orders directory prefixes including their slash. A parent
+ * can be absent from the predictions (e.g. it has a .gitignore), or
+ * sampled repeatedly between child groups. Count only the names below
+ * each exact prefix. Split groups of at least 1024 predictions, bounding
+ * both the passes over the index and the number of nested prefixes.
  */
-int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *paths,
-			   size_t nr, int sampled, struct fscache_roots *roots)
+static void plan_branches(struct branch_plan *plan, const struct fscache_path *paths,
+			  size_t first, size_t end, unsigned int parent_len, int depth)
 {
-	struct prefetch_branch *branches;
-	size_t count = 0, failed = 0;
-	size_t minimum = sampled ? 2 : FSCACHE_SCOPE_MIN;
+	unsigned int start = parent_len ? parent_len + 1 : 0;
+
+	for (size_t i = first, next; i < end; i = next) {
+		const char *name = paths[i].name, *slash;
+		unsigned int len;
+		size_t slot;
+
+		next = i + 1;
+		if (paths[i].len <= parent_len)
+			continue;
+		slash = memchr(name + start, '/', paths[i].len - start);
+		len = slash ? (unsigned int)(slash - name) : paths[i].len;
+		for (; next < end; next++)
+			if (paths[next].len < len || memcmp(paths[next].name, name, len + 1))
+				break;
+		if (!parent_len && plan->roots) {
+			struct fscache_roots *roots = plan->roots;
+
+			if (roots->nr < ARRAY_SIZE(roots->paths))
+				roots->paths[roots->nr] = (struct fscache_path){ name, len, 0 };
+			roots->nr++;
+		}
+		if (!len || len >= MAX_LONG_PATH || next - i < plan->minimum)
+			continue;
+		ALLOC_GROW(plan->branches, plan->nr + 1, plan->alloc);
+		slot = plan->nr++;
+		plan->branches[slot] = (struct prefetch_branch){ i, next - i, len, parent_len };
+		if (depth < 4 && next - i >= 16 * plan->minimum)
+			plan_branches(plan, paths, i, next, len, depth + 1);
+		/* A leaf identical to its parent adds no isolation. */
+		if (parent_len && i == first && next == end && plan->nr == slot + 1)
+			plan->nr--;
+	}
+}
+
+/*
+ * Watching a child directory by handle can prevent renaming its parent
+ * on NTFS. Keep the handles at the original top level and subdivide a
+ * large branch by its notifications instead. The operation and buffer
+ * must stay put when the watch is transferred to the foreground cache.
+ */
+#define BRANCH_READ_LIMIT 16
+struct branch_changes {
+	HANDLE directory;
+	OVERLAPPED read;
+	SRWLOCK lock;
+	struct fscache_scope *children;
+	int pending, seen, renames, refs;
+	DWORD error;
+	DWORD buffer[512 * 1024 / sizeof(DWORD)];
+};
+
+static int arm_changes(struct branch_changes *changes)
+{
+	HANDLE event = changes->read.hEvent;
+
+	if (!ResetEvent(event))
+		return 0;
+	memset(&changes->read, 0, sizeof(changes->read));
+	changes->read.hEvent = event;
+	changes->pending = ReadDirectoryChangesW(changes->directory, changes->buffer,
+		sizeof(changes->buffer), TRUE, PREFETCH_FILTER, NULL, &changes->read, NULL);
+	return changes->pending;
+}
+
+static void close_changes(struct branch_changes *changes)
+{
+	if (changes->pending) {
+		DWORD bytes;
+
+		CancelIoEx(changes->directory, &changes->read);
+		GetOverlappedResult(changes->directory, &changes->read, &bytes, TRUE);
+	}
+	if (changes->read.hEvent)
+		CloseHandle(changes->read.hEvent);
+	if (changes->directory != INVALID_HANDLE_VALUE)
+		CloseHandle(changes->directory);
+	free(changes);
+}
+
+static int branch_path(wchar_t *path, const struct fscache_path *branch)
+{
+	if (xutftowcs_path_ex(path, branch->name, MAX_LONG_PATH,
+			       branch->len, MAX_PATH - 2, are_long_paths_enabled()) <= 0) {
+		SetLastError(ERROR_INVALID_NAME);
+		return 0;
+	}
+	return 1;
+}
+
+static struct branch_changes *open_changes(const struct fscache_path *branch)
+{
+	wchar_t path[MAX_LONG_PATH], fs[32];
+	struct branch_changes *changes;
+	DWORD error;
+
+	if (!branch_path(path, branch))
+		return NULL;
+	changes = calloc(1, sizeof(*changes));
+	if (!changes) {
+		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+		return NULL;
+	}
+	InitializeSRWLock(&changes->lock);
+	changes->directory = CreateFileW(path, FILE_LIST_DIRECTORY,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+	if (changes->directory != INVALID_HANDLE_VALUE) {
+		changes->refs = GetVolumeInformationByHandleW(changes->directory, NULL, 0,
+			NULL, NULL, NULL, fs, ARRAY_SIZE(fs)) && !_wcsicmp(fs, L"ReFS");
+		changes->read.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+		if (changes->read.hEvent && arm_changes(changes))
+			return changes;
+	}
+	error = GetLastError();
+	close_changes(changes);
+	SetLastError(error);
+	return NULL;
+}
+
+/* Compare normalized separators, but don't silently normalize a name
+ * component. Apply the same restriction in both directions. */
+static int relative_name(wchar_t *name, int len)
+{
+	for (int i = 0; i < len; i++) {
+		if (name[i] == '\\')
+			name[i] = '/';
+		if (!name[i] || name[i] == ':' || name[i] == '*' || name[i] == '?' ||
+		    (name[i] == '/' && (!i || name[i - 1] == '/' ||
+				       name[i - 1] == '.' || name[i - 1] == ' ')))
+			return 0;
+	}
+	return len && name[len - 1] != '.' && name[len - 1] != ' ' && name[len - 1] != '/';
+}
+
+/*
+ * An NTFS notification may contain only the DOS alias, even for a
+ * removed name. Check each selected component once, after its stream
+ * is armed. A custom alias need not contain a tilde. Keep such names
+ * and index entries that are themselves aliases under a coarser guard.
+ * ReFS has no DOS alternate names.
+ */
+static int unambiguous_component(const struct fscache_scope *scope)
+{
 	wchar_t path[MAX_LONG_PATH];
-	HANDLE parent;
+	WIN32_FIND_DATAW data = { 0 };
+	int start = scope->relative_len;
+	HANDLE find;
+
+	if (!branch_path(path, &scope->path))
+		return 0;
+	find = FindFirstFileW(path, &data);
+	if (find == INVALID_HANDLE_VALUE)
+		return 0;
+	FindClose(find);
+	while (start && scope->relative[start - 1] != '/')
+		start--;
+	return (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+		CompareStringOrdinal(scope->relative + start, scope->relative_len - start,
+				     data.cFileName, -1, TRUE) == CSTR_EQUAL &&
+		(!data.cAlternateFileName[0] || wcschr(data.cAlternateFileName, '~') ||
+		 CompareStringOrdinal(data.cFileName, -1, data.cAlternateFileName, -1, TRUE) == CSTR_EQUAL);
+}
+
+static int add_subscope(struct fscache_scope *root, struct fscache_scope *scope)
+{
+	unsigned int start = root->path.len + 1;
+	int bytes = scope->path.len - start;
+	const char *name = scope->path.name + start;
+
+	if (bytes <= 0 || memchr(name, '\\', bytes)) {
+		SetLastError(ERROR_INVALID_NAME);
+		return 0;
+	}
+	ALLOC_ARRAY(scope->relative, bytes);
+	scope->relative_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+						  name, bytes, scope->relative, bytes);
+	if (!relative_name(scope->relative, scope->relative_len) ||
+	    (!root->changes->refs && !unambiguous_component(scope))) {
+		FREE_AND_NULL(scope->relative);
+		SetLastError(ERROR_INVALID_NAME);
+		return 0;
+	}
+	scope->next = root->changes->children;
+	root->changes->children = scope;
+	return 1;
+}
+
+/* A ticket may be absent, and the index can be on a different volume.
+ * Check the directory Git is about to walk, including for small groups
+ * without a branch monitor. An unknown volume needs the stricter rule. */
+static void check_listing_volume(struct fscache_watch *watch, struct index_state *istate)
+{
+	wchar_t fs[32];
+	HANDLE dir = CreateFileW(L".", FILE_READ_ATTRIBUTES,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	FILE_ID_INFO id;
+
+	watch->listing_index = istate;
+	if (dir == INVALID_HANDLE_VALUE)
+		return;
+	if (GetVolumeInformationByHandleW(dir, NULL, 0, NULL, NULL, NULL, fs, ARRAY_SIZE(fs))) {
+		if (!_wcsicmp(fs, L"NTFS"))
+			watch->listing_index = NULL;
+		else if (!_wcsicmp(fs, L"ReFS") &&
+			 GetFileInformationByHandleEx(dir, FileIdInfo, &id, sizeof(id)))
+			watch->refs_volume = id.VolumeSerialNumber;
+	}
+	CloseHandle(dir);
+}
+
+/*
+ * Arm the nonrecursive parent first to catch top-level replacement.
+ * Every source, including the optional relative-name stream, is live
+ * before the first speculative read or RAW1 Begin. Small, inaccessible
+ * and over-budget groups retain their coarser guard.
+ */
+int fscache_watch_worktree(struct fscache_watch *watch, struct index_state *istate,
+			   struct fscache_path *paths, size_t nr, int sampled,
+			   struct fscache_roots *roots)
+{
+	struct branch_plan plan = { .minimum = sampled ? 2 : FSCACHE_SCOPE_MIN, .roots = roots };
+	size_t failed = 0;
+	wchar_t path[MAX_LONG_PATH];
+	int streams = 0;
 	DWORD error = 0;
 
 	watch->tree.handle = FindFirstChangeNotificationW(L".", TRUE, PREFETCH_FILTER);
@@ -582,86 +820,100 @@ int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *pat
 		watch->tree.handle = NULL;
 		return 0;
 	}
-	/* RAW1 samples every half-group of index names before Begin. Local
-	 * prefetch already has the full predictions. Keep the largest
-	 * branches if there are more than the byte-sized slot can address. */
+	check_listing_volume(watch, istate);
 	if (roots)
 		roots->nr = 0;
-	ALLOC_ARRAY(branches, nr / minimum);
-	for (size_t i = 0, next; i < nr; i = next) {
-		const char *name = paths[i].name;
-		const char *slash = memchr(name, '/', paths[i].len);
-		size_t len = slash ? (size_t)(slash - name) : paths[i].len;
+	for (size_t i = 0; i < nr; i++)
+		paths[i].scope = 0;
+	plan_branches(&plan, paths, 0, nr, 0, 1);
+	/* A larger group always precedes its children, including when
+	 * the byte-sized slot in fsentry forces us to drop the tail. */
+	if (plan.nr) {
+		HANDLE parent = FindFirstChangeNotificationW(L".", FALSE,
+			FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME |
+			FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY);
 
-		/* The sorted index puts each directory's descendants together. */
-		for (next = i + 1; next < nr; next++)
-			if (paths[next].len < len || paths[next].name[len] != '/' ||
-			    memcmp(paths[next].name, name, len))
-				break;
-		for (size_t j = i; j < next; j++)
-			paths[j].scope = 0;
-		if (roots) {
-			if (roots->nr < ARRAY_SIZE(roots->paths))
-				roots->paths[roots->nr] = (struct fscache_path){ name, len, 0 };
-			roots->nr++;
-		}
-		if (next - i >= minimum && len && len < MAX_LONG_PATH)
-			branches[count++] = (struct prefetch_branch){ i, next - i, len };
-	}
-	if (!count)
-		goto out;
-	if (count > UCHAR_MAX) {
-		QSORT(branches, count, larger_branch_first);
-		count = UCHAR_MAX;
-	}
-	parent = FindFirstChangeNotificationW(L".", FALSE,
-		FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_FILE_NAME |
-		FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SECURITY);
-	if (parent == INVALID_HANDLE_VALUE) {
-		error = GetLastError();
-		failed++;
-		goto out;
-	}
-	CALLOC_ARRAY(watch->scopes, count + 1);
-	watch->scopes[0].handle = parent;
-	for (size_t i = 0; i < count; i++) {
-		const struct prefetch_branch *b = branches + i;
-		HANDLE branch;
-
-		if (xutftowcs_path_ex(path, paths[b->first].name, MAX_LONG_PATH,
-				       b->len, MAX_PATH - 2, are_long_paths_enabled()) <= 0)
-			continue;
-		branch = FindFirstChangeNotificationW(path, TRUE, PREFETCH_FILTER);
-		if (branch == INVALID_HANDLE_VALUE) {
-			if (!failed)
-				error = GetLastError();
+		if (parent == INVALID_HANDLE_VALUE) {
+			error = GetLastError();
 			failed++;
-			continue;
+			goto out;
 		}
-		watch->scopes[++watch->scope_nr].handle = branch;
+		QSORT(plan.branches, plan.nr, larger_branch_first);
+		plan.nr = min(plan.nr, UCHAR_MAX);
+		CALLOC_ARRAY(watch->scopes, plan.nr + 1);
+		watch->scopes[0].tree.handle = parent;
+	}
+	for (size_t i = 0; i < plan.nr; i++) {
+		const struct prefetch_branch *b = plan.branches + i;
+		const struct fscache_path *first = &paths[b->first];
+		unsigned int parent = first->scope;
+		struct fscache_scope *ancestor = &watch->scopes[parent];
+		struct fscache_scope *scope = &watch->scopes[watch->scope_nr + 1];
+
+		/* Never step across an unguarded component. A failed setup
+		 * leaves every descendant at its previous, coarser scope. */
+		if (ancestor->path.len != b->parent_len)
+			continue;
+		scope->path = (struct fscache_path){ first->name, b->len, watch->scope_nr + 1 };
+		scope->root = parent ? ancestor->root : scope->path.scope;
+		if (parent) {
+			struct fscache_scope *root = &watch->scopes[scope->root];
+
+			if (!root->changes) {
+				if (root->detail_attempted || streams >= BRANCH_READ_LIMIT)
+					continue;
+				root->detail_attempted = 1;
+				streams++;
+				root->changes = open_changes(&root->path);
+				if (!root->changes)
+					goto failed_watch;
+			}
+			if (!add_subscope(root, scope))
+				goto failed_watch;
+			ancestor->has_children = 1;
+			watch->subscopes++;
+		} else {
+			if (!branch_path(path, &scope->path))
+				goto failed_watch;
+			scope->tree.handle = FindFirstChangeNotificationW(path, TRUE, PREFETCH_FILTER);
+			if (scope->tree.handle == INVALID_HANDLE_VALUE) {
+				scope->tree.handle = NULL;
+				goto failed_watch;
+			}
+		}
+		scope->parent = parent;
+		watch->scope_nr++;
 		for (size_t j = 0; j < b->count; j++)
 			paths[b->first + j].scope = watch->scope_nr;
+		continue;
+failed_watch:
+		if (!failed)
+			error = GetLastError();
+		failed++;
 	}
 out:
-	free(branches);
-	if (failed && !sampled) {
-		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scope_failures", failed);
-		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scope_error", error);
+	free(plan.branches);
+	if (failed) {
+		trace2_data_intmax("fastgit", NULL, sampled ? "directory/listings_scope_failures" :
+				   "directory/prefetch_scope_failures", failed);
+		trace2_data_intmax("fastgit", NULL, sampled ? "directory/listings_scope_error" :
+				   "directory/prefetch_scope_error", error);
 	}
 	return 1;
 }
 
-struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths,
-				       size_t nr, struct fscache_roots *roots)
+struct fscache *fscache_begin_prefetch(struct index_state *istate, int standalone,
+				       struct fscache_path *paths, size_t nr,
+				       struct fscache_roots *roots)
 {
 	struct fscache *cache;
 	struct fscache_watch watch = { 0 };
 
-	if (!fscache_watch_worktree(&watch, paths, nr, 0, roots))
+	if (!fscache_watch_worktree(&watch, istate, paths, nr, 0, roots))
 		return NULL;
-	/* A listing-only reader normally uses the native lstat and opendir.
-	 * Do not enable a process-wide FSCache just to lend it enumerations. */
-	if (standalone) {
+	/* A tracked list is safe only for dir.c's own enumeration. Never
+	 * lend its metadata to stat or put it in the ordinary FSCache. */
+	if (standalone || watch.listing_index) {
 		CALLOC_ARRAY(cache, 1);
 		cache->standalone = 1;
 		mem_pool_init(&cache->mem_pool, 0);
@@ -673,10 +925,21 @@ struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *path
 	return cache;
 }
 
+int fscache_listing_only(const struct fscache *cache)
+{
+	return cache && cache->standalone;
+}
+
 struct fscache_batch {
 	struct fscache local;
 	struct fsentry **lists;
-	size_t count, attempted;
+	size_t count, attempted, skipped;
+};
+
+enum prefetch_stage {
+	PREFETCH_READ = 1,
+	PREFETCH_ACCEPT,
+	PREFETCH_BORROW
 };
 
 /* A failed wait is sticky for every worker using this watch. */
@@ -695,15 +958,160 @@ static LONG watch_stopped(struct fscache_notification *watch)
 	return watch->stopped;
 }
 
-static int scope_unchanged(struct fscache_watch *watch, unsigned int scope)
+/* Invalidate the affected listing's branch and every branch whose
+ * ancestor may have been replaced. Match all case variants, even in
+ * a case-sensitive directory. Actual loans always use exact bytes. */
+static int mark_changes(struct branch_changes *changes, DWORD bytes)
 {
-	return scope && scope <= watch->scope_nr && watch->tree.stopped == -1 &&
-		!watch_stopped(&watch->scopes[0]) && !watch_stopped(&watch->scopes[scope]);
+	DWORD header = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+	unsigned char *cursor = (unsigned char *)changes->buffer;
+
+	while (bytes >= header) {
+		FILE_NOTIFY_INFORMATION *info = (void *)cursor;
+		DWORD next = info->NextEntryOffset, size = info->FileNameLength;
+		wchar_t *name = info->FileName;
+		int len = size / sizeof(*name);
+
+		if (info->Action < FILE_ACTION_ADDED || info->Action > FILE_ACTION_RENAMED_NEW_NAME ||
+		    size > bytes - header || size % sizeof(*name) || !relative_name(name, len))
+			return 0;
+		if (info->Action == FILE_ACTION_RENAMED_OLD_NAME)
+			changes->renames++;
+		if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && --changes->renames < 0)
+			return 0;
+		/* An old short name need not be resolvable anymore. Only
+		 * trust the parent preceding the first ambiguous component.
+		 * For a temporary file below a leaf this is still specific. */
+		if (!changes->refs) {
+			for (int i = 0, parent = 0; i < len; i++) {
+				if (name[i] == '~') {
+					len = parent;
+					break;
+				}
+				if (name[i] == '/')
+					parent = i;
+			}
+		}
+		for (struct fscache_scope *s = changes->children; s; s = s->next) {
+			int n = min(s->relative_len, len), cmp;
+
+			if (!len) {
+				s->tree.stopped = -1;
+				continue;
+			}
+			if (s->tree.stopped || (len > n && name[n] != '/') ||
+			    (s->relative_len > n && s->relative[n] != '/'))
+				continue;
+			cmp = CompareStringOrdinal(name, n, s->relative, n, TRUE);
+			if (!cmp)
+				return 0;
+			if (cmp == CSTR_EQUAL)
+				s->tree.stopped = -1;
+		}
+		if (!next)
+			return bytes - header - size < 8;
+		if (next % sizeof(DWORD) || next < header + size || next > bytes)
+			return 0;
+		cursor += next;
+		bytes -= next;
+	}
+	return 0;
+}
+
+/*
+ * Keep a single owner of each completion. Workers may use the first
+ * batch to avoid wasted reads. Only the joining thread reissues I/O so
+ * a worker's exit cannot cancel a pending request. The same handle
+ * buffers intervening changes. Drain it before accepting or lending.
+ */
+static int subscope_current(struct branch_changes *changes,
+			    struct fscache_scope *scope, int speculative)
+{
+	DWORD remaining = 2 * sizeof(changes->buffer);
+	int usable;
+
+	AcquireSRWLockExclusive(&changes->lock);
+	for (int batch = 0; !changes->error && !scope->tree.stopped; batch++) {
+		DWORD bytes, wait;
+
+		if (!changes->pending) {
+			if (speculative)
+				break;
+			if (!arm_changes(changes))
+				goto failed;
+		}
+		wait = WaitForSingleObject(changes->read.hEvent, 0);
+		if (wait == WAIT_TIMEOUT) {
+			/* The recursive guard fired. Missing detail or half a
+			 * rename is insufficient evidence of disjoint changes. */
+			if (!speculative && (!changes->seen || changes->renames))
+				changes->error = ERROR_NOTIFY_ENUM_DIR;
+			break;
+		}
+		if (wait != WAIT_OBJECT_0 ||
+		    !GetOverlappedResult(changes->directory, &changes->read, &bytes, FALSE))
+			goto failed;
+		changes->pending = 0;
+		if (!bytes || batch >= 32 || bytes > remaining || bytes > sizeof(changes->buffer)) {
+			changes->error = ERROR_NOTIFY_ENUM_DIR;
+			break;
+		}
+		if (!mark_changes(changes, bytes)) {
+			changes->error = ERROR_INVALID_DATA;
+			break;
+		}
+		changes->seen = 1;
+		remaining -= bytes;
+	}
+	usable = !changes->error && !scope->tree.stopped;
+	ReleaseSRWLockExclusive(&changes->lock);
+	return usable;
+failed:
+	changes->error = GetLastError();
+	if (!changes->error)
+		changes->error = ERROR_GEN_FAILURE;
+	ReleaseSRWLockExclusive(&changes->lock);
+	return 0;
+}
+
+static int scope_unchanged(struct fscache_watch *watch, unsigned int scope, int speculative)
+{
+	struct fscache_scope *slot, *root;
+	LONG stopped;
+
+	if (!scope || scope > watch->scope_nr || watch->tree.stopped != -1 ||
+	    watch_stopped(&watch->scopes[0].tree))
+		return 0;
+	slot = &watch->scopes[scope];
+	root = &watch->scopes[slot->root];
+	stopped = watch_stopped(&root->tree);
+	if (stopped && (stopped != -1 || !slot->parent ||
+			!subscope_current(root->changes, slot, speculative)))
+		return 0;
+	return !stopped || !watch_stopped(&watch->scopes[0].tree);
 }
 
 int fscache_watch_current(struct fscache_watch *watch, unsigned int scope)
 {
-	return !watch_stopped(&watch->tree) || scope_unchanged(watch, scope);
+	return !watch_stopped(&watch->tree) || scope_unchanged(watch, scope, 0);
+}
+
+/* Count only observed losses. Do not poll at teardown: writes after
+ * the last loan do not explain why earlier predictions were unused. */
+unsigned int fscache_invalidated_scopes(const struct fscache_watch *watch)
+{
+	unsigned int invalidated = 0;
+
+	for (unsigned int i = 1; i <= watch->scope_nr; i++) {
+		const struct fscache_scope *slot = &watch->scopes[i];
+		const struct fscache_scope *root = &watch->scopes[slot->root];
+
+		if (watch->tree.stopped > 0 || watch->scopes[0].tree.stopped ||
+		    slot->tree.stopped || root->tree.stopped > 0 ||
+		    (root->changes && root->changes->error))
+			invalidated++;
+	}
+	return invalidated;
 }
 
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
@@ -724,9 +1132,13 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 		if (batch->local.mem_pool.pool_alloc >= budget)
 			break;
 		if ((!(i % 64) || paths[i].scope != paths[i - 1].scope) &&
-		    !fscache_watch_current(&cache->watch, paths[i].scope)) {
+		    watch_stopped(&cache->watch.tree) &&
+		    !scope_unchanged(&cache->watch, paths[i].scope, 1)) {
+			size_t first = i;
+
 			while (i + 1 < nr && paths[i + 1].scope == paths[i].scope)
 				i++;
+			batch->skipped += i - first + 1;
 			continue;
 		}
 		if (paths[i].len >= MAX_LONG_PATH)
@@ -761,13 +1173,20 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 
 		if (stopped && last != list->prefetch_scope) {
 			last = list->prefetch_scope;
-			usable = scope_unchanged(&cache->watch, last);
+			usable = scope_unchanged(&cache->watch, last, 0);
 		}
 		if (!usable)
 			continue;
 		hashmap_add(&cache->prefetched, &list->ent);
 		accepted++;
 	}
+	cache->prefetch_skipped += batch->skipped;
+	cache->prefetch_accepted += accepted;
+	/* All workers finished before the first acceptance. */
+	if (batch->skipped)
+		cache->prefetch_stage = PREFETCH_READ;
+	else if (count > accepted && !cache->prefetch_stage)
+		cache->prefetch_stage = PREFETCH_ACCEPT;
 	if (accepted)
 		mem_pool_combine(&cache->mem_pool, &batch->local.mem_pool);
 	else if (batch->local.mem_pool.mp_block)
@@ -780,8 +1199,13 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 /* The last worker has joined. Save this pass's I/O cost before Git
  * consumes any lists. Ignore incomplete samples and sub-ms batches. */
 void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
+			      const struct fscache_path *paths, size_t nr,
 			      size_t attempted, uint64_t elapsed_ns)
 {
+	if (cache->watch.subscopes)
+		for (size_t i = 0; i < nr; i++)
+			if (cache->watch.scopes[paths[i].scope].parent)
+				cache->prefetch_covered++;
 	if (!volume || attempted < FSCACHE_PREFETCH_MIN || elapsed_ns < 1000000)
 		return;
 	cache->prefetch_volume = volume;
@@ -796,22 +1220,35 @@ LONG fscache_close_watch(struct fscache_watch *watch)
 
 	if (watch->scopes) {
 		for (unsigned int i = 0; i <= watch->scope_nr; i++) {
-			if (watch->scopes[i].stopped > 0)
-				error = watch->scopes[i].stopped;
-			FindCloseChangeNotification(watch->scopes[i].handle);
+			struct fscache_scope *scope = &watch->scopes[i];
+
+			if (scope->tree.stopped > 0)
+				error = scope->tree.stopped;
+			if (scope->tree.handle)
+				FindCloseChangeNotification(scope->tree.handle);
+			if (scope->changes) {
+				if (scope->changes->error)
+					error = scope->changes->error;
+				close_changes(scope->changes);
+			}
+			free(scope->relative);
 		}
 		free(watch->scopes);
 	}
 	if (watch->tree.handle)
 		FindCloseChangeNotification(watch->tree.handle);
+	free(watch->entry_path);
 	memset(watch, 0, sizeof(*watch));
 	return error;
 }
 
-size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32_t *flags)
+size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
+			    struct fastgit_fill *fill)
 {
 	struct fscache *sources[] = { cache, retry };
-	size_t unused = 0, scopes = 0, scoped_used = 0;
+	size_t unused = 0, scoped_used = 0, probes = 0;
+	size_t covered = 0, skipped = 0, accepted = 0, expired = 0, rechecked = 0;
+	unsigned int scopes = 0, subscopes = 0, invalidated = 0, stage = 0;
 	int changed = 0, scoped = 0;
 	LONG error = 0;
 
@@ -826,7 +1263,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32
 		/* Train only on completed walks, separately for the first pass
 		 * and any retry. Count failed and invalidated reads as I/O, but
 		 * not predictions we never attempted. Reserve zero for unknown. */
-		if (flags && source->prefetch_attempted) {
+		if (fill && source->prefetch_attempted) {
 			size_t used = source->prefetch_done - source->prefetch_remaining;
 
 			fastgit_note_scan_cost(source->prefetch_volume, FASTGIT_COST_PREFETCH_USED,
@@ -836,9 +1273,20 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32
 		source->prefetch_attempted = 0;
 		unused += source->prefetch_remaining;
 		scopes += source->watch.scope_nr;
+		subscopes += source->watch.subscopes;
+		invalidated += fscache_invalidated_scopes(&source->watch);
+		covered += source->prefetch_covered;
+		skipped += source->prefetch_skipped;
+		accepted += source->prefetch_accepted;
+		expired += source->prefetch_expired;
+		rechecked += source->watch.rechecked;
+		probes += source->watch.child_probes;
+		/* Both passes finish before Git borrows the first listing. */
+		if (source->prefetch_stage && (!stage || stage == PREFETCH_BORROW))
+			stage = source->prefetch_stage;
 		scoped_used += source->scoped_used;
 		changed |= source->watch.tree.stopped == -1;
-		if (source->watch.scope_nr && !source->watch.scopes[0].stopped &&
+		if (source->watch.scope_nr && !source->watch.scopes[0].tree.stopped &&
 		    (!retry || source->watch.tree.stopped == -1))
 			scoped = 1;
 		reason = fscache_close_watch(&source->watch);
@@ -846,6 +1294,9 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32
 			error = reason;
 		source->scoped_used = 0;
 		source->prefetch_remaining = 0;
+		source->prefetch_covered = source->prefetch_skipped = 0;
+		source->prefetch_accepted = source->prefetch_expired = 0;
+		source->prefetch_stage = 0;
 		hashmap_clear(&source->prefetched);
 		if (source->standalone) {
 			if (source->mem_pool.mp_block)
@@ -853,35 +1304,158 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32
 			free(source);
 		}
 	}
-	if (flags) {
+	if (fill) {
+		if ((fill->flags & FASTGIT_FILL_PREFETCH) && expired <= INT_MAX) {
+			fill->prefetch_covered = covered;
+			fill->prefetch_skipped = skipped;
+			fill->prefetch_accepted = accepted;
+			fill->prefetch_expired = expired;
+			fill->prefetch_rechecked = rechecked <= INT_MAX ? (uint32_t)rechecked : UINT32_MAX;
+			fill->prefetch_scopes = scopes;
+			fill->prefetch_invalidated = invalidated;
+			fill->prefetch_stage = stage;
+		} else {
+			fill->flags &= ~FASTGIT_FILL_PREFETCH;
+		}
 		if (scoped)
-			*flags |= FASTGIT_FILL_PREFETCH_SCOPED;
+			fill->flags |= FASTGIT_FILL_PREFETCH_SCOPED;
 		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scopes", scopes);
 		trace2_data_intmax("fastgit", NULL, "directory/prefetch_scoped_used", scoped_used);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_covered", covered);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_skipped", skipped);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_accepted", accepted);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_expired", expired);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_invalidated", invalidated);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_stage", stage);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_subscopes", subscopes);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_rechecked", rechecked);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_child_probes", probes);
 		if (changed) {
-			*flags |= FASTGIT_FILL_PREFETCH_CHANGED;
+			fill->flags |= FASTGIT_FILL_PREFETCH_CHANGED;
 			trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed", unused);
 		}
 		if (error > 0) {
-			*flags |= FASTGIT_FILL_PREFETCH_ERROR;
+			fill->flags |= FASTGIT_FILL_PREFETCH_ERROR;
 			trace2_data_intmax("fastgit", NULL, "directory/prefetch_watch_error", error);
 		}
 	}
 	return unused;
 }
 
+/* The directory prefix has no trailing slash. Reserve an extra byte
+ * for the slash when looking up an implicit directory in the index. */
+static int listing_path(struct fscache_watch *watch, const char *directory,
+			size_t len, const char *name)
+{
+	size_t bytes = strlen(name);
+
+	if (len + 1 + bytes >= MAX_LONG_PATH)
+		return 0;
+	ALLOC_GROW(watch->entry_path, len + 3 + bytes, watch->path_alloc);
+	memcpy(watch->entry_path, directory, len);
+	watch->entry_path[len] = '/';
+	memcpy(watch->entry_path + len + 1, name, bytes + 1);
+	return len + 1 + bytes;
+}
+
+/*
+ * ReFS can remove the name of an open file or directory without
+ * notifying either watch. An exact tracked regular file is immaterial
+ * to treat_path() in dir.c whether present or absent. Check the
+ * borrower's index on the foreground thread. Defer the physical probe
+ * until we know the whole page needs at most one named lookup.
+ */
+int fscache_tracked_entry(struct fscache_watch *watch, const char *directory,
+			  size_t len, const struct dirent *entry, const char **child)
+{
+	struct cache_entry *ce;
+	int bytes;
+
+	if (is_dot_or_dotdot(entry->d_name))
+		return 1;
+	if (watch->listing_index->sparse_index != INDEX_EXPANDED)
+		return 0;
+	if (entry->d_type == DT_DIR && watch->refs_volume && !*child) {
+		*child = entry->d_name;
+		return 1;
+	}
+	if (entry->d_type != DT_REG ||
+	    !(bytes = listing_path(watch, directory, len, entry->d_name)))
+		return 0;
+	ce = index_file_exists(watch->listing_index, watch->entry_path, bytes, 0);
+	return ce && !ce_stage(ce) && S_ISREG(ce->ce_mode);
+}
+
+static int current_child(struct fscache_watch *watch)
+{
+	DECLARE_PROC_ADDR(kernel32.dll, BOOL, WINAPI, GetFileInformationByName,
+			  LPCWSTR, int, void *, ULONG);
+	struct file_stat_by_name info;
+	wchar_t path[MAX_LONG_PATH];
+
+	if (!INIT_PROC_ADDR(GetFileInformationByName) ||
+	    xutftowcs_long_path(path, watch->entry_path) <= 0)
+		return 0;
+	watch->child_probes++;
+	return GetFileInformationByName(path, 3, &info, sizeof(info)) &&
+		info.volume == watch->refs_volume &&
+		(info.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+			FILE_ATTRIBUTE_DIRECTORY;
+}
+
+/* An indexed directory still triggers recursion. Prove its exact
+ * slash-delimited prefix and its current presence before readdir, then
+ * let the caller recheck the watches for replacement and ACL changes.
+ * A negative .gitignore check does not expose its sibling's name. */
+int fscache_tracked_child(struct fscache_watch *watch, const char *directory,
+			  size_t len, const char *child, int opening)
+{
+	struct index_state *istate = watch->listing_index;
+	const struct cache_entry *ce;
+	int bytes = listing_path(watch, directory, len, child), pos;
+	char *path = watch->entry_path;
+
+	if (!bytes || !repo_protect_ntfs(istate->repo) || strchr(path, '\\') ||
+	    !verify_path(path, S_IFDIR) || !is_utf8(path) ||
+	    index_file_exists(istate, path, bytes, 1))
+		return 0;
+	path[bytes] = '/';
+	path[bytes + 1] = 0;
+	pos = index_name_pos_sparse(istate, path, bytes + 1);
+	if (pos >= 0 || (unsigned int)(-1 - pos) >= istate->cache_nr)
+		return 0;
+	ce = istate->cache[-1 - pos];
+	if (ce_stage(ce) || !S_ISREG(ce->ce_mode) || ce_namelen(ce) <= (unsigned int)bytes + 1 ||
+	    memcmp(ce->name, path, bytes + 1))
+		return 0;
+	path[bytes] = 0;
+	return !opening || current_child(watch);
+}
+
+static int can_lend_list(struct fscache_watch *watch, const struct fsentry *list, int opening)
+{
+	const char *child = NULL;
+
+	if (!watch->listing_index)
+		return 1;
+	for (const struct fsentry *entry = list->next; entry; entry = entry->next)
+		if (!fscache_tracked_entry(watch, list->dirent.d_name, list->len,
+					    &entry->dirent, &child))
+			return 0;
+	return !child || fscache_tracked_child(watch, list->dirent.d_name, list->len,
+					      child, opening);
+}
+
 static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *directory,
-				      int listing)
+				      int listing, int *reread)
 {
 	struct fsentry *list;
-	LONG stopped;
 
 	if (!cache->watch.tree.handle)
 		return NULL;
-	stopped = watch_stopped(&cache->watch.tree);
 	/* An outside name may alias a tracked file. Never serve stat data
 	 * on the strength of a branch-local watch. */
-	if (stopped && (!listing || !cache->watch.scope_nr || stopped != -1))
+	if (!listing && (cache->watch.listing_index || watch_stopped(&cache->watch.tree)))
 		return NULL;
 	/* A standalone listing is never inserted into the normal stat map.
 	 * Keep its name available for a later .gitignore check, but lend
@@ -891,9 +1465,22 @@ static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *di
 		hashmap_remove_entry(&cache->prefetched, directory, ent, NULL);
 	if (!list || list->prefetch_used)
 		return NULL;
-	if (stopped) {
-		if (!scope_unchanged(&cache->watch, list->prefetch_scope))
+	if (cache->watch.listing_index) {
+		if (!reread)
 			return NULL;
+		if (!can_lend_list(&cache->watch, list, 1)) {
+			cache->watch.rechecked++;
+			*reread = 1;
+			return NULL;
+		}
+	}
+	if (listing && watch_stopped(&cache->watch.tree)) {
+		if (!scope_unchanged(&cache->watch, list->prefetch_scope, 0)) {
+			cache->prefetch_expired++;
+			if (!cache->prefetch_stage)
+				cache->prefetch_stage = PREFETCH_BORROW;
+			return NULL;
+		}
 		cache->scoped_used++;
 	}
 	list->prefetch_used = 1;
@@ -903,16 +1490,24 @@ static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *di
 
 /* Speculative enumeration rejects every directory containing an ignore
  * file. Recheck this independent watch even if opendir already ran. */
-int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path, size_t baselen)
+int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
+				       size_t baselen, int borrowed_only)
 {
 	struct heap_fsentry key;
 	struct fsentry *list;
 
-	if (baselen < 2 || baselen >= MAX_LONG_PATH || path[baselen - 1] != '/')
+	if ((borrowed_only && !cache->watch.refs_volume) ||
+	    baselen < 2 || baselen >= MAX_LONG_PATH || path[baselen - 1] != '/')
 		return 0;
 	fsentry_init(&key.u.ent, NULL, path, baselen - 1);
 	list = hashmap_get_entry(&cache->prefetched, &key.u.ent, ent, NULL);
-	return list && fscache_watch_current(&cache->watch, list->prefetch_scope);
+	if (!list || (borrowed_only ? !list->prefetch_used : !can_lend_list(&cache->watch, list, 0)))
+		return 0;
+	if (fscache_watch_current(&cache->watch, list->prefetch_scope))
+		return 1;
+	if (!cache->prefetch_stage)
+		cache->prefetch_stage = PREFETCH_BORROW;
+	return 0;
 }
 #endif
 
@@ -997,7 +1592,7 @@ static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 
 	/* create the directory listing */
 #ifdef WITH_FASTGIT
-	fse = take_prefetched(cache, directory, !key->list);
+	fse = take_prefetched(cache, directory, !key->list, NULL);
 	/* After an unrelated change the page is usable by readdir only.
 	 * Keep its file metadata out of the general-purpose stat cache. */
 	if (fse && cache->watch.tree.stopped) {
@@ -1441,7 +2036,7 @@ int fscache_can_open(const char *dirname)
 				 are_long_paths_enabled()) >= 0;
 }
 
-DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname)
+DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *reread)
 {
 	struct heap_fsentry key;
 	struct fsentry *list;
@@ -1452,7 +2047,7 @@ DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname)
 	if (!len || len >= MAX_LONG_PATH || !fscache_can_open(dirname))
 		return NULL;
 	fsentry_init(&key.u.ent, NULL, dirname, len);
-	list = take_prefetched(cache, &key.u.ent, 1);
+	list = take_prefetched(cache, &key.u.ent, 1, reread);
 	if (!list)
 		return NULL;
 	fsentry_addref(list);

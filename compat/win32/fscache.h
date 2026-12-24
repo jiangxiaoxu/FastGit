@@ -31,6 +31,17 @@ struct fscache *fscache_getcache(void);
 #define getcache_fscache() fscache_getcache()
 
 #ifdef WITH_FASTGIT
+/* FileStatBasicByNameInfo supplies the stat and full ReFS ID. Its
+ * SDK declaration requires a Windows 11 target. */
+struct file_stat_by_name {
+	uint64_t legacy_id;
+	FILETIME created, accessed, written, changed;
+	LARGE_INTEGER allocation, size;
+	DWORD attributes, tag, links, device, characteristics, reserved;
+	uint64_t volume;
+	unsigned char id[16];
+};
+
 /* Preload workers can collect file IDs with their ordinary directory reads. */
 void fscache_collect_file_ids(int collect_listings);
 void fscache_visit_listings(int (*visit)(DIR *, const char *, size_t, void *), void *data);
@@ -51,9 +62,25 @@ struct fscache_notification {
 	volatile LONG stopped;
 };
 
+struct fscache_scope {
+	struct fscache_notification tree;
+	struct fscache_path path;
+	unsigned int parent, root;
+	int has_children, detail_attempted;
+	struct branch_changes *changes;
+	struct fscache_scope *next;
+	wchar_t *relative;
+	int relative_len;
+};
+
 struct fscache_watch {
-	struct fscache_notification tree, *scopes;
-	unsigned int scope_nr;
+	struct fscache_notification tree;
+	struct fscache_scope *scopes;
+	unsigned int scope_nr, subscopes;
+	struct index_state *listing_index;
+	char *entry_path;
+	size_t path_alloc, rechecked, child_probes;
+	uint64_t refs_volume;
 };
 
 /* A bounded set of top-level prefixes for scheduling. nr counts all
@@ -64,28 +91,40 @@ struct fscache_roots {
 };
 
 #define FSCACHE_SCOPE_MIN 64
-int fscache_watch_worktree(struct fscache_watch *watch, struct fscache_path *paths,
-			   size_t nr, int sampled, struct fscache_roots *roots);
+int fscache_watch_worktree(struct fscache_watch *watch, struct index_state *istate,
+			   struct fscache_path *paths, size_t nr, int sampled,
+			   struct fscache_roots *roots);
 int fscache_watch_current(struct fscache_watch *watch, unsigned int scope);
+int fscache_tracked_entry(struct fscache_watch *watch, const char *directory,
+			  size_t len, const struct dirent *entry, const char **child);
+int fscache_tracked_child(struct fscache_watch *watch, const char *directory,
+			  size_t len, const char *child, int opening);
+unsigned int fscache_invalidated_scopes(const struct fscache_watch *watch);
 LONG fscache_close_watch(struct fscache_watch *watch);
 
 struct fscache_batch;
+struct fastgit_fill;
 #define FSCACHE_PREFETCH_PER_WORKER 256u
 #define FSCACHE_PREFETCH_MIN (2 * FSCACHE_PREFETCH_PER_WORKER)
 int fscache_copy_listing(DIR *dir, const char *path, size_t len,
 			 struct strbuf *out, size_t limit);
 int fscache_can_open(const char *dirname);
-struct fscache *fscache_begin_prefetch(int standalone, struct fscache_path *paths,
-				       size_t nr, struct fscache_roots *roots);
+struct fscache *fscache_begin_prefetch(struct index_state *istate, int standalone,
+				       struct fscache_path *paths, size_t nr,
+				       struct fscache_roots *roots);
+int fscache_listing_only(const struct fscache *cache);
 void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
+			      const struct fscache_path *paths, size_t nr,
 			      size_t attempted, uint64_t elapsed_ns);
-DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname);
-int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path, size_t baselen);
+DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *reread);
+int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
+				       size_t baselen, int borrowed_only);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
 				      const struct fscache_path *paths, size_t nr);
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
 			      size_t *attempted);
-size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry, uint32_t *flags);
+size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
+			    struct fastgit_fill *fill);
 #endif
 
 void fscache_merge(struct fscache *dest);

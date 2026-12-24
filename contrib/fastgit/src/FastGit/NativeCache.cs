@@ -94,7 +94,7 @@ internal static unsafe partial class NativeClient
 
     // Called once at Git's normal exit, only for sampled or slow commands.
     // No pipe, file, JSON serialization or quota lock on this path.
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_command_activity_v3")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_command_activity_v4")]
     public static void CommandFinished(byte* command, CommandActivity* data)
     {
         if (activityName == null || command == null || data == null || rebuildWorker) return;
@@ -107,7 +107,7 @@ internal static unsafe partial class NativeClient
         finally { activityName = null; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v4")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v5")]
     public static int CacheBegin(byte* worktree, byte* gitDir, byte* commonDir,
         byte* index, byte* version, int kind, byte* key, int keyLength, byte* reply)
     {
@@ -198,7 +198,7 @@ internal static unsafe partial class NativeClient
         }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v4")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v5")]
     public static int CachePublish(byte* worktree, byte* token, byte* data,
         int length, byte* extra, int extraLength, byte* timing)
     {

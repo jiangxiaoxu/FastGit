@@ -96,7 +96,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     internal static ForegroundSamples? Open(string name, bool create = false, Action<ActivityEntry>? log = null)
     {
         const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
-        string key = @"Local\" + name + ".samples-v3";
+        string key = @"Local\" + name + ".samples-v4";
         int size = HeaderBytes + Capacity * sizeof(Row);
         MemoryMappedFile? map = null;
         MemoryMappedViewAccessor? view = null;

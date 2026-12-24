@@ -16,6 +16,12 @@ internal static class LogCommand
 		"usnPages", "usnRecords", "usnParents", "usnLookups", "usnOutsideHits", "usnBudgetMs"
 	];
 
+	private static readonly string[] DeleteFields =
+	[
+		"deleteFiles", "deletePending", "deleteReused", "deleteAttempts",
+		"deleteRetainedBytes", "deleteLookbackBytes", "deleteReadBytes"
+	];
+
 	public static Result Run(Route route)
 	{
 		string command = route.Args[0];
@@ -125,7 +131,97 @@ internal static class LogCommand
 		if (name == "prefetchUnused") return count <= Counter(entry, "prefetched") ? count : null;
 		if (name == "untrackedCopied") return count <= Counter(entry, "untrackedEncoded") ? count : null;
 		return count <= int.MaxValue || name is "generation" or "queueDrops" or "sampleDrops" or
-			"usnStart" or "usnEnd" or "systemUptimeMs" ? count : null;
+			"usnStart" or "usnEnd" or "usnFirst" or "usnCursorAgeMs" or "systemUptimeMs" or
+			"deleteRetainedBytes" or "deleteLookbackBytes" or "deleteReadBytes" ? count : null;
+	}
+
+	// Cursor positions from different journal generations cannot be subtracted.
+	internal static long? MissingBytes(JsonElement entry, string? detail) =>
+		detail == "journal overrun" && Counter(entry, "usnStart") is { } start &&
+		Counter(entry, "usnFirst") is { } first && start < first && first <= Counter(entry, "usnEnd")
+			? first - start : null;
+
+	// Each set of counters describes a single observation. Never balance a
+	// partial row against a different command, retry or rebuild in a report.
+	internal readonly record struct PrefetchCounts(long Candidates, long Planned, long Attempted,
+		long Prefetched, long Accepted, long Skipped, long Expired, long Covered, long Scopes, long Invalidated,
+		long? Rechecked);
+
+	internal static PrefetchCounts? ReadPrefetch(JsonElement entry) =>
+		Counter(entry, "prefetchCandidates") is { } candidates &&
+		Counter(entry, "prefetchPlanned") is { } planned && planned > 0 && planned <= candidates &&
+		Counter(entry, "prefetchAttempted") is { } attempted &&
+		Counter(entry, "prefetchSkipped") is { } skipped && attempted + skipped <= planned &&
+		Counter(entry, "prefetched") is { } read && read <= attempted &&
+		Counter(entry, "prefetchUnused") is { } unused &&
+		Counter(entry, "prefetchAccepted") is { } accepted && accepted <= read && accepted >= read - unused &&
+		Counter(entry, "prefetchCovered") is { } covered && covered <= planned &&
+		Counter(entry, "prefetchScopes") is { } scopes &&
+		Counter(entry, "prefetchInvalidated") is { } invalidated && invalidated <= scopes &&
+		Counter(entry, "prefetchExpired") is { } expired
+			? new(candidates, planned, attempted, read, accepted, skipped, expired, covered, scopes, invalidated,
+				Counter(entry, "prefetchRechecked"))
+			: null;
+
+	internal static string? ReadPrefetchStage(JsonElement entry, PrefetchCounts? counts)
+	{
+		if (!entry.TryGetProperty("prefetchStage", out var value) || value.ValueKind != JsonValueKind.String ||
+			ActivityEntry.SafePrefetchStage(value.GetString()) is not { } stage) return null;
+		// Reject a contradicted label, but neither infer it nor require new
+		// counters to preserve a known stage on an incomplete record.
+		return counts is { } p && !ActivityEntry.MatchesPrefetchStage(stage, p.Skipped, p.Prefetched, p.Accepted, p.Expired)
+			? null : stage;
+	}
+
+	internal readonly record struct ListingsCounts(long Covered, long Scopes, long Invalidated, long Expired,
+		long? Rechecked);
+
+	internal static ListingsCounts? ReadListings(JsonElement entry) =>
+		Counter(entry, "listingsCovered") is { } covered &&
+		Counter(entry, "listingsAvailable") is { } available && available > 0 && covered <= available &&
+		Counter(entry, "listingsReused") != null &&
+		Counter(entry, "listingsScopes") is { } scopes &&
+		Counter(entry, "listingsInvalidated") is { } invalidated && invalidated <= scopes &&
+		Counter(entry, "listingsExpired") is { } expired
+			? new(covered, scopes, invalidated, expired, Counter(entry, "listingsRechecked")) : null;
+
+	internal readonly record struct SupplementCounts(long Offers, long Batches, long Rejected,
+		long ForegroundVerified, long WorkerVerified);
+
+	internal static SupplementCounts? ReadSupplement(JsonElement entry) =>
+		Counter(entry, "foregroundOffers") is { } offers &&
+		Counter(entry, "foregroundBatches") is { } batches &&
+		Counter(entry, "foregroundRejected") is { } rejected && batches + rejected == offers &&
+		Counter(entry, "foregroundVerified") is { } foreground && (foreground == 0 || batches > 0) &&
+		Counter(entry, "workerVerified") is { } worker
+			? new(offers, batches, rejected, foreground, worker) : null;
+
+	internal readonly record struct DeleteCounts(long Files, long Pending, long Reused, long Attempts,
+		long RetainedBytes, long LookbackBytes, long ReadBytes);
+
+	internal static DeleteCounts? ReadDeletes(JsonElement entry) =>
+		Counter(entry, "deleteFiles") is { } files &&
+		Counter(entry, "deletePending") is { } pending &&
+		Counter(entry, "deleteReused") is { } reused && reused <= files &&
+		Counter(entry, "deleteAttempts") is { } attempts &&
+		Counter(entry, "deleteRetainedBytes") is { } retained &&
+		Counter(entry, "deleteLookbackBytes") is { } lookback &&
+		Counter(entry, "deleteReadBytes") is { } read
+			? new(files, pending, reused, attempts, retained, lookback, read) : null;
+
+	private readonly record struct Measurements(bool PrefetchStage, bool Prefetch, bool Listings, bool Supplement,
+		long? Rejected, bool Deletes)
+	{
+		internal static Measurements Read(JsonElement entry, string? kind)
+		{
+			bool fill = kind is "cache" or "reject" or "foreground";
+			var prefetch = fill ? ReadPrefetch(entry) : null;
+			bool terminal = kind == "rebuild" && entry.TryGetProperty("reason", out var reason) &&
+				reason.ValueKind == JsonValueKind.String && reason.GetString() is "completed" or "failed" or "cancelled";
+			return new(fill && ReadPrefetchStage(entry, prefetch) != null, prefetch != null, fill && ReadListings(entry) != null,
+				terminal && ReadSupplement(entry) != null, terminal ? Counter(entry, "foregroundRejected") : null,
+				kind is "gap" or "invalidate" && ReadDeletes(entry) != null);
+		}
 	}
 
 	internal static int? ExitCode(JsonElement entry, string name) =>
@@ -157,7 +253,7 @@ internal static class LogCommand
 
 	// Older events pass unknown fields through JSON unchanged. Only recognized, valid
 	// diagnostics belong in the human-readable fill summary.
-	private static bool? ValidFillField(JsonElement entry, JsonProperty field)
+	private static bool? ValidFillField(JsonElement entry, JsonProperty field, Measurements measured)
 	{
 		var value = field.Value;
 		string? Text() => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
@@ -169,6 +265,13 @@ internal static class LogCommand
 			"directoryDisplay" => ActivityEntry.SafeDirectoryDisplay(Text()) != null,
 			"directoryFallback" => ActivityEntry.SafeDirectoryFallback(Text()) != null,
 			"prefetchDetail" => ActivityEntry.SafePrefetchDetail(Text()) != null,
+			"prefetchStage" => measured.PrefetchStage,
+			"prefetchCandidates" or "prefetchPlanned" or "prefetchAttempted" or "prefetchAccepted" or
+				"prefetchSkipped" or "prefetchExpired" or "prefetchCovered" or "prefetchScopes" or
+				"prefetchInvalidated" => measured.Prefetch,
+			"listingsCovered" or "listingsScopes" or "listingsInvalidated" or "listingsExpired" => measured.Listings,
+			"prefetchRechecked" => measured.Prefetch && Counter(entry, field.Name) != null,
+			"listingsRechecked" => measured.Listings && Counter(entry, field.Name) != null,
 			"listingsDetail" => ActivityEntry.SafeListingsDetail(Text()) != null,
 			"pathspecKind" => ActivityEntry.SafePathspecKind(Text()) != null,
 			"preloaded" or "directoryPrefix" or "directoryWritable" or "directoryUntracked" =>
@@ -187,6 +290,10 @@ internal static class LogCommand
 
 	private static bool ValidWatchField(JsonElement entry, JsonProperty field) => field.Name switch
 	{
+		"gapDetail" => field.Value.ValueKind == JsonValueKind.String &&
+			ActivityEntry.SafeGapDetail(field.Value.GetString()) != null,
+		"gapPhase" => field.Value.ValueKind == JsonValueKind.String &&
+			field.Value.GetString() is "begin" or "lookup" or "publish" or "writer" or "prefetch" or "background",
 		"usnReadMs" or "usnResolveMs" => Milliseconds(entry, field.Name) != null,
 		"usnTimeoutStage" => field.Value.ValueKind == JsonValueKind.String &&
 			ActivityEntry.SafeTimeoutStage(field.Value.GetString()) != null,
@@ -197,7 +304,7 @@ internal static class LogCommand
 
 	// Foreground, rebuild and service rows have a closed schema. Validate fields
 	// independently so a bad optional measurement cannot hide a good one.
-	private static bool ValidField(JsonElement entry, string? kind, JsonProperty field)
+	private static bool ValidField(JsonElement entry, string? kind, JsonProperty field, Measurements measured)
 	{
 		bool rebuild = kind == "rebuild", foreground = kind == "foreground", service = kind == "service";
 		bool sample = rebuild || foreground;
@@ -218,8 +325,19 @@ internal static class LogCommand
 			"serviceId" => service && Counter(entry, name) != null,
 			"systemUptimeMs" => service && job && Counter(entry, name) != null,
 			"jobObject" => service && job && ActivityEntry.SafeJobObject(Text()) != null,
-			"serviceDetail" => service && ActivityEntry.SafeServiceDetail(Text()) != null,
+			"serviceDetail" => service && ActivityEntry.SafeServiceDetail(Text()) is { } detail &&
+				(detail != "temporary idle" || TemporaryIdle(entry)),
 			"rebuildDetail" => rebuild && ActivityEntry.SafeRebuildDetail(Text()) != null,
+			"foregroundRejected" => measured.Rejected != null,
+			"foregroundOffers" or "foregroundBatches" or
+				"foregroundVerified" or "workerVerified" => measured.Supplement,
+			"foregroundRejectReason" => measured.Rejected > 0 && ActivityEntry.SafeForegroundRejectReason(Text()) != null,
+			"boundaryDetail" => kind == "gap" && ActivityEntry.SafeBoundaryDetail(Text()) != null,
+			"usnFirst" => kind == "gap" && Counter(entry, name) <= Counter(entry, "usnEnd"),
+			"usnStart" or "usnEnd" or "usnCursorAgeMs" or "queuedWorktreePaths" or "queuedIndexPaths" =>
+				kind == "gap" && Counter(entry, name) != null,
+			"deleteStage" => kind is "gap" or "invalidate" && ActivityEntry.SafeDeleteStage(Text()) != null,
+			_ when DeleteFields.Contains(name) => measured.Deletes,
 			"workerExitCode" or "ownerExitCode" => rebuild && ExitCode(entry, name) != null,
 			"startupMs" or "workerMs" or "validationMs" or "firstVerifiedMs" => rebuild && Milliseconds(value) != null,
 			"cleanEntries" or "directoryViews" or "progressBatches" or "handoffEntries" =>
@@ -229,7 +347,7 @@ internal static class LogCommand
 			"preloadLstat" or "refreshLstat" or "limitedScans" => foreground && Counter(entry, name) != null,
 			"directoryHit" => foreground && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
 			_ when !sample && !service => ActivityEntry.IsSafeRenewalField(entry, field) &&
-				ValidWatchField(entry, field) && ValidFillField(entry, field) != false &&
+				ValidWatchField(entry, field) && ValidFillField(entry, field, measured) != false &&
 				(!Counters.Contains(name) || Counter(entry, name) != null),
 			"kind" => true,
 			"timeUtc" => value.ValueKind == JsonValueKind.String && value.TryGetDateTime(out _),
@@ -246,11 +364,17 @@ internal static class LogCommand
 			"elapsedMs" => Milliseconds(entry, name) != null,
 			"queueMs" => rebuild && Milliseconds(entry, name) != null,
 			"journal" => rebuild && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
-			"indexEntries" or "generation" => !service && Counter(entry, name) != null,
+			"indexEntries" => (!service || TemporaryIdle(entry)) && Counter(entry, name) != null,
+			"generation" => !service && Counter(entry, name) != null,
 			"queueDrops" or "sampleDrops" => Counter(entry, name) != null,
-			_ => foreground && name != "trackedMode" && ValidFillField(entry, field) == true
+			_ => foreground && name != "trackedMode" && ValidFillField(entry, field, measured) == true
 		};
 	}
+
+	private static bool TemporaryIdle(JsonElement entry) =>
+		entry.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String &&
+		reason.ValueEquals("stopped") && entry.TryGetProperty("serviceDetail", out var detail) &&
+		detail.ValueKind == JsonValueKind.String && detail.ValueEquals("temporary idle");
 
 	// Encode each object separately so malformed strings cannot leave
 	// partial JSON or unescaped terminal controls in the output.
@@ -258,12 +382,13 @@ internal static class LogCommand
 	{
 		string? kind = entry.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String
 			? k.GetString() : null;
+		var measured = Measurements.Read(entry, kind);
 		var bytes = new ArrayBufferWriter<byte>();
 		using (var writer = new Utf8JsonWriter(bytes))
 		{
 			writer.WriteStartObject();
 			foreach (var field in entry.EnumerateObject())
-				if (ValidField(entry, kind, field))
+				if (ValidField(entry, kind, field, measured))
 					field.WriteTo(writer);
 			writer.WriteEndObject();
 		}
@@ -275,9 +400,10 @@ internal static class LogCommand
 		string time = "-", elapsed = "-", command = "-", reason = "";
 		string? rebuildId = null;
 		var details = new StringBuilder();
+		var measured = Measurements.Read(entry, kind);
 		foreach (var field in entry.EnumerateObject())
 		{
-			if (!ValidField(entry, kind, field)) continue;
+			if (!ValidField(entry, kind, field, measured)) continue;
 			string text = field.Value.ValueKind == JsonValueKind.String
 				? field.Value.GetString()! : field.Value.GetRawText();
 			if (text.Length > 256 || !text.All(Printable)) continue;
@@ -347,18 +473,30 @@ internal static class LogCommand
 				line += $"  gitMs={t.Git}  fastGitMs={t.FastGit}  fastGitClientMs={t.Client}" +
 					$"  fastGitTransferMs={t.Transfer}  fastGitPublishMs={t.Publish}";
 			if (kind == "reject" || reason is "cold fill" or "partial fill")
+			{
+				var measured = Measurements.Read(entry, kind);
 				foreach (var field in entry.EnumerateObject())
-					if (ValidFillField(entry, field) == true)
+					if (ValidFillField(entry, field, measured) == true)
 						line += $"  {field.Name}={field.Value}";
+			}
 		}
 		else if (kind == "gap")
 		{
+			if (ActivityEntry.SafeBoundaryDetail(Field("boundaryDetail")) is { } boundary)
+				line += $"  boundaryDetail={boundary}";
 			string phase = Field("gapPhase");
 			if (phase is "begin" or "lookup" or "publish" or "writer" or "prefetch" or "background")
 				line += $"  gapPhase={phase}";
-			foreach (string name in new[] { "clientPid", "mixedParents", "usnStart", "usnEnd" })
+			foreach (string name in new[] { "clientPid", "mixedParents", "usnStart", "usnEnd",
+				"usnCursorAgeMs", "queuedWorktreePaths", "queuedIndexPaths" })
 				if (Counter(entry, name) is { } value)
 					line += $"  {name}={value}";
+			if (Counter(entry, "usnFirst") is { } first && first <= Counter(entry, "usnEnd"))
+			{
+				line += $"  usnFirst={first}";
+				if (MissingBytes(entry, detail) is { } missing)
+					line += $"  missingBytes={missing}";
+			}
 			if (Milliseconds(entry, "usnReadMs") is { } read) line += $"  usnReadMs={read}";
 			if (Milliseconds(entry, "usnResolveMs") is { } resolve) line += $"  usnResolveMs={resolve}";
 			if (ActivityEntry.SafeTimeoutStage(Field("usnTimeoutStage")) is { } stage)
@@ -366,6 +504,14 @@ internal static class LogCommand
 		}
 		else if (kind == "bypass" && ActivityEntry.SafePreloadDetail(Field("preloadDetail")) is { } preload)
 			line += $"  preloadDetail={preload}";
+		if (kind is "gap" or "invalidate")
+		{
+			if (ActivityEntry.SafeDeleteStage(Field("deleteStage")) is { } stage)
+				line += $"  deleteStage={stage}";
+			if (ReadDeletes(entry) != null)
+				foreach (string name in DeleteFields)
+					line += $"  {name}={Counter(entry, name)}";
+		}
 		foreach (string name in Counters)
 			if (Counter(entry, name) is { } count)
 				line += $"  {name}={count}";

@@ -47,10 +47,26 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? ListingsAvailable { get; private set; }
     public int? ListingsReused { get; private set; }
     public string? ListingsDetail { get; private set; }
+    public int? ListingsCovered { get; private set; }
+    public int? ListingsScopes { get; private set; }
+    public int? ListingsInvalidated { get; private set; }
+    public int? ListingsExpired { get; private set; }
+    public int? ListingsRechecked { get; private set; }
     public bool? Preloaded { get; private set; }
     public int? Prefetched { get; private set; }
     public int? PrefetchUnused { get; private set; }
     public string? PrefetchDetail { get; private set; }
+    public int? PrefetchCandidates { get; private set; }
+    public int? PrefetchPlanned { get; private set; }
+    public int? PrefetchAttempted { get; private set; }
+    public int? PrefetchAccepted { get; private set; }
+    public int? PrefetchSkipped { get; private set; }
+    public int? PrefetchExpired { get; private set; }
+    public int? PrefetchRechecked { get; private set; }
+    public int? PrefetchCovered { get; private set; }
+    public int? PrefetchScopes { get; private set; }
+    public int? PrefetchInvalidated { get; private set; }
+    public string? PrefetchStage { get; private set; }
     public int? UntrackedCandidates { get; private set; }
     public int? UntrackedHits { get; private set; }
     public int? UntrackedNodes { get; private set; }
@@ -73,6 +89,12 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? WorkerExitCode { get; init; }
     public int? ProgressBatches { get; init; }
     public int? HandoffEntries { get; init; }
+    public int? ForegroundOffers { get; init; }
+    public int? ForegroundBatches { get; init; }
+    public int? ForegroundVerified { get; init; }
+    public int? ForegroundRejected { get; init; }
+    public string? ForegroundRejectReason { get; init => field = SafeForegroundRejectReason(value); }
+    public int? WorkerVerified { get; init; }
     public double? FirstVerifiedMs { get; init; }
     public long? ServiceId { get; init; }
     public long? SystemUptimeMs { get; init; }
@@ -242,6 +264,16 @@ internal sealed class ActivityEntry(string kind, string command,
             {
                 ListingsAvailable = work.Reused;
                 ListingsReused = work.ReusedChecks;
+                if (work.ListingsCovered >= 0 && work.ListingsCovered <= work.Reused &&
+                    work.ListingsInvalidated >= 0 && work.ListingsInvalidated <= work.ListingsScopes &&
+                    work.ListingsExpired >= 0)
+                {
+                    ListingsCovered = work.ListingsCovered;
+                    ListingsScopes = work.ListingsScopes;
+                    ListingsInvalidated = work.ListingsInvalidated;
+                    ListingsExpired = work.ListingsExpired;
+                    if (work.ListingsRechecked >= 0) ListingsRechecked = work.ListingsRechecked;
+                }
                 // The borrowed listings and the parallel prefetch have
                 // independent watches and can respond differently.
                 if (flags.HasFlag(FillFlags.ListingsChanged))
@@ -279,8 +311,31 @@ internal sealed class ActivityEntry(string kind, string command,
             PrefetchDetail = flags.HasFlag(FillFlags.PrefetchScoped) ? "scoped change" : "changed";
         if (!flags.HasFlag(FillFlags.Prefetch) || work.Prefetched < 0) return;
         Prefetched = work.Prefetched;
-        if (work.PrefetchUnused >= 0 && work.PrefetchUnused <= work.Prefetched)
-            PrefetchUnused = work.PrefetchUnused;
+        if (work.PrefetchUnused < 0 || work.PrefetchUnused > work.Prefetched) return;
+        PrefetchUnused = work.PrefetchUnused;
+
+        // A retry belongs to the same walk. Rejected opens can repeat
+        // for a single listing, so they are not a subset of unique pages.
+        if (work.PrefetchPlanned <= 0 || work.PrefetchPlanned > work.PrefetchCandidates ||
+            work.PrefetchSkipped < 0 || work.PrefetchAttempted > work.PrefetchPlanned - work.PrefetchSkipped ||
+            work.PrefetchAttempted < work.Prefetched || work.PrefetchAccepted > work.Prefetched ||
+            work.PrefetchAccepted < work.Prefetched - work.PrefetchUnused ||
+            work.PrefetchCovered < 0 || work.PrefetchCovered > work.PrefetchPlanned ||
+            work.PrefetchInvalidated < 0 || work.PrefetchInvalidated > work.PrefetchScopes ||
+            work.PrefetchExpired < 0 || (uint)work.PrefetchStage > 3) return;
+        PrefetchCandidates = work.PrefetchCandidates;
+        PrefetchPlanned = work.PrefetchPlanned;
+        PrefetchAttempted = work.PrefetchAttempted;
+        PrefetchAccepted = work.PrefetchAccepted;
+        PrefetchSkipped = work.PrefetchSkipped;
+        PrefetchExpired = work.PrefetchExpired;
+        if (work.PrefetchRechecked >= 0) PrefetchRechecked = work.PrefetchRechecked;
+        PrefetchCovered = work.PrefetchCovered;
+        PrefetchScopes = work.PrefetchScopes;
+        PrefetchInvalidated = work.PrefetchInvalidated;
+        string? stage = work.PrefetchStage switch { 1 => "read", 2 => "accept", 3 => "borrow", _ => null };
+        if (MatchesPrefetchStage(stage, work.PrefetchSkipped, work.Prefetched,
+            work.PrefetchAccepted, work.PrefetchExpired)) PrefetchStage = stage;
     }
 
     private void DirectoryStages(in FillTiming work, ulong? limitNs)
@@ -381,6 +436,21 @@ internal sealed class ActivityEntry(string kind, string command,
     internal static string? SafePrefetchDetail(string? value) =>
         value is "changed" or "scoped change" or "watch error" ? value : null;
 
+    internal static string? SafePrefetchStage(string? value) =>
+        value is "read" or "accept" or "borrow" ? value : null;
+
+    // A retry can skip work after the first pass rejected completed pages.
+    // Both passes finish before Git can borrow a page or an exclude check.
+    internal static bool MatchesPrefetchStage(string? stage, long skipped, long prefetched,
+        long accepted, long expired) => stage switch
+    {
+        "read" => skipped > 0,
+        "accept" => prefetched > accepted,
+        "borrow" => skipped == 0 && prefetched == accepted,
+        null => skipped == 0 && prefetched == accepted && expired == 0,
+        _ => false
+    };
+
     internal static string? SafeBoundaryDetail(string? value) => value is
         "capture" or "scope" or "ancestry" or "attributes" or "sequence" or "exterior" or
         "parent" or "gone" or "live" or "root" or "suffix" or "time limit" ? value : null;
@@ -390,6 +460,11 @@ internal sealed class ActivityEntry(string kind, string command,
         "mismatch" or "parent" or "suffix" or "timeout" or "verified" or "link replay" or
         "link missing" or "link window" or "link mismatch" or "link read" or
         "link timeout" or "link identity" or "link verified" ? value : null;
+
+    internal static string? SafeForegroundRejectReason(string? value) => value is
+        "capacity" or "transfer unavailable" or "no records" or "stale ticket" or
+        "index unavailable" or "root changed" or "watch unavailable" or
+        "invalid records" or "rebuild ended" ? value : null;
 
     internal static string? SafeListingsDetail(string? value) =>
         value is "changed" or "scoped reuse" or "retry" or "scoped reuse and retry" ? value : null;

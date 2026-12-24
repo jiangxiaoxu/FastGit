@@ -69,7 +69,8 @@ public sealed class ActivityEntryTests
             Gap = "USN parent open failed: 87 private",
             GapDetail = "delete parent in scope: private",
             TriggerKind = "tracked private", TriggerPlan = "private", TriggerCommand = "diff private",
-            ServiceDetail = "stop private"
+            ServiceDetail = "stop private", ForegroundRejectReason = "capacity private",
+            BoundaryDetail = "gone private", DeleteStage = "link verified private"
         };
         string json = JsonSerializer.Serialize(entry, ActivityJson.Default.ActivityEntry);
         Assert.DoesNotContain("private", json);
@@ -77,6 +78,10 @@ public sealed class ActivityEntryTests
         Assert.Equal("other", entry.Reason);
         Assert.Equal("other", entry.Gap);
         Assert.Null(entry.GapDetail);
+        Assert.Null(entry.ForegroundRejectReason);
+        Assert.Null(entry.BoundaryDetail);
+        Assert.Null(entry.DeleteStage);
+        Assert.Null(ActivityEntry.SafePrefetchStage("borrow private"));
     }
 
     [Theory]

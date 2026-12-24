@@ -44,7 +44,7 @@ struct directory_pages {
 	struct mem_pool pool;
 	struct strbuf out, previous;
 	size_t limit, expanded;
-	unsigned int saved, reused, received, scoped_used;
+	unsigned int saved, reused, received, scoped_used, covered, expired;
 	int capture, ready;
 };
 
@@ -473,6 +473,14 @@ static int page_path(const char *path, size_t len)
 		normalized_prefix(path, len);
 }
 
+static int compare_listing_branch(const void *a, const void *b)
+{
+	const struct fscache_path *x = a, *y = b;
+	int cmp = memcmp(x->name, y->name, min(x->len, y->len) + 1);
+
+	return cmp ? cmp : (x->len > y->len) - (x->len < y->len);
+}
+
 /* A broad request may yet hit an exact view. Sample the sorted index
  * instead of predicting every directory twice. Each group of at least
  * FSCACHE_SCOPE_MIN names yields at least two samples. Only exact prefix
@@ -482,30 +490,30 @@ static void watch_pages(struct directory_pages *pages, struct index_state *istat
 	uint64_t start = getnanotime();
 	const size_t step = FSCACHE_SCOPE_MIN / 2;
 	struct fscache_path *paths;
-	size_t nr = 0, kept = 0;
+	size_t nr = 0;
 	int saved_errno = errno;
 
 	ALLOC_ARRAY(paths, istate->cache_nr / step);
 	for (size_t i = step - 1; i < istate->cache_nr; i += step) {
 		const char *name = istate->cache[i]->name;
-		const char *slash = strchr(name, '/');
+		const char *slash = strrchr(name, '/');
 
 		if (!slash || !page_path(name, slash - name + 1))
 			continue;
 		paths[nr].name = name;
 		paths[nr++].len = slash - name;
 	}
-	if (fscache_watch_worktree(&pages->watch, paths, nr, 1, NULL)) {
-		/* Branch slots may be assigned in size order. Keep the lookup
-		 * table in byte order, with one entry per watched prefix. */
-		for (size_t i = 0; i < nr; i++)
-			if (paths[i].scope && (!kept || paths[kept - 1].scope != paths[i].scope))
-				paths[kept++] = paths[i];
+	if (!fscache_watch_worktree(&pages->watch, istate, paths, nr, 1, NULL)) {
+		trace2_data_intmax("fastgit", NULL, "directory/listings_watch_error", GetLastError());
+	} else if (pages->watch.scope_nr) {
+		/* A parent may have no direct sample or occur on both sides
+		 * of a child. Use one key per registered slot, slash included. */
+		ALLOC_ARRAY(pages->branches, pages->watch.scope_nr);
+		for (unsigned int i = 0; i < pages->watch.scope_nr; i++)
+			pages->branches[i] = pages->watch.scopes[i + 1].path;
+		QSORT(pages->branches, pages->watch.scope_nr, compare_listing_branch);
 	}
-	if (kept)
-		pages->branches = paths;
-	else
-		free(paths);
+	free(paths);
 	trace2_data_intmax("fastgit", NULL, "directory/listings_watch_us", (getnanotime() - start) / 1000);
 	errno = saved_errno;
 }
@@ -513,18 +521,26 @@ static void watch_pages(struct directory_pages *pages, struct index_state *istat
 static unsigned int listing_scope(const struct directory_pages *pages, const char *path)
 {
 	size_t lo = 0, hi = pages->watch.scope_nr;
+	unsigned int scope;
 
+	/* All keys under a matching prefix sort together. Its last key
+	 * preceding path is that prefix itself or one of its descendants. */
 	while (lo < hi) {
 		size_t mid = lo + (hi - lo) / 2;
 		const struct fscache_path *branch = &pages->branches[mid];
-		int cmp = strncmp(path, branch->name, branch->len + 1);
 
-		if (!cmp)
-			return branch->scope;
-		if (cmp < 0)
+		if (strncmp(path, branch->name, branch->len + 1) < 0)
 			hi = mid;
 		else
 			lo = mid + 1;
+	}
+	scope = lo ? pages->branches[lo - 1].scope : 0;
+	while (scope) {
+		const struct fscache_scope *slot = &pages->watch.scopes[scope];
+
+		if (!strncmp(path, slot->path.name, slot->path.len + 1))
+			return scope;
+		scope = slot->parent;
 	}
 	return 0;
 }
@@ -560,7 +576,7 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 			const char *cursor, const char *end, uint32_t nr)
 {
 	char path[MAX_LONG_PATH];
-	size_t len = 0, expanded = 0, top = 0;
+	size_t len = 0, expanded = 0, leaf = 0;
 	unsigned int scope = 0;
 
 	if (!nr || nr > (size_t)(end - cursor) / 4)
@@ -586,9 +602,12 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 		memcpy(path + shared, cursor, nul - cursor + 1);
 		if (!page_path(path, len))
 			return 0;
-		if (shared < top || !top) {
-			top = strchr(path, '/') - path + 1;
+		/* Only a terminal scope can be reused across a front-coded
+		 * suffix. A parent can lead to a different child at any time. */
+		if (shared < leaf || !leaf) {
 			scope = listing_scope(pages, path);
+			leaf = scope && !pages->watch.scopes[scope].has_children ?
+				pages->watch.scopes[scope].path.len + 1 : 0;
 		}
 		entries = cursor = nul + 1;
 		while (cursor < end && *cursor) {
@@ -614,7 +633,9 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 		page->len = len;
 		page->scope = scope;
 		memcpy(page->path, path, len + 1);
-		hashmap_put(&pages->by_name, &page->ent);
+		if (!hashmap_put(&pages->by_name, &page->ent) &&
+		    scope && pages->watch.scopes[scope].parent)
+			pages->covered++;
 	}
 	return cursor == end;
 }
@@ -662,19 +683,41 @@ static int pages_current(struct directory_pages *pages, unsigned int scope)
 	return current;
 }
 
+/* RAW1 may have been produced by a different walk or by tracked
+ * preload. Use the same present-day index proof as private listings. */
+static int can_lend_page(struct directory_pages *pages, const struct directory_page *page,
+			 int opening)
+{
+	const char *child = NULL;
+
+	if (!pages->watch.listing_index)
+		return 1;
+	for (const char *p = page->entries; *p; p += strlen(p + 1) + 2)
+		if (!fscache_tracked_entry(&pages->watch, page->path, page->len - 1,
+					    (const struct dirent *)p, &child))
+			return 0;
+	return !child || fscache_tracked_child(&pages->watch, page->path, page->len - 1,
+					      child, opening);
+}
+
 /* Git still looks for a skipped ignore file in its index on ENOENT. */
 int fastgit_missing_exclude(const char *path, int baselen)
 {
 	const struct directory_page *page;
 	struct directory_pages *pages;
 
-	if (!fastgit_check_others || !observing || !observing->pages.ready ||
-	    baselen <= 0 || strcmp(path + baselen, ".gitignore"))
+	if (!fastgit_check_others || !observing || baselen <= 0 ||
+	    strcmp(path + baselen, ".gitignore"))
 		return 0;
 	pages = &observing->pages;
-	page = find_page(pages, path, baselen);
-	return page && (pages_current(pages, page->scope) ||
-			(pages->retry && fscache_prefetched_missing_exclude(pages->retry, path, baselen)));
+	page = pages->ready ? find_page(pages, path, baselen) : NULL;
+	if (page && ((can_lend_page(pages, page, 0) && pages_current(pages, page->scope)) ||
+		     (pages->retry && fscache_prefetched_missing_exclude(pages->retry, path, baselen, 0))))
+		return 1;
+	/* A standalone ReFS loan did not warm Git's stat cache. Avoid a
+	 * second full enumeration just to prove the missing ignore file. */
+	return observing->prefetch &&
+		fscache_prefetched_missing_exclude(observing->prefetch, path, baselen, 1);
 }
 
 struct page_reader {
@@ -781,15 +824,32 @@ unsigned int fastgit_preload_pages(struct strbuf *raw, size_t limit)
 	return pages.saved;
 }
 
+static int can_borrow_page(struct directory_pages *pages, const struct directory_page *page,
+			   int *reread)
+{
+	if (!fscache_can_open(page->path))
+		return 0;
+	if (!can_lend_page(pages, page, 1)) {
+		pages->watch.rechecked++;
+		*reread = 1;
+		return 0;
+	}
+	if (pages_current(pages, page->scope))
+		return 1;
+	pages->expired++;
+	return 0;
+}
+
 DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	const struct directory_page *page = NULL;
 	DIR *stream = NULL;
+	int reread = 0;
 
 	if (cache && len && fastgit_check_others && cache->pages.ready &&
 	    (page = find_page(&cache->pages, path, len)) &&
-	    fscache_can_open(path) && pages_current(&cache->pages, page->scope)) {
+	    can_borrow_page(&cache->pages, page, &reread)) {
 		struct page_reader *reader = xmalloc(sizeof(*reader));
 
 		reader->base.preaddir = read_page;
@@ -800,13 +860,15 @@ DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len
 		if (cache->pages.watch.tree.stopped)
 			cache->pages.scoped_used++;
 	} else {
-		if (page && cache->pages.retry)
-			stream = fscache_open_prefetched(cache->pages.retry, path);
+		if (!reread && page && cache->pages.retry)
+			stream = fscache_open_prefetched(cache->pages.retry, path, &reread);
 		page = NULL;
-		if (!stream && dir->internal.fastgit_listing_prefetch)
-			stream = fscache_open_prefetched(dir->internal.fastgit_listing_prefetch, path);
+		if (!reread && !stream && dir->internal.fastgit_listing_prefetch)
+			stream = fscache_open_prefetched(dir->internal.fastgit_listing_prefetch, path, &reread);
+		/* A requested reread must reach the directory, even if an
+		 * earlier stat populated Git's normal case-folded cache. */
 		if (!stream)
-			stream = opendir(path);
+			stream = reread ? dirent_opendir(path) : opendir(path);
 	}
 	if (stream && cache && len && fastgit_check_others &&
 	    cache->pages.capture && room_for_page(&cache->pages)) {
@@ -1395,7 +1457,7 @@ static void *prefetch_worker(void *arg)
 struct prefetch_work {
 	struct pattern_list *exclude;
 	int require_clean;
-	size_t attempted, done;
+	size_t candidates, planned, attempted, done;
 };
 
 /* Only a scheduling hint. A retry often covers different branches and
@@ -1496,7 +1558,7 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	are_long_paths_enabled();
 	are_wsl_compatible_mode_bits_enabled();
 	is_inside_windows_container();
-	prefetch = fscache_begin_prefetch(retry || (fill->query & FASTGIT_QUERY_LISTING) ||
+	prefetch = fscache_begin_prefetch(istate, retry || (fill->query & FASTGIT_QUERY_LISTING) ||
 					  fastgit_rebuild_bypass, paths, nr, work->exclude ? &roots : NULL);
 	if (!prefetch) {
 		fill->flags |= FASTGIT_FILL_PREFETCH_ERROR;
@@ -1522,6 +1584,8 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	    work->exclude && excluded_roots(istate, work->exclude, &roots))
 		nr = sample_prefetch(paths, nr, volume, bucket);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_planned", nr);
+	work->candidates += candidates;
+	work->planned += nr;
 	reader = fastgit_foreground_scan(volume);
 	count = fastgit_scan_workers(&budget, volume, count, nr < candidates);
 	start = getnanotime();
@@ -1544,8 +1608,8 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	for (size_t i = 0; i < started; i++)
 		work->done += fscache_accept_prefetch(prefetch, workers[i].batch, &attempted);
 	work->attempted += attempted;
-	if (started == count)
-		fscache_measure_prefetch(prefetch, volume, bucket, attempted, elapsed);
+	fscache_measure_prefetch(prefetch, started == count ? volume : 0, bucket,
+				 paths, nr, attempted, elapsed);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_workers", started);
 	trace2_region_leave("fastgit", "directory-prefetch", istate->repo);
 	return prefetch;
@@ -1698,8 +1762,11 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	if (prefetch || (cache && cache->pages.retry)) {
 		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_attempted", work.attempted);
 		trace2_data_intmax("fastgit", istate->repo, "directory/prefetched", work.done);
-		if (work.done <= INT_MAX) {
+		if (work.candidates <= INT_MAX) {
 			fill->flags |= FASTGIT_FILL_PREFETCH;
+			fill->prefetch_candidates = work.candidates;
+			fill->prefetch_planned = work.planned;
+			fill->prefetch_attempted = work.attempted;
 			fill->prefetched = (uint32_t)work.done;
 		}
 	}
@@ -1712,7 +1779,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 static void finish_prefetch(struct dir_struct *dir, struct fscache *prefetch,
 			    struct fscache *retry, struct fastgit_fill *fill)
 {
-	size_t unused = fscache_end_prefetch(prefetch, retry, &fill->flags);
+	size_t unused = fscache_end_prefetch(prefetch, retry, fill);
 
 	dir->internal.fastgit_listing_prefetch = NULL;
 	fill->prefetch_unused = unused;
@@ -1942,7 +2009,7 @@ reread:
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
 	     !cache->view.hit || (cache->borrowed && !cache->names))) {
 		cache->prefetch = prefetch_directories(istate, ps, fill, dir);
-		if (cache->listing)
+		if (fscache_listing_only(cache->prefetch))
 			dir->internal.fastgit_listing_prefetch = cache->prefetch;
 	}
 walk:
@@ -2141,15 +2208,33 @@ void fastgit_store_directory(struct dir_struct *dir)
 	trace2_data_intmax("fastgit", NULL, "directory/reused", cache->reused);
 	trace2_data_intmax("fastgit", NULL, "directory/checks", cache->reused_checks);
 	if (cache->pages.received) {
+		LONG error;
+
 		fill->flags |= FASTGIT_FILL_LISTINGS;
+		fill->listings_covered = cache->pages.covered;
+		fill->listings_scopes = cache->pages.watch.scope_nr;
+		fill->listings_invalidated = fscache_invalidated_scopes(&cache->pages.watch);
+		fill->listings_expired = cache->pages.expired;
+		fill->listings_rechecked = cache->pages.watch.rechecked <= INT_MAX ?
+			(uint32_t)cache->pages.watch.rechecked : UINT32_MAX;
 		if (cache->pages.watch.tree.stopped)
 			fill->flags |= FASTGIT_FILL_LISTINGS_CHANGED;
 		if (cache->pages.scoped_used)
 			fill->flags |= FASTGIT_FILL_LISTINGS_SCOPED;
 		trace2_data_intmax("fastgit", NULL, "directory/listings_scoped_used",
 				   cache->pages.scoped_used);
+		trace2_data_intmax("fastgit", NULL, "directory/listings_covered", fill->listings_covered);
+		trace2_data_intmax("fastgit", NULL, "directory/listings_expired", fill->listings_expired);
+		trace2_data_intmax("fastgit", NULL, "directory/listings_invalidated", fill->listings_invalidated);
+		trace2_data_intmax("fastgit", NULL, "directory/listings_subscopes", cache->pages.watch.subscopes);
+		trace2_data_intmax("fastgit", NULL, "directory/listings_rechecked", cache->pages.watch.rechecked);
+		trace2_data_intmax("fastgit", NULL, "directory/listings_child_probes",
+				   cache->pages.watch.child_probes);
 		fill->reused = cache->pages.received;
 		fill->reused_checks = cache->pages.reused;
+		error = fscache_close_watch(&cache->pages.watch);
+		if (error > 0)
+			trace2_data_intmax("fastgit", NULL, "directory/listings_watch_error", error);
 	}
 	if (cache->pages.capture)
 		trace2_data_intmax("fastgit", NULL, "directory/listings_reused", cache->pages.reused);

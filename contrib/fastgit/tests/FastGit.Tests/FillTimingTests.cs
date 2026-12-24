@@ -15,7 +15,7 @@ public sealed class FillTimingTests
         bytes.Fill(0xa5);
         timing.Write(bytes);
         Assert.Equal(timing, FillTiming.Read(bytes));
-        Assert.Equal(128, FillTiming.Size);
+        Assert.Equal(192, FillTiming.Size);
         Assert.True(bytes[FillTiming.Size..].IndexOfAnyExcept((byte)0xa5) < 0);
 
         var row = new ActivityEntry("cache", "tracked", 48_443.54, "cold fill");
@@ -71,12 +71,14 @@ public sealed class FillTimingTests
         ReadOnlySpan<ulong> stages = [5_000_000_000, 4_987_654_321, 0, 350_001, 0];
         ReadOnlySpan<int> unusedAndCopied = [3, 11];
         ReadOnlySpan<ulong> prefetch = [9_654_321];
+        ReadOnlySpan<int> scopes = [93, 49, 40, 12, 9, 2, 37, 6, 4, 21, 8, 3, 1, 2, 17, 6];
         Span<byte> bytes = stackalloc byte[FillTiming.Size];
         MemoryMarshal.AsBytes(times).CopyTo(bytes);
         MemoryMarshal.AsBytes(counts).CopyTo(bytes[16..]);
         MemoryMarshal.AsBytes(stages).CopyTo(bytes[72..]);
         MemoryMarshal.AsBytes(unusedAndCopied).CopyTo(bytes[112..]);
         MemoryMarshal.AsBytes(prefetch).CopyTo(bytes[120..]);
+        MemoryMarshal.AsBytes(scopes).CopyTo(bytes[128..]);
         var timing = new FillTiming(times[0], times[1], FillMode.Partial,
             FillFlags.Prepare | FillFlags.Walk | FillFlags.Hooks | FillFlags.Encode |
             FillFlags.Verify | FillFlags.Write | FillFlags.Prefetch | FillFlags.PrefetchChanged |
@@ -85,7 +87,12 @@ public sealed class FillTimingTests
                 FillQuery.Collapsed | FillQuery.Prefix | FillQuery.Exclude | FillQuery.ICase,
             Fallback: FillFallback.DirtyPath, VerifiedNodes: 13, EncodedNodes: 15,
             PrepareNs: stages[0], VerifyNs: stages[1], EncodeNs: stages[3],
-            PrefetchUnused: 3, UntrackedCopied: 11, PrefetchNs: prefetch[0]);
+            PrefetchUnused: 3, UntrackedCopied: 11, PrefetchNs: prefetch[0],
+            PrefetchCandidates: 93, PrefetchPlanned: 49, PrefetchAttempted: 40,
+            PrefetchAccepted: 12, PrefetchSkipped: 9, PrefetchExpired: 2,
+            PrefetchCovered: 37, PrefetchScopes: 6, PrefetchInvalidated: 4,
+            ListingsCovered: 21, ListingsScopes: 8, ListingsInvalidated: 3,
+            ListingsExpired: 1, PrefetchStage: 2, PrefetchRechecked: 17, ListingsRechecked: 6);
         Assert.Equal(timing, FillTiming.Read(bytes));
         Assert.Equal(timing, MemoryMarshal.Read<FillTiming>(bytes));
         Span<byte> encoded = stackalloc byte[FillTiming.Size];
@@ -105,6 +112,14 @@ public sealed class FillTimingTests
         Assert.Equal(9.654, row.DirectoryPrefetchMs);
         Assert.Equal(14, row.Prefetched);
         Assert.Equal(3, row.PrefetchUnused);
+        Assert.Equal(12, row.PrefetchAccepted);
+        Assert.Equal(37, row.PrefetchCovered);
+        Assert.Equal(6, row.PrefetchScopes);
+        Assert.Equal(4, row.PrefetchInvalidated);
+        Assert.Equal("accept", row.PrefetchStage);
+        Assert.Equal(17, row.PrefetchRechecked);
+        Assert.Null(row.ListingsRechecked);
+        Assert.Null(row.ListingsCovered);
         Assert.Equal(4_987.654, row.UntrackedVerifyMs);
         Assert.Equal(13, row.UntrackedVerified);
         Assert.Equal(1_234.568, row.DirectoryWalkMs);
@@ -214,6 +229,63 @@ public sealed class FillTimingTests
         Assert.Equal(10, abandoned.UntrackedEncoded);
         Assert.Equal(0, abandoned.UntrackedCopied);
         Assert.Null(abandoned.DirectoryEncodeMs);
+    }
+
+    [Fact]
+    public void ScopeObservationsMustBelongToConsistentBatches()
+    {
+        var work = new FillTiming(22_000_000, 6_000_000, FillMode.Cold,
+            FillFlags.Listings | FillFlags.Walk | FillFlags.Prefetch | FillFlags.PrefetchChanged,
+            Reused: 128, ReusedChecks: 99, Prefetched: 41, PrefetchUnused: 6,
+            Query: FillQuery.Present | FillQuery.Listing, PrefetchCandidates: 49, PrefetchPlanned: 49,
+            PrefetchAttempted: 47, PrefetchAccepted: 41, PrefetchSkipped: 0,
+            PrefetchExpired: 59, PrefetchCovered: 47, PrefetchScopes: 5, PrefetchInvalidated: 1,
+            ListingsCovered: 127, ListingsScopes: 12, ListingsInvalidated: 3, ListingsExpired: 250,
+            PrefetchStage: 3, PrefetchRechecked: 8, ListingsRechecked: 160);
+        static ActivityEntry Sample(FillTiming value)
+        {
+            var entry = new ActivityEntry("foreground", "ls-files", 500, "slow command");
+            entry.DirectoryWork(value, 500_000_000);
+            return entry;
+        }
+        var row = Sample(work);
+        Assert.Equal("borrow", row.PrefetchStage);
+        Assert.Equal(59, row.PrefetchExpired);
+        Assert.Equal(127, row.ListingsCovered);
+        Assert.Equal(12, row.ListingsScopes);
+        Assert.Equal(3, row.ListingsInvalidated);
+        Assert.Equal(250, row.ListingsExpired);
+        Assert.Equal(160, row.ListingsRechecked);
+        Assert.Equal(8, row.PrefetchRechecked);
+        var overflow = Sample(work with { PrefetchRechecked = -1, ListingsRechecked = -1 });
+        Assert.Null(overflow.ListingsRechecked);
+        Assert.Null(overflow.PrefetchRechecked);
+        Assert.Equal(59, overflow.PrefetchExpired);
+        Assert.Equal(250, overflow.ListingsExpired);
+        Assert.Null(Sample(work with { PrefetchSkipped = 2 }).PrefetchStage);
+        Assert.Null(Sample(work with { PrefetchStage = 1 }).PrefetchStage);
+        Assert.Null(Sample(work with { PrefetchStage = 2 }).PrefetchStage);
+        foreach (var invalid in new[]
+        {
+            work with { PrefetchCandidates = 48 }, work with { PrefetchPlanned = 0 },
+            work with { PrefetchAttempted = 40 }, work with { PrefetchSkipped = int.MaxValue },
+            work with { PrefetchAccepted = 34 }, work with { PrefetchAccepted = 42 },
+            work with { PrefetchCovered = 50 }, work with { PrefetchInvalidated = 6 },
+            work with { PrefetchExpired = -1 }, work with { PrefetchStage = -1 }
+        })
+        {
+            var sample = Sample(invalid);
+            Assert.Null(sample.PrefetchCandidates);
+            Assert.Null(sample.PrefetchStage);
+            Assert.Null(sample.PrefetchRechecked);
+            Assert.Equal(41, sample.Prefetched);
+            Assert.Equal(3, sample.ListingsInvalidated);
+        }
+        row = Sample(work with { ListingsInvalidated = 13 });
+        Assert.Null(row.ListingsScopes);
+        Assert.Null(row.ListingsRechecked);
+        Assert.Equal(128, row.ListingsAvailable);
+        Assert.Equal("borrow", row.PrefetchStage);
     }
 
     [Fact]

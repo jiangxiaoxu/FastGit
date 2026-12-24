@@ -22,19 +22,6 @@
 #include <winternl.h>
 #include <ntstatus.h>
 
-/*
- * FileStatBasicByNameInfo supplies both the stat and the full ReFS ID
- * in a single lookup. Its SDK declaration requires a Windows 11 target.
- */
-struct file_stat_by_name {
-	uint64_t legacy_id;
-	FILETIME created, accessed, written, changed;
-	LARGE_INTEGER allocation, size;
-	DWORD attributes, tag, links, device, characteristics, reserved;
-	uint64_t volume;
-	unsigned char id[16];
-};
-
 typedef BOOL (WINAPI *stat_by_name_fn)(LPCWSTR, int, void *, ULONG);
 typedef NTSTATUS (NTAPI *relative_stat_fn)(POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
 					   PVOID, ULONG, FILE_INFORMATION_CLASS);

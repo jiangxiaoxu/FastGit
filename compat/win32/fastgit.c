@@ -165,14 +165,14 @@ static void finish_activity(void)
 	int saved_errno = errno;
 	DWORD error = GetLastError();
 
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 192);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 256);
 	if (GetCurrentThreadId() != command_thread)
 		return;
 	fastgit_command_exit = NULL;
 	activity.elapsed_ns = getnanotime() - fastgit_command_start;
 	if (sample_requested || activity.elapsed_ns >= 500000000) {
 		activity_fn report = (activity_fn)(FARVOIDPROC)
-			GetProcAddress(command_client, "fastgit_command_activity_v3");
+			GetProcAddress(command_client, "fastgit_command_activity_v4");
 
 		if (report)
 			report(command_name, &activity);
@@ -473,12 +473,12 @@ static void bind_cache(HMODULE module)
 	index_digest = (digest_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_index_digest_v1");
 	cache_publish = (publish_fn)(FARVOIDPROC)
-		GetProcAddress(module, "fastgit_cache_publish_v4");
+		GetProcAddress(module, "fastgit_cache_publish_v5");
 	cache_free = (free_fn)(FARVOIDPROC)
 		GetProcAddress(module, "fastgit_cache_free_v1");
 	if (cache_publish && cache_free && index_digest)
 		cache_begin = (begin_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_begin_v4");
+			GetProcAddress(module, "fastgit_cache_begin_v5");
 }
 
 /* No command dispatch, refresh_index(), worktree diff, or optional lock.
@@ -902,7 +902,7 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 	struct fastgit_fill *fill = &view->fill;
 	int accepted;
 
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_fill) == 128);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_fill) == 192);
 	fill->client_ns = getnanotime() - view->client_start;
 	trace2_region_enter("fastgit", phase, NULL);
 	accepted = 0;
