@@ -524,10 +524,13 @@ and a 32-byte build digest.
    of prefetched and shared pages respectively. Send `UINT32_MAX` for
    a reread count above `INT_MAX` to omit it from the activity log.
    All durations use nanoseconds. The build digest includes the record
-   size. The service reads it only after matching the build. Diagnostics
-   change neither payload limits nor cache decisions. `CacheFills.cs`
-   binds each ticket to the calling PID and records intervening file
-   IDs and paths, including changes drained by another request.
+   size and the worker progress protocol. The service reads the record
+   only after matching the build. A direct worker uses `ReusedChecks`
+   at offset 36 for omitted checks. A positive count prevents an empty
+   result from being treated as a complete cold scan. No counter can
+   certify an entry. `CacheFills.cs` binds each ticket to the calling
+   PID and records intervening file IDs and paths, including changes
+   drained by another request.
    `Repository.cs` checks the watch and index again before accepting
    data. A rejected fill leaves the builtin's result intact. A return
    of -1 from Publish also marks a rebuild during the command.
@@ -740,12 +743,34 @@ attempt can include the previous range up to the same 128K limit.
 The service withdraws the owner's early preview when launching the
 helper. Verified entries become readable again when the helper acquires
 its own ticket. It continues to send new matches.
-`fastgit_rebuild_progress` calls Publish with a null timing pointer.
+`fastgit_rebuild_progress` uses the worker-only `fastgit_cache_progress_v1` export.
 The DLL sends `RebuildProgress` with positive matches only, up to 4 MiB.
 The service rechecks the worker PID, tracked ticket, monitoring and
 index. The original ticket and all intervening changes remain live
 for the full publication. Batches neither authorize a directory handoff
 nor increment `trackedPublishes`.
+
+The first worker checkpoint starts a cursor over that ticket's change
+history. It accumulates file IDs and a bitmap of revoked index positions.
+Two offsets cover independent additions to the last file and path lists.
+Each subsequent checkpoint and the final publication include the full
+union, even when a previous frame failed validation. The original first
+batch still determines retention and eviction. An index change retires
+the ticket. Single publications and foreground contributions keep their
+own observation windows.
+
+After a foreground reader adds verified entries, a tracked-only direct
+worker can receive the current bitmap once, with its next successful
+checkpoint. The service checks the live job, PID, ticket and index.
+An ordinary acknowledgement has no body. A bitmap must have exactly
+one bit per index entry with zero padding and fit in 4 MiB. The worker
+keeps this snapshot separate from its initial bitmap until all threads
+join. For an unstarted check, use the physical index position even in
+a compact queue. Retain checks for initial hits that need revocation,
+ambiguous spellings, racy timestamps and explicit notifications.
+Skipping a check publishes no record and sets no Git or FSMonitor bit.
+Subsequent changes can still withdraw the reader's proof. FSCache
+workers retain their directory warming and verification.
 
 When `.tracked` is signaled, the reader tries one immediate `RebuildRead`
 connection with a 50 ms probe timeout. `Repository.BorrowProgress` checks the
@@ -897,6 +922,28 @@ discards the cache.
   timestamps. Foreground fallback keeps these checks inside its own
   walk and skips stale FSMonitor data. The helper also checks the local
   case setting before using UNTR leaves.
+- In Git's directory loop, use the UNTR child the iterator has already
+  selected. A physical listing still looks up or creates the child.
+  With the name hash initialized and the index expanded, a directory
+  needs a file lookup only when collecting killed paths. These two
+  shortcuts also apply when the FastGit service is bypassed.
+- For an eligible empty UNTR leaf, complete the visit in the parent
+  loop. Reuse the index classification only when Git just identified
+  this physical entry as a tracked directory. An instruction to recurse
+  alone is insufficient. Keep the same spelling, time, rule and
+  observation checks and record the visit for index writeback.
+- On NTFS a cold, read-only `status -uall` can prefetch intermediate
+  directories while leaving the empty leaves to Git. The root must
+  pass Git's own stat and ignore checks first. This route requires an
+  expanded index, no FSMonitor, no pathspec, no preload, and no
+  exact or shared listing reply. Use valid UNTR groups with at least
+  two empty children to predict work. Get the actual paths from clean
+  index entries and use the existing monitored FSCache pool for at
+  least 512 predictions. Even the smallest group covers multiple
+  leaves, so a qualifying batch requests four workers, subject to the
+  shared volume budget. A later rule can still prune a prediction.
+  Record preparation separately from the walk, including when
+  scheduling follows the root rule check.
 - Broad walks opt in to raw listings with the high bit of the directory
   key. Exact views and compatible clean alternates take precedence.
   A `RAW1` envelope carries the exact record length, raw payload length
@@ -906,6 +953,11 @@ discards the cache.
   Git excludes local ignore files and metadata, validates every page,
   removes dirty ancestors and descendants, and checks a worktree watch
   armed before Begin. Sample every 32nd index entry to plan watches.
+  A complete, slash-terminated page path proved disjoint from all dirty
+  names also covers subsequent pages sharing that entire byte prefix.
+  Recheck the full path if the prefix shrinks or the suffix contains
+  non-ASCII bytes. Only the dirty-path test can be shared. Each page
+  still needs its own format, watch and loan checks.
   Match each clean page to its longest protected directory prefix by
   exact spelling. These checks cover directory opens and evidence of
   a missing ignore file.
@@ -936,12 +988,17 @@ discards the cache.
   or listing can prefetch even without a ticket. As with a standalone
   listing, it lends pages only to this walk's `opendir` calls. No daemon
   view is restored or published.
+- For a plain `ls-files` listing without a pathspec, skip a speculative
+  pass if Git's command-line exclusions cover every predicted root.
+  Check at most 64 groups and 8,192 group-pattern pairs. Git still
+  decides which paths to visit and can read any directory on demand.
+  With a pathspec, keep the adaptive sample described below.
 - Account for initial prefetch and retry separately. A completed
   parallel pass with at least 512 attempts and at least 1 ms of work
   measures pages consumed per thousand attempts. A stable estimate
   below 125 can reduce an ordinary `ls-files` batch only when Git's
   parsed command-line exclusions cover all predicted top-level
-  directories. Check at most 64 groups and 8,192 group-pattern pairs.
+  directories within the same matching budget.
   Keep the full plan if the evidence or matching budget is insufficient.
   When reducing, prefetch a quarter of the predictions, with a floor
   of 512. Arm the watches before selecting the subset. Take one path
@@ -969,6 +1026,14 @@ discards the cache.
   keep ambiguous short names under a coarser guard. An overflow,
   incomplete rename or missing detail invalidates the branch.
   A root replacement signal prevents reuse across all branches.
+- Within an affected ReFS group, keep a sorted set of changed relative
+  paths for each complete stream. Drop descendants already covered by
+  a changed ancestor. Only independent listing pages can still qualify.
+  The page must be disjoint from every changed path in both directions.
+  Recheck the stream at each loan, including checks for an absent
+  ignore file. A rule or repository metadata change, ambiguous ordering,
+  conversion failure or exhausted detail budget restores group-level
+  invalidation. The path filter never authorizes stat data.
 - On ReFS the name of an open file or directory can disappear before
   either watch fires. Unless the worktree is confirmed to be on NTFS,
   check speculative and `RAW1` pages against the reader's expanded
@@ -1011,6 +1076,11 @@ of tracked edits, an exact directory notification and a previously
 verified single-link file ID can account for a child's USN writes without
 opening its parent. The file itself still loses its clean bit. Mixed
 edits and ambiguous names keep the normal parent checks.
+
+Within one USN page, adjacent records can reuse the previous parent
+slot after checking the current table bounds, full ID and ID format.
+A move or removal can change that slot. No file handle, physical
+lookup or decision about the child's eligibility is cached here.
 
 On ReFS, a batch can also begin a parent's history with an unmatched
 file close from an earlier write. If the service recently located that
@@ -1312,6 +1382,38 @@ for coverage and limits.
   pathspecs retain both passes for diagnostics. Only file metadata
   reads can run in parallel. The main thread applies the results.
   Explicit FSMonitor flag edits bypass hints.
+- When FSMonitor loses history, Git must not pair the new token with
+  unchecked UNTR records. Mark the gap on the cache itself, including
+  when an expanded index inherits a cache from a different monitor
+  position. Distinguish this from a writer that applied the complete
+  delta and also requested timestamp checks. When writing both
+  extensions, a gap without a root visit emits an empty directory tree.
+  After a walk, prune unchecked descendants and invalidate any collapsed
+  ancestor that depended on them. This step uses only in-memory records
+  and adds no filesystem probes under the index lock.
+  The walk itself can cost more after a gap. Reclassify untracked
+  children whose nested repository state could have changed. On
+  Windows require matching directory times from the same exact parent
+  entry, since a writer can restore LastWriteTime. Without that
+  evidence Git reads the directory again.
+- Keep FSMonitor paths separate from known index paths. A directory
+  event covers its cached descendants, including when Windows omits
+  the trailing slash. An explicit directory with no exact index cone
+  can also replace a tracked file. Preserve the directory and sparse
+  lookups before checking the name without its slash. For nested
+  `.git` events only the validated worktree parent is invalidated.
+- For an observed name, prefer an exact UNTR component. On a miss
+  under `core.ignoreCase`, compare the whole component even if no
+  tracked entry can supply its spelling. Above 16 siblings, the
+  first such lookup builds a case-insensitive table after the sorted
+  child pointers. Insertion discards that table. Iteration and writing
+  still use only the original sorted range. An unresolved spelling
+  does not create a directory in the cache.
+- When a per-directory ignore file changes, detach child records until
+  Git evaluates the rules again. A tracked file can change while keeping
+  the size and times Git compares. Use the bytes already read for the
+  rule ID, retaining Git's distinction between an unconverted index
+  blob and its normal file-buffer format. No second open is needed.
 - `sequencer.c` rechecks after an external command or a todo editor.
   `fastgit_published_v1` can wake the service on exit, including after
   conflicts. Prefetch reads the actual index. Git alone acquires its
@@ -1735,7 +1837,23 @@ include paths and arguments.
   size that prompted a direct pass. `scan/requested_workers`,
   `scan/granted_workers` and `scan/contention` describe a worker request
   and whether the volume budget reduced it.
-  `directory/prefetch_attempted` counts speculative enumerations.
+  `extension/untracked/fsmonitor-gap` in the `index` category reports
+  `empty` or `walked` when writing UNTR after lost monitor coverage.
+  In the `dir` category, `file-lookups-skipped` counts file
+  lookups avoided for directories and `untracked-lookups-reused` counts
+  children taken directly from Git's UNTR iterator. The FastGit keys
+  `directory/reused_directory_lookups` and `directory/inline_leaves`
+  count reused directory classifications and inline empty-leaf visits.
+  The `directory/reopen_` counters separate
+  the root, ordinary walk, uncertain times and remaining name checks.
+  `directory/reopen_rules_us` includes preparing ignore rules, which can
+  populate FSCache before the corresponding `directory/reopen_open_us`
+  interval. Git's `read_directory/opendir` includes these evidence checks.
+  `directory/prefetch_excluded` counts predictions omitted when every
+  root was excluded. `directory/prefetch_attempted` counts speculative
+  enumerations.
+  `directory/listings_clean_descendants` counts decoded page records
+  that used a clean prefix before deduplication.
   `directory/listings_watch_us` measures watch setup before lookup,
   including on an exact hit. `directory/listings_scopes`,
   `directory/listings_changed`, `directory/listings_scoped_used` and

@@ -752,10 +752,14 @@ if ($gap) {
   `workerVerified` count cumulative gains in verified entries from
   those batches and the helper respectively. Later changes can revoke
   them. Use `cleanEntries` for the final count.
-  Compare the helper's `trackedHits` and
-  `trackedChecked` on its `cache` row to see how many entries it
-  actually reused and checked. The helper can also warm a directory
-  listing once per parent even when all its entries have proofs.
+  On the helper's `cache` row, `trackedHits` counts entries reused
+  from the initial snapshot and `trackedChecked` counts actual checks.
+  A direct helper with no directory walk can receive a single update
+  after a foreground reader contributes new matches. When present,
+  `trackedSkipped` counts checks the helper omitted before starting
+  them. These skips add no cache entries. A later edit can still
+  invalidate the reader's match. FSCache workers continue to warm a
+  directory listing once per parent even when all entries have proofs.
   For a cancellation, `index unavailable` means that the original
   index could no longer be verified. If a replacement passed a new
   check after the helper exited, `cleanEntries` shows how many verified
@@ -968,7 +972,10 @@ The counts include any retry. Compare `prefetchCandidates` with
 | `borrow` | A listing or ignore-file check lost protection during the walk. `prefetchExpired` counts refused directory opens. |
 
 Compare `prefetchInvalidated` with `prefetchScopes` to see how many
-watched branches lost protection. `prefetchCovered` counts planned
+watched branches changed or lost protection. A changed ReFS branch
+can still supply unaffected pages when detailed notifications cover
+the whole interval. Check `prefetchExpired` for actual refusals.
+`prefetchCovered` counts planned
 directories covered by a watch below the top level. For shared listings,
 use `listingsInvalidated`, `listingsScopes`, `listingsCovered` and
 `listingsExpired` the same way. Repeated opens can expire more than
