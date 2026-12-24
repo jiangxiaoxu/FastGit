@@ -88,6 +88,10 @@ try {
 			}
 		}
 	}
+	# With the tracked root rule, local now has exactly one more entry
+	# than all other paths combined. Both roots have the same page count.
+	[File]::WriteAllText("$repo/local/Direct/2/extra-one", "one`n")
+	[File]::WriteAllText("$repo/local/Direct/2/extra-two", "two`n")
 	$null = Invoke-Program $Git @('add', '-A')
 	$null = Invoke-Program $Git @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
 	foreach ($branch in $roots) {
@@ -110,9 +114,10 @@ try {
 		$null = Invoke-CheckedListing ($query + '-x', '/local/') "seed $step"
 		$saved = Get-FastGitTraceValue $trace 'directory/listings_saved'
 		$published = Get-FastGitTraceValue $trace 'directory/published'
-		if ($saved -ne $pages -or $published -ne 1) {
+		$missing = Get-FastGitTraceValue $trace 'directory/prefetch_missing_exclude'
+		if ($saved -ne $pages -or $published -ne 1 -or $missing -lt 1) {
 			$reused = Get-FastGitTraceValue $trace 'directory/listings_available'
-			throw "Failed to seed $pages shared listings for $step. Saved $saved, published $published, available $reused"
+			throw "Failed to seed $pages shared listings for $step. Saved $saved, published $published, available $reused, missing rules $missing"
 		}
 		$suffix = @{ self = '/Direct'; nested = '/Base/Axis'; ancestor = '/Base'; top = '' }[$step]
 		$target = if ($step -eq 'self') { 'Direct/1' } else { 'Base/Axis/1' }
@@ -176,6 +181,46 @@ try {
 		(Get-FastGitTraceValue $trace 'directory/listings_clean_descendants') -lt 1 -or
 		(Get-FastGitTraceValue $trace 'directory/listings_available') -ne ($pages - 5)) {
 		throw 'Expected clean sibling prefixes and a fresh lookup of both renamed paths'
+	}
+	# A plain root with no slash can still select most of the worktree.
+	# Keep the narrow sibling out, then use a second key to borrow RAW1.
+	[File]::AppendAllText("$repo/.git/info/exclude", "# literal roots`n")
+	$literal = '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--ignored=matching', '--'
+	$minimum = 3 * $leaves + $direct + 3
+	$null = Invoke-CheckedListing ($literal + 'local') 'majority root'
+	if ((Get-FastGitTraceValue $trace 'directory/broad_literal_min') -ne $minimum -or
+		(Get-FastGitTraceValue $trace 'directory/prefetch_attempted') -ne $pages -or
+		(Get-FastGitTraceValue $trace 'directory/listings_saved') -ne $pages) {
+		throw "Expected parallel enumeration of the majority root with $pages pages"
+	}
+	$null = Invoke-CheckedListing ($literal + 'shared') 'minority root'
+	if ((Get-FastGitTraceValue $trace 'directory/broad_literal_min') -or
+		(Get-FastGitTraceValue $trace 'directory/prefetch_attempted') -or
+		(Get-FastGitTraceValue $trace 'directory/listings_available')) {
+		throw 'A minority root triggered whole-tree listing work'
+	}
+	$null = Invoke-CheckedListing ($literal + 'local', 'absent') 'majority root with another name'
+	if ((Get-FastGitTraceValue $trace 'directory/broad_literal_min') -ne $minimum -or
+		(Get-FastGitTraceValue $trace 'directory/prefetch_attempted') -or
+		(Get-FastGitTraceValue $trace 'directory/listings_reused') -ne $pages) {
+		throw "Expected reuse of all $pages verified listings on the second key"
+	}
+
+	# A complete local listing can prove absence on disk only. Git must
+	# still read the skipped rule from its index and decline publication.
+	$rule = 'local/Direct/1/.gitignore'
+	[File]::WriteAllText("$repo/$rule", "old`n")
+	$null = Invoke-Program $Git @('add', '--', $rule)
+	$null = Invoke-Program $Git @('update-index', '--skip-worktree', '--', $rule)
+	[File]::Delete("$repo/$rule")
+	[File]::AppendAllText("$repo/.git/info/exclude", "# index rule`n")
+	$initial = [File]::ReadAllBytes($index)
+	$stamp = [File]::GetLastWriteTimeUtc($index)
+	$names = @(Invoke-CheckedListing $query 'index-only ignore rule')
+	if ($names -ccontains 'local/Direct/1/old' -or $names -cnotcontains 'shared/Direct/1/old' -or
+		(Get-FastGitTraceValue $trace 'directory/prefetch_missing_exclude') -lt 1 -or
+		(Get-FastGitTraceValue $trace 'directory/published') -eq 1) {
+		throw 'A missing worktree rule must still consult the index without publishing a directory view'
 	}
 	Write-Host 'Scoped directory listings, rule edits and directory replacements passed.'
 } finally {

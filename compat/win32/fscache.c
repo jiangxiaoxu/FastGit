@@ -35,7 +35,7 @@ struct fscache {
 #ifdef WITH_FASTGIT
 	struct hashmap prefetched;
 	struct fscache_watch watch;
-	size_t prefetch_remaining, scoped_used;
+	size_t prefetch_remaining, scoped_used, missing_excludes;
 	size_t prefetch_attempted, prefetch_done;
 	size_t prefetch_covered, prefetch_skipped, prefetch_accepted, prefetch_expired;
 	unsigned int prefetch_stage;
@@ -304,6 +304,11 @@ static struct fsentry *fseentry_create_entry(struct fscache *cache,
 					    fdata->EaSize, buf);
 	fse->dirent.d_type = S_ISREG(fse->st_mode) ? DT_REG :
 			S_ISDIR(fse->st_mode) ? DT_DIR : DT_LNK;
+#ifdef WITH_FASTGIT
+	/* These private lists serve readdir only, never stat. */
+	if (cache->standalone)
+		return fse;
+#endif
 	fse->u.s.st_size = S_ISLNK(fse->st_mode) ? MAX_LONG_PATH :
 			fdata->EndOfFile.LowPart |
 			(((off_t)fdata->EndOfFile.HighPart) << 32);
@@ -463,6 +468,12 @@ retry:
 				 memcmp(tail->id, zero, sizeof(zero)))
 				id = tail->id;
 		}
+		/* dir.c always discards . and .., and standalone lists cannot
+		 * enter the stat cache. Avoid allocating both in every leaf. */
+		if (cache->standalone &&
+		    ((di->FileNameLength == sizeof(WCHAR) && name[0] == L'.') ||
+		     (di->FileNameLength == 2 * sizeof(WCHAR) && name[0] == L'.' && name[1] == L'.')))
+			goto next_entry;
 #endif
 		/* Read ignore-file stat and contents together in the foreground. */
 		if (di->FileNameLength == 10 * sizeof(WCHAR) &&
@@ -483,6 +494,9 @@ retry:
 		}
 		phead = &(*phead)->next;
 
+#ifdef WITH_FASTGIT
+next_entry:
+#endif
 		/* If there is no offset in the entry, the buffer has been exhausted. */
 		if (di->NextEntryOffset == 0) {
 			if (speculative)
@@ -1316,6 +1330,7 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 	size_t budget = max(8 * 1024 * 1024, st_mult(nr, 2048));
 
 	CALLOC_ARRAY(batch, 1);
+	batch->local.standalone = cache->standalone;
 	mem_pool_init(&batch->local.mem_pool, 0);
 	ALLOC_ARRAY(batch->lists, nr);
 	for (size_t i = 0; i < nr; i++) {
@@ -1448,7 +1463,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
 			    struct fastgit_fill *fill)
 {
 	struct fscache *sources[] = { cache, retry };
-	size_t unused = 0, scoped_used = 0, probes = 0;
+	size_t unused = 0, scoped_used = 0, probes = 0, missing_excludes = 0;
 	size_t covered = 0, skipped = 0, accepted = 0, expired = 0, rechecked = 0;
 	unsigned int scopes = 0, subscopes = 0, invalidated = 0, stage = 0;
 	int changed = 0, scoped = 0;
@@ -1487,6 +1502,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
 		if (source->prefetch_stage && (!stage || stage == PREFETCH_BORROW))
 			stage = source->prefetch_stage;
 		scoped_used += source->scoped_used;
+		missing_excludes += source->missing_excludes;
 		changed |= source->watch.tree.stopped == -1;
 		if (source->watch.scope_nr && !source->watch.scopes[0].tree.stopped &&
 		    (!retry || source->watch.tree.stopped == -1))
@@ -1494,7 +1510,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
 		reason = fscache_close_watch(&source->watch);
 		if (reason > 0)
 			error = reason;
-		source->scoped_used = 0;
+		source->scoped_used = source->missing_excludes = 0;
 		source->prefetch_remaining = 0;
 		source->prefetch_covered = source->prefetch_skipped = 0;
 		source->prefetch_accepted = source->prefetch_expired = 0;
@@ -1532,6 +1548,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
 		trace2_data_intmax("fastgit", NULL, "directory/prefetch_subscopes", subscopes);
 		trace2_data_intmax("fastgit", NULL, "directory/prefetch_rechecked", rechecked);
 		trace2_data_intmax("fastgit", NULL, "directory/prefetch_child_probes", probes);
+		trace2_data_intmax("fastgit", NULL, "directory/prefetch_missing_exclude", missing_excludes);
 		if (changed) {
 			fill->flags |= FASTGIT_FILL_PREFETCH_CHANGED;
 			trace2_data_intmax("fastgit", NULL, "directory/prefetch_changed", unused);
@@ -1699,7 +1716,8 @@ int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
 	struct heap_fsentry key;
 	struct fsentry *list;
 
-	if ((borrowed_only && !cache->watch.refs_volume) ||
+	if ((borrowed_only && (!cache->standalone ||
+			       (cache->watch.listing_index && !cache->watch.refs_volume))) ||
 	    baselen < 2 || baselen >= MAX_LONG_PATH || path[baselen - 1] != '/')
 		return 0;
 	fsentry_init(&key.u.ent, NULL, path, baselen - 1);
@@ -1707,8 +1725,10 @@ int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
 	if (!list || (borrowed_only ? !list->prefetch_used : !can_lend_list(&cache->watch, list, 0)))
 		return 0;
 	if (fscache_watch_current(&cache->watch, list->prefetch_scope,
-				  list->dirent.d_name, list->len) == FSCACHE_CURRENT)
+				  list->dirent.d_name, list->len) == FSCACHE_CURRENT) {
+		cache->missing_excludes++;
 		return 1;
+	}
 	if (!cache->prefetch_stage)
 		cache->prefetch_stage = PREFETCH_BORROW;
 	return 0;

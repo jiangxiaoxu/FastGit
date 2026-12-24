@@ -1148,9 +1148,6 @@ static void invalidate_directory(struct untracked_cache *uc,
 
 /* Flags for add_patterns() */
 #define PATTERN_NOFOLLOW (1<<0)
-#ifdef WITH_FASTGIT
-#define PATTERN_FASTGIT_LISTING (1<<1)
-#endif
 
 /*
  * Given a file with name "fname", read it (either from disk, or from
@@ -1163,7 +1160,8 @@ static void invalidate_directory(struct untracked_cache *uc,
  */
 static int add_patterns(const char *fname, const char *base, int baselen,
 			struct pattern_list *pl, struct index_state *istate,
-			unsigned flags, struct oid_stat *oid_stat)
+			unsigned flags, struct oid_stat *oid_stat,
+			struct dir_struct *dir MAYBE_UNUSED)
 {
 	struct stat st;
 	int r;
@@ -1199,13 +1197,13 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 	 * We do want to keep the conditional block for the sake of Windows,
 	 * though, so let's use the `NOT_CONSTANT()` trick to suppress that error.
 	 */
-	if (NOT_CONSTANT(is_fscache_enabled(fname))) {
 #ifdef WITH_FASTGIT
-		if ((flags & PATTERN_FASTGIT_LISTING) && fastgit_missing_exclude(fname, baselen)) {
-			errno = ENOENT;
-			fd = -1;
-		} else
+	if (dir && fastgit_missing_exclude(dir, fname, baselen)) {
+		errno = ENOENT;
+		fd = -1;
+	} else
 #endif
+	if (NOT_CONSTANT(is_fscache_enabled(fname))) {
 		if (lstat(fname, &st) < 0) {
 #ifdef WITH_FASTGIT
 			if (!is_missing_file_error(errno))
@@ -1359,7 +1357,7 @@ int add_patterns_from_file_to_list(const char *fname, const char *base,
 				   struct index_state *istate,
 				   unsigned flags)
 {
-	return add_patterns(fname, base, baselen, pl, istate, flags, NULL);
+	return add_patterns(fname, base, baselen, pl, istate, flags, NULL, NULL);
 }
 
 int add_patterns_from_blob_to_list(
@@ -1416,7 +1414,7 @@ static void add_patterns_from_file_1(struct dir_struct *dir, const char *fname,
 	if (!dir->untracked)
 		dir->internal.unmanaged_exclude_files++;
 	pl = add_pattern_list(dir, EXC_FILE, fname);
-	if (add_patterns(fname, "", 0, pl, NULL, 0, oid_stat) < 0)
+	if (add_patterns(fname, "", 0, pl, NULL, 0, oid_stat, NULL) < 0)
 		die(_("cannot use %s as an exclude file"), fname);
 }
 
@@ -1871,16 +1869,11 @@ static void prep_exclude(struct dir_struct *dir,
 			 * strbuf_detach() and free() here in the caller.
 			 */
 			struct strbuf sb = STRBUF_INIT;
-			unsigned flags = PATTERN_NOFOLLOW;
-#ifdef WITH_FASTGIT
-			if (dir->internal.fastgit)
-				flags |= PATTERN_FASTGIT_LISTING;
-#endif
 			strbuf_addbuf(&sb, &dir->internal.basebuf);
 			strbuf_addstr(&sb, dir->exclude_per_dir);
 			pl->src = strbuf_detach(&sb, NULL);
-			add_patterns(pl->src, pl->src, stk->baselen, pl, istate, flags,
-				     untracked ? &oid_stat : NULL);
+			add_patterns(pl->src, pl->src, stk->baselen, pl, istate, PATTERN_NOFOLLOW,
+				     untracked ? &oid_stat : NULL, dir);
 		}
 		/*
 		 * NEEDSWORK: when untracked cache is enabled, prep_exclude()

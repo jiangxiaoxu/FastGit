@@ -52,6 +52,7 @@ struct directory_pages {
 struct fastgit_directory {
 	int listing, writable, unsafe, begun, borrowed;
 	int scoped, matching, reuse_walks;
+	unsigned int broad_literal_min;
 	struct index_state *index;
 	struct fscache *prefetch;
 	const struct pathspec *parent_prefetch;
@@ -81,8 +82,8 @@ struct fastgit_directory {
 	unsigned int reused, reused_checks;
 };
 
-/* add_patterns() and is_nonbare_repository_dir() do not take a dir_struct.
- * Only observe calls within Git's own exclude setup or walk. */
+/* Only observe exclude inputs and nested repositories within Git's
+ * own exclude setup or walk. */
 static struct fastgit_directory *observing;
 static int simple_pathspec(const struct pathspec *ps);
 int fastgit_check_others;
@@ -251,15 +252,74 @@ static int normalized_prefix(const char *path, size_t len)
 	return 1;
 }
 
+/* Win32 can open the indexed spelling after a case-only rename, while
+ * Git prunes the on-disk name. Check just this root before requesting
+ * listings or predicting its descendants. This does not certify a page. */
+static int exact_literal_root(const char *name)
+{
+	wchar_t path[MAX_LONG_PATH];
+	char actual[MAX_PATH * 3];
+	WIN32_FIND_DATAW data;
+	int saved_errno = errno, exact = 0;
+
+	if (xutftowcs_long_path(path, name) > 0) {
+		HANDLE find = FindFirstFileW(path, &data);
+
+		if (find != INVALID_HANDLE_VALUE) {
+			FindClose(find);
+			exact = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+				xwcstoutf(actual, data.cFileName, sizeof(actual)) > 0 &&
+				!strcmp(actual, name);
+		}
+	}
+	errno = saved_errno;
+	return exact;
+}
+
+/* A top-level directory written without a trailing slash has no common
+ * prefix in fill_directory(). A root containing a strict majority of the
+ * index must contain the middle entry. Find its first position and check
+ * the other end of that many entries, including the slash in both tests.
+ * This is only a scheduling hint. Git still selects every visited name. */
+static unsigned int broad_literal_min(struct index_state *istate, const struct pathspec *ps)
+{
+	unsigned int half = istate->cache_nr / 2;
+	const char *middle;
+
+	if (istate->cache_nr < 1000 || !ps->nr || ps->nr > 2 || ps->magic || ps->has_wildcard)
+		return 0;
+	for (int i = 0; i < ps->nr; i++) {
+		const struct pathspec_item *item = &ps->items[i];
+
+		if (item->prefix || item->len <= 0 || item->nowildcard_len != item->len ||
+		    strchr(item->match, '/'))
+			return 0;
+	}
+	middle = istate->cache[half]->name;
+	for (int i = 0; i < ps->nr; i++) {
+		const struct pathspec_item *item = &ps->items[i];
+		int first;
+
+		if (strncmp(middle, item->match, item->len) || middle[item->len] != '/')
+			continue;
+		first = index_name_pos_sparse(istate, middle, item->len + 1);
+		if (first < 0 && (unsigned int)(-1 - first) < istate->cache_nr - half &&
+		    !strncmp(istate->cache[-1 - first + half]->name, middle, item->len + 1))
+			return exact_literal_root(item->match) ? half + 1 : 0;
+	}
+	return 0;
+}
+
 /* The request bit belongs to both keys, independent of whether this
  * process already has a local preload. Avoid a whole-worktree transfer
- * for a prefix or a list of literal names. */
-static int broad_walk(struct index_state *istate, int len, const struct pathspec *ps)
+ * for a narrow prefix or a list of individual files. */
+static int broad_walk(struct index_state *istate, int len, const struct pathspec *ps,
+		      unsigned int literal_min)
 {
 	if (len || istate->cache_nr < 1000 || !core_fscache ||
 	    git_parse_maybe_bool(getenv("GIT_TEST_FSCACHE")) != 1)
 		return 0;
-	if (!ps->nr)
+	if (!ps->nr || literal_min)
 		return 1;
 	if (!simple_pathspec(ps))
 		return 0;
@@ -329,7 +389,8 @@ static int directory_key(struct dir_struct *dir, struct index_state *istate,
 	 * from absent to present for files outside the worktree. */
 	git_hash_update(&ctx, cache->inputs.buf, cache->inputs.len);
 	git_hash_final(key, &ctx);
-	key[0] = (key[0] & ~LISTING_KEY) | (broad_walk(istate, len, ps) ? LISTING_KEY : 0);
+	key[0] = (key[0] & ~LISTING_KEY) |
+		(broad_walk(istate, len, ps, cache->broad_literal_min) ? LISTING_KEY : 0);
 	return 1;
 }
 
@@ -732,25 +793,34 @@ static int can_lend_page(struct directory_pages *pages, const struct directory_p
 					      child, opening);
 }
 
-/* Git still looks for a skipped ignore file in its index on ENOENT. */
-int fastgit_missing_exclude(const char *path, int baselen)
+/* A rebuild bypass has no observer or publication ticket. It can still
+ * use the complete listing just borrowed by this same walk. Recheck its
+ * watch here, since a rule can appear after opendir. Git still consults
+ * the index for a skip-worktree rule on ENOENT. */
+int fastgit_missing_exclude(struct dir_struct *dir, const char *path, int baselen)
 {
-	const struct directory_page *page;
-	struct directory_pages *pages;
+	struct fastgit_directory *cache = dir->internal.fastgit;
+	struct fscache *local = dir->internal.fastgit_listing_prefetch;
 
-	if (!fastgit_check_others || !observing || baselen <= 0 ||
-	    strcmp(path + baselen, ".gitignore"))
+	if ((!local && (!cache || !cache->pages.ready)) ||
+	    (cache && (cache != observing || !fastgit_check_others)) ||
+	    baselen <= 0 || strcmp(path + baselen, ".gitignore"))
 		return 0;
-	pages = &observing->pages;
-	page = pages->ready ? find_page(pages, path, baselen) : NULL;
-	if (page && ((can_lend_page(pages, page, 0) &&
-		      pages_current(pages, page->scope, page) == FSCACHE_CURRENT) ||
-		     (pages->retry && fscache_prefetched_missing_exclude(pages->retry, path, baselen, 0))))
-		return 1;
-	/* A standalone ReFS loan did not warm Git's stat cache. Avoid a
-	 * second full enumeration just to prove the missing ignore file. */
-	return observing->prefetch &&
-		fscache_prefetched_missing_exclude(observing->prefetch, path, baselen, 1);
+	/* A listing without Git's stat cache normally calls open_nofollow.
+	 * Preserve conversion and length errors for the full rule path. */
+	if (!is_fscache_enabled(path) && !fscache_can_open(path))
+		return 0;
+	if (cache && cache->pages.ready) {
+		struct directory_pages *pages = &cache->pages;
+		const struct directory_page *page = find_page(pages, path, baselen);
+
+		if (page && ((can_lend_page(pages, page, 0) &&
+			      pages_current(pages, page->scope, page) == FSCACHE_CURRENT) ||
+			     (pages->retry && fscache_prefetched_missing_exclude(
+				     pages->retry, path, baselen, 0))))
+			return 1;
+	}
+	return local && fscache_prefetched_missing_exclude(local, path, baselen, 1);
 }
 
 struct page_reader {
@@ -1757,8 +1827,8 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	     !is_fscache_enabled(".") || (!(fill->query & FASTGIT_QUERY_WRITABLE) && use_optional_locks())))
 		return NULL;
 	/* An unconstrained item makes simplify_away() accept every name.
-	 * Otherwise restrict predictions to a single broad pattern. Avoid
-	 * another index-times-pathspec pass for lists of explicit paths. */
+	 * Otherwise restrict predictions to a single broad pattern or a
+	 * proven large root. Avoid an index-times-pathspec pass for lists. */
 	if (ps->nr) {
 		if (!simple_pathspec(ps))
 			return NULL;
@@ -1767,7 +1837,8 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 				ps = NULL;
 				break;
 			}
-		if (ps && (ps->nr != 1 || !ps->has_wildcard))
+		if (ps && (ps->nr != 1 || !ps->has_wildcard) &&
+		    (!cache || !cache->broad_literal_min))
 			return NULL;
 	}
 	if (repo_config_get_maybe_bool(istate->repo, "core.preloadindex", &preload) < 0 ||
@@ -2027,6 +2098,14 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	}
 	if (cache->listing)
 		cache->load_start = getnanotime();
+	else if (!len && !cache->writable && !use_optional_locks() &&
+		 (dir->flags == matching || dir->flags == (matching | normal)) &&
+		 core_fscache && is_fscache_enabled(".")) {
+		cache->broad_literal_min = broad_literal_min(istate, ps);
+		if (cache->broad_literal_min)
+			trace2_data_intmax("fastgit", istate->repo, "directory/broad_literal_min",
+					   cache->broad_literal_min);
+	}
 	if (!directory_key(dir, istate, path, len, ps, dir->flags,
 			   cache->writable && dir->untracked, key)) {
 		fallback->fallback = FASTGIT_FALLBACK_UNSUPPORTED;
@@ -2158,7 +2237,7 @@ reread:
 	 * directories to descend into and which to report as a unit. */
 	if (!fastgit_rebuild_key && !preloaded && !len &&
 	    (!(dir->flags & DIR_SHOW_IGNORED_TOO) ||
-	     (cache->matching && (!ps->nr || ps->has_wildcard))) &&
+	     (cache->matching && (!ps->nr || ps->has_wildcard || cache->broad_literal_min))) &&
 	    (dir->untracked ?
 	     !dir->untracked->root->valid && !dir->untracked->root->dirs_nr :
 	     !cache->view.hit || (cache->borrowed && !cache->names))) {
