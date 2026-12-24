@@ -413,10 +413,15 @@ public sealed partial class JournalFenceTests
             Assert.True(batch.Append(ChildPage(position, 3, 9, survivor, 0x80000200, false),
                 ref position, ref budget, out _));
             Assert.True(batch.TryFollowDeletion(new(7, true), ref budget));
-            Assert.True(batch.Append(DeletePage(position, 3, 7, survivor),
+            // The next record on this very page refers to the parent
+            // that just moved out of the last slot.
+            var deletion = DeletePage(position, 3, 7, survivor);
+            var sibling = ChildPage(position + 1, 3, 11, survivor, 0x80000200, false);
+            Assert.True(batch.Append([.. deletion, .. sibling.AsSpan(8)],
                 ref position, ref budget, out _));
             Assert.True(batch.CanResolve);
             Assert.False(batch.TryFollowDeletion(new(7, true), ref budget));
+            Assert.Equal(4, batch.Items[0].Edits.Removed);
 
             // The V2 parent with the same value remains independent. The
             // V3 survivor moved from the last slot into the first one.
@@ -426,7 +431,7 @@ public sealed partial class JournalFenceTests
             Assert.Equal(((UInt128)7, false), batch.Items[7].Key);
             Assert.Equal((survivor, true), batch.Items[0].Key);
             Assert.True(batch.Items[0].DeletedSubtree);
-            Assert.Equal(4, batch.Items[0].Edits.Removed);
+            Assert.Equal(5, batch.Items[0].Edits.Removed);
             Assert.True(batch.TryFollowDeletion(new(survivor, true), ref budget));
         }
         finally { batch.Dispose(); }
@@ -778,23 +783,25 @@ public sealed partial class JournalFenceTests
     public void ParentIdsUseBothHalvesAndDeduplicateAcrossPages()
     {
         UInt128 high = (UInt128)1 << 100;
-        ParentId[] parents = new ParentId[3];
+        ParentId[] parents = new ParentId[5];
         int count = 0;
         long position = 100;
         byte[] first = Page(100, 300, (3, high), (3, high), (2, 24));
-        byte[] second = Page(300, 500, (3, high), (3, high + 1), (2, 24));
+        byte[] second = Page(300, 500, (3, high), (3, high + 1), (3, 1), (2, 1), (2, 24));
         Assert.True(ParsePage(first, ref position, parents, ref count,
             out _));
         Assert.Equal(300, position);
         Assert.True(ParsePage(second, ref position, parents, ref count,
             out _));
         Assert.Equal(500, position);
-        Assert.Equal(3, count);
+        Assert.Equal(5, count);
         Assert.Equal((high, true), (parents[0].Value, parents[0].Extended));
         Assert.Equal(((UInt128)24, false),
             (parents[1].Value, parents[1].Extended));
         Assert.Equal((high + 1, true),
             (parents[2].Value, parents[2].Extended));
+        Assert.Equal(((UInt128)1, true), parents[3].Key);
+        Assert.Equal(((UInt128)1, false), parents[4].Key);
     }
 
     [Theory]

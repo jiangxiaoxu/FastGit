@@ -1210,6 +1210,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         data = data[8..];
         int firstLength = data.Length;
         long previous = position;
+        int previousParent = -1;
         while (!data.IsEmpty)
         {
             if (budget.Expired)
@@ -1281,7 +1282,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 data = data[size..];
                 continue;
             }
-            int parent = FindId(parents[..count], id, positions);
+            // Siblings often arrive together. A directory deletion can
+            // move the last slot, so recheck its bounds and full ID.
+            int parent = (uint)previousParent < (uint)count &&
+                parents[previousParent].Key == id.Key
+                ? previousParent : FindId(parents[..count], id, positions);
             bool first = parent < 0;
             if (first)
             {
@@ -1307,6 +1312,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 parents[parent] = id with { FirstChild = child.Value };
                 positions?.Add(id.Key, parent);
             }
+            previousParent = parent;
 
             // One notification can cover repeated writes to one file.
             // It cannot account for a sibling, an ACL change or a

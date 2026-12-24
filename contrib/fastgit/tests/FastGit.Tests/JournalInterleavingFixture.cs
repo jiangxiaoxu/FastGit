@@ -115,8 +115,9 @@ public sealed partial class JournalFenceTests
 
         private void Publish(bool progress)
         {
-            Assert.NotNull(fills.Take(1, ticket, out var ids, out var paths, progress));
-            Assert.True(cache.Apply(records, ids, paths, progress: progress));
+            Assert.NotNull(fills.TakePublication(1, ticket, progress, cache, out var changes));
+            Assert.True(cache.Apply(records, changes.Files, changes.Paths,
+                progress: progress, rebuilding: true, blocked: changes.Blocked));
         }
     }
 }
