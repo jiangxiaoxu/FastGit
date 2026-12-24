@@ -944,7 +944,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     {
                         // The file may have been created before this read.
                         // Recheck all vanished directories in one replay.
-                        budget.Extend();
+                        budget.Extend(busy: true);
                         (missing ??= []).Add(id);
                         continue;
                     }
@@ -1024,14 +1024,31 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (missing != null)
         {
             progress.Stage = ReadStage.History;
+            var scope = new TransientScope(ConfirmedGone);
             if (!ConfirmTransientDirectories(missing, start, end, buffer, budget,
-                out var failed))
+                scope, out var failed))
             {
                 if (GapDetail != GapDetailCode.TransientTimeLimit) vanished = failed;
                 return Lost(GapReason.ParentOpenFailed, 87);
             }
             transient = missing.Count;
-            capture = null;
+            if (scope.Parents.Count == 0) capture = null;
+            else
+            {
+                if (capture == null || deferred != null || !capture.PrepareTransients(scope, budget))
+                {
+                    GapDetail = budget.Expired ? GapDetailCode.TransientTimeLimit :
+                        GapDetailCode.TransientMixedEdits;
+                    return Lost(GapReason.ParentOpenFailed, 87);
+                }
+                // The complete capture has no other LINK or directory
+                // movement. Never let an ordinary watch match or rotation
+                // replace the mandatory physical proof of both parents.
+                LinksChanged = false;
+                files.LinkParents = null;
+                files.UnsafeDirectory = false;
+                files.UnmatchedTree = GapDetailCode.TransientMixedEdits;
+            }
         }
         if (mixed != null || files.UnmatchedTree != null)
         {
@@ -1092,7 +1109,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (!id.Extended) return GapDetailCode.TransientUnsupportedId;
         // Only spend a replay on an observed terminal directory event.
         // Aggregate file counts cannot prove or disprove separate lifetimes.
-        if (!id.TransientEnd || id.DeletedSubtree || id.LinkChanged || id.UnsafeDirectory)
+        if (!id.TransientEnd || id.LinkChanged || id.UnsafeDirectory)
             return GapDetailCode.TransientMixedEdits;
         return null;
     }
@@ -1438,7 +1455,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
         return WorktreeLinks.Resolve(_root[4..], write, file, notifications, localOnly, budget);
     }
 
-    internal string? ResolveChild(FileWrite write, bool directory)
+    internal string? ResolveChild(FileWrite write, bool directory) =>
+        ResolveChild(write, directory, _root);
+
+    private string? ResolveChild(FileWrite write, bool directory, string root)
     {
         if (write.Parent == null || write.ParentId == 0 ||
             write.Child == 0 || write.Child == write.ParentId) return null;
@@ -1449,8 +1469,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             using var parent = OpenById(write.ParentId, write.Extended, flags);
             if (parent.IsInvalid) return null;
-            string expected = write.Parent.Length == 0 ? _root :
-                _root + "\\" + write.Parent.Replace('/', '\\');
+            string expected = write.Parent.Length == 0 ? root :
+                root + "\\" + write.Parent.Replace('/', '\\');
             int length = ReadPath(parent, path);
             if (!path[..length].SequenceEqual(expected)) return null;
 

@@ -44,6 +44,7 @@ internal sealed partial class ImportedDirectories
         verifiedRecords = -1;
         lateTerminalRecords = -1;
         unlinkParents = null;
+        transients = null;
         records.Clear();
         locations.Clear();
         collapsed?.Clear();

@@ -46,10 +46,12 @@ public sealed partial class JournalFenceTests
         Append(2, 1, 0x80010000, directory: true);
         var id = parents[0];
         Assert.Null(TransientBlocker(id));
+        // A folded child still needs a complete independent replay.
+        Assert.Null(TransientBlocker(id with { DeletedSubtree = true }));
         Assert.Equal(GapDetailCode.TransientUnsupportedId, TransientBlocker(id with { Extended = false }));
         foreach (var mixed in new[]
         {
-            id with { LinkChanged = true }, id with { DeletedSubtree = true },
+            id with { LinkChanged = true }, id with { DeletedSubtree = true, TransientEnd = false },
             id with { UnsafeDirectory = true }
         })
             Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(mixed));

@@ -4,7 +4,7 @@ using static FastGit.JournalFence;
 
 namespace FastGit;
 
-public sealed class TransientDirectoryTests
+public sealed partial class TransientDirectoryTests
 {
     private const int Size = 80;
     private static readonly UInt128 Outer = (UInt128)1 << 96;
@@ -74,7 +74,7 @@ public sealed class TransientDirectoryTests
         int start = 0, int first = 0, ParentId[]? candidates = null,
         HashSet<UInt128>? anchors = null, Action<ParentId>? failure = null,
         GapDetailCode? expectedDetail = null, int pagesRead = 0, int size = Size,
-        Func<TransientMoves, bool>? confirmMoves = null)
+        Func<TransientMoves, bool>? confirmMoves = null, TransientScope? scope = null)
     {
         var budget = new ReadBudget(clock ?? new Clock());
         for (int i = 0; i < pagesRead; i++) Assert.True(budget.TryBeginPage());
@@ -87,7 +87,7 @@ public sealed class TransientDirectoryTests
                 Assert.Equal(Usn(i, size), position);
                 return Page(i, records.AsSpan(i, Math.Min(perPage, records.Length - i)), size);
             }, outside ?? (id => id == Outer), confirmMoves, query ?? (() => Mark(records.Length, size)),
-            out var failed, out var detail);
+            out var failed, out var detail, scope);
         if (result) Assert.Null(detail);
         else
         {

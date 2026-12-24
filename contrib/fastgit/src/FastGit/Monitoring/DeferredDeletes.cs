@@ -923,7 +923,7 @@ internal sealed unsafe partial class JournalFence
     }
 
     private bool CheckDeleteScope(Span<(string Location, FileIdentity Id)> parents,
-        DeferredDeletes? deletes)
+        DeferredDeletes? deletes, TransientScope? transient = null)
     {
         if (!OutsideMetadata(_layout!.GitDir, parents) ||
             _layout.CommonDir != _layout.GitDir && !OutsideMetadata(_layout.CommonDir, parents))
@@ -931,7 +931,8 @@ internal sealed unsafe partial class JournalFence
         foreach (ref var parent in parents)
         {
             if (Inside(parent.Location, _root) &&
-                (deletes == null || !deletes.TryScope(_root, parent.Location, parents.Length) ||
+                (!(deletes?.TryScope(_root, parent.Location, parents.Length) ??
+                    transient?.TryScope(_root, parent.Location, parent.Id.Id) ?? false) ||
                  FileIdentity.At(_layout.Root)?.Volume != parent.Id.Volume ||
                  !Directory.Exists(parent.Location)))
             {
