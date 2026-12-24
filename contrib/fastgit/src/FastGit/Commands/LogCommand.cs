@@ -128,6 +128,17 @@ internal static class LogCommand
 			return null;
 		if (name is "rebuildId" or "serviceId") return count > 0 ? count : null;
 		if (name == "limitedScans" && count == 0) return null;
+		if (name is "trackedSkipped" or "trackedVerifySkipped")
+		{
+			if (count > int.MaxValue || !entry.TryGetProperty("kind", out var kind) ||
+				kind.ValueKind != JsonValueKind.String || kind.GetString() is not ("cache" or "reject") ||
+				!entry.TryGetProperty("command", out var command) || command.ValueKind != JsonValueKind.String ||
+				!command.ValueEquals("tracked") || Counter(entry, "workerPid") is not > 0 ||
+				!entry.TryGetProperty("trackedMode", out var mode) || mode.ValueKind != JsonValueKind.String)
+				return null;
+			if (name == "trackedSkipped") return mode.ValueEquals("direct") ? count : null;
+			return mode.ValueEquals("fscache") && count <= Counter(entry, "trackedChecked") ? count : null;
+		}
 		if (name == "prefetchUnused") return count <= Counter(entry, "prefetched") ? count : null;
 		if (name == "untrackedCopied") return count <= Counter(entry, "untrackedEncoded") ? count : null;
 		return count <= int.MaxValue || name is "generation" or "queueDrops" or "sampleDrops" or
@@ -278,8 +289,9 @@ internal static class LogCommand
 				value.ValueKind is JsonValueKind.True or JsonValueKind.False,
 			"directoryPrepareMs" or "directoryPrefetchMs" or "directoryWalkMs" or "directoryHooksMs" or
 				"directoryEncodeMs" or "untrackedVerifyMs" or "untrackedEncodeMs" => Milliseconds(value) != null,
-			"prefetchUnused" or "untrackedCopied" => Counter(entry, field.Name) != null,
-			"pathspecItems" or "trackedHits" or "trackedChecked" or "trackedSkipped" or "directoriesVisited" or
+			"prefetchUnused" or "untrackedCopied" or "trackedSkipped" or "trackedVerifySkipped" =>
+				Counter(entry, field.Name) != null,
+			"pathspecItems" or "trackedHits" or "trackedChecked" or "directoriesVisited" or
 				"directoriesReused" or "checksReused" or "listingsAvailable" or "listingsReused" or
 				"prefetched" or "untrackedCandidates" or
 				"untrackedHits" or "untrackedNodes" or "untrackedVerified" or "untrackedEncoded" =>

@@ -453,6 +453,7 @@ try {
 				fills = 0; slowFills = 0; slowColdFills = 0; slowPartialFills = 0
 				nextFills = 0; nextSlowFills = 0; nextSlowGenerations = 0; unmatchedUsnNextSlowFills = 0
 				workerFills = 0; workerFillMs = 0D; slowWorkerFills = 0; foregroundEvents = 0; rebuildEvents = 0
+				trackedSkipped = 0L; trackedVerifySkipped = 0L
 				foreground = [Collections.Generic.List[object]]::new()
 				foregroundDirectories = @{}; service = @{}; monitoring = @{}
 				lastStart = 0; stops = [Collections.Generic.HashSet[long]]::new()
@@ -593,6 +594,16 @@ try {
 			if ($worker) {
 				$g.workerFills++
 				$g.workerFillMs += (Get-ActivityTime $e.elapsedMs) ?? 0D
+				if ($e.command -is [string] -and $e.command -ceq 'tracked' -and $e.trackedMode -is [string]) {
+					if ($e.trackedMode -ceq 'direct') {
+						$g.trackedSkipped += (Get-ActivityCounter $e.trackedSkipped) ?? 0L
+					} elseif ($e.trackedMode -ceq 'fscache') {
+						$omitted = Get-ActivityCounter $e.trackedVerifySkipped
+						if ($null -ne $omitted -and $omitted -le (Get-ActivityCounter $e.trackedChecked)) {
+							$g.trackedVerifySkipped += $omitted
+						}
+					}
+				}
 			}
 			if ($run.previousGap) { $g.nextFills++ }
 			if (($e.elapsedMs -isnot [long] -and $e.elapsedMs -isnot [double]) -or

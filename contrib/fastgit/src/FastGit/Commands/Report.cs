@@ -50,6 +50,8 @@ internal sealed partial class ActivityReport(int limit)
 	public int TimedFills { get; private set; }
 	public int WorkerFills { get; private set; }
 	public decimal WorkerFillMs { get; private set; }
+	public long TrackedSkipped { get; private set; }
+	public long TrackedVerifySkipped { get; private set; }
 	public decimal GitMs { get; private set; }
 	public decimal FastGitMs { get; private set; }
 	public decimal FastGitClientMs { get; private set; }
@@ -183,6 +185,15 @@ internal sealed partial class ActivityReport(int limit)
 				{
 					WorkerFills++;
 					WorkerFillMs += elapsed ?? 0;
+					if (name == "tracked")
+					{
+						// FSCache still performed Git's lookup. Do not count a saved
+						// verification as an avoided lookup, or add the two totals.
+						if (Text(entry, "trackedMode") == "direct")
+							TrackedSkipped += LogCommand.Counter(entry, "trackedSkipped") ?? 0;
+						else if (Text(entry, "trackedMode") == "fscache")
+							TrackedVerifySkipped += LogCommand.Counter(entry, "trackedVerifySkipped") ?? 0;
+					}
 				}
 				if (name is "tracked" or "directory" && reason is "cold fill" or "partial fill" &&
 					LogCommand.ReadFillTiming(entry, elapsed) is { } t)
@@ -302,6 +313,8 @@ internal sealed partial class ActivityReport(int limit)
 				$"   lock events {LockEvents}");
 			if (WorkerFills > 0)
 				lines.Add($"  Background fills in this total {WorkerFills} ({WorkerFillMs:F2} ms), separate from foreground Git time.");
+			if (TrackedSkipped > 0 || TrackedVerifySkipped > 0)
+				lines.Add($"  Skipped by workers   direct checks {TrackedSkipped}   extra FSCache verifications {TrackedVerifySkipped}");
 			if (TimedFills > 0)
 				lines.Add($"Timed fills {TimedFills}   Git {GitMs:F2} ms   FastGit {FastGitMs:F2} ms" +
 					$" (client {FastGitClientMs:F2} ms, transfer {FastGitTransferMs:F2} ms," +

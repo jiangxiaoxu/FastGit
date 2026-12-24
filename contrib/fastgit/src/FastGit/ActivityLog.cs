@@ -78,18 +78,20 @@ internal sealed class LogStore(string? directory = null,
 				.ContainsAnyExcept("0123456789ABCDEF");
 	}
 
-	// One gate for the entire quota. A contended diagnostic event
-	// can be dropped, but an explicit read or clear must report failure.
-	private static bool Locked(string path, bool append, Action action)
+	// A queued daemon write can wait for another worktree to rotate its
+	// log. Only Git's synchronous lock diagnostic needs the short timeout.
+	private enum Access { Synchronous, Queued, Explicit }
+
+	private static bool Locked(string path, Access access, Action action)
 	{
 		string folder = Path.GetDirectoryName(path)!;
 		using var gate = new Mutex(false, @"Global\FastGit.logs." +
 			Digest(folder.ToUpperInvariant()));
 		try
 		{
-			if (!gate.WaitOne(append ? 5 : 1000))
+			if (!gate.WaitOne(access == Access.Synchronous ? 5 : 1000))
 			{
-				if (append) return false;
+				if (access != Access.Explicit) return false;
 				throw new TimeoutException("Logs busy.");
 			}
 		}
@@ -183,7 +185,9 @@ internal sealed class LogStore(string? directory = null,
 			// itself keep invalidating the directory view it describes.
 			if (RepositoryLayout.WorktreeInput(root, path) != null)
 				return false;
-			return Locked(path, true, () => Write(path, json));
+			// The service supplies the root identity captured at startup.
+			var access = rootId.HasValue ? Access.Queued : Access.Synchronous;
+			return Locked(path, access, () => Write(path, json));
 		}
 		catch (Exception)
 		{
@@ -224,7 +228,7 @@ internal sealed class LogStore(string? directory = null,
 	internal void Clear(string root)
 	{
 		string path = PathFor(root);
-		Locked(path, false, () =>
+		Locked(path, Access.Explicit, () =>
 		{
 			var files = Files(path);
 			files.GetValueOrDefault(path)?.Delete();
@@ -236,7 +240,7 @@ internal sealed class LogStore(string? directory = null,
 	{
 		string path = PathFor(root);
 		List<byte[]> segments = [];
-		Locked(path, false, () =>
+		Locked(path, Access.Explicit, () =>
 		{
 			var files = Prepare(path);
 			foreach (string name in new[] { path, Previous(path) })

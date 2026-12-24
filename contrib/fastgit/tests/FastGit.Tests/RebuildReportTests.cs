@@ -7,6 +7,24 @@ public sealed class RebuildReportTests
 	private static JsonDocument Report(string[] lines) =>
 		JsonDocument.Parse(ActivityReport.Format(lines, lines.Length, true).Output);
 
+	[Fact]
+	public void WorkersReportSkippedLookupsAndExtraVerificationsSeparately()
+	{
+		const string row = """
+			{"kind":"cache","command":"tracked","reason":"partial fill","workerPid":42,
+			 "trackedMode":"fscache","trackedChecked":10,"trackedVerifySkipped":7,"trackedSkipped":3}
+			""";
+		using var doc = Report([
+			row,
+			row.Replace("fscache", "direct"),
+			row.Replace("trackedChecked\":10", "trackedChecked\":6"),
+			row.Replace("workerPid", "clientPid"),
+			row.Replace("\"tracked\"", "\"directory\"")
+		]);
+		Assert.Equal(3, doc.RootElement.GetProperty("trackedSkipped").GetInt64());
+		Assert.Equal(7, doc.RootElement.GetProperty("trackedVerifySkipped").GetInt64());
+	}
+
 	private const string Contributions = """
 		{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":5,"indexEntries":10,
 		 "foregroundOffers":4,"foregroundBatches":2,"foregroundRejected":2,"foregroundRejectReason":"stale ticket",

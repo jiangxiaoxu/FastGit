@@ -18,6 +18,35 @@ public sealed class ActivityLogTests : IDisposable
 		store.Append(root, Encoding.UTF8.GetBytes(Line(n)));
 
 	[Fact]
+	public void QueuedWriteSurvivesContentionThatDropsALockDiagnostic()
+	{
+		var store = new LogStore(Logs);
+		string root = Root("main");
+		var id = FileIdentity.At(root);
+		Assert.NotNull(id);
+		var hash = System.Security.Cryptography.SHA256.HashData(
+			Encoding.UTF8.GetBytes(Logs.ToUpperInvariant()));
+		using var gate = new Mutex(true, @"Global\FastGit.logs." + Convert.ToHexString(hash), out bool created);
+		Assert.True(created);
+		bool queued = false, immediate = false;
+		var consumer = new Thread(() => queued = store.Append(root, Encoding.UTF8.GetBytes(Line(1)), id));
+		var caller = new Thread(() => immediate = Add(store, root, 2));
+		try
+		{
+			consumer.Start();
+			Assert.True(SpinWait.SpinUntil(
+				() => consumer.ThreadState.HasFlag(ThreadState.WaitSleepJoin), TimeSpan.FromSeconds(5)));
+			caller.Start();
+			Assert.True(caller.Join(TimeSpan.FromSeconds(5)));
+			Assert.False(immediate);
+		}
+		finally { gate.ReleaseMutex(); }
+		Assert.True(consumer.Join(TimeSpan.FromSeconds(5)));
+		Assert.True(queued);
+		Assert.Equal([Line(1)], store.Tail(root, 2));
+	}
+
+	[Fact]
 	public void LoggingDoesNotCreateChangesInsideTheWatchedWorktree()
 	{
 		var store = new LogStore(Logs);

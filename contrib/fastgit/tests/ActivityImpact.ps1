@@ -51,6 +51,18 @@ try {
 		throw 'Unexpected single-tree report with custom thresholds.'
 	}
 
+	@'
+{"version":"0.5.37","kind":"cache","command":"tracked","reason":"cold fill","workerPid":9,"trackedMode":"direct","trackedSkipped":3}
+{"version":"0.5.38","kind":"cache","command":"tracked","reason":"partial fill","workerPid":9,"trackedMode":"fscache","trackedChecked":9,"trackedVerifySkipped":7,"trackedSkipped":4}
+{"version":"0.5.38","kind":"cache","command":"tracked","reason":"partial fill","workerPid":9,"trackedMode":"fscache","trackedChecked":5,"trackedVerifySkipped":6}
+{"version":"0.5.38","kind":"cache","command":"tracked","reason":"partial fill","trackedMode":"direct","trackedSkipped":10}
+'@ | Set-Content -LiteralPath $raw
+	$old, $new = (& $measure -Path $raw | ConvertFrom-Json).groups | Sort-Object version
+	if ($old.trackedSkipped -ne 3 -or $old.trackedVerifySkipped -or
+		$new.trackedSkipped -or $new.trackedVerifySkipped -ne 7) {
+		throw 'Unexpected worker verification or skipped-lookup count.'
+	}
+
 	# Samples and terminal records can arrive before the queue record.
 	# Interleaved worktrees and versions must not share a rebuild ID.
 	@'

@@ -6,7 +6,7 @@ namespace FastGit;
 public sealed class FillTimingTests
 {
     [Fact]
-    public void OnlyDirectWorkerChecksCanBeSkippedByAProgressHint()
+    public void WorkerHintsSeparateSkippedDirectChecksFromSkippedFsCacheVerification()
     {
         var timing = new FillTiming(100, 0, FillMode.Direct, Checked: 7, Reused: 3, ReusedChecks: 2);
         Span<byte> bytes = stackalloc byte[FillTiming.Size];
@@ -16,15 +16,49 @@ public sealed class FillTimingTests
         Assert.Equal(7, worker.TrackedChecked);
         Assert.Equal(3, worker.TrackedHits);
         Assert.Equal(2, worker.TrackedSkipped);
+        Assert.Null(worker.TrackedVerifySkipped);
         var line = JsonSerializer.Serialize(worker, ActivityJson.Default.ActivityEntry);
         Assert.Contains("trackedSkipped=2", LogCommand.Format([line], LogFormat.Text).Utf8);
 
         var reader = new ActivityEntry("cache", "tracked", 1, "partial fill");
         reader.FillTime(timing, TimeSpan.Zero);
         Assert.Null(reader.TrackedSkipped);
+        var fscache = timing with { Mode = FillMode.FsCache };
+        reader.FillTime(fscache, TimeSpan.Zero);
+        Assert.Null(reader.TrackedVerifySkipped);
         var warm = new ActivityEntry("cache", "tracked", 1, "cold fill") { WorkerPid = 1 };
-        warm.FillTime(timing with { Mode = FillMode.FsCache }, TimeSpan.Zero);
+        warm.FillTime(fscache, TimeSpan.Zero);
+        Assert.Equal(7, warm.TrackedChecked);
         Assert.Null(warm.TrackedSkipped);
+        Assert.Equal(2, warm.TrackedVerifySkipped);
+        line = JsonSerializer.Serialize(warm, ActivityJson.Default.ActivityEntry);
+        Assert.Contains("trackedVerifySkipped=2", LogCommand.Format([line], LogFormat.Text).Utf8);
+        var invalid = new ActivityEntry("cache", "tracked", 1, "cold fill") { WorkerPid = 1 };
+        invalid.FillTime(fscache with { Checked = 1 }, TimeSpan.Zero);
+        Assert.Null(invalid.TrackedVerifySkipped);
+    }
+
+    [Theory]
+    [InlineData("workerPid", "clientPid")]
+    [InlineData("\"tracked\"", "\"directory\"")]
+    [InlineData("\"cache\"", "\"foreground\"")]
+    [InlineData("fscache", "serial")]
+    [InlineData("trackedChecked\":7", "trackedChecked\":1")]
+    public void SkipCountersRequireTheAssociatedWorkerAndMode(string from, string to)
+    {
+        const string original = """
+            {"kind":"cache","command":"tracked","reason":"partial fill","workerPid":123,
+             "trackedMode":"fscache","trackedChecked":7,"trackedVerifySkipped":2,"trackedSkipped":4}
+            """;
+        string line = original.Replace(from, to);
+        Assert.NotEqual(original, line);
+        foreach (var format in new[] { LogFormat.Text, LogFormat.Json })
+        {
+            string result = LogCommand.Format([line], format).Utf8;
+            Assert.Contains("trackedChecked", result);
+            Assert.DoesNotContain("trackedVerifySkipped", result);
+            Assert.DoesNotContain("trackedSkipped", result);
+        }
     }
 
     [Fact]
@@ -413,6 +447,7 @@ public sealed class FillTimingTests
         const string line = """
             {"kind":"cache","command":"tracked","reason":"partial fill",
              "trackedMode":"private-path","trackedHits":-1,"trackedChecked":11,"trackedSkipped":-1,
+             "trackedVerifySkipped":-1,
              "pathspecItems":["private"],"directoryRestore":"private","checksReused":4294967296,
              "preloaded":"private","untrackedNodes":1.5,"prefetched":null,"prefetchDetail":"private","listingsDetail":"private"}
             """;
@@ -423,6 +458,7 @@ public sealed class FillTimingTests
             Assert.DoesNotContain("private", output);
             Assert.DoesNotContain("trackedHits", output);
             Assert.DoesNotContain("trackedSkipped", output);
+            Assert.DoesNotContain("trackedVerifySkipped", output);
             Assert.DoesNotContain("checksReused", output);
             Assert.DoesNotContain("untrackedNodes", output);
             Assert.DoesNotContain("prefetched", output);

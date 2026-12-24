@@ -25,6 +25,7 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? TrackedHits { get; internal set; }
     public int? TrackedChecked { get; internal set; }
     public int? TrackedSkipped { get; private set; }
+    public int? TrackedVerifySkipped { get; private set; }
     public string? DirectoryRestore { get; private set; }
     public string? DirectoryQuery { get; private set; }
     public string? DirectoryDisplay { get; private set; }
@@ -202,8 +203,12 @@ internal sealed class ActivityEntry(string kind, string command,
         if (TrackedMode == null) return;
         TrackedHits = work.Reused;
         TrackedChecked = work.Checked;
-        if (WorkerPid > 0 && work.Mode == FillMode.Direct && work.ReusedChecks > 0)
-            TrackedSkipped = work.ReusedChecks;
+        if (WorkerPid > 0 && work.ReusedChecks > 0)
+        {
+            if (work.Mode == FillMode.Direct) TrackedSkipped = work.ReusedChecks;
+            else if (work.Mode == FillMode.FsCache && work.ReusedChecks <= work.Checked)
+                TrackedVerifySkipped = work.ReusedChecks;
+        }
         if (work.PathspecItems >= 0) PathspecItems = work.PathspecItems;
     }
 
