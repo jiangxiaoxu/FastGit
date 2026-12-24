@@ -74,6 +74,45 @@ public sealed class TrackedCacheTests
         Assert.Equal(new byte[] { 9 }, cache.Bitmap());
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void AnOlderWorkerPreservesAFreshProofOnlyAtTheSamePosition(int fresh)
+    {
+        var cache = new TrackedCache(Index("a", "b"));
+        var same = Records((fresh, 7));
+        Assert.True(cache.Apply(same, []));
+        // A write through an outside link has no matching worktree path.
+        // The newer reader began after the ID was invalidated.
+        cache.Invalidate(7u);
+        Assert.True(cache.Apply(same, [], progress: true, rebuilding: true, borrowed: [0]));
+        Assert.True(cache.Apply(same, [7u], progress: true, rebuilding: true));
+        Assert.True(cache.Apply(same, [7u], rebuilding: true));
+        Assert.Equal(new byte[] { (byte)(1 << fresh) }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((0, 7), (1, 7)), [7u], rebuilding: true));
+        Assert.Equal(0, cache.Count);
+        Assert.True(cache.Apply(same, [], progress: true, rebuilding: true, borrowed: [0]));
+        cache.Invalidate(7u);
+        Assert.Equal(0, cache.Count);
+    }
+
+    [Fact]
+    public void RebuildOverlapKeepsTheStrongestLiveSpellingProof()
+    {
+        var cache = new TrackedCache(Index("É", "图"));
+        var data = Records((0, 1), (1, 2));
+        Assert.True(cache.Apply(data, [], win32Names: true, progress: true, rebuilding: true));
+        // An older spelling check for ID 1 cannot upgrade the current raw
+        // proof. The check for ID 2 is current, even if a raw frame follows.
+        Assert.True(cache.Apply(data, [1u], rebuilding: true));
+        Assert.True(cache.Apply(data, [], win32Names: true, rebuilding: true));
+        Assert.Equal(1, cache.RequireGitSpelling());
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        // A malformed supplement cannot apply even its valid prefix.
+        Assert.False(cache.Apply(data, [], progress: true, rebuilding: true, borrowed: [2]));
+        Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+    }
+
     [Fact]
     public void AShortLeafNeedsSpellingEvidenceEvenWhenTheNameUsesOnlyAscii()
     {

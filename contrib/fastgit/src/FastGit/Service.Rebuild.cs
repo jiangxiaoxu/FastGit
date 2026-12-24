@@ -9,7 +9,7 @@ internal static partial class Service
 {
     // The service thread owns the job and all repository access. Only
     // native stat comparisons and directory walks run in the helper.
-    internal sealed class Rebuild : IDisposable
+    internal sealed partial class Rebuild : IDisposable
     {
         private readonly EventWaitHandle ready;
         private readonly string progressName;
@@ -42,6 +42,7 @@ internal static partial class Service
         internal Rebuild(string name, long initialReadAt = 0, Action<ActivityEntry>? log = null,
             ForegroundSamples? samples = null)
         {
+            endpoint = name;
             this.initialReadAt = initialReadAt;
             this.log = log;
             this.samples = samples;
@@ -51,7 +52,7 @@ internal static partial class Service
         }
 
         internal WaitHandle? Signal { get; private set; }
-        internal WaitHandle? HandoffSignal => handoff?.Staged;
+        internal WaitHandle? HandoffSignal => handoff?.Staged ?? SupplementSignal;
         internal bool Active => root != null;
         internal int? Pid => worker?.Id;
         internal long Started { get; private set; }
@@ -109,6 +110,13 @@ internal static partial class Service
         internal bool StableRoot() => root != null && Volatile.Read(ref moving) == 0 &&
             FileIdentity.VersionAt(root, directory: true) == rootVersion;
 
+        internal void WorkerApplied(int before, int clean, bool final, bool preview)
+        {
+            workerVerified += Math.Max(0, clean - before);
+            if (final) DropSupplements("rebuild ended");
+            if (preview) Verified(clean, final);
+        }
+
         internal void Verified(int clean, bool final)
         {
             if (!final) progressBatches++;
@@ -123,8 +131,9 @@ internal static partial class Service
             progress.Set();
         }
 
-        internal void WithdrawProgress()
+        internal void WithdrawProgress(string reason = "stale ticket")
         {
+            DropSupplements(reason);
             progress?.Reset();
             progress?.Dispose();
             progress = null;
@@ -139,7 +148,7 @@ internal static partial class Service
         {
             if (worker == null || TrackedToken == default || Published || revoked != null) return;
             revoked = detail;
-            WithdrawProgress();
+            WithdrawProgress(detail == "index unavailable" ? detail : "stale ticket");
             if (detail == "index unavailable") repository.CancelFill(worker.Id, TrackedToken);
             else repository.RejectRebuild();
             StopWorker(worker, 0);
@@ -211,6 +220,9 @@ internal static partial class Service
             ownerExitCode = null;
             handoffEntries = null;
             progressBatches = 0;
+            foregroundOffers = foregroundBatches = foregroundRejected = 0;
+            foregroundVerified = workerVerified = 0;
+            foregroundRejectReason = null;
             ClearSample();
             moving = 0;
             workerAt = validationAt = 0;
@@ -350,11 +362,18 @@ internal static partial class Service
                     Finish(repository, worker == null ? "owner timeout" : "worker timeout");
                     return;
                 }
+                if (SupplementSignal?.WaitOne(0) == true)
+                {
+                    ImportSupplements(repository);
+                    // A frame never advances the owner/worker barrier.
+                    // A simultaneous process exit is still signalled.
+                    return;
+                }
                 if (worker == null)
                 {
                     if (Signal is ProcessExit owner && !owner.WaitOne(0))
                     {
-                        if (HandoffSignal?.WaitOne(0) == true)
+                        if (handoff?.Staged?.WaitOne(0) == true)
                         {
                             ImportHandoff(repository);
                             if (handoffEntries is > 0) Verified(handoffEntries.Value, final: true);
@@ -476,6 +495,12 @@ internal static partial class Service
                 TriggerKind = triggerKind, TriggerPlan = triggerPlan, TriggerCommand = triggerCommand,
                 OwnerExitCode = ownerExitCode, WorkerExitCode = done ? WorkerExitCode() : null,
                 ProgressBatches = done && worker != null ? progressBatches : null,
+                WorkerVerified = done ? (int)Math.Min(int.MaxValue, workerVerified) : null,
+                ForegroundOffers = done ? foregroundOffers : null,
+                ForegroundBatches = done ? foregroundBatches : null,
+                ForegroundVerified = done ? (int)Math.Min(int.MaxValue, foregroundVerified) : null,
+                ForegroundRejected = done ? foregroundRejected : null,
+                ForegroundRejectReason = done ? foregroundRejectReason : null,
                 HandoffEntries = handoffEntries,
                 FirstVerifiedMs = firstVerifiedMs,
                 QueueMs = phase == "queued" ? null : queue,
@@ -496,7 +521,7 @@ internal static partial class Service
         private void Release(string? failure, Repository? repository = null, bool stopping = false)
         {
             CloseHandoff();
-            WithdrawProgress();
+            WithdrawProgress("rebuild ended");
             if (worker == null) ownerExitCode ??= (Signal as ProcessExit)?.ExitCode;
             Signal?.Dispose();
             Signal = null;

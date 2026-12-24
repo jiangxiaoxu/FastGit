@@ -22,7 +22,7 @@ struct fastgit_rebuild_batch {
 
 HANDLE fastgit_foreground_scan(uint64_t volume);
 HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum,
-			       struct fastgit_scan_budget *budget, int *workers);
+			       int native_limit, struct fastgit_scan_budget *budget, int *workers);
 void fastgit_end_foreground_scan(HANDLE reader);
 unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
 				   struct fastgit_rebuild_batch *batch, unsigned int pos);

@@ -361,10 +361,9 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 		fastgit_cache_release(&view);
 		goto native;
 	}
-	if (view.hit && !memcmp(view.token, no_ticket, sizeof(no_ticket))) {
-		/* A worker's verified subset is read-only. Keep the native
-		 * preload for all other slots and do not request a directory
-		 * view or publish from this command. */
+	if (view.hit && (view.supplement || !memcmp(view.token, no_ticket, sizeof(no_ticket)))) {
+		/* Never turn a preview into a directory or writer ticket. An
+		 * independent transfer can only contribute newly verified IDs. */
 		fastgit_rebuild_bypass = 1;
 		fastgit_active = fastgit_lfs_preview = 0;
 		trace2_data_intmax("fastgit", istate->repo, "rebuild_partial", 1);
@@ -379,7 +378,7 @@ static struct fastgit_listing *begin_scan(struct index_state *istate, int use_fs
 		(fastgit_rebuild_key || !scan->view.hit || !cfg->ignore_case);
 	scan->warm_fscache = use_fscache && !scan->use_fscache;
 	/* No leading-path result from before the ticket can certify a file. */
-	if (!fastgit_rebuild_bypass) {
+	if (!fastgit_rebuild_bypass || view.supplement) {
 		flush_fscache();
 		invalidate_lstat_cache();
 	}
@@ -606,10 +605,14 @@ HANDLE fastgit_foreground_scan(uint64_t volume)
 }
 
 HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum,
-			       struct fastgit_scan_budget *budget, int *workers)
+			       int native_limit, struct fastgit_scan_budget *budget, int *workers)
 {
 	uint64_t volume;
 
+	/* A contributor still has one private FSCache per worker. A wide
+	 * parent must not be enumerated more often just to stage a frame. */
+	if (scan && scan->view.supplement && scan->use_fscache)
+		*workers = min(*workers, native_limit);
 	/* Direct scans already have a filtered queue. With exact-name
 	 * FSCache the threads still cover the entire index, even on hits. */
 	if (!fastgit_rebuild_key && scan && scan->use_fscache &&
@@ -746,7 +749,7 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		}
 		scan = begin_scan(istate, use_fscache, untracked, flags);
 	}
-	if (scan && fastgit_rebuild_bypass && !scan->view.handoff) {
+	if (scan && fastgit_rebuild_bypass && !scan->view.handoff && !scan->view.supplement) {
 		*borrowed = scan;
 		if (fsm_settings__get_mode(istate->repo) <= FSMONITOR_MODE_DISABLED) {
 			direct = NULL;
@@ -775,6 +778,15 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		/* A directory helper will supply its own complete walk. */
 		scan->collect_pages = !untracked && is_fscache_enabled(".");
 	}
+	if (scan->view.supplement) {
+		/* Git enables FSCache on each preload worker even when the
+		 * caller has no cache to merge into (e.g. diff-files). Keep
+		 * that path instead of scheduling direct checks to extend a
+		 * preview. Only a later directory walk needs all-hit parents. */
+		scan->use_fscache = local_fscache;
+		scan->warm_fscache = warm_walk;
+		fastgit_note_preload_route(scan->use_fscache);
+	}
 	scan->view.fill.mode = scan->use_fscache ? FASTGIT_TRACKED_FSCACHE : FASTGIT_TRACKED_DIRECT;
 	scan->view.fill.pathspec_items = pathspec ? pathspec->nr : 0;
 	if (scan->use_fscache) {
@@ -786,12 +798,16 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		if (!scan->view.handoff)
 			prepare_relative_stat(scan);
 		if (scan->view.hit) {
-			/* Exact-name readers and directory workers use Git's
-			 * FSCache for misses. Never re-certify a borrowed hit. */
+			struct fastgit_lookup warm = { 0 };
+
+			/* Leave the first hit in each parent to Git when the
+			 * foreground still needs its listing. That lstat counts
+			 * as a check and cannot contribute a new proof. */
 			for (unsigned int i = 0; i < scan->nr; i++) {
 				struct cache_entry *ce = istate->cache[i];
 
-				if (regular_entry(ce) && clean_hit(scan, i, ce)) {
+				if (fastgit_borrow_clean(scan, i, ce, &warm)) {
+					scan->hits++;
 					ce_mark_uptodate(ce);
 					scan->entries[i].pos = UINT_MAX;
 				} else {
@@ -969,7 +985,7 @@ static void verify_preload_entry(struct fastgit_listing *scan, unsigned int pos,
 	if (query_relative(scan, lookup, ce, &info)) {
 		if (lookup->parent)
 			lookup->by_name++;
-	} else if (scan->view.handoff || scan->route.deferred ||
+	} else if (scan->view.handoff || scan->view.supplement || scan->route.deferred ||
 		   !query_by_name(scan, ce->name, &info)) {
 		/* An earlier local listing may have supplied a leading path.
 		 * Only a fresh non-reparsing lookup from the observed root
@@ -987,9 +1003,10 @@ void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 {
 	static const unsigned char zero[16];
 
-	if (!regular_entry(scan->index->cache[pos]) || !memcmp(id, zero, sizeof(zero)))
+	if (!regular_entry(scan->index->cache[pos]) || !memcmp(id, zero, sizeof(zero)) ||
+	    (scan->view.supplement && bit_set(scan, pos)))
 		return;
-	if (scan->view.handoff ||
+	if (scan->view.handoff || scan->view.supplement ||
 	    (scan->route.deferred && !bit_set(scan, pos) &&
 	     !fastgit_first_in_parent(scan->index->cache[pos], lookup))) {
 		/* On a dense partial hit, verify the first candidate per parent
@@ -1011,7 +1028,7 @@ void fastgit_finish_preload_worker(struct fastgit_listing *scan, unsigned int of
 {
 	struct fastgit_lookup lookup = { 0 };
 
-	if ((!scan->view.handoff && !scan->route.deferred) ||
+	if ((!scan->view.handoff && !scan->view.supplement && !scan->route.deferred) ||
 	    __atomic_add_fetch(&scan->finished_workers, 1, __ATOMIC_RELEASE) == workers)
 		return;
 	for (unsigned int i = offset; i < offset + count; i++) {
@@ -1181,7 +1198,7 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 	}
 
 	if (scan->use_fscache) {
-		if (scan->view.handoff || scan->route.deferred) {
+		if (scan->view.handoff || scan->view.supplement || scan->route.deferred) {
 			preloaded.native_entries = scan->index->cache;
 		} else if (!scan->view.hit || fastgit_rebuild_key) {
 			preloaded.index = scan->index;
@@ -1201,7 +1218,11 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 		/* Native preload is enabled only with FSMN disabled. */
 		if (!scan->use_fscache)
 			update_monitor(scan, scan->index->cache[entry->pos]);
-		if (has_id(entry) || bit_set(scan, entry->pos))
+		/* A rejected preview bit can still require a local check. Its
+		 * slot belongs to the original observer, never this transfer. */
+		if (scan->view.supplement ?
+		    has_id(entry) && !bit_set(scan, entry->pos) :
+		    has_id(entry) || bit_set(scan, entry->pos))
 			scan->entries[added++] = *entry;
 	}
 	if (scan->route.pending && sample_ns && nr_lstat) {
@@ -1294,8 +1315,9 @@ static unsigned int fit_frame(struct fastgit_listing *scan,
 	unsigned int removed = 0, skipped = 0;
 	unsigned char *bits = NULL;
 
-	/* Cold scans can only add entries. Later calls fill the rest. */
-	if (!scan->view.hit) {
+	/* Cold scans and supplements only add entries. Never export even
+	 * a skipped FSMonitor revocation under a preview transfer. */
+	if (!scan->view.hit || scan->view.supplement) {
 		scan->nr = nr;
 		return 0;
 	}
@@ -1365,10 +1387,11 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 		finish_traversal(scan, scan->fastgit_ns);
 		serial = NULL;
 	}
-	if (!fastgit_rebuild_bypass || scan->view.handoff) {
+	if (!fastgit_rebuild_bypass || scan->view.handoff || scan->view.supplement) {
 		unsigned char *bits = NULL;
 		unsigned int revoked;
 		int handoff = !!scan->view.handoff;
+		int supplement = scan->view.supplement;
 
 		fastgit_note_tracked(scan->hits, scan->checked);
 		trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
@@ -1378,7 +1401,7 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 		revoked = fit_frame(scan, &bits);
 		/* Even an empty frame closes the handoff or the helper's
 		 * final ticket. The helper may already have all clean bits. */
-		if (scan->nr || revoked || fastgit_rebuild_key || handoff) {
+		if (scan->nr || revoked || fastgit_rebuild_key || handoff || supplement) {
 			size_t len = st_mult(scan->nr, sizeof(*scan->entries));
 			size_t extra = bits ? scan->view.len : 0;
 			struct strbuf pages = STRBUF_INIT;
@@ -1404,10 +1427,11 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 			}
 			strbuf_release(&pages);
 
-			if (ok && scan->use_fscache && !handoff && !scan->route.deferred)
+			if (ok && scan->use_fscache && !handoff && !supplement && !scan->route.deferred)
 				memcpy(preloaded.token, scan->view.token, sizeof(preloaded.token));
 			trace2_data_intmax("fastgit", scan->index->repo,
-					   handoff ? "tracked/handoff" : "tracked/published",
+					   handoff ? "tracked/handoff" :
+					   supplement ? "tracked/supplement" : "tracked/published",
 					   ok ? scan->nr + revoked : 0);
 			if (extra)
 				trace2_data_intmax("fastgit", scan->index->repo,

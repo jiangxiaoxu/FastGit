@@ -97,11 +97,12 @@ internal sealed class TrackedCache
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
         IReadOnlyList<PathChange>? concurrent = null,
         ReadOnlySpan<byte> revoked = default, bool singleLink = true, bool win32Names = false,
-        bool progress = false)
+        bool progress = false, bool rebuilding = false, ReadOnlySpan<byte> borrowed = default)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
-        if (data.Length % RecordSize != 0 || progress && (data.IsEmpty || !revoked.IsEmpty))
+        if (data.Length % RecordSize != 0 || progress && (data.IsEmpty || !revoked.IsEmpty) ||
+            !borrowed.IsEmpty && (!progress || borrowed.Length != clean.Length))
             return false;
         if (!revoked.IsEmpty)
         {
@@ -115,6 +116,8 @@ internal sealed class TrackedCache
         {
             int position = ReadInt32LittleEndian(data[i..]);
             if (position <= previous || position >= ids.Length) return false;
+            if (!borrowed.IsEmpty && (borrowed[position >> 3] & (1 << (position & 7))) != 0)
+                return false;
             // Progress extends the preview with positive matches only.
             // A final revocation bitmap must be disjoint from the records.
             if (!revoked.IsEmpty && (revoked[position >> 3] & (1 << (position & 7))) != 0)
@@ -149,7 +152,15 @@ internal sealed class TrackedCache
         for (int i = 0; i < data.Length; i += RecordSize)
         {
             int position = ReadInt32LittleEndian(data[i..]);
-            if (Blocked(position) && ReadUInt128LittleEndian(data[(i + 4)..]) != 0) continue;
+            UInt128 id = ReadUInt128LittleEndian(data[(i + 4)..]);
+            if (id != 0 && Blocked(position)) continue;
+            // During a rebuild Drain revokes an ID before logging it in
+            // every live ticket. A current match for that very slot and
+            // ID is therefore newer than a conflicting ticket's change.
+            // Also keep the stronger spelling proof on a duplicate. A
+            // different slot for the same ID must still revoke both.
+            if (rebuilding && id != 0 && ids[position] == id &&
+                (win32Names || !Win32Only(position) || changedIds.Contains(id))) continue;
             Clear(position);
         }
 
@@ -161,7 +172,8 @@ internal sealed class TrackedCache
         {
             int position = ReadInt32LittleEndian(data[i..]);
             UInt128 id = ReadUInt128LittleEndian(data[(i + 4)..]);
-            if (id == 0 || Blocked(position) || collisions?.Contains(id) == true) continue;
+            if (id == 0 || Blocked(position) || collisions?.Contains(id) == true ||
+                rebuilding && ids[position] == id) continue;
             // Moving a directory need not change any child ID. A short
             // index prefix cannot match a notification for the long name.
             var name = index.Entries[position].Path;

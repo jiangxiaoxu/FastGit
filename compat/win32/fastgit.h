@@ -129,6 +129,8 @@ struct fastgit_view {
 	enum fastgit_cache_kind kind;
 	int hit;
 	int refs;
+	/* A preview with an independent, already armed stats-only transfer. */
+	int supplement;
 	uint64_t volume;
 	unsigned char token[16];
 	const char *root;

@@ -151,9 +151,9 @@ internal static unsafe partial class NativeClient
             if (cache?.Code == CacheHeader.Rebuilding)
             {
                 activityTag = receivedTicket ? cache.Job with { Phase = ForegroundSamples.Phase.Transition } : cache.Job;
-                // Only this job's triggering Git can contribute. The gate
-                // is borrowed until CachePublish, never a hit or a buffer
-                // to free. A late reader keeps the normal bypass behavior.
+                // Only the trigger can start before the watch is armed.
+                // Its gate is borrowed until CachePublish, never a hit
+                // or a buffer to free.
                 if (offer && activityTag.Phase == ForegroundSamples.Phase.Trigger &&
                     activityTag.Owner == Environment.ProcessId && request.Version.Id.Volume == endpoint.Volume &&
                     TrackedHandoff.Open(request, activityTag) is { } transfer)
@@ -188,6 +188,22 @@ internal static unsafe partial class NativeClient
             WriteUInt64LittleEndian(output[40..], endpoint.Volume);
             receivedTicket = true;
             if (cache.Sample) activityTag = cache.Job;
+            // A later reader gets the ordinary read-only preview. Only
+            // a mapping already armed for this exact request allows Git
+            // to return independent positive checks of the missing bits.
+            if (offer && cache.Hit && cache.Token == default && cache.Job.Phase == ForegroundSamples.Phase.Bypass &&
+                request.Version.Id.Volume == endpoint.Volume && TrackedHandoff.CanSupplement(request))
+            {
+                int missing = request.Version.Entries;
+                foreach (byte bits in cache.Data) missing -= System.Numerics.BitOperations.PopCount(bits);
+                if (TrackedHandoff.Supplement(endpoint.Name, request.Handoff, cache.Job.Id,
+                    Environment.ProcessId, missing, client: true) is { } contribution)
+                {
+                    handoff = contribution;
+                    contribution.Id.TryWriteBytes(output);
+                    return 4;
+                }
+            }
             return cache.Sample ? 2 : 1;
         }
         catch (Exception)
@@ -217,7 +233,7 @@ internal static unsafe partial class NativeClient
                 var pages = extra == null || (uint)extraLength > CacheProtocol.DataLimit
                     ? default : new ReadOnlySpan<byte>(extra, extraLength);
                 using (transfer)
-                    return transfer.Stage(new(data, length), pages) ? 1 : 0;
+                    return (!transfer.IsSupplement || extraLength == 0) && transfer.Stage(new(data, length), pages) ? 1 : 0;
             }
             if ((uint)extraLength > CacheProtocol.ExtraLimit || extra == null && extraLength != 0) return 0;
             using var body = new BorrowedBuffer(data, length);

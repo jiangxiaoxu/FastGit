@@ -275,7 +275,7 @@ void preload_index(struct index_state *index,
 	if (threads > 1 && (scan || fastgit_rebuild_bypass) &&
 	    (!pathspec || !pathspec->nr) && entries >= 2 * THREAD_COST)
 		reader = fastgit_parallel_preload(scan ? scan : borrowed, 2 * THREAD_COST,
-						 &budget, &threads);
+						 MAX_PARALLEL, &budget, &threads);
 	if (scan)
 		trace2_data_intmax("fastgit", index->repo, "tracked/workers", threads);
 #endif

@@ -810,7 +810,7 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	if (command_client) {
 		activity.begin_ns += getnanotime() - start;
 		fastgit_command_exit = finish_activity;
-		if (result == 2)
+		if (result == 2 || result == 4)
 			sample_requested = 1;
 	}
 	if (result == -2 && fastgit_rebuild_key && kind == FASTGIT_TRACKED) {
@@ -819,8 +819,9 @@ static int read_view(struct repository *repo, const struct index_version *v,
 		bypass_rebuild(repo, result == -3);
 	}
 	view->handoff = NULL;
+	view->supplement = result == 4;
 	if (result == 3) {
-		/* Only the triggering reader can stage evidence. The pointer
+		/* Only the triggering reader needs a startup gate. The pointer
 		 * belongs to the client's mapping, never to cache_free(). */
 		if (kind != FASTGIT_TRACKED || !(flags & FASTGIT_ALLOW_HANDOFF) ||
 		    fastgit_rebuild_key)
@@ -832,6 +833,16 @@ static int read_view(struct repository *repo, const struct index_version *v,
 			goto done;
 		view->handoff = (const uint32_t *)reply.block;
 		reply.block = NULL;
+	} else if (view->supplement) {
+		/* This reader owns a bitmap, not the mapping. Only a whole-tree
+		 * reader may return its new proofs under the separate nonce. */
+		if (kind != FASTGIT_TRACKED || fastgit_rebuild_key || !command_reader ||
+		    !(flags & FASTGIT_ALLOW_HANDOFF) || !(flags & FASTGIT_ALLOW_PROGRESS) ||
+		    reply.hit != 1 || reply.len <= 0 || reply.dirty_len ||
+		    !memcmp(reply.token, no_ticket, sizeof(no_ticket))) {
+			cache_free(reply.block);
+			goto done;
+		}
 	} else if (result != 1 && result != 2) {
 		goto done;
 	}
@@ -906,7 +917,8 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 	fill->client_ns = getnanotime() - view->client_start;
 	trace2_region_enter("fastgit", phase, NULL);
 	accepted = 0;
-	if ((!fastgit_rebuild_bypass || view->handoff) && len <= INT_MAX && extra_len <= INT_MAX) {
+	if ((!fastgit_rebuild_bypass || view->handoff || view->supplement) &&
+	    len <= INT_MAX && extra_len <= INT_MAX) {
 		uint64_t start = getnanotime();
 		int result = cache_publish(view->root, view->token, data, len,
 					   extra, extra_len, fill);

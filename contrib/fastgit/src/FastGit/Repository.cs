@@ -34,8 +34,27 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         return Convert.ToHexString(primary);
     }
 
-    // The only foreground operation allowed to read a verified preview.
-    // It cannot attach a watch, reread an index, start a fill, or publish.
+    // Either reader can consume the index notification before the
+    // background collector. Only an actual replacement or lost ticket
+    // cancels the worker. An owner is always free to finish its command.
+    private bool IndexReplaced() => layout != null && FileIdentity.At(layout.IndexPath) is { } current &&
+        current != version.Id;
+
+    private bool PreviewIndex(Service.Rebuild job, RepositoryLayout target, bool publishing = false)
+    {
+        // A recovered directory boundary also marks the index for a
+        // reread. An off-pipe import can verify it just like a worker
+        // publication. Never charge that read to a foreground preview.
+        if (publishing && checkIndex ? ReadIndex(target, version, out _) : CurrentIndex(target)) return true;
+        if (job.Pid is not int worker) job.WithdrawProgress("index unavailable");
+        else if (!job.Published && (!fills.Owns(worker, job.TrackedToken) || checkIndex && IndexReplaced()))
+            job.RevokeTracked(this, "index unavailable");
+        return false;
+    }
+
+    // A preview cannot install a watch, reread an index or receive a pipe
+    // publication ticket. A parallel reader can offer independent checks
+    // under a new, service-owned observation window.
     internal CacheReply? BorrowProgress(int pid, CacheRequest request)
     {
         if (pid <= 0 || request.Kind != CacheKind.Tracked || request.Root != root ||
@@ -43,24 +62,20 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             watch is not { HasJournal: true } ||
             layout == null || request.GitDir != layout.GitDir || request.CommonDir != layout.CommonDir ||
             request.IndexPath != layout.IndexPath || version.Id.Volume != watch.RootIdentity.Volume ||
-            tracked is not { Count: > 0 } || statKey != PrimaryKey(request)) return null;
+            tracked is not { Count: > 0 } || statKey is not { } key || key != PrimaryKey(request)) return null;
         // The owner has already surrendered its one-shot ticket. Once
         // the helper starts, only its own live ticket or final publication
         // can support another preview.
         int? worker = job.Pid;
         if (worker == null && !job.OwnerPreview) return null;
-        // A reader can race the background collector and consume the
-        // replacement notification itself. A late request for a different
-        // generation alone is never a reason to cancel the live scan.
-        bool Replaced() => FileIdentity.At(layout.IndexPath) is { } current && current != version.Id;
         try
         {
             if (request.Version != version || checkIndex)
             {
-                if (!job.Published && Replaced())
+                if (!job.Published && IndexReplaced())
                 {
                     if (worker != null) job.RevokeTracked(this, "index unavailable");
-                    else job.WithdrawProgress();
+                    else job.WithdrawProgress("index unavailable");
                 }
                 return null;
             }
@@ -72,26 +87,60 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 job.RevokeTracked(this, "ticket invalidated");
                 return null;
             }
-            if (!drained) return null;
-            if (!CurrentIndex(layout))
-            {
-                if (worker == null) job.WithdrawProgress();
-                else if (!job.Published && (!fills.Owns(worker.Value, job.TrackedToken) ||
-                         checkIndex && Replaced()))
-                    job.RevokeTracked(this, "index unavailable");
-                return null;
-            }
-            if (!job.StableRoot()) return null;
+            if (!drained || !PreviewIndex(job, layout) || !job.StableRoot()) return null;
             if (request.Key[11] != 1) tracked.RequireGitSpelling();
             if (tracked.Count == 0) return null;
+            var bitmap = tracked.Bitmap();
+            job.OfferSupplement(fills, pid, request, key, bitmap, version.Entries - tracked.Count);
             trackedHits++;
-            return new(default, true, watch.VolumeFormat == "ReFS", tracked.Bitmap(), [], Job: job.Job);
+            return new(default, true, watch.VolumeFormat == "ReFS", bitmap, [], Job: job.Job);
         }
         catch (Exception e) when (Unavailable(e))
         {
             Reset("cache read unavailable");
             job.RevokeTracked(this, "ticket invalidated");
             return null;
+        }
+    }
+
+    // A supplement extends only the preview that issued it. The worker
+    // retains its own ticket and its entire (usually longer) history.
+    internal string? ImportSupplement(int pid, Guid token, IndexVersion original,
+        byte[] borrowed, byte[] data, out int added)
+    {
+        added = 0;
+        if (rebuild is not { Active: true, Published: false, Readable: true, Expired: false } job ||
+            job.Pid == null && !job.OwnerPreview || !fills.Owns(pid, token)) return "stale ticket";
+        try
+        {
+            if (!job.StableRoot()) return "root changed";
+            if (watch is not { HasJournal: true } || layout == null || tracked == null ||
+                version.Id.Volume != watch.RootIdentity.Volume || !Drain(WatchRead.Publish, pid))
+            {
+                job.RevokeTracked(this, "ticket invalidated");
+                return "watch unavailable";
+            }
+            if (version != original || !PreviewIndex(job, layout, publishing: true)) return "index unavailable";
+            if (job.Pid is int worker && !fills.Owns(worker, job.TrackedToken))
+            {
+                job.RevokeTracked(this, "ticket invalidated");
+                return "stale ticket";
+            }
+            if (!job.StableRoot()) return "root changed";
+            if (fills.Take(pid, token, out var changed, out var delta) is not
+                { Kind: CacheKind.Tracked, Hit: true, Preload: false } ticket || ticket.Key != statKey)
+                return "stale ticket";
+            int before = tracked.Count;
+            if (!tracked.Apply(data, changed, delta, win32Names: ticket.Win32Names, progress: true,
+                rebuilding: true, borrowed: borrowed)) return "invalid records";
+            added = Math.Max(0, tracked.Count - before);
+            return null;
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            Reset("cache fill unavailable");
+            job.RevokeTracked(this, "ticket invalidated");
+            return "watch unavailable";
         }
     }
 
@@ -451,14 +500,15 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             if (ticket.Kind == CacheKind.Tracked)
             {
                 reason = "tracked data rejected";
+                int before = tracked?.Count ?? 0;
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
                     (extra.Length == 0 ? data.Length == 0 && !worker : !ticket.Hit) ||
                     !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload,
-                        win32Names: ticket.Win32Names, progress: progress))
+                        win32Names: ticket.Win32Names, progress: progress, rebuilding: worker))
                     return false;
-                if (worker && version.Id.Volume == watch!.RootIdentity.Volume)
-                    rebuild!.Verified(tracked.Count, final: !progress);
+                if (worker) rebuild!.WorkerApplied(before, tracked.Count, final: !progress,
+                    preview: version.Id.Volume == watch!.RootIdentity.Volume);
                 if (progress)
                 {
                     // Intermediate batches authorize no directory handoff

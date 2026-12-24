@@ -39,6 +39,7 @@ $cases = [ordered]@{
 	Listings            = 'status',  $exe
 	AdaptiveScans       = 'status',  $pair
 	ScopedDirectoryWatch = 'status', $pair
+	RebuildSharing      = 'service', $pair
 	WarmStatus          = 'status',  $exe
 	PortableLockScope   = 'locks',   $pair
 	PortableIndexQueue  = 'locks',   $pair

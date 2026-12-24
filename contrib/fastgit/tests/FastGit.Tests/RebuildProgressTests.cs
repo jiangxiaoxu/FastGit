@@ -22,6 +22,153 @@ public sealed class RebuildProgressTests
     }
 
     [Theory]
+    [InlineData("clean", 2, null)]
+    [InlineData("recheck", 2, null)]
+    [InlineData("write", 1, null)]
+    [InlineData("borrowed", 1, "invalid records")]
+    [InlineData("zero ID", 1, "invalid records")]
+    [InlineData("empty", 1, "no records")]
+    [InlineData("index", 1, "index unavailable")]
+    [InlineData("cancel", 0, "rebuild ended")]
+    public void SupplementsReturnOnlyIndependentChecksToTheIssuingPreview(string change, int clean,
+        string? reason) => WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            string name = Guid.NewGuid().ToString("N");
+            int pid = Environment.ProcessId;
+            var events = new List<ActivityEntry>();
+            var owner = Offer(view, out var records);
+            using var job = new Service.Rebuild(name, log: events.Add);
+            using var repo = new Repository(view.Root, rebuild: job);
+            StartPreview(repo, job, owner, records);
+
+            var reader = owner with { Handoff = Guid.NewGuid(), Command = 3 };
+            var preview = repo.BorrowProgress(pid, reader)!;
+            Assert.Equal(new byte[] { 1 }, preview.Data);
+            Assert.Equal(default, preview.Token);
+            Assert.Null(TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid + 1, 1, client: true));
+            Assert.Null(TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id + 1, pid, 1, client: true));
+            using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+            byte[] missing = records[20..];
+            Assert.False(frame.Stage(records)); // Only one position was missing.
+            Assert.False(frame.Stage(missing, [1, 0, 0, 0, 7]));
+            Assert.False(repo.Publish(pid, frame.Id, missing, []));
+            if (change == "cancel")
+            {
+                repo.Execute(new(view.Root, ["cache", "invalidate"]));
+                Assert.False(frame.Stage(missing));
+            }
+            else
+            {
+                if (change == "write") File.WriteAllText(Path.Combine(view.Root, "b"), "edited");
+                if (change == "recheck")
+                {
+                    // ReFS recovered a subtree boundary but requires the
+                    // index to be verified again. Borrowing stays passive.
+                    repo.ApplyChanges(new(true, true, []));
+                    Assert.Null(repo.BorrowProgress(pid, reader with { Handoff = default }));
+                }
+                if (change == "index")
+                {
+                    File.Copy(view.IndexPath, view.IndexPath + ".lock");
+                    File.Move(view.IndexPath + ".lock", view.IndexPath, true);
+                }
+                if (change == "zero ID") missing.AsSpan(4).Clear();
+                if (change == "borrowed") missing = records[..20];
+                if (change == "empty") missing = [];
+                Assert.True(frame.Stage(missing));
+                Assert.True(job.HandoffSignal!.WaitOne(0));
+                job.Advance(repo);
+                Assert.False(frame.Stage(missing));
+                Assert.Equal(change != "index", job.OwnerPreview);
+                Assert.False(job.Published);
+                Assert.Null(job.Pid);
+                Assert.Null(repo.WriterHints(view.IndexPath, pid));
+                if (change is "clean" or "recheck")
+                    Assert.Equal(new byte[] { 3 }, repo.BorrowProgress(pid, reader with { Handoff = default })!.Data);
+                job.Cancel();
+            }
+            Assert.Null(job.HandoffSignal);
+            Assert.Equal(clean, repo.RebuildState.Clean);
+            Assert.Equal(0, repo.RebuildState.Views);
+            var done = events[^1];
+            Assert.Equal(1, done.ForegroundOffers);
+            Assert.Equal(reason == null ? 1 : 0, done.ForegroundBatches);
+            Assert.Equal(clean == 2 ? 1 : 0, done.ForegroundVerified);
+            Assert.Equal(reason == null ? 0 : 1, done.ForegroundRejected);
+            Assert.Equal(reason, done.ForegroundRejectReason);
+            Assert.Equal(0, done.WorkerVerified);
+        }, twoEntries: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OverlappingReadersKeepSeparateHistoriesAndShareOneWakeup(bool together) =>
+        WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            string name = Guid.NewGuid().ToString("N");
+            int pid = Environment.ProcessId;
+            var events = new List<ActivityEntry>();
+            var owner = Offer(view, out var records);
+            using var job = new Service.Rebuild(name, log: events.Add);
+            using var repo = new Repository(view.Root, rebuild: job);
+            StartPreview(repo, job, owner, records);
+            Assert.Null(Borrow(command: 6)); // update-index is never a contributor.
+            using var older = Borrow()!;
+            repo.ApplyChanges(new(false, false, [new("b", ChangeKind.Modified)]));
+            using var newer = Borrow()!;
+            Assert.True(newer.Stage(records.AsSpan(20)));
+            // Model an exit after committing the frame but before Set.
+            // Even a read that finds both slots occupied can recover it.
+            newer.Staged!.Reset();
+            Assert.False(job.HandoffSignal!.WaitOne(0));
+            Assert.Null(Borrow());
+            Assert.True(job.HandoffSignal!.WaitOne(0));
+            if (!together)
+            {
+                job.Advance(repo);
+                Assert.Equal(2, repo.RebuildState.Clean);
+                Assert.False(job.HandoffSignal!.WaitOne(0));
+            }
+            Assert.True(older.Stage(records.AsSpan(20)));
+            job.Advance(repo);
+            Assert.Equal(2, repo.RebuildState.Clean);
+            Assert.Null(job.HandoffSignal);
+            Assert.True(job.OwnerPreview);
+            Assert.Null(repo.WriterHints(view.IndexPath, pid));
+            job.Cancel();
+            var done = events[^1];
+            Assert.Equal(3, done.ForegroundOffers);
+            Assert.Equal(2, done.ForegroundBatches);
+            Assert.Equal(1, done.ForegroundVerified);
+            Assert.Equal(1, done.ForegroundRejected);
+            Assert.Equal("capacity", done.ForegroundRejectReason);
+
+            TrackedHandoff? Borrow(int command = 1)
+            {
+                var reader = owner with { Handoff = Guid.NewGuid(), Command = command };
+                var result = repo.BorrowProgress(pid, reader)!;
+                Assert.Equal(default, result.Token);
+                Assert.Equal(new byte[] { 1 }, result.Data);
+                return TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true);
+            }
+        }, twoEntries: true);
+
+    private static void StartPreview(Repository repo, Service.Rebuild job, CacheRequest owner, byte[] records)
+    {
+        Assert.Same(CacheReply.Rebuilding, repo.Begin(Environment.ProcessId, owner));
+        using var trigger = TrackedHandoff.Open(owner, job.Job)!;
+        job.WatchTrigger(repo, FileIdentity.At(owner.Root)!.Value);
+        Assert.True(trigger.Stage(records.AsSpan(0, 20)));
+        job.Advance(repo);
+        Assert.True(job.OwnerPreview);
+        Assert.Equal(1, repo.RebuildState.Clean);
+    }
+
+    [Theory]
     [InlineData("normal")]
     [InlineData("write")]
     [InlineData("replace")]
