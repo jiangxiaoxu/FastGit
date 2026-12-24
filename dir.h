@@ -191,6 +191,10 @@ struct untracked_cache_dir {
 	/* all data except 'dirs' in this struct are good */
 	unsigned int valid : 1;
 	unsigned int recurse : 1;
+	/* Visited by Git after the last gap in FSMonitor history. */
+	unsigned int fsmonitor_checked : 1;
+	/* An optional case-folded lookup follows the sorted children in dirs. */
+	unsigned int folded_dirs : 1;
 #ifdef WITH_FASTGIT
 	/* The persisted UNTR subtree matches the last writable walk. */
 	unsigned int fastgit_verified : 1;
@@ -221,6 +225,9 @@ struct untracked_cache {
 	int dir_opened;
 	/* fsmonitor invalidation data */
 	unsigned int use_fsmonitor : 1;
+	/* Old directory records are not covered by the new token. */
+	unsigned int fsmonitor_gap : 1;
+	unsigned int fsmonitor_has_checks : 1;
 };
 
 /**
@@ -368,6 +375,8 @@ struct dir_struct {
 		/* Stats about the traversal */
 		unsigned visited_paths;
 		unsigned visited_directories;
+		unsigned skipped_file_lookups;
+		unsigned reused_untracked_dirs;
 #ifdef WITH_FASTGIT
 		struct fastgit_directory *fastgit;
 		struct fscache *fastgit_listing_prefetch;
@@ -378,6 +387,10 @@ struct dir_struct {
 		int fastgit_use_untracked, fastgit_native_untracked;
 		unsigned int fastgit_untracked_nodes;
 		unsigned int fastgit_leaf_candidates, fastgit_leaf_hits;
+		unsigned int fastgit_reused_directory_lookups;
+		unsigned int fastgit_reopen_root, fastgit_reopen_walk;
+		unsigned int fastgit_reopen_times, fastgit_reopen_names;
+		uint64_t fastgit_reopen_rules_ns, fastgit_reopen_open_ns;
 		uint64_t fastgit_untracked_ns;
 #endif
 	} internal;
@@ -399,6 +412,7 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 			   struct fastgit_fill *fallback);
 void fastgit_finish_directory(struct dir_struct *dir, int restored, struct fastgit_fill *fallback);
 int fastgit_directory_refreshing(struct dir_struct *dir);
+void fastgit_prefetch_leaf_parents(struct dir_struct *dir);
 DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len);
 int fastgit_missing_exclude(const char *path, int baselen);
 int fastgit_may_visit(const char *path, int len, const struct pathspec *ps);
@@ -655,20 +669,16 @@ static inline int dir_path_match(struct index_state *istate,
 int cmp_dir_entry(const void *p1, const void *p2);
 int check_dir_entry_contains(const struct dir_entry *out, const struct dir_entry *in);
 
-void untracked_cache_invalidate_path(struct index_state *, const char *, int safe_path);
-/*
- * Invalidate the untracked-cache for this path, but first strip
- * off a trailing slash, if present.
- */
-void untracked_cache_invalidate_trimmed_path(struct index_state *,
-					     const char *path,
-					     int safe_path);
+void untracked_cache_invalidate_path(struct index_state *, const char *path);
+void untracked_cache_invalidate_monitor_path(struct index_state *, const char *path);
 void untracked_cache_remove_from_index(struct index_state *, const char *);
 void untracked_cache_add_to_index(struct index_state *, const char *);
+void untracked_cache_fsmonitor_gap(struct untracked_cache *uc);
 
 void free_untracked_cache(struct untracked_cache *);
 struct untracked_cache *read_untracked_extension(const void *data, unsigned long sz);
-void write_untracked_extension(struct strbuf *out, struct untracked_cache *untracked);
+void write_untracked_extension(struct strbuf *out, struct index_state *istate,
+			       int write_fsmonitor);
 void add_untracked_cache(struct index_state *istate);
 int should_write_untracked_cache(struct index_state *istate);
 void remove_untracked_cache(struct index_state *istate);

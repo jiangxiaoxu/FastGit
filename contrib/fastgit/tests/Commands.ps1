@@ -256,10 +256,12 @@ function Assert-RebuildTrace([string]$Path) {
                 ([long]$event.value -lt 512 -or [long]$event.value -gt $candidates))) {
             throw "Invalid directory prefetch plan in $Path. $line"
         }
-        # A monitored prefetch is private to this Git. It is not a
-        # daemon hit, subtree restore or publication.
+        # Monitored prefetch and UNTR checks also run inside a private
+        # walk. Keep daemon hits, subtree restores and publications out.
         if (($event.key -ceq 'directory/fallback' -and $event.value -eq 10) -or
-            ($event.key -cmatch '^directory/(hooks_us|prepare_us|prefetched|prefetch_[a-z_]+)$' -and
+            (($event.key -cmatch '^directory/(hooks_us|prepare_us|prefetched|prefetch_[a-z_]+)$' -or
+              $event.key -cmatch '^directory/(reused_directory_lookups|inline_leaves)$' -or
+              $event.key -cmatch '^directory/reopen_(root|walk|times|names|open_us|rules_us)$') -and
              [long]$event.value -ge 0)) { continue }
         if ($event.key -cmatch '^tracked/(workers|by_parent|by_name|fscache|hits|checked|handoff|handoff_listings|handoff_listing_bytes|git_us|fastgit_client_us)$') {
             if ([long]$event.value -lt 0 -or $tracked.ContainsKey($Matches[1])) {

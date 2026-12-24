@@ -23,6 +23,250 @@ function Invoke-Native([string[]]$Command) {
     Invoke-Program $Git $Command -Environment @{ FASTGIT_BYPASS = '1' }
 }
 
+function Test-MonitorGap([string]$Repo) {
+    $dir = "$repo/dir/sub"
+    $peer = "$repo/dir/peer"
+    $timed = "$repo/dir/stamp"
+    $index = "$repo/.git/index"
+    $requests = "$repo/.git/queries"
+    function Read-GapStatus([string[]]$Query, [string]$Stage) {
+        $initial = [IO.File]::ReadAllBytes($index)
+        $stamp = [IO.File]::GetLastWriteTimeUtc($index)
+        $cached = Invoke-Native (@('--no-optional-locks') + $Query)
+        Assert-ListingIndex "cached $Stage read"
+        $calls = [IO.File]::ReadAllLines($requests)
+        if ($calls.Count -ne 2 -or $calls[0] -cne "${Stage}:before" -or $calls[1] -cnotlike 'read:*' -or
+            ($Stage -in 'all','nested','cone','rule-add','rule-gap' -and $calls[1] -cne 'read:after')) {
+            throw "Missing monitor gap or subsequent empty reply. $calls"
+        }
+        $disk = Invoke-Native ($scan + $Query)
+        Assert-ListingIndex "uncached $Stage read"
+        Assert-ProgramEqual $cached $disk "stock Git after $Stage monitor gap"
+        $disk
+    }
+
+    [void][IO.Directory]::CreateDirectory($repo)
+    $null = Invoke-Native @('init', '-q', '-b', 'main')
+    foreach ($parent in $dir, $peer, $timed) {
+        [void][IO.Directory]::CreateDirectory($parent)
+        [IO.File]::WriteAllText("$parent/tracked", 'base')
+        [IO.File]::SetLastWriteTimeUtc("$parent/tracked", $old)
+    }
+    $null = Invoke-Native @('add', '--', 'dir')
+    [IO.File]::AppendAllLines("$repo/.git/config", [string[]]@('[core]', 'fsmonitor = .git/gap',
+        'fsmonitorHookVersion = 2', 'untrackedCache = true', 'fscache = true'))
+    $hook = @'
+#!/bin/sh
+test "$1" = 2 || exit 2
+printf '%s:%s\n' "${FASTGIT_TEST_GAP:-read}" "$2" >>.git/queries || exit 3
+case "$FASTGIT_TEST_GAP" in
+  all|nested|rule-gap) printf 'after\0/\0' ;;
+  cone) printf 'after\0outside/\0dir/ALIAS/\0dir/Blocked\0wasfile/\0dir/peer/embedded/.git\0dir/stamp/project/.git/HEAD\0cone-marker\0' ;;
+  rule-add) printf 'after\0.gitignore\0marker\0' ;;
+  normal) exit 1 ;;
+  handoff)
+    test "$2" = before || exit 4
+    printf 'source\0'
+    printf 'new' >dir/sub/probe-late || exit 5 ;;
+  *) printf 'before\0' ;;
+esac
+'@
+    [IO.File]::WriteAllText("$repo/.git/gap", $hook.Replace("`r", '') + "`n")
+    foreach ($mode in 'all', 'normal') {
+        # Match the configured display mode so both readers can use the saved UNTR.
+        $query = '-c', "status.showUntrackedFiles=$mode", 'status', '--porcelain=v1', '-z'
+        $leaf, $name, $shown = if ($mode -eq 'all') {
+            $dir, 'probe-old', 'dir/sub/probe-old'
+        } else {
+            "$dir/fold/deep", 'probe-last', 'dir/sub/fold/'
+        }
+        [void][IO.Directory]::CreateDirectory($leaf)
+        [IO.File]::WriteAllText("$leaf/$name", 'untracked')
+        [IO.Directory]::SetLastWriteTimeUtc($leaf, $old)
+        $warm = Invoke-Native $query
+        if (!$utf8.GetString($warm.Stdout).Contains("?? $shown`0") -or
+            ![Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($index)).Contains("$name`0")) {
+            throw "Git did not cache $shown in $mode mode"
+        }
+
+        # Adding a root file invalidates the root but leaves cached descendants.
+        if ($mode -eq 'all') { [IO.File]::Move("$leaf/$name", "$leaf/probe-new") }
+        else { [IO.File]::Delete("$leaf/$name") }
+        [IO.Directory]::SetLastWriteTimeUtc($leaf, $old.AddMinutes(1))
+        [IO.File]::WriteAllText("$repo/other-$mode", 'stage')
+        [IO.File]::WriteAllText($requests, '')
+        $null = Invoke-Program $client @('add', '--', "other-$mode") -Environment @{ FASTGIT_TEST_GAP = $mode }
+        $disk = Read-GapStatus $query $mode
+        $records = $utf8.GetString($disk.Stdout)
+        if (!$records.Contains("A  other-$mode`0") -or !$records.Contains("?? dir/sub/probe-new`0") -or
+            $records.Contains("?? $shown`0")) { throw "Unexpected $mode status after add. $records" }
+    }
+
+    # Moving .git affects two decisions below unchanged parents. The receiving
+    # directory is empty, with no previously reported name to force a reread.
+    $query = '-c','status.showUntrackedFiles=all','status','--porcelain=v1','-z'
+    $null = Invoke-Native @('init','-q','--template=','-b','main','dir/sub/fold')
+    [IO.File]::WriteAllText("$dir/fold/item", 'item')
+    [void][IO.Directory]::CreateDirectory("$peer/embedded")
+    $leftTime = [IO.Directory]::GetLastWriteTimeUtc($dir)
+    $rightTime = [IO.Directory]::GetLastWriteTimeUtc($peer)
+    [IO.Directory]::SetLastWriteTimeUtc($timed, $old)
+    $warm = Invoke-Native $query
+    $saved = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($index))
+    $untracked = $saved.IndexOf('UNTR', [StringComparison]::Ordinal)
+    if (!$utf8.GetString($warm.Stdout).Contains("?? dir/sub/fold/`0") -or
+        !$saved.Contains("fold/`0") -or !$saved.Contains("embedded`0") -or
+        $untracked -lt 0 -or !$saved.Substring($untracked).Contains("stamp`0")) {
+        throw 'Expected a nested repository and both empty leaves in UNTR'
+    }
+    # Keep the parents outside Git's same-second racy window without waiting
+    # or changing their native LastWriteTime and ChangeTime.
+    [IO.File]::SetLastWriteTimeUtc($index, [IO.File]::GetLastWriteTimeUtc($index).AddSeconds(2))
+    [IO.Directory]::Move("$dir/fold/.git", "$peer/embedded/.git")
+    if ([IO.Directory]::GetLastWriteTimeUtc($dir) -ne $leftTime -or
+        [IO.Directory]::GetLastWriteTimeUtc($peer) -ne $rightTime) {
+        throw 'Moving .git changed a parent timestamp'
+    }
+    # A separate, previously empty UNTR leaf gains a child but keeps the
+    # same LastWriteTime and CreationTime as its index record.
+    [IO.File]::WriteAllText("$timed/appeared", 'new')
+    if ([IO.Directory]::GetLastWriteTimeUtc($timed) -eq $old) { throw 'Expected a directory time change' }
+    [IO.Directory]::SetLastWriteTimeUtc($timed, $old)
+    if ([IO.Directory]::GetLastWriteTimeUtc($timed) -ne $old) { throw 'Could not restore directory time' }
+    [IO.File]::WriteAllText($requests, '')
+    $walk = Invoke-Program $client $query -Environment @{ FASTGIT_BYPASS = '1'; FASTGIT_TEST_GAP = 'nested' }
+    $disk = Read-GapStatus $query 'nested'
+    Assert-ProgramEqual $walk $disk 'nested repository move and restored directory time during monitor gap'
+    $records = $utf8.GetString($disk.Stdout)
+    if (!$records.Contains("?? dir/sub/fold/item`0") -or !$records.Contains("?? dir/peer/embedded/`0") -or
+        $records.Contains("?? dir/sub/fold/`0") -or !$records.Contains("?? dir/stamp/appeared`0")) {
+        throw "Unexpected status after nested move and restored time. $records"
+    }
+
+    # A tracked rule changes without changing the file size or the times
+    # Git compares. First advance the token with an unrelated add, then
+    # repeat with a full monitor reset and an actual directory walk.
+    $setup = '-c','core.fsmonitor=false','-c','core.untrackedCache=false',
+        '-c','user.name=Test','-c','user.email=test@example.invalid'
+    [void][IO.Directory]::CreateDirectory("$repo/outside")
+    [IO.File]::WriteAllText("$repo/outside/hidden", 'base')
+    [IO.File]::WriteAllText("$repo/outside/masked", 'untracked')
+    # No tracked path can supply the spelling of this directory. Give
+    # it enough siblings to exercise the wide-directory lookup as well.
+    foreach ($name in @('alias') + (1..13)) {
+        [void][IO.Directory]::CreateDirectory("$repo/dir/$name")
+    }
+    [IO.File]::WriteAllText("$repo/dir/alias/old-alias", 'untracked')
+    [void][IO.Directory]::CreateDirectory("$timed/project")
+    [IO.File]::WriteAllText("$timed/project/draft", 'untracked')
+    $blocked = "$repo/dir/Blocked"
+    [IO.File]::WriteAllText($blocked, 'tracked')
+    $replaced = "$repo/WasFile"
+    [IO.File]::WriteAllText($replaced, 'tracked')
+    [IO.File]::SetLastWriteTimeUtc($replaced, $old)
+    [IO.File]::AppendAllLines("$repo/.git/config", [string[]]@('[core]', 'autocrlf = false', 'ignoreCase = true'))
+    $rules = "$repo/.gitignore"
+    [IO.File]::WriteAllText($rules, "masked`n")
+    [IO.File]::SetLastWriteTimeUtc($rules, $old)
+    $null = Invoke-Native ($setup + @('add','--','.gitignore','outside/hidden','dir/Blocked','WasFile'))
+    [IO.File]::Delete($blocked)
+    [void][IO.Directory]::CreateDirectory($blocked)
+    [IO.File]::WriteAllText("$blocked/old-child", 'untracked')
+    foreach ($stage in 'cone','rule-add','rule-gap') {
+        $warm = Invoke-Native $query
+        $saved = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($index))
+        $untracked = $saved.IndexOf('UNTR', [StringComparison]::Ordinal)
+        if ($utf8.GetString($warm.Stdout).Contains("?? outside/masked`0") -or
+            $untracked -lt 0 -or !$saved.Substring($untracked).Contains("outside`0")) {
+            throw "Expected a cached empty directory under the old rule before $stage"
+        }
+        [IO.File]::SetLastWriteTimeUtc($index, [DateTime]::UtcNow.AddSeconds(2))
+        [IO.File]::WriteAllText($requests, '')
+        $options = @{ FASTGIT_BYPASS = '1'; FASTGIT_TEST_GAP = $stage }
+        if ($stage -eq 'cone') {
+            # The index still describes Blocked as a file. Only nested
+            # metadata changed below stamp/project. Keep dir/sub/ intact.
+            foreach ($cached in 'old-alias','old-child','draft') {
+                if (!$saved.Substring($untracked).Contains("$cached`0")) { throw "Missing cached $cached" }
+            }
+            # Only a directory notification covers this clean file's deletion.
+            if (!$utf8.GetString($warm.Stdout).Contains("A  WasFile`0")) { throw 'Expected clean WasFile' }
+            [IO.File]::Delete($replaced)
+            [void][IO.Directory]::CreateDirectory($replaced)
+            [IO.File]::WriteAllText("$replaced/member", 'new')
+            [IO.File]::Move("$repo/dir/alias/old-alias", "$repo/dir/alias/new-alias")
+            [IO.File]::Move("$blocked/old-child", "$blocked/new-child")
+            [IO.Directory]::Move("$peer/embedded/.git", "$timed/project/.git")
+            [IO.File]::WriteAllText("$repo/outside/appeared", 'new')
+            [IO.File]::WriteAllText("$repo/cone-marker", 'stage')
+            $null = Invoke-Program $client @('add','--','cone-marker') -Environment $options
+            $saved = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($index))
+            $untracked = $saved.IndexOf('UNTR', [StringComparison]::Ordinal)
+            $disk = Read-GapStatus $query $stage
+            $records = $utf8.GetString($disk.Stdout)
+            if ($untracked -lt 0 -or !$saved.Substring($untracked).Contains("probe-new`0") -or
+                !$records.Contains("AD WasFile`0") -or !$records.Contains("?? WasFile/member`0") -or
+                !$records.Contains("?? dir/Blocked/new-child`0") -or !$records.Contains("?? dir/stamp/project/`0") -or
+                !$records.Contains("?? dir/alias/new-alias`0") -or !$records.Contains("?? outside/appeared`0")) {
+                throw 'Expected a refreshed directory and cached siblings after a directory event'
+            }
+            [IO.File]::Delete("$replaced/member")
+            [IO.Directory]::Delete($replaced)
+            [IO.File]::WriteAllText($replaced, 'tracked')
+            [IO.File]::Delete("$blocked/new-child")
+            [IO.Directory]::Delete($blocked)
+            [IO.File]::WriteAllText($blocked, 'tracked')
+            [IO.File]::Delete("$repo/outside/appeared")
+            continue
+        }
+        [IO.File]::WriteAllText($rules, "unused`n")
+        [IO.File]::SetLastWriteTimeUtc($rules, $old)
+        if ($stage -eq 'rule-add') {
+            [IO.File]::WriteAllText("$repo/marker", 'stage')
+            $null = Invoke-Program $client @('add','--','marker') -Environment $options
+        } else {
+            $walk = Invoke-Program $client $query -Environment $options
+        }
+        $disk = Read-GapStatus $query $stage
+        if (!$utf8.GetString($disk.Stdout).Contains("?? outside/masked`0")) { throw "Missing rule change at $stage" }
+        if ($stage -eq 'rule-gap') { Assert-ProgramEqual $walk $disk 'tracked rule with restored time' }
+        [IO.File]::WriteAllText($rules, "masked`n")
+        [IO.File]::SetLastWriteTimeUtc($rules, $old)
+    }
+    [IO.File]::Delete("$repo/outside/masked")
+
+    # Expanding a sparse index drops the source token. Checkout of other-all
+    # refreshes the result before it inherits UNTR. A conflict in other-normal
+    # keeps the result expanded so writing a sparse index cannot remove FSMN.
+    $null = Invoke-Native ($setup + @('commit','-qm','base'))
+    [IO.File]::WriteAllText("$repo/other-all", 'remote')
+    [IO.File]::WriteAllText("$repo/other-normal", 'remote')
+    $null = Invoke-Native ($setup + @('commit','-qam','remote'))
+    [IO.File]::WriteAllText("$repo/other-all", 'stage')
+    [IO.File]::WriteAllText("$repo/other-normal", 'ours')
+    $null = Invoke-Native ($setup + @('commit','-qam','ours'))
+    $null = Invoke-Native ($setup + @('sparse-checkout','set','--cone','--sparse-index','dir'))
+    $null = Invoke-Native $query
+    $warm = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($index))
+    if (!$warm.Contains('sdir') -or !$warm.Contains('FSMN') -or !$warm.Contains("probe-new`0")) {
+        throw 'Missing sparse index, FSMonitor token or cached untracked name before checkout'
+    }
+    [IO.File]::WriteAllText($requests, '')
+    $handoff = 'read-tree','--no-sparse-checkout','--reset','-u','HEAD~2','HEAD','HEAD~1'
+    $null = Invoke-Program $client $handoff -Environment @{ FASTGIT_BYPASS = '1'; FASTGIT_TEST_GAP = 'handoff' }
+    $saved = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($index))
+    if ($saved.Contains('sdir') -or !$saved.Contains('FSMN') -or
+        ($saved.Contains("probe-new`0") -and !$saved.Contains("probe-late`0"))) {
+        throw 'Expected the expanded result to couple its monitor token with current UNTR records'
+    }
+    $query = @('-c','index.sparse=false') + $query
+    $disk = Read-GapStatus $query 'handoff'
+    $records = $utf8.GetString($disk.Stdout)
+    if (!$records.Contains("UU other-normal`0") -or !$records.Contains("?? dir/sub/probe-late`0")) {
+        throw "Expected a new file between monitor queries and an unmerged result. $records"
+    }
+}
+
 function Read-MonitoredStatus([string]$Step, $Expected, [switch]$Cold) {
     [IO.File]::WriteAllText($trace, '')
     $actual = Invoke-Program $client $readOnly -Environment @{ GIT_TRACE2_EVENT = $trace }
@@ -80,10 +324,24 @@ function Test-DistributedCloses([string]$Repo, [string[]]$Query) {
         [IO.File]::WriteAllText($trace, '')
         $actual = Invoke-Program $client $query -Environment @{ GIT_TRACE2_EVENT = $trace }
         Assert-ProgramEqual $actual (Invoke-Native ($scan + $status + '-uno')) "distributed edits ($Count)"
-        if ($utf8.GetString($actual.Stdout).Split([char]0).Length -ne $Count + 1 -or
-            (Get-FastGitTraceValue $trace 'tracked/checked') -ne $Count -or
-            (Get-FastGitTraceValue $trace 'tracked/hits') -ne 1026 - $Count) {
-            throw "Expected only $Count modified files to be checked"
+        $reported = $utf8.GetString($actual.Stdout).Split([char]0).Length - 1
+        $checked = Get-FastGitTraceValue $trace 'tracked/checked'
+        $hits = Get-FastGitTraceValue $trace 'tracked/hits'
+        if ($reported -ne $Count -or $checked -ne $Count -or $hits -ne 1026 - $Count) {
+            $detail = [ordered]@{
+                reported = $reported; checked = $checked; hits = $hits
+                handoff = Get-FastGitTraceValue $trace 'tracked/handoff'
+                published = Get-FastGitTraceValue $trace 'tracked/published'
+                before = $before | Select-Object pid, generation, baselineStarts, overflows, cleanEntries
+                after = Get-Stats
+            }
+            $log = Invoke-Program $Exe @('self', 'logs', '--json') $repo -ExpectedExit -1
+            if (!$log.ExitCode) {
+                $detail.lastChange = $utf8.GetString($log.Stdout) | ConvertFrom-Json |
+                    Where-Object { $_.kind -in 'gap','invalidate' -and $_.pid -eq $before.pid } |
+                    Select-Object -Last 1
+            }
+            throw "Expected only $Count modified files to be checked. $($detail | ConvertTo-Json -Depth 5 -Compress)"
         }
     }
 
@@ -153,6 +411,9 @@ function Test-ListingChanges([string[]]$Listing) {
         }
     }
     foreach ($name in '.gitignore', 'visible', 'hidden') { [IO.File]::Delete("$leaf/$name") }
+    # NTFS readers can see different mtimes immediately after these deletions.
+    # Give both subsequent UNTR writers the same explicit directory timestamp.
+    [IO.Directory]::SetLastWriteTimeUtc($leaf, $old.AddMinutes(2))
 }
 
 function Test-DirectoryPrefetch([string]$Repo, [switch]$Shared) {
@@ -574,6 +835,7 @@ try {
     [void][IO.Directory]::CreateDirectory("$repo/Other")
     $null = Invoke-Native @('init', '-q', '-b', 'main')
     $old = [DateTime]::UtcNow.AddMinutes(-10)
+    Test-MonitorGap "$sandbox/gap"
     foreach ($name in 'Content/changed.uasset', 'Content/deleted.uasset',
         'Content/next.uasset', 'Other/clean.uasset') {
         [IO.File]::WriteAllText("$repo/$name", 'before')
@@ -682,5 +944,5 @@ try {
     Test-ShortDirectory "$sandbox/short"
     Test-DistributedEdits "$sandbox/distributed" $hook
 } finally {
-    Remove-TestSandbox @($repo, "$sandbox/short", "$sandbox/distributed")
+    Remove-TestSandbox @($repo, "$sandbox/gap", "$sandbox/short", "$sandbox/distributed")
 }

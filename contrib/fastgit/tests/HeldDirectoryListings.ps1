@@ -50,16 +50,7 @@ public static class ListingDirectoryReader
 '@
 }
 
-function Test-Unlink([string]$Origin, [bool]$Peer, [switch]$Tree) {
-	$step = "$Origin peer=$Peer tree=$Tree"
-	$path = if ($Tree) { 'tree/Target/2/unit/victim' } else { 'tree/Target/1/victim' }
-	if ($Tree) {
-		# Keep the indexed prefix, but leave only the untracked victim
-		# on disk. Its parent is the sole child directory of Target/2.
-		[void][Directory]::CreateDirectory($unit)
-		[File]::Delete("$unit/anchor")
-	}
-	[File]::WriteAllText("$repo/$path", 'held')
+function Initialize-ListingSource([string]$Origin, [string]$Step) {
 	# Clear both exact views and any raw pages from the tracked warmup.
 	[File]::AppendAllText("$repo/.git/info/exclude", "# $step`n")
 	if ($Origin -eq 'raw') {
@@ -72,6 +63,49 @@ function Test-Unlink([string]$Origin, [bool]$Peer, [switch]$Tree) {
 			throw "$step expected all $pages mixed and pure pages, saved $saved"
 		}
 	}
+}
+
+function Test-SiblingChanges([string]$Origin) {
+	$step = "$Origin changed siblings"
+	Initialize-ListingSource $Origin $step
+	$first = 'tree/Peer/10/fresh'
+	$second = 'tree/Peer/11/late'
+	$names = @(Invoke-CheckedListing $query $step {
+		# Wake the stream on mixed pages. The next two pages were
+		# purely tracked, so lending either old listing loses a name.
+		[File]::AppendAllText("$repo/tree/Peer/1/changed", 'x')
+		[File]::AppendAllText("$repo/tree/Right/1/control", 'x')
+		[File]::WriteAllText("$repo/$first", 'first')
+		[File]::WriteAllText("$repo/$second", 'second')
+	} -Source $Origin)
+	$local = Get-FastGitTraceValue $trace 'directory/prefetched'
+	$raw = Get-FastGitTraceValue $trace 'directory/listings_available'
+	$prefix = if ($Origin -eq 'raw') { 'directory/listings_' } else { 'directory/prefetch_' }
+	$expired = Get-FastGitTraceValue $trace ($prefix + 'expired')
+	$affected = Get-FastGitTraceValue $trace ($prefix + 'invalidated')
+	# Both groups and their common root must see the edits. Even if a
+	# parent change revokes all of Peer, Right keeps its 255 other leaves.
+	if ($names -cnotcontains $first -or $names -cnotcontains $second -or
+		$affected -lt 3 -or $expired -lt 2 -or $expired -gt 255 -or
+		($Origin -eq 'raw' -and ($raw -ne $pages -or $local)) -or
+		($Origin -eq 'local' -and ($local -ne $pages -or $raw))) {
+		throw "$step local=$local shared=$raw affected=$affected expired=$expired"
+	}
+	[File]::Delete("$repo/$first")
+	[File]::Delete("$repo/$second")
+}
+
+function Test-Unlink([string]$Origin, [bool]$Peer, [switch]$Tree) {
+	$step = "$Origin peer=$Peer tree=$Tree"
+	$path = if ($Tree) { 'tree/Target/2/unit/victim' } else { 'tree/Target/1/victim' }
+	if ($Tree) {
+		# Keep the indexed prefix, but leave only the untracked victim
+		# on disk. Its parent is the sole child directory of Target/2.
+		[void][Directory]::CreateDirectory($unit)
+		[File]::Delete("$unit/anchor")
+	}
+	[File]::WriteAllText("$repo/$path", 'held')
+	Initialize-ListingSource $Origin $step
 	$before = Invoke-Program $Git $query -Environment $options
 	Assert-ListingIndex "before $step"
 	if ([Text.Encoding]::UTF8.GetString($before.Stdout).Split([char]0) -cnotcontains $path) {
@@ -109,10 +143,11 @@ function Test-Unlink([string]$Origin, [bool]$Peer, [switch]$Tree) {
 		$probes = Get-FastGitTraceValue $trace 'directory/prefetch_child_probes'
 	}
 	# A missing page or an alternate source could conceal a stale name.
-	# The unchanged groups still have hundreds of safe tracked leaves.
+	# Allow the entire held branch to be lost, even with a peer edit.
 	if (($Origin -eq 'raw' -and ($raw -ne $pages -or $local)) -or
 		($Origin -eq 'local' -and ($local -ne $pages -or $raw)) -or
-		$used -lt 256 -or $rechecked -lt 1 -or $probes -ne [int][ListingDirectoryReader]::CanProbe()) {
+		$used -lt 256 -or ($Peer -and $used -lt 3 * 256 - 2) -or
+		$rechecked -lt 1 -or $probes -ne [int][ListingDirectoryReader]::CanProbe()) {
 		throw "$step local=$local shared=$raw used=$used rechecked=$rechecked child probes=$probes"
 	}
 	Write-Host "$step used $used/$pages and rechecked $rechecked listings with $probes child probes."
@@ -163,6 +198,7 @@ try {
 	if (!$ready.running -or !$ready.watching -or $ready.rebuilding -or $ready.indexEntries -ne 1025) {
 		throw 'Missing tracked-only warmup'
 	}
+	foreach ($branch in 'local', 'raw') { Test-SiblingChanges $branch }
 	foreach ($peer in $true, $false) {
 		foreach ($branch in 'local', 'raw') { Test-Unlink $branch $peer }
 	}

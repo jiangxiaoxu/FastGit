@@ -629,12 +629,20 @@ static void plan_branches(struct branch_plan *plan, const struct fscache_path *p
  * must stay put when the watch is transferred to the foreground cache.
  */
 #define BRANCH_READ_LIMIT 16
+struct branch_dirty {
+	int len;
+	wchar_t name[FLEX_ARRAY];
+};
+
 struct branch_changes {
 	HANDLE directory;
 	OVERLAPPED read;
 	SRWLOCK lock;
 	struct fscache_scope *children;
 	int pending, seen, renames, refs;
+	struct branch_dirty **dirty;
+	size_t nr, alloc, bytes, moved;
+	int coarse;
 	DWORD error;
 	DWORD buffer[512 * 1024 / sizeof(DWORD)];
 };
@@ -664,6 +672,9 @@ static void close_changes(struct branch_changes *changes)
 		CloseHandle(changes->read.hEvent);
 	if (changes->directory != INVALID_HANDLE_VALUE)
 		CloseHandle(changes->directory);
+	for (size_t i = 0; i < changes->nr; i++)
+		free(changes->dirty[i]);
+	free(changes->dirty);
 	free(changes);
 }
 
@@ -867,6 +878,8 @@ int fscache_watch_worktree(struct fscache_watch *watch, struct index_state *ista
 				root->changes = open_changes(&root->path);
 				if (!root->changes)
 					goto failed_watch;
+				root->changes->coarse = !root->changes->refs ||
+					!watch->refs_volume || !watch->listing_index;
 			}
 			if (!add_subscope(root, scope))
 				goto failed_watch;
@@ -958,6 +971,116 @@ static LONG watch_stopped(struct fscache_notification *watch)
 	return watch->stopped;
 }
 
+/* Both names have a trailing slash. Disjoint prefixes stay sorted, so
+ * all ancestors or descendants of a new name form a single interval. */
+static int dirty_position(const struct branch_changes *changes, const wchar_t *path,
+			  int len, size_t *position)
+{
+	size_t lo = 0, hi = changes->nr;
+	int matched = 0;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		const struct branch_dirty *key = changes->dirty[mid];
+		int n = min(len, key->len);
+		int cmp = CompareStringOrdinal(path, n, key->name, n, TRUE);
+
+		if (!cmp)
+			return -1;
+		if (cmp == CSTR_GREATER_THAN)
+			lo = mid + 1;
+		else {
+			matched = cmp == CSTR_EQUAL;
+			hi = mid;
+		}
+	}
+	*position = lo;
+	return matched;
+}
+
+/* A per-stream budget, independent of the notification buffer. If the
+ * detail is too expensive to retain, keep the original group decision. */
+static int remember_change(struct branch_changes *changes, const wchar_t *name, int len)
+{
+	struct branch_dirty *key;
+	size_t pos, end, move, bytes = sizeof(*key) + (len + 1) * sizeof(*name);
+	int overlap;
+
+	if (len >= MAX_LONG_PATH ||
+	    !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, len, NULL, 0, NULL, NULL))
+		return 0;
+	for (int i = 0, start = 0; i <= len; i++) {
+		if (i != len && name[i] != '/')
+			continue;
+		if (name[start] == '.') {
+			int n = i - start;
+			const wchar_t *rule = n == 4 ? L".git" : n == 10 ? L".gitignore" : NULL;
+
+			if (rule) {
+				int cmp = CompareStringOrdinal(name + start, n, rule, n, TRUE);
+
+				if (!cmp || cmp == CSTR_EQUAL)
+					return 0;
+			}
+		}
+		start = i + 1;
+	}
+	key = malloc(bytes);
+	if (!key)
+		return 0;
+	key->len = len + 1;
+	memcpy(key->name, name, len * sizeof(*name));
+	key->name[len] = '/';
+	overlap = dirty_position(changes, key->name, key->len, &pos);
+	if (overlap < 0)
+		goto fail;
+	if (overlap && changes->dirty[pos]->len <= key->len) {
+		free(key);
+		return 1;
+	}
+	end = pos;
+	if (overlap) {
+		while (end < changes->nr) {
+			const struct branch_dirty *other = changes->dirty[end];
+			int cmp;
+
+			if (other->len < key->len)
+				break;
+			cmp = CompareStringOrdinal(other->name, key->len, key->name, key->len, TRUE);
+			if (!cmp)
+				goto fail;
+			if (cmp != CSTR_EQUAL)
+				break;
+			end++;
+		}
+	}
+	move = end == pos + 1 ? 0 : (changes->nr - end) * sizeof(*changes->dirty);
+	if (changes->bytes + bytes > sizeof(changes->buffer) ||
+	    changes->moved + move > 16 * sizeof(changes->buffer))
+		goto fail;
+	if (changes->nr == changes->alloc && end == pos) {
+		size_t alloc = changes->alloc ? changes->alloc * 2 : 8;
+		void *next = realloc(changes->dirty, alloc * sizeof(*changes->dirty));
+
+		if (!next)
+			goto fail;
+		changes->dirty = next;
+		changes->alloc = alloc;
+	}
+	for (size_t i = pos; i < end; i++)
+		free(changes->dirty[i]);
+	if (move)
+		memmove(changes->dirty + pos + 1, changes->dirty + end, move);
+	changes->dirty[pos] = key;
+	changes->nr = changes->nr - (end - pos) + 1;
+	changes->bytes += bytes;
+	changes->moved += move;
+	return 1;
+fail:
+	free(key);
+	return 0;
+}
+
 /* Invalidate the affected listing's branch and every branch whose
  * ancestor may have been replaced. Match all case variants, even in
  * a case-sensitive directory. Actual loans always use exact bytes. */
@@ -975,6 +1098,10 @@ static int mark_changes(struct branch_changes *changes, DWORD bytes)
 		if (info->Action < FILE_ACTION_ADDED || info->Action > FILE_ACTION_RENAMED_NEW_NAME ||
 		    size > bytes - header || size % sizeof(*name) || !relative_name(name, len))
 			return 0;
+		if (!changes->coarse &&
+		    ((changes->renames && info->Action != FILE_ACTION_RENAMED_NEW_NAME) ||
+		     !remember_change(changes, name, len)))
+			changes->coarse = 1;
 		if (info->Action == FILE_ACTION_RENAMED_OLD_NAME)
 			changes->renames++;
 		if (info->Action == FILE_ACTION_RENAMED_NEW_NAME && --changes->renames < 0)
@@ -1018,20 +1145,69 @@ static int mark_changes(struct branch_changes *changes, DWORD bytes)
 	return 0;
 }
 
+/* Both the local list and the RAW1 lookup have already matched the
+ * exact branch prefix. The stream carries names relative to its root. */
+static int page_disjoint(struct branch_changes *changes, size_t start,
+			 const char *path, size_t len)
+{
+	wchar_t local[MAX_PATH + 1], *wide = local;
+	size_t pos;
+	int n, clear = 0;
+
+	if (len <= start || len >= MAX_LONG_PATH || memchr(path + start, '\\', len - start))
+		return 0;
+	if (len - start > MAX_PATH && !(wide = malloc((len - start + 1) * sizeof(*wide))))
+		return 0;
+	n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path + start, len - start,
+				wide, len - start);
+	if (relative_name(wide, n)) {
+		int overlap;
+
+		wide[n++] = '/';
+		overlap = dirty_position(changes, wide, n, &pos);
+		if (overlap < 0)
+			changes->coarse = 1;
+		clear = !overlap;
+	}
+	if (wide != local)
+		free(wide);
+	return clear;
+}
+
+/* For a BY_PATH range, use its existing snapshot without polling per
+ * prediction. Loans always drain again, including the ignore check. */
+int fscache_page_disjoint(struct fscache_watch *watch, unsigned int scope,
+			  const char *path, size_t len)
+{
+	struct fscache_scope *root = &watch->scopes[watch->scopes[scope].root];
+	struct branch_changes *changes = root->changes;
+	int clear;
+
+	AcquireSRWLockExclusive(&changes->lock);
+	clear = !changes->coarse && !changes->error && !changes->renames &&
+		page_disjoint(changes, root->path.len + 1, path, len);
+	ReleaseSRWLockExclusive(&changes->lock);
+	return clear;
+}
+
 /*
  * Keep a single owner of each completion. Workers may use the first
  * batch to avoid wasted reads. Only the joining thread reissues I/O so
  * a worker's exit cannot cancel a pending request. The same handle
  * buffers intervening changes. Drain it before accepting or lending.
  */
-static int subscope_current(struct branch_changes *changes,
-			    struct fscache_scope *scope, int speculative)
+static enum fscache_validity subscope_current(struct fscache_scope *root,
+					      struct fscache_scope *scope, int speculative,
+					      const char *path, size_t len)
 {
+	struct branch_changes *changes = root->changes;
 	DWORD remaining = 2 * sizeof(changes->buffer);
-	int usable;
+	enum fscache_validity state = FSCACHE_STALE;
 
 	AcquireSRWLockExclusive(&changes->lock);
-	for (int batch = 0; !changes->error && !scope->tree.stopped; batch++) {
+	/* A touched ReFS group can still lend disjoint pages. Keep draining
+	 * all later batches, even for a group marked by the first record. */
+	for (int batch = 0; !changes->error && (!scope->tree.stopped || !changes->coarse); batch++) {
 		DWORD bytes, wait;
 
 		if (!changes->pending) {
@@ -1063,41 +1239,58 @@ static int subscope_current(struct branch_changes *changes,
 		changes->seen = 1;
 		remaining -= bytes;
 	}
-	usable = !changes->error && !scope->tree.stopped;
+	if (!changes->error) {
+		if (!scope->tree.stopped)
+			state = FSCACHE_CURRENT;
+		else if (!changes->coarse && changes->nr && !changes->renames) {
+			if (!path)
+				state = FSCACHE_BY_PATH;
+			else if (page_disjoint(changes, root->path.len + 1, path, len))
+				state = FSCACHE_CURRENT;
+		}
+	}
 	ReleaseSRWLockExclusive(&changes->lock);
-	return usable;
+	return state;
 failed:
 	changes->error = GetLastError();
 	if (!changes->error)
 		changes->error = ERROR_GEN_FAILURE;
 	ReleaseSRWLockExclusive(&changes->lock);
-	return 0;
+	return FSCACHE_STALE;
 }
 
-static int scope_unchanged(struct fscache_watch *watch, unsigned int scope, int speculative)
+static enum fscache_validity check_scope(struct fscache_watch *watch, unsigned int scope,
+					 int speculative, const char *path, size_t len)
 {
 	struct fscache_scope *slot, *root;
+	enum fscache_validity state;
 	LONG stopped;
 
 	if (!scope || scope > watch->scope_nr || watch->tree.stopped != -1 ||
 	    watch_stopped(&watch->scopes[0].tree))
-		return 0;
+		return FSCACHE_STALE;
 	slot = &watch->scopes[scope];
 	root = &watch->scopes[slot->root];
 	stopped = watch_stopped(&root->tree);
-	if (stopped && (stopped != -1 || !slot->parent ||
-			!subscope_current(root->changes, slot, speculative)))
-		return 0;
-	return !stopped || !watch_stopped(&watch->scopes[0].tree);
+	if (!stopped)
+		return FSCACHE_CURRENT;
+	if (stopped != -1 || !slot->parent)
+		return FSCACHE_STALE;
+	state = subscope_current(root, slot, speculative, path, len);
+	if (state != FSCACHE_STALE && watch_stopped(&watch->scopes[0].tree))
+		return FSCACHE_STALE;
+	return state;
 }
 
-int fscache_watch_current(struct fscache_watch *watch, unsigned int scope)
+enum fscache_validity fscache_watch_current(struct fscache_watch *watch, unsigned int scope,
+					    const char *path, size_t len)
 {
-	return !watch_stopped(&watch->tree) || scope_unchanged(watch, scope, 0);
+	return !watch_stopped(&watch->tree) ? FSCACHE_CURRENT :
+		check_scope(watch, scope, 0, path, len);
 }
 
-/* Count only observed losses. Do not poll at teardown: writes after
- * the last loan do not explain why earlier predictions were unused. */
+/* Count touched groups, including those with disjoint pages. Do not
+ * poll at teardown: writes after the last loan do not explain misses. */
 unsigned int fscache_invalidated_scopes(const struct fscache_watch *watch)
 {
 	unsigned int invalidated = 0;
@@ -1119,6 +1312,7 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 {
 	struct fscache_batch *batch;
 	struct heap_fsentry key;
+	enum fscache_validity state = FSCACHE_CURRENT;
 	size_t budget = max(8 * 1024 * 1024, st_mult(nr, 2048));
 
 	CALLOC_ARRAY(batch, 1);
@@ -1132,13 +1326,19 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 		if (batch->local.mem_pool.pool_alloc >= budget)
 			break;
 		if ((!(i % 64) || paths[i].scope != paths[i - 1].scope) &&
-		    watch_stopped(&cache->watch.tree) &&
-		    !scope_unchanged(&cache->watch, paths[i].scope, 1)) {
+		    watch_stopped(&cache->watch.tree))
+			state = check_scope(&cache->watch, paths[i].scope, 1, NULL, 0);
+		if (state == FSCACHE_STALE) {
 			size_t first = i;
 
 			while (i + 1 < nr && paths[i + 1].scope == paths[i].scope)
 				i++;
 			batch->skipped += i - first + 1;
+			continue;
+		}
+		if (state == FSCACHE_BY_PATH &&
+		    !fscache_page_disjoint(&cache->watch, paths[i].scope, paths[i].name, paths[i].len)) {
+			batch->skipped++;
 			continue;
 		}
 		if (paths[i].len >= MAX_LONG_PATH)
@@ -1161,7 +1361,7 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 {
 	size_t count = batch->count, accepted = 0;
 	LONG stopped = watch_stopped(&cache->watch.tree);
-	int usable = !stopped;
+	enum fscache_validity state = stopped ? FSCACHE_STALE : FSCACHE_CURRENT;
 	unsigned int last = 0;
 
 	*attempted += batch->attempted;
@@ -1173,9 +1373,11 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 
 		if (stopped && last != list->prefetch_scope) {
 			last = list->prefetch_scope;
-			usable = scope_unchanged(&cache->watch, last, 0);
+			state = check_scope(&cache->watch, last, 0, NULL, 0);
 		}
-		if (!usable)
+		if (state == FSCACHE_STALE ||
+		    (state == FSCACHE_BY_PATH &&
+		     !fscache_page_disjoint(&cache->watch, last, list->dirent.d_name, list->len)))
 			continue;
 		hashmap_add(&cache->prefetched, &list->ent);
 		accepted++;
@@ -1475,7 +1677,8 @@ static struct fsentry *take_prefetched(struct fscache *cache, struct fsentry *di
 		}
 	}
 	if (listing && watch_stopped(&cache->watch.tree)) {
-		if (!scope_unchanged(&cache->watch, list->prefetch_scope, 0)) {
+		if (check_scope(&cache->watch, list->prefetch_scope, 0,
+				list->dirent.d_name, list->len) != FSCACHE_CURRENT) {
 			cache->prefetch_expired++;
 			if (!cache->prefetch_stage)
 				cache->prefetch_stage = PREFETCH_BORROW;
@@ -1503,7 +1706,8 @@ int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
 	list = hashmap_get_entry(&cache->prefetched, &key.u.ent, ent, NULL);
 	if (!list || (borrowed_only ? !list->prefetch_used : !can_lend_list(&cache->watch, list, 0)))
 		return 0;
-	if (fscache_watch_current(&cache->watch, list->prefetch_scope))
+	if (fscache_watch_current(&cache->watch, list->prefetch_scope,
+				  list->dirent.d_name, list->len) == FSCACHE_CURRENT)
 		return 1;
 	if (!cache->prefetch_stage)
 		cache->prefetch_stage = PREFETCH_BORROW;

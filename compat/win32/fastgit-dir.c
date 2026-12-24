@@ -3,6 +3,7 @@
 #include "../../config.h"
 #include "../../dir.h"
 #include "../../environment.h"
+#include "../../fsmonitor-settings.h"
 #include "../../lockfile.h"
 #include "../../mem-pool.h"
 #include "../../parse.h"
@@ -53,6 +54,7 @@ struct fastgit_directory {
 	int scoped, matching, reuse_walks;
 	struct index_state *index;
 	struct fscache *prefetch;
+	const struct pathspec *parent_prefetch;
 	struct fastgit_view view;
 	struct directory_pages pages;
 	uint64_t load_start, walk_start, hook_ns;
@@ -572,12 +574,26 @@ static const struct directory_page *find_page(const struct directory_pages *page
 	return hashmap_get_entry(&pages->by_name, &key, ent, path);
 }
 
+/* clean_scope checks both ancestors and descendants of a directory.
+ * A complete, unchanged prefix ending in '/' therefore covers its
+ * children. Check the entire suffix after that prefix, since a shared
+ * byte count can split a UTF-8 character in the previous page. */
+static int clean_descendant(const char *path, size_t len, size_t shared, size_t parent)
+{
+	if (!parent || shared < parent)
+		return 0;
+	for (size_t i = parent; i < len; i++)
+		if (!isascii(path[i]))
+			return 0;
+	return 1;
+}
+
 static int unpack_pages(struct directory_pages *pages, struct fastgit_directory *dirty,
 			const char *cursor, const char *end, uint32_t nr)
 {
 	char path[MAX_LONG_PATH];
-	size_t len = 0, expanded = 0, leaf = 0;
-	unsigned int scope = 0;
+	size_t len = 0, expanded = 0, leaf = 0, clean = 0;
+	unsigned int scope = 0, descendants = 0;
 
 	if (!nr || nr > (size_t)(end - cursor) / 4)
 		return 0;
@@ -624,8 +640,16 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 		if (cursor == end)
 			return 0;
 		cursor++;
-		if (clean_scope(dirty, path, len) != 1)
-			continue;
+		if (dirty->dirty_nr) {
+			if (clean_descendant(path, len, shared, clean)) {
+				descendants++;
+			} else {
+				clean = 0;
+				if (clean_scope(dirty, path, len) != 1)
+					continue;
+				clean = len;
+			}
+		}
 		page = mem_pool_alloc(&pages->pool, sizeof(*page) + len + 1);
 		hashmap_entry_init(&page->ent, memhash(path, len));
 		page->entries = entries;
@@ -637,7 +661,12 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 		    scope && pages->watch.scopes[scope].parent)
 			pages->covered++;
 	}
-	return cursor == end;
+	if (cursor != end)
+		return 0;
+	if (descendants)
+		trace2_data_intmax("fastgit", NULL, "directory/listings_clean_descendants",
+				   descendants);
+	return 1;
 }
 
 /* The daemon returns either an exact view or a listing-only frame.
@@ -673,10 +702,13 @@ static void load_pages(struct fastgit_directory *cache)
 	view->dirty_len = 0;
 }
 
-static int pages_current(struct directory_pages *pages, unsigned int scope)
+static enum fscache_validity pages_current(struct directory_pages *pages, unsigned int scope,
+					  const struct directory_page *page)
 {
 	int first = !pages->watch.tree.stopped;
-	int current = fscache_watch_current(&pages->watch, scope);
+	enum fscache_validity current = fscache_watch_current(&pages->watch, scope,
+							     page ? page->path : NULL,
+							     page ? page->len - 1 : 0);
 
 	if (first && pages->watch.tree.stopped)
 		trace2_data_intmax("fastgit", NULL, "directory/listings_changed", 1);
@@ -711,7 +743,8 @@ int fastgit_missing_exclude(const char *path, int baselen)
 		return 0;
 	pages = &observing->pages;
 	page = pages->ready ? find_page(pages, path, baselen) : NULL;
-	if (page && ((can_lend_page(pages, page, 0) && pages_current(pages, page->scope)) ||
+	if (page && ((can_lend_page(pages, page, 0) &&
+		      pages_current(pages, page->scope, page) == FSCACHE_CURRENT) ||
 		     (pages->retry && fscache_prefetched_missing_exclude(pages->retry, path, baselen, 0))))
 		return 1;
 	/* A standalone ReFS loan did not warm Git's stat cache. Avoid a
@@ -834,7 +867,7 @@ static int can_borrow_page(struct directory_pages *pages, const struct directory
 		*reread = 1;
 		return 0;
 	}
-	if (pages_current(pages, page->scope))
+	if (pages_current(pages, page->scope, page) == FSCACHE_CURRENT)
 		return 1;
 	pages->expired++;
 	return 0;
@@ -1456,7 +1489,7 @@ static void *prefetch_worker(void *arg)
 
 struct prefetch_work {
 	struct pattern_list *exclude;
-	int require_clean;
+	int require_clean, middle;
 	size_t candidates, planned, attempted, done;
 };
 
@@ -1546,6 +1579,11 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	uint32_t bucket, history;
 
 	count = min(nr / FSCACHE_PREFETCH_PER_WORKER, ARRAY_SIZE(workers));
+	/* A parent batch covers at least two leaves per path. Once the
+	 * minimum batch is met, use the full status budget even at its
+	 * lower edge. The volume still limits concurrent walks below. */
+	if (work->middle && count >= 2)
+		count = 4;
 	/* Preserve the existing ReFS and full-status I/O budget. Broad
 	 * listing and scoped reads missed the native parallel preload. */
 	if (work->require_clean || (view && view->refs) || fastgit_rebuild_bypass)
@@ -1566,6 +1604,20 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 				   GetLastError());
 		return NULL;
 	}
+	/* Checking a child leaf needs stat data, never a names-only loan. */
+	if (work->middle && fscache_listing_only(prefetch)) {
+		fscache_end_prefetch(prefetch, NULL, NULL);
+		return NULL;
+	}
+	/* With no pathspec, a plain listing rejects an excluded top-level
+	 * directory before descending. If the command-line rules exclude
+	 * every predicted root, even a first pass or retry has no work. */
+	if (!fill->pathspec_items && work->exclude &&
+	    excluded_roots(istate, work->exclude, &roots)) {
+		fscache_end_prefetch(prefetch, NULL, NULL);
+		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_excluded", nr);
+		return NULL;
+	}
 	if (retry) {
 		fill->flags |= FASTGIT_FILL_LISTINGS_RETRY;
 		trace2_data_intmax("fastgit", NULL, "directory/listings_prefetch_retry", nr);
@@ -1580,7 +1632,7 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 				   history - 1);
 	/* Preserve the concurrency of the original batch. Cutting worker
 	 * count in proportion to directory count can cost the entire saving. */
-	if (history && history - 1 < 125 && nr > FSCACHE_PREFETCH_MIN &&
+	if (fill->pathspec_items && history && history - 1 < 125 && nr > FSCACHE_PREFETCH_MIN &&
 	    work->exclude && excluded_roots(istate, work->exclude, &roots))
 		nr = sample_prefetch(paths, nr, volume, bucket);
 	trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_planned", nr);
@@ -1620,6 +1672,63 @@ struct skipped_range {
 	unsigned int scope;
 };
 
+static int prefetch_entry(const struct cache_entry *ce, int require_clean)
+{
+	return (!require_clean || ce_uptodate(ce)) && S_ISREG(ce->ce_mode) && !ce_stage(ce) &&
+		!(ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE | CE_INTENT_TO_ADD |
+				  CE_REMOVE | CE_UPDATE | CE_ADDED));
+}
+
+/* A cold UNTR walk already skips most leaves. Predict just their direct
+ * parents, where checking .gitignore first needs a fresh FSCache listing.
+ * Require two clean indexed children to avoid prefetching entire chains.
+ * UNTR suggests groups only; every path we open comes from the index. */
+static void predict_leaf_parents(struct index_state *istate,
+				 const struct untracked_cache_dir *node,
+				 struct strbuf *path, struct fscache_path **paths,
+				 size_t *nr, size_t *alloc)
+{
+	size_t len = path->len;
+	const struct cache_entry *ce;
+	int candidate = len && node->dirs_nr >= 2 && !node->untracked_nr &&
+		is_null_oid(&node->exclude_oid);
+
+	if (!node->valid || !node->recurse || node->check_only || len >= MAX_LONG_PATH)
+		return;
+	for (unsigned int i = 0; i < node->dirs_nr; i++) {
+		const struct untracked_cache_dir *child = node->dirs[i];
+
+		if (!child->dirs_nr) {
+			if (candidate && (!child->valid || !child->recurse || child->check_only ||
+					  child->untracked_nr || !is_null_oid(&child->exclude_oid)))
+				candidate = 0;
+			continue;
+		}
+		candidate = 0;
+		strbuf_addf(path, "%s/", child->name);
+		predict_leaf_parents(istate, child, path, paths, nr, alloc);
+		strbuf_setlen(path, len);
+	}
+	/* Even the shortest FileFull entries must fit in one 64 KiB page. */
+	if (!candidate || node->dirs_nr > 65536 / 72)
+		return;
+	for (unsigned int i = 0; i < 2; i++) {
+		int pos;
+
+		strbuf_addf(path, "%s/", node->dirs[i]->name);
+		pos = index_name_pos_sparse(istate, path->buf, path->len);
+		if (pos >= 0 || (unsigned int)(-1 - pos) >= istate->cache_nr)
+			return;
+		ce = istate->cache[-1 - pos];
+		if (ce_namelen(ce) <= path->len || memcmp(ce->name, path->buf, path->len) ||
+		    !prefetch_entry(ce, 1))
+			return;
+		strbuf_setlen(path, len);
+	}
+	ALLOC_GROW(*paths, *nr + 1, *alloc);
+	(*paths)[(*nr)++] = (struct fscache_path){ ce->name, len - 1, 0 };
+}
+
 /* Use the sorted index only to predict directories. Git still decides
  * which ones to visit and reads the ignore files during its own walk.
  * With no ticket, lend raw directory pages to this one walk only. */
@@ -1635,7 +1744,10 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	size_t alloc = 0, nr = 0;
 	int preload = 1, saved_errno = errno;
 	int listing = !!(fill->query & FASTGIT_QUERY_LISTING);
-	struct prefetch_work work = { .require_clean = !listing && !ps->nr };
+	struct prefetch_work work = {
+		.require_clean = !listing && !ps->nr,
+		.middle = dir->internal.fastgit_use_untracked
+	};
 	uint64_t start = getnanotime();
 
 	/* A plain listing need not parse preload settings. An invalid value
@@ -1661,6 +1773,13 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	if (repo_config_get_maybe_bool(istate->repo, "core.preloadindex", &preload) < 0 ||
 	    !preload)
 		return NULL;
+	if (work.middle) {
+		struct strbuf path = STRBUF_INIT;
+
+		predict_leaf_parents(istate, dir->untracked->root, &path, &paths, &nr, &alloc);
+		strbuf_release(&path);
+		goto plan;
+	}
 	if (listing && !(fill->query & (FASTGIT_QUERY_IGNORED | FASTGIT_QUERY_KILLED)) &&
 	    cmd->nr == 1 && cmd->pl->nr)
 		work.exclude = cmd->pl;
@@ -1671,9 +1790,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 
 		/* A listing doesn't stat tracked files. Use their names only
 		 * to predict directories, never as evidence of a clean file. */
-		if ((work.require_clean && !ce_uptodate(ce)) || !S_ISREG(ce->ce_mode) || ce_stage(ce) ||
-		    ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE | CE_INTENT_TO_ADD |
-				    CE_REMOVE | CE_UPDATE | CE_ADDED))
+		if (!prefetch_entry(ce, work.require_clean))
 			continue;
 		while (*p && *p == *previous) {
 			p++;
@@ -1708,13 +1825,14 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 			}
 		}
 	}
+plan:
 	if (cache && cache->pages.ready && cache->pages.received) {
 		struct directory_pages *pages = &cache->pages;
 		struct fscache_path *missing;
 		struct skipped_range *ranges = NULL;
 		size_t skipped = 0, needed = 0, groups = 0, capacity = 0;
 		unsigned int last = UINT_MAX;
-		int current = 0;
+		enum fscache_validity current = FSCACHE_STALE;
 
 		/* Group the excluded predictions in place. Recheck one guard
 		 * per range after the workers join, without a second pass over
@@ -1726,9 +1844,11 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 
 			if (page && last != page->scope) {
 				last = page->scope;
-				current = pages_current(pages, last);
+				current = pages_current(pages, last, NULL);
 			}
-			if (!page || !current) {
+			if (!page || current == FSCACHE_STALE ||
+			    (current == FSCACHE_BY_PATH &&
+			     !fscache_page_disjoint(&pages->watch, last, paths[i].name, paths[i].len))) {
 				missing[needed++] = paths[i];
 				continue;
 			}
@@ -1747,9 +1867,15 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 		for (size_t i = 0; i < groups; i++) {
 			const struct skipped_range *range = &ranges[i];
 
-			if (!pages_current(pages, range->scope)) {
+			current = pages_current(pages, range->scope, NULL);
+			if (current == FSCACHE_STALE) {
 				COPY_ARRAY(missing + needed, paths + range->first, range->count);
 				needed += range->count;
+			} else if (current == FSCACHE_BY_PATH) {
+				for (size_t j = range->first; j < range->first + range->count; j++)
+					if (!fscache_page_disjoint(&pages->watch, range->scope,
+								   paths[j].name, paths[j].len))
+						missing[needed++] = paths[j];
 			}
 		}
 		if (needed)
@@ -1774,6 +1900,24 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	errno = saved_errno;
 	fill->prefetch_ns = getnanotime() - start;
 	return prefetch;
+}
+
+/* Git has checked the root's stat and ignore rules. An invalid root never
+ * reaches this point, so changed rules cannot schedule an obsolete tree. */
+void fastgit_prefetch_leaf_parents(struct dir_struct *dir)
+{
+	struct fastgit_directory *cache = dir->internal.fastgit;
+	const struct pathspec *ps = cache->parent_prefetch;
+	struct fastgit_fill *fill = &cache->view.fill;
+
+	if (!ps || !fastgit_check_others)
+		return;
+	cache->parent_prefetch = NULL;
+	cache->prefetch = prefetch_directories(cache->index, ps, fill, dir);
+	/* The delayed batch is preparation. Keep Git's root validation
+	 * in the walk and charge the batch to preparation exactly once. */
+	fill->prepare_ns += fill->prefetch_ns;
+	cache->walk_start += fill->prefetch_ns;
 }
 
 static void finish_prefetch(struct dir_struct *dir, struct fscache *prefetch,
@@ -1872,7 +2016,7 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	const unsigned matching = DIR_SHOW_IGNORED_TOO | DIR_SHOW_IGNORED_TOO_MODE_MATCHING;
 	unsigned char key[2 * GIT_SHA256_RAWSZ + sizeof(no_ticket)];
 	size_t key_len = GIT_SHA256_RAWSZ;
-	int partial, reuse = 0, expand = 0, preloaded = 0;
+	int partial, cold_ntfs, reuse = 0, expand = 0, preloaded = 0;
 
 	fallback->query = describe_query(dir, len, ps);
 	fallback->pathspec_items = ps ? ps->nr : 0;
@@ -1921,6 +2065,10 @@ int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 	}
 	cache->begun = 1;
 	cache->borrowed = !memcmp(cache->view.token, no_ticket, sizeof(no_ticket));
+	/* load_pages can turn a RAW1 hit into a miss and retire the watch.
+	 * Only a successful worktree volume check clears listing_index. */
+	cold_ntfs = cache->pages.watch.tree.handle && !cache->pages.watch.listing_index &&
+		!cache->view.refs && !cache->view.hit && !cache->view.len;
 	load_pages(cache);
 	FREE_AND_NULL(cache->pages.branches);
 	if (!cache->pages.ready)
@@ -1993,6 +2141,12 @@ reread:
 	    can_use_untracked_leaves(istate)) {
 		dir->internal.fastgit_use_untracked = 1;
 		dir->internal.fastgit_native_untracked = preloaded && !dir->untracked->use_fsmonitor;
+		if (cold_ntfs && !cache->borrowed && !partial && !cache->writable &&
+		    !dir->flags && !preloaded && !istate->sparse_index &&
+		    !dir->untracked->use_fsmonitor && !dir->untracked->fsmonitor_gap &&
+		    !istate->fsmonitor_last_update && !fastgit_native_preload(istate) &&
+		    fsm_settings__get_mode(istate->repo) == FSMONITOR_MODE_DISABLED)
+			cache->parent_prefetch = ps;
 		goto walk;
 	}
 	if (dir->untracked && !cache->writable)
@@ -2013,8 +2167,8 @@ reread:
 			dir->internal.fastgit_listing_prefetch = cache->prefetch;
 	}
 walk:
-	/* Key lookup, view restoration and parallel prefetch are complete.
-	 * Only the caller's recursive walk and sorting can be Git time. */
+	/* Only the caller's recursive walk and sorting can be Git time.
+	 * A batch deferred until root validation adjusts both clocks. */
 	cache->hook_ns = 0;
 	dir->internal.fastgit_untracked_ns = 0;
 	cache->walk_start = getnanotime();

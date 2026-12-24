@@ -58,6 +58,9 @@ struct cached_dir {
 
 	const char *d_name;
 	int d_type;
+#ifdef WITH_FASTGIT
+	int indexed_directory;
+#endif
 	const char *file;
 	struct untracked_cache_dir *ucd;
 #ifdef WITH_FASTGIT
@@ -1093,6 +1096,8 @@ static struct untracked_cache_dir *lookup_untracked(struct untracked_cache *uc,
 	uc->dir_created++;
 	FLEX_ALLOC_MEM(d, name, name, len);
 
+	/* Insertion can overwrite the optional lookup after the last child. */
+	dir->folded_dirs = 0;
 	ALLOC_GROW(dir->dirs, dir->dirs_nr + 1, dir->dirs_alloc);
 	MOVE_ARRAY(dir->dirs + first + 1, dir->dirs + first,
 		   dir->dirs_nr - first);
@@ -1101,7 +1106,7 @@ static struct untracked_cache_dir *lookup_untracked(struct untracked_cache *uc,
 	return d;
 }
 
-static void do_invalidate_gitignore(struct untracked_cache_dir *dir)
+static void invalidate_untracked_subtree(struct untracked_cache_dir *dir)
 {
 	int i;
 	dir->valid = 0;
@@ -1109,14 +1114,14 @@ static void do_invalidate_gitignore(struct untracked_cache_dir *dir)
 		free(dir->untracked[i]);
 	dir->untracked_nr = 0;
 	for (i = 0; i < dir->dirs_nr; i++)
-		do_invalidate_gitignore(dir->dirs[i]);
+		invalidate_untracked_subtree(dir->dirs[i]);
 }
 
 static void invalidate_gitignore(struct untracked_cache *uc,
 				 struct untracked_cache_dir *dir)
 {
 	uc->gitignore_invalidated++;
-	do_invalidate_gitignore(dir);
+	invalidate_untracked_subtree(dir);
 }
 
 static void invalidate_directory(struct untracked_cache *uc,
@@ -1144,7 +1149,7 @@ static void invalidate_directory(struct untracked_cache *uc,
 /* Flags for add_patterns() */
 #define PATTERN_NOFOLLOW (1<<0)
 #ifdef WITH_FASTGIT
-#define PATTERN_VERIFY_OID (1<<1)
+#define PATTERN_FASTGIT_LISTING (1<<1)
 #endif
 
 /*
@@ -1196,7 +1201,7 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 	 */
 	if (NOT_CONSTANT(is_fscache_enabled(fname))) {
 #ifdef WITH_FASTGIT
-		if ((flags & PATTERN_VERIFY_OID) && fastgit_missing_exclude(fname, baselen)) {
+		if ((flags & PATTERN_FASTGIT_LISTING) && fastgit_missing_exclude(fname, baselen)) {
 			errno = ENOENT;
 			fd = -1;
 		} else
@@ -1295,16 +1300,11 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 				 !ce_stage(istate->cache[pos]) &&
 				 ce_uptodate(istate->cache[pos]) &&
 				 !would_convert_to_git(istate, fname)) {
-#ifdef WITH_FASTGIT
-				/* A stat match can hide an equal-size edit. Compare
-				 * the actual bytes with the blob Git used for UNTR,
-				 * excluding the LF appended for the parser above. */
-				if (fastgit_check_others || (flags & PATTERN_VERIFY_OID))
-					hash_object_file(the_hash_algo, buf, size - 1,
-							 OBJ_BLOB, &oid_stat->oid);
-				else
-#endif
-					oidcpy(&oid_stat->oid, &istate->cache[pos]->oid);
+				/* A stat match can hide an equal-size rule edit.
+				 * Match the index blob format, but use the bytes we
+				 * parsed, excluding the LF appended above. */
+				hash_object_file(the_hash_algo, buf, size - 1,
+						 OBJ_BLOB, &oid_stat->oid);
 			} else
 				hash_object_file(the_hash_algo, buf, size,
 						 OBJ_BLOB, &oid_stat->oid);
@@ -1874,7 +1874,7 @@ static void prep_exclude(struct dir_struct *dir,
 			unsigned flags = PATTERN_NOFOLLOW;
 #ifdef WITH_FASTGIT
 			if (dir->internal.fastgit)
-				flags |= PATTERN_VERIFY_OID;
+				flags |= PATTERN_FASTGIT_LISTING;
 #endif
 			strbuf_addbuf(&sb, &dir->internal.basebuf);
 			strbuf_addstr(&sb, dir->exclude_per_dir);
@@ -2102,7 +2102,7 @@ static enum path_treatment treat_directory(struct dir_struct *dir,
 	struct index_state *istate,
 	struct untracked_cache_dir *untracked,
 	const char *dirname, int len, int baselen, int excluded,
-	const struct pathspec *pathspec)
+	const struct pathspec *pathspec, struct cached_dir *cdir MAYBE_UNUSED)
 {
 	/*
 	 * WARNING: From this function, you can return path_recurse or you
@@ -2116,6 +2116,11 @@ static enum path_treatment treat_directory(struct dir_struct *dir,
 	/* The "len-1" is to strip the final '/' */
 	enum exist_status status = directory_exists_in_index(istate, dirname, len-1);
 
+#ifdef WITH_FASTGIT
+	/* Untracked directories can also return path_recurse. Remember only
+	 * this entry's positive index classification for the leaf check. */
+	cdir->indexed_directory = status == index_directory;
+#endif
 	if (status == index_directory)
 		return path_recurse;
 	if (status == index_gitdir)
@@ -2579,11 +2584,21 @@ static enum path_treatment treat_path(struct dir_struct *dir,
 
 	dtype = resolve_dtype(cdir->d_type, istate, path->buf, path->len);
 
-	/* Always exclude indexed files */
-	has_path_in_index = !!index_file_exists(istate, path->buf, path->len,
-						repo_ignore_case(the_repository));
-	if (dtype != DT_DIR && has_path_in_index)
-		return path_none;
+	/*
+	 * Only killed-path collection tests whether a directory replaces an
+	 * indexed file. Preserve name-hash initialization and sparse index
+	 * expansion even when this entry does not need the lookup itself.
+	 */
+	if (dtype == DT_DIR && !(dir->flags & DIR_COLLECT_KILLED_ONLY) &&
+	    istate->name_hash_initialized && !istate->sparse_index) {
+		has_path_in_index = 0;
+		dir->internal.skipped_file_lookups++;
+	} else {
+		has_path_in_index = !!index_file_exists(istate, path->buf, path->len,
+							repo_ignore_case(the_repository));
+		if (dtype != DT_DIR && has_path_in_index)
+			return path_none;
+	}
 
 	/*
 	 * When we are looking at a directory P in the working tree,
@@ -2631,7 +2646,7 @@ static enum path_treatment treat_path(struct dir_struct *dir,
 		strbuf_addch(path, '/');
 		return treat_directory(dir, istate, untracked,
 				       path->buf, path->len,
-				       baselen, excluded, pathspec);
+				       baselen, excluded, pathspec, cdir);
 	case DT_REG:
 	case DT_LNK:
 		if (pathspec &&
@@ -2687,7 +2702,8 @@ static int same_directory_times(const struct stat_data *sd, const struct stat *s
 static int reuse_untracked_leaf(struct dir_struct *dir,
 				struct untracked_cache_dir *node,
 				struct index_state *istate,
-				const struct strbuf *path, int check_only)
+				const struct strbuf *path, int check_only,
+				const struct cached_dir *parent)
 {
 	const struct stat_data *sd;
 	struct stat st;
@@ -2707,26 +2723,31 @@ static int reuse_untracked_leaf(struct dir_struct *dir,
 	start = getnanotime();
 	valid = !fscache_lstat_directory(path->buf, &st, &coherent) && coherent &&
 		!match_stat_data_racy(istate, sd, &st) &&
-		same_directory_times(sd, &st) &&
-		directory_exists_in_index(istate, path->buf, path->len - 1) == index_directory;
+		same_directory_times(sd, &st);
+	if (valid) {
+		if (parent->d_name && parent->d_type == DT_DIR &&
+		    parent->indexed_directory && !istate->sparse_index)
+			dir->internal.fastgit_reused_directory_lookups++;
+		else
+			valid = directory_exists_in_index(istate, path->buf,
+							  path->len - 1) == index_directory;
+	}
 	dir->internal.fastgit_untracked_ns += getnanotime() - start;
 	if (!valid)
 		return 0;
 
 	node->fastgit_seen = 1;
+	node->recurse = 1;
 	dir->internal.fastgit_leaf_hits++;
 	return 1;
 }
+#endif
 
-/* Keep Git's fast UNTR iteration for branches with no reported names.
- * Reopen the parents of collapsed or untracked directories so that
- * treat_directory() still checks their nested repository inputs. */
-static int reuse_native_untracked(struct dir_struct *dir,
-				  struct untracked_cache_dir *node,
-				  struct index_state *istate, struct strbuf *path)
+/* A new .git below an untracked child does not change its parent's
+ * timestamps. Let treat_directory() reclassify such children. */
+static int tracked_cached_children(const struct untracked_cache_dir *node,
+				   struct index_state *istate, struct strbuf *path)
 {
-	if (!dir->internal.fastgit_native_untracked || node->check_only || node->untracked_nr)
-		return 0;
 	for (unsigned int i = 0; i < node->dirs_nr; i++) {
 		struct untracked_cache_dir *child = node->dirs[i];
 		size_t len = path->len;
@@ -2736,8 +2757,6 @@ static int reuse_native_untracked(struct dir_struct *dir,
 			continue;
 		if (child->check_only || child->untracked_nr)
 			return 0;
-		/* Even a formerly empty untracked child can now be a
-		 * repository. Let treat_directory() check its gitfile. */
 		strbuf_complete(path, '/');
 		strbuf_addstr(path, child->name);
 		tracked = directory_exists_in_index(istate, path->buf, path->len) == index_directory;
@@ -2745,6 +2764,17 @@ static int reuse_native_untracked(struct dir_struct *dir,
 		if (!tracked)
 			return 0;
 	}
+	return 1;
+}
+
+#ifdef WITH_FASTGIT
+static int reuse_native_untracked(struct dir_struct *dir,
+				  struct untracked_cache_dir *node,
+				  struct index_state *istate, struct strbuf *path)
+{
+	if (!dir->internal.fastgit_native_untracked || node->check_only ||
+	    node->untracked_nr || !tracked_cached_children(node, istate, path))
+		return 0;
 	node->fastgit_seen = 1;
 	dir->internal.fastgit_untracked_nodes++;
 	if (!node->dirs_nr && is_null_oid(&node->exclude_oid))
@@ -2757,7 +2787,8 @@ static int valid_cached_dir(struct dir_struct *dir,
 			    struct untracked_cache_dir *untracked,
 			    struct index_state *istate,
 			    struct strbuf *path,
-			    int check_only, int *coherent)
+			    int check_only, int *coherent,
+			    uint64_t *rules_ns MAYBE_UNUSED)
 {
 	struct stat st;
 
@@ -2775,7 +2806,7 @@ static int valid_cached_dir(struct dir_struct *dir,
 		/* Use the same cached parent entry as lstat. A restored
 		 * LastWriteTime need not match ChangeTime. Reconcile such a
 		 * node with Git's listing before trusting its cached names. */
-		if (dir->internal.fastgit_native_untracked) {
+		if (dir->internal.fastgit_native_untracked || dir->untracked->fsmonitor_gap) {
 			/* The root has no parent listing to establish ChangeTime. */
 			*coherent = 0;
 			stat_error = path->len ?
@@ -2792,13 +2823,23 @@ static int valid_cached_dir(struct dir_struct *dir,
 			return 0;
 		}
 		if (!untracked->valid ||
-			match_stat_data_racy(istate, &untracked->stat_data, &st)) {
+		    match_stat_data_racy(istate, &untracked->stat_data, &st) ||
+		    (dir->untracked->fsmonitor_gap && !*coherent)) {
 			fill_stat_data(&untracked->stat_data, &st);
 			return 0;
 		}
 	}
 
 	if (untracked->check_only != !!check_only)
+		return 0;
+
+	/*
+	 * A collapsed or nested directory can lose its last file or .git
+	 * without changing this directory's timestamps. Rebuild the decision
+	 * instead of replaying the old name alongside the new child result.
+	 */
+	if (dir->untracked->fsmonitor_gap &&
+	    (untracked->check_only || untracked->untracked_nr))
 		return 0;
 
 #ifdef WITH_FASTGIT
@@ -2817,12 +2858,20 @@ static int valid_cached_dir(struct dir_struct *dir,
 	 * path. The next calls will be nearly no-op, the way
 	 * prep_exclude() is designed.
 	 */
+#ifdef WITH_FASTGIT
+	if (dir->internal.fastgit && trace2_is_enabled())
+		*rules_ns = getnanotime();
+#endif
 	if (path->len && path->buf[path->len - 1] != '/') {
 		strbuf_addch(path, '/');
 		prep_exclude(dir, istate, path->buf, path->len, !*coherent);
 		strbuf_setlen(path, path->len - 1);
 	} else
 		prep_exclude(dir, istate, path->buf, path->len, !*coherent);
+#ifdef WITH_FASTGIT
+	if (*rules_ns)
+		*rules_ns = getnanotime() - *rules_ns;
+#endif
 
 	/* hopefully prep_exclude() haven't invalidated this entry... */
 	return untracked->valid;
@@ -2979,30 +3028,42 @@ static int open_cached_dir(struct cached_dir *cdir,
 {
 	const char *c_path;
 	int coherent = 1;
+	uint64_t rules_ns = 0;
 #ifdef WITH_FASTGIT
 	uint64_t reopen = 0;
 #endif
 
 	memset(cdir, 0, sizeof(*cdir));
 	cdir->untracked = untracked;
-#ifdef WITH_FASTGIT
-	if (reuse_untracked_leaf(dir, untracked, istate, path, check_only))
-		return 0;
-#endif
-	if (valid_cached_dir(dir, untracked, istate, path, check_only, &coherent)) {
+	if (valid_cached_dir(dir, untracked, istate, path, check_only, &coherent, &rules_ns)) {
 #ifdef WITH_FASTGIT
 		if (coherent && reuse_native_untracked(dir, untracked, istate, path))
 			return 0;
 		if (dir->internal.fastgit) {
+			if (!path->len && !check_only)
+				fastgit_prefetch_leaf_parents(dir);
 			/* Reopening for evidence alone does not justify a write. */
 			reopen = getnanotime();
 			dir->internal.fastgit_reopened++;
+			/* Classify valid UNTR opens by the first missing proof.
+			 * opendir may consume the listing obtained by prep_exclude. */
+			if (!path->len)
+				dir->internal.fastgit_reopen_root++;
+			else if (!dir->internal.fastgit_native_untracked)
+				dir->internal.fastgit_reopen_walk++;
+			else if (!coherent)
+				dir->internal.fastgit_reopen_times++;
+			else
+				dir->internal.fastgit_reopen_names++;
+			dir->internal.fastgit_reopen_rules_ns += rules_ns;
 			untracked->recurse = 1;
 			cdir->reopened = untracked;
 			string_list_init_dup(&cdir->reported);
 			cdir->untracked = NULL;
 		} else
 #endif
+		if (!dir->untracked->fsmonitor_gap ||
+		    tracked_cached_children(untracked, istate, path))
 			return 0;
 	}
 	c_path = path->len ? path->buf : ".";
@@ -3031,8 +3092,12 @@ static int open_cached_dir(struct cached_dir *cdir,
 		untracked->fastgit_seen = 1;
 	if (check_only && cdir->reopened && untracked->dirs_nr)
 		order_reopened_directory(dir, cdir, untracked);
-	if (reopen)
-		dir->internal.fastgit_untracked_ns += getnanotime() - reopen;
+	if (reopen) {
+		uint64_t elapsed = getnanotime() - reopen;
+
+		dir->internal.fastgit_reopen_open_ns += elapsed;
+		dir->internal.fastgit_untracked_ns += elapsed;
+	}
 #endif
 	return 0;
 }
@@ -3140,6 +3205,20 @@ static void add_path_to_appropriate_result_list(struct dir_struct *dir,
 	}
 }
 
+static void mark_visited_directory(struct dir_struct *dir,
+				   struct untracked_cache_dir *untracked,
+				   int check_only)
+{
+	dir->internal.visited_directories++;
+	if (untracked) {
+		untracked->check_only = !!check_only;
+		if (dir->untracked->fsmonitor_gap) {
+			untracked->fsmonitor_checked = 1;
+			dir->untracked->fsmonitor_has_checks = 1;
+		}
+	}
+}
+
 /*
  * Read a directory tree. We currently ignore anything but
  * directories, regular files and symlinks. That's because git
@@ -3188,10 +3267,7 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 
 	if (open_cached_dir(&cdir, dir, untracked, istate, &path, check_only))
 		goto out;
-	dir->internal.visited_directories++;
-
-	if (untracked)
-		untracked->check_only = !!check_only;
+	mark_visited_directory(dir, untracked, check_only);
 
 	while (!read_cached_dir(&cdir, dir)) {
 		/* check how the file or directory should be treated */
@@ -3204,17 +3280,28 @@ static enum path_treatment read_directory_recursive(struct dir_struct *dir,
 
 		/* recurse into subdir if instructed by treat_path */
 		if (state == path_recurse) {
-			struct untracked_cache_dir *ud;
-			ud = lookup_untracked(dir->untracked,
-					      untracked,
-					      path.buf + baselen,
-					      path.len - baselen);
+			struct untracked_cache_dir *ud = cdir.ucd;
+
+			/* The cached iterator already selected the exact child.
+			 * A directory stream still needs to find or create it. */
+			if (ud)
+				dir->internal.reused_untracked_dirs++;
+			else
+				ud = lookup_untracked(dir->untracked, untracked,
+						      path.buf + baselen, path.len - baselen);
 #ifdef WITH_FASTGIT
 			/* A check-only walk needs the actual dir_state. Preserve
 			 * the native child but never promote its UNTR valid bit. */
 			if (!check_only && dir->internal.fastgit && !dir->internal.fastgit_folding &&
 			    fastgit_reuse_subtree(dir, path.buf, ud, NULL))
 				continue;
+			/* An empty, valid leaf would return path_none without
+			 * visiting any entries. Keep its normal visit and UNTR
+			 * bookkeeping without allocating a child path or stream. */
+			if (reuse_untracked_leaf(dir, ud, istate, &path, check_only, &cdir)) {
+				mark_visited_directory(dir, ud, 0);
+				continue;
+			}
 #endif
 			subdir_state =
 				read_directory_recursive(dir, istate, path.buf,
@@ -3617,6 +3704,12 @@ static void emit_traversal_statistics(struct dir_struct *dir,
 			   "directories-visited", dir->internal.visited_directories);
 	trace2_data_intmax("read_directory", repo,
 			   "paths-visited", dir->internal.visited_paths);
+	if (dir->internal.skipped_file_lookups)
+		trace2_data_intmax("dir", repo, "file-lookups-skipped",
+				   dir->internal.skipped_file_lookups);
+	if (dir->internal.reused_untracked_dirs)
+		trace2_data_intmax("dir", repo, "untracked-lookups-reused",
+				   dir->internal.reused_untracked_dirs);
 
 	if (!dir->untracked)
 		return;
@@ -3630,6 +3723,29 @@ static void emit_traversal_statistics(struct dir_struct *dir,
 			   dir->untracked->dir_invalidated);
 	trace2_data_intmax("read_directory", repo,
 			   "opendir", dir->untracked->dir_opened);
+#ifdef WITH_FASTGIT
+	if (dir->internal.fastgit_use_untracked) {
+		trace2_data_intmax("fastgit", repo, "directory/reused_directory_lookups",
+				   dir->internal.fastgit_reused_directory_lookups);
+		trace2_data_intmax("fastgit", repo, "directory/inline_leaves",
+				   dir->internal.fastgit_native_untracked ? 0 :
+				   dir->internal.fastgit_leaf_hits);
+	}
+	if (dir->internal.fastgit_reopened) {
+		trace2_data_intmax("fastgit", repo, "directory/reopen_root",
+				   dir->internal.fastgit_reopen_root);
+		trace2_data_intmax("fastgit", repo, "directory/reopen_walk",
+				   dir->internal.fastgit_reopen_walk);
+		trace2_data_intmax("fastgit", repo, "directory/reopen_times",
+				   dir->internal.fastgit_reopen_times);
+		trace2_data_intmax("fastgit", repo, "directory/reopen_names",
+				   dir->internal.fastgit_reopen_names);
+		trace2_data_intmax("fastgit", repo, "directory/reopen_open_us",
+				   dir->internal.fastgit_reopen_open_ns / 1000);
+		trace2_data_intmax("fastgit", repo, "directory/reopen_rules_us",
+				   dir->internal.fastgit_reopen_rules_ns / 1000);
+	}
+#endif
 }
 
 int should_write_untracked_cache(struct index_state *istate)
@@ -3655,6 +3771,8 @@ int read_directory(struct dir_struct *dir, struct index_state *istate,
 	trace2_region_enter("dir", "read_directory", istate->repo);
 	dir->internal.visited_paths = 0;
 	dir->internal.visited_directories = 0;
+	dir->internal.skipped_file_lookups = 0;
+	dir->internal.reused_untracked_dirs = 0;
 
 	if (has_symlink_leading_path(path, len)) {
 		trace2_region_leave("dir", "read_directory", istate->repo);
@@ -4208,8 +4326,58 @@ static void write_one_dir(struct untracked_cache_dir *untracked,
 			write_one_dir(untracked->dirs[i], wd);
 }
 
-void write_untracked_extension(struct strbuf *out, struct untracked_cache *untracked)
+static void clear_fsmonitor_checks(struct untracked_cache_dir *dir)
 {
+	dir->fsmonitor_checked = 0;
+	for (unsigned int i = 0; i < dir->dirs_nr; i++)
+		clear_fsmonitor_checks(dir->dirs[i]);
+}
+
+void untracked_cache_fsmonitor_gap(struct untracked_cache *uc)
+{
+	if (!uc)
+		return;
+	uc->use_fsmonitor = 0;
+	if (!uc->root)
+		return;
+
+	/* Sparse index expansion can restart the monitor on the same UNTR. */
+	if (uc->fsmonitor_has_checks) {
+		clear_fsmonitor_checks(uc->root);
+		uc->fsmonitor_has_checks = 0;
+	}
+	uc->fsmonitor_gap = 1;
+}
+
+/*
+ * A cache hit outside Git's directory walk does not validate the old
+ * UNTR records. Prune unchecked subtrees without probing the worktree
+ * under the index lock. A checked but invalid parent can still have
+ * valid children. In normal mode an invalid child also invalidates the
+ * parent's decision to collapse it (write_one_dir clears check_only).
+ */
+static void prune_unchecked_dirs(struct untracked_cache *uc,
+				 struct untracked_cache_dir *dir)
+{
+	for (unsigned int i = 0; i < dir->dirs_nr; i++) {
+		struct untracked_cache_dir *child = dir->dirs[i];
+
+		if (!child->recurse)
+			continue;
+		if (child->fsmonitor_checked)
+			prune_unchecked_dirs(uc, child);
+		else
+			invalidate_directory(uc, child);
+		if (!child->valid && (uc->dir_flags & DIR_SHOW_OTHER_DIRECTORIES))
+			dir->valid = 0;
+	}
+}
+
+void write_untracked_extension(struct strbuf *out, struct index_state *istate,
+			       int write_fsmonitor)
+{
+	struct untracked_cache *untracked = istate->untracked;
+	struct untracked_cache_dir *root = untracked->root;
 	struct ondisk_untracked_cache *ouc;
 	struct write_data wd;
 	unsigned char varbuf[16];
@@ -4231,7 +4399,15 @@ void write_untracked_extension(struct strbuf *out, struct untracked_cache *untra
 	strbuf_add(out, untracked->exclude_per_dir, strlen(untracked->exclude_per_dir) + 1);
 	FREE_AND_NULL(ouc);
 
-	if (!untracked->root) {
+	if (root && write_fsmonitor && untracked->fsmonitor_gap) {
+		trace2_data_string("index", istate->repo, "extension/untracked/fsmonitor-gap",
+				   root->fsmonitor_checked ? "walked" : "empty");
+		if (root->fsmonitor_checked)
+			prune_unchecked_dirs(untracked, root);
+		else
+			root = NULL;
+	}
+	if (!root) {
 		varint_len = encode_varint(0, varbuf);
 		strbuf_add(out, varbuf, varint_len);
 		return;
@@ -4244,7 +4420,7 @@ void write_untracked_extension(struct strbuf *out, struct untracked_cache *untra
 	strbuf_init(&wd.out, 1024);
 	strbuf_init(&wd.sb_stat, 1024);
 	strbuf_init(&wd.sb_sha1, 1024);
-	write_one_dir(untracked->root, &wd);
+	write_one_dir(root, &wd);
 
 	varint_len = encode_varint(wd.index, varbuf);
 	strbuf_add(out, varbuf, varint_len);
@@ -4513,6 +4689,74 @@ static void invalidate_one_directory(struct untracked_cache *uc,
 	ucd->untracked_nr = 0;
 }
 
+static void invalidate_monitor_directory(struct untracked_cache_dir *dir)
+{
+	invalidate_untracked_subtree(dir);
+	dir->recurse = 0;
+}
+
+/*
+ * A monitor may report a different spelling even when no tracked file
+ * exists to supply the canonical directory name. Keep bytewise lookup
+ * for the common case and never create nodes from a speculative event.
+ */
+static struct untracked_cache_dir *lookup_monitor_dir(struct untracked_cache_dir *dir,
+						    const char *name, int len)
+{
+	struct untracked_cache_dir *found = lookup_untracked(NULL, dir, name, len);
+	struct untracked_cache_dir **slots = dir->dirs;
+	unsigned int nr = dir->dirs_nr, pos = 0;
+	int ambiguous = 0;
+
+	if (found || !nr || !repo_ignore_case(the_repository))
+		return found;
+
+	/*
+	 * Unknown files are also tried as directories. Avoid scanning a
+	 * wide sibling list for every miss. Use the spare end of dirs for
+	 * a half-full table, leaving the original iteration order intact.
+	 */
+	if (nr > 16 && nr <= UINT_MAX / 3) {
+		unsigned int size = 2 * nr;
+
+		if (!dir->folded_dirs) {
+			ALLOC_GROW(dir->dirs, 3 * nr, dir->dirs_alloc);
+			slots = dir->dirs + nr;
+			MEMZERO_ARRAY(slots, size);
+			for (unsigned int i = 0; i < nr; i++) {
+				struct untracked_cache_dir *d = dir->dirs[i];
+				unsigned int j = strihash(d->name) % size;
+
+				while (slots[j])
+					j = (j + 1) % size;
+				slots[j] = d;
+			}
+			dir->folded_dirs = 1;
+		}
+		slots = dir->dirs + nr;
+		nr = size;
+		pos = memihash(name, len) % nr;
+	}
+
+	for (unsigned int i = 0; i < nr && slots[pos]; i++, pos = (pos + 1) % nr) {
+		struct untracked_cache_dir *d = slots[pos];
+
+		if (fspathncmp(name, d->name, len) || d->name[len])
+			continue;
+		if (!found)
+			found = d;
+		else {
+			ambiguous = 1;
+			invalidate_monitor_directory(d);
+		}
+	}
+	if (ambiguous) {
+		invalidate_monitor_directory(found);
+		return NULL;
+	}
+	return found;
+}
+
 /*
  * Normally when an entry is added or removed from a directory,
  * invalidating that directory is enough. No need to touch its
@@ -4539,67 +4783,98 @@ static void invalidate_one_directory(struct untracked_cache *uc,
  */
 static int invalidate_one_component(struct untracked_cache *uc,
 				    struct untracked_cache_dir *dir,
-				    const char *path, int len)
+				    const char *path, int len, int monitor)
 {
 	const char *rest = strchr(path, '/');
 
 	if (rest) {
 		int component_len = rest - path;
-		struct untracked_cache_dir *d =
+		struct untracked_cache_dir *d = monitor ?
+			lookup_monitor_dir(dir, path, component_len) :
 			lookup_untracked(uc, dir, path, component_len);
-		int ret =
-			invalidate_one_component(uc, d, rest + 1,
-						 len - (component_len + 1));
-		if (ret)
-			invalidate_one_directory(uc, dir);
-		return ret;
+
+		if (d) {
+			int ret = invalidate_one_component(uc, d, rest + 1,
+							   len - (component_len + 1), monitor);
+			if (ret)
+				invalidate_one_directory(uc, dir);
+			return ret;
+		}
+		/* The first missing component can change this parent's listing. */
+	} else if (monitor && dir->dirs_nr) {
+		/* This event can stand for changes anywhere below the child. */
+		struct untracked_cache_dir *child = lookup_monitor_dir(dir, path, len);
+
+		if (child)
+			invalidate_monitor_directory(child);
 	}
 
-	invalidate_one_directory(uc, dir);
+	/* A writer may advance FSMonitor without walking this directory.
+	 * Do not serialize descendants selected under the old rules. A
+	 * walk can reconnect them after comparing the actual rule bytes. */
+	if (dir->dirs_nr && fspatheq(path, uc->exclude_per_dir))
+		invalidate_directory(uc, dir);
+	else
+		invalidate_one_directory(uc, dir);
 	return uc->dir_flags & DIR_SHOW_OTHER_DIRECTORIES;
 }
 
-void untracked_cache_invalidate_path(struct index_state *istate,
-				     const char *path, int safe_path)
+void untracked_cache_invalidate_path(struct index_state *istate, const char *path)
 {
-	if (!istate->untracked || !istate->untracked->root)
-		return;
-	if (!safe_path && !verify_path(path, 0))
-		return;
-	invalidate_one_component(istate->untracked, istate->untracked->root,
-				 path, strlen(path));
+	struct untracked_cache *uc = istate->untracked;
+
+	if (uc && uc->root)
+		invalidate_one_component(uc, uc->root, path, strlen(path), 0);
 }
 
-void untracked_cache_invalidate_trimmed_path(struct index_state *istate,
-					     const char *path,
-					     int safe_path)
+void untracked_cache_invalidate_monitor_path(struct index_state *istate,
+					     const char *path)
 {
-	size_t len = strlen(path);
+	struct untracked_cache *uc = istate->untracked;
+	char *trimmed = NULL;
+	size_t len;
 
-	if (!len)
-		BUG("untracked_cache_invalidate_trimmed_path given zero length path");
-
-	if (path[len - 1] != '/') {
-		untracked_cache_invalidate_path(istate, path, safe_path);
-	} else {
-		struct strbuf tmp = STRBUF_INIT;
-
-		strbuf_add(&tmp, path, len - 1);
-		untracked_cache_invalidate_path(istate, tmp.buf, safe_path);
-		strbuf_release(&tmp);
+	if (!uc || !uc->root)
+		return;
+	len = strlen(path);
+	if (len && path[len - 1] == '/') {
+		len--;
+		path = trimmed = xmemdupz(path, len);
 	}
+	if (verify_path(path, 0)) {
+		invalidate_one_component(uc, uc->root, path, len, 1);
+	} else {
+		/* A nested .git is not an index path. Its creation or
+		 * removal can change how Git reports the enclosing folder.
+		 * Only invalidate a verified, non-root worktree prefix. */
+		const char *slash, *tail;
+
+		for (slash = strchr(path, '/'); slash; slash = strchr(slash + 1, '/')) {
+			char *parent;
+
+			if (slash == path || !skip_iprefix(slash + 1, ".git", &tail) ||
+			    (*tail && *tail != '/'))
+				continue;
+			parent = xmemdupz(path, slash - path);
+			if (verify_path(parent, 0))
+				invalidate_one_component(uc, uc->root, parent, slash - path, 1);
+			free(parent);
+			break;
+		}
+	}
+	free(trimmed);
 }
 
 void untracked_cache_remove_from_index(struct index_state *istate,
 				       const char *path)
 {
-	untracked_cache_invalidate_path(istate, path, 1);
+	untracked_cache_invalidate_path(istate, path);
 }
 
 void untracked_cache_add_to_index(struct index_state *istate,
 				  const char *path)
 {
-	untracked_cache_invalidate_path(istate, path, 1);
+	untracked_cache_invalidate_path(istate, path);
 }
 
 static void connect_wt_gitdir_in_nested(const char *sub_worktree,

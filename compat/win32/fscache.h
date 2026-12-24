@@ -94,7 +94,13 @@ struct fscache_roots {
 int fscache_watch_worktree(struct fscache_watch *watch, struct index_state *istate,
 			   struct fscache_path *paths, size_t nr, int sampled,
 			   struct fscache_roots *roots);
-int fscache_watch_current(struct fscache_watch *watch, unsigned int scope);
+/* A range can need per-page checks. A non-NULL path without the
+ * trailing slash always gets a final current/stale decision. */
+enum fscache_validity { FSCACHE_STALE, FSCACHE_CURRENT, FSCACHE_BY_PATH };
+enum fscache_validity fscache_watch_current(struct fscache_watch *watch, unsigned int scope,
+					    const char *path, size_t len);
+int fscache_page_disjoint(struct fscache_watch *watch, unsigned int scope,
+			  const char *path, size_t len);
 int fscache_tracked_entry(struct fscache_watch *watch, const char *directory,
 			  size_t len, const struct dirent *entry, const char **child);
 int fscache_tracked_child(struct fscache_watch *watch, const char *directory,

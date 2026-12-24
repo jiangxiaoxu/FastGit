@@ -2915,6 +2915,7 @@ static int do_write_index(struct index_state *istate, struct tempfile *tempfile,
 	struct repository *r = istate->repo;
 	struct strbuf sb = STRBUF_INIT;
 	int nr, nr_threads, ret;
+	int write_fsmonitor;
 
 	f = hashfd(the_repository->hash_algo, tempfile->fd, tempfile->filename.buf);
 
@@ -3110,11 +3111,13 @@ static int do_write_index(struct index_state *istate, struct tempfile *tempfile,
 			goto out;
 		}
 	}
+	write_fsmonitor = (write_extensions & WRITE_FSMONITOR_EXTENSION) &&
+		istate->fsmonitor_last_update;
 	if (write_extensions & WRITE_UNTRACKED_CACHE_EXTENSION &&
 	    istate->untracked) {
 		strbuf_reset(&sb);
 
-		write_untracked_extension(&sb, istate->untracked);
+		write_untracked_extension(&sb, istate, write_fsmonitor);
 		err = write_index_ext_header(f, eoie_c, CACHE_EXT_UNTRACKED,
 					     sb.len) < 0;
 		hashwrite(f, sb.buf, sb.len);
@@ -3123,8 +3126,7 @@ static int do_write_index(struct index_state *istate, struct tempfile *tempfile,
 			goto out;
 		}
 	}
-	if (write_extensions & WRITE_FSMONITOR_EXTENSION &&
-	    istate->fsmonitor_last_update) {
+	if (write_fsmonitor) {
 		strbuf_reset(&sb);
 
 		write_fsmonitor_extension(&sb, istate);
@@ -3591,6 +3593,12 @@ void move_index_extensions(struct index_state *dst, struct index_state *src)
 {
 	dst->untracked = src->untracked;
 	src->untracked = NULL;
+	/* Checkout may have refreshed the result before inheriting UNTR. */
+	if (dst->untracked && dst->fsmonitor_last_update &&
+	    ((dst->fsmonitor_has_run_once && !src->fsmonitor_has_run_once) ||
+	     !src->fsmonitor_last_update ||
+	     strcmp(dst->fsmonitor_last_update, src->fsmonitor_last_update)))
+		untracked_cache_fsmonitor_gap(dst->untracked);
 	dst->cache_tree = src->cache_tree;
 	src->cache_tree = NULL;
 }

@@ -210,6 +210,14 @@ static void invalidate_ce_fsm(struct cache_entry *ce)
 	}
 }
 
+static void invalidate_fsm_at(struct index_state *istate, int pos)
+{
+#ifdef WITH_FASTGIT
+	fastgit_note_fsmonitor(istate, pos);
+#endif
+	invalidate_ce_fsm(istate->cache[pos]);
+}
+
 static size_t handle_path_with_trailing_slash(
 	struct index_state *istate, const char *name, int pos);
 
@@ -220,11 +228,10 @@ static size_t handle_path_with_trailing_slash(
  * Returns the number of cache-entries that we invalidated.
  */
 static size_t handle_using_name_hash_icase(
-	struct index_state *istate, const char *name)
+	struct index_state *istate, const char *name, size_t len)
 {
-	struct cache_entry *ce = NULL;
+	struct cache_entry *ce = index_file_exists(istate, name, len, 1);
 
-	ce = index_file_exists(istate, name, strlen(name), 1);
 	if (!ce)
 		return 0;
 
@@ -258,7 +265,7 @@ static size_t handle_using_name_hash_icase(
 	 * do this.  For now, I'm going to be conservative and always
 	 * do it; we can revisit this later.
 	 */
-	untracked_cache_invalidate_trimmed_path(istate, ce->name, 0);
+	untracked_cache_invalidate_monitor_path(istate, ce->name);
 
 #ifdef WITH_FASTGIT
 	fastgit_note_fsmonitor(istate, index_name_pos_sparse(istate, ce->name, ce_namelen(ce)));
@@ -339,27 +346,14 @@ static size_t handle_using_dir_name_hash_icase(
 static size_t handle_path_without_trailing_slash(
 	struct index_state *istate, const char *name, int pos)
 {
-	/*
-	 * Mark the untracked cache dirty for this path (regardless of
-	 * whether or not we find an exact match for it in the index).
-	 * Since the path is unqualified (no trailing slash hint in the
-	 * FSEvent), it may refer to a file or directory. So we should
-	 * not assume one or the other and should always let the untracked
-	 * cache decide what needs to invalidated.
-	 */
-	untracked_cache_invalidate_trimmed_path(istate, name, 0);
-
 	if (pos >= 0) {
 		/*
-		 * An exact match on a tracked file. We assume that we
-		 * do not need to scan forward for a sparse-directory
-		 * cache-entry with the same pathname, nor for a cone
-		 * at that directory. (That is, assume no D/F conflicts.)
+		 * A tracked file can be a directory in the worktree.
+		 * Let UNTR check both possibilities. On an index miss
+		 * the trailing-slash handler below already does this.
 		 */
-#ifdef WITH_FASTGIT
-		fastgit_note_fsmonitor(istate, pos);
-#endif
-		invalidate_ce_fsm(istate->cache[pos]);
+		untracked_cache_invalidate_monitor_path(istate, name);
+		invalidate_fsm_at(istate, pos);
 		return 1;
 	} else {
 		size_t nr_in_cone;
@@ -428,7 +422,7 @@ static size_t handle_path_with_trailing_slash(
 	 * files in the index), since the FSEvent is hinting that
 	 * there may be changes on or within the directory.
 	 */
-	untracked_cache_invalidate_trimmed_path(istate, name, 0);
+	untracked_cache_invalidate_monitor_path(istate, name);
 
 	if (pos < 0)
 		pos = -pos - 1;
@@ -437,10 +431,7 @@ static size_t handle_path_with_trailing_slash(
 	for (i = pos; i < istate->cache_nr; i++) {
 		if (!starts_with(istate->cache[i]->name, name))
 			break;
-#ifdef WITH_FASTGIT
-		fastgit_note_fsmonitor(istate, i);
-#endif
-		invalidate_ce_fsm(istate->cache[i]);
+		invalidate_fsm_at(istate, i);
 		nr_in_cone++;
 	}
 
@@ -451,16 +442,19 @@ static void fsmonitor_refresh_callback(struct index_state *istate, char *name)
 {
 	int len = strlen(name);
 	int pos = index_name_pos(istate, name, len);
+	int check_file = 0;
 	size_t nr_in_cone;
 
 	trace_printf_key(&trace_fsmonitor,
 			 "fsmonitor_refresh_callback '%s' (pos %d)",
 			 name, pos);
 
-	if (name[len - 1] == '/')
+	if (name[len - 1] == '/') {
 		nr_in_cone = handle_path_with_trailing_slash(istate, name, pos);
-	else
+		check_file = !nr_in_cone && len > 1;
+	} else {
 		nr_in_cone = handle_path_without_trailing_slash(istate, name, pos);
+	}
 
 	/*
 	 * If we did not find an exact match for this pathname or any
@@ -469,10 +463,23 @@ static void fsmonitor_refresh_callback(struct index_state *istate, char *name)
 	 * and dir-name-hash.
 	 */
 	if (!nr_in_cone && repo_ignore_case(the_repository)) {
-		nr_in_cone = handle_using_name_hash_icase(istate, name);
+		nr_in_cone = handle_using_name_hash_icase(istate, name, len);
 		if (!nr_in_cone)
 			nr_in_cone = handle_using_dir_name_hash_icase(
 				istate, name);
+	}
+
+	/* A new directory can replace a tracked file. Check the name
+	 * without its slash after matching directories, since the index
+	 * can contain both a file P and a directory p/. */
+	if (check_file) {
+		pos = index_name_pos_sparse(istate, name, len - 1);
+		if (pos >= 0) {
+			invalidate_fsm_at(istate, pos);
+			nr_in_cone++;
+		} else if (!nr_in_cone && repo_ignore_case(the_repository)) {
+			nr_in_cone = handle_using_name_hash_icase(istate, name, len - 1);
+		}
 	}
 
 	if (nr_in_cone)
@@ -827,9 +834,11 @@ apply_results:
 			count++;
 		}
 
-		/* Now mark the untracked cache for fsmonitor usage */
+		/* A later delta cannot fill a previous gap in the same UNTR. */
+		if (!istate->fsmonitor_last_update || !*istate->fsmonitor_last_update)
+			untracked_cache_fsmonitor_gap(istate->untracked);
 		if (istate->untracked)
-			istate->untracked->use_fsmonitor = 1;
+			istate->untracked->use_fsmonitor = !istate->untracked->fsmonitor_gap;
 
 #ifdef WITH_FASTGIT
 		if (istate == the_repository->index) {
@@ -874,8 +883,7 @@ apply_results:
 		if (is_cache_changed)
 			istate->cache_changed |= FSMONITOR_CHANGED;
 
-		if (istate->untracked)
-			istate->untracked->use_fsmonitor = 0;
+		untracked_cache_fsmonitor_gap(istate->untracked);
 	}
 	trace2_region_leave("fsmonitor", "apply_results", istate->repo);
 
@@ -930,10 +938,10 @@ void add_fsmonitor(struct index_state *istate)
 		for (i = 0; i < istate->cache_nr; i++)
 			istate->cache[i]->ce_flags &= ~CE_FSMONITOR_VALID;
 
-		/* reset the untracked cache */
+		/* The initial timestamp cannot cover an existing UNTR. */
 		if (istate->untracked) {
 			add_untracked_cache(istate);
-			istate->untracked->use_fsmonitor = 1;
+			untracked_cache_fsmonitor_gap(istate->untracked);
 		}
 
 		/* Update the fsmonitor state */
@@ -947,6 +955,8 @@ void remove_fsmonitor(struct index_state *istate)
 		trace_printf_key(&trace_fsmonitor, "remove fsmonitor");
 		istate->cache_changed |= FSMONITOR_CHANGED;
 		FREE_AND_NULL(istate->fsmonitor_last_update);
+		if (istate->untracked)
+			istate->untracked->use_fsmonitor = 0;
 	}
 }
 

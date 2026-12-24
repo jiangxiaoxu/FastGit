@@ -164,6 +164,19 @@ try {
 		}
 	}
 	$null = Invoke-CheckedListing $query 'restored'
+
+	# A clean Axis-/ page must not certify Axis/ or its descendants.
+	# Changing the query key makes Git ask for shared pages again.
+	[File]::AppendAllText("$repo/.git/info/exclude", "# prefixes`n")
+	$shared = $query + '-x', '/local/'
+	$null = Invoke-CheckedListing $shared 'seed shared prefixes'
+	[File]::Move("$repo/shared/Base/Axis/1/old", "$repo/shared/Base/Axis/10/new")
+	$names = @(Invoke-CheckedListing ($shared + '-x', '/unused/') 'shared prefixes')
+	if ($names -ccontains 'shared/Base/Axis/1/old' -or $names -cnotcontains 'shared/Base/Axis/10/new' -or
+		(Get-FastGitTraceValue $trace 'directory/listings_clean_descendants') -lt 1 -or
+		(Get-FastGitTraceValue $trace 'directory/listings_available') -ne ($pages - 5)) {
+		throw 'Expected clean sibling prefixes and a fresh lookup of both renamed paths'
+	}
 	Write-Host 'Scoped directory listings, rule edits and directory replacements passed.'
 } finally {
 	Remove-TestSandbox @($repo)
