@@ -487,9 +487,10 @@ Keep the x64 layouts in `compat/win32/fastgit.c`, `NativeCache.cs` and
 DLL reply occupies 48 bytes. Pipe requests start with a 32-byte header
 and a 32-byte build digest.
 
-1. `fastgit_cache_begin_v4` requests data by repository layout, index
+1. `fastgit_cache_begin_v5` requests data by repository layout, index
    version, kind and key. The high 16 bits of `kind` carry a command ID
-   for diagnostics. Bit `0x100` identifies the helper at the DLL boundary.
+   for diagnostics and progress transfer eligibility. Bit `0x100`
+   identifies the helper at the DLL boundary.
    Bit `0x200` permits a parallel preload to try a read-only progress
    query. Bit `0x400` offers observations from an unscoped parallel
    preload. On the pipe, tracked requests carry the transfer nonce
@@ -500,32 +501,38 @@ and a 32-byte build digest.
    IDs against that volume. A hit can include dirty paths. Even a miss
    can return a ticket for publishing new evidence. The DLL returns
    1 for a usable reply, 2 for a hit requesting a foreground sample,
-   3 for a rebuild trigger with a borrowed observation gate,
+   3 for a rebuild trigger with a borrowed observation gate, 4 for a
+   sampled progress hit with a separate transfer for new stat matches,
    0 for an unavailable cache, -1 for a rebuild bypass, -2 for a
    helper's index-only reply and -3 for a rebuild encountered after
    an earlier ticket. Only tracked and directory hits can set the
    reply's `Sample` flag (mask 4).
-2. Git does the remaining work locally. `fastgit_cache_publish_v4`
-   borrows Git's buffers for one synchronous call. A final publication
-   sends a 128-byte little-endian diagnostic record after the header
+2. Git does the remaining work locally. `fastgit_cache_publish_v5`
+   borrows Git's buffers for one synchronous call. A final pipe
+   publication sends a 192-byte little-endian record after the header
    and build digest. Keep `struct fastgit_fill` in `fastgit.h` aligned
    with `FillTiming` in `CacheProtocol.cs`. The first 56 bytes hold two
    64-bit durations and ten 32-bit fields for mode, flags and counts.
    Four more 32-bit fields describe the directory query, fallback and
    UNTR node counts. Five 64-bit durations cover preparation, UNTR
-   verification, walk hooks, encoding and UNTR encoding. The last
-   16 bytes hold two 32-bit counters for unused predictions and copied
-   UNTR nodes, plus a 64-bit prefetch duration. All durations
-   use nanoseconds. The build digest includes the record size. The
-   service reads the record only after matching the build. Diagnostics
+   verification, walk hooks, encoding and UNTR encoding. Bytes 112–127
+   hold two 32-bit counters for unused predictions and copied UNTR nodes,
+   plus a 64-bit prefetch duration. Fourteen 32-bit fields starting at
+   offset 128 describe prefetch and shared listing coverage, losses
+   and the first stage at which a watch prevented work or reuse. The
+   final 32-bit counters at offsets 184 and 188 record forced rereads
+   of prefetched and shared pages respectively. Send `UINT32_MAX` for
+   a reread count above `INT_MAX` to omit it from the activity log.
+   All durations use nanoseconds. The build digest includes the record
+   size. The service reads it only after matching the build. Diagnostics
    change neither payload limits nor cache decisions. `CacheFills.cs`
    binds each ticket to the calling PID and records intervening file
    IDs and paths, including changes drained by another request.
    `Repository.cs` checks the watch and index again before accepting
    data. A rejected fill leaves the builtin's result intact. A return
    of -1 from Publish also marks a rebuild during the command.
-   The trigger's one-shot transfer uses the same DLL entry point with
-   its own nonce. Only this case stages data locally without a pipe.
+   The trigger and contributing readers use this DLL entry point with
+   their own nonces to stage data locally without a pipe round trip.
 3. Release every successful begin with `fastgit_cache_release`, which
    calls `fastgit_cache_free_v1` for an allocated reply. A borrowed
    gate belongs to the DLL and has no reply allocation.
@@ -541,15 +548,15 @@ PID and two 16-bit codes for the trigger and phase into 16 bytes.
 Only sampled hits and rebuild refusals carry this tag immediately
 after the reply header. A reader skipping the pipe checks the job
 in shared memory against the readiness signal instead.
-`fastgit_command_activity_v3` takes a command label and a 192-byte
+`fastgit_command_activity_v4` takes a command label and a 256-byte
 record. The first 48 bytes hold three 64-bit nanosecond durations and
 six 32-bit command counters. A negative count means unobserved. The
-128-byte `fastgit_fill` describes the longest directory query by client
+192-byte `fastgit_fill` describes the longest directory query by client
 time. The last 16 bytes hold elapsed preload nanoseconds, a 32-bit mask
-of dynamic route decisions (1 for direct checks, 2 for FSCache) and
+of preload routes (1 for direct checks, 2 for FSCache) and
 the number of scans given fewer threads. Preload timing is present
 when the preload stat count is present, including a measured zero.
-The client posts a sample to one of 256 slots in `.samples-v3`
+The client posts a sample to one of 256 slots in `.samples-v4`
 without waiting for the daemon or writing a file.
 `ForegroundSamples.cs` validates the records and hands them to
 the 128-event activity queue. Neither the samples nor the rebuild IDs
@@ -690,10 +697,23 @@ unavailable mapping can lose a hint. Preload timing excludes observed
 contention. A single worker can observe other reservations but does
 not take extra slots.
 
-Idle eviction is opt-in. The service reads `FASTGIT_IDLE_TIMEOUT_MS`
-once at startup. Only a positive 32-bit integer arms the idle deadline.
-Cache retention does not extend the validity of a watch-only observation
-or bypass journal, index or worktree identity checks.
+The service reads `FASTGIT_IDLE_TIMEOUT_MS` once at startup. A positive
+32-bit integer sets the cache eviction deadline. Any explicit value
+disables automatic process retirement. With the variable unset,
+`TemporaryService.cs` can retire an automatically started service after
+five idle minutes for a worktree strictly below a configured `TMP`,
+`TEMP` or `TMPDIR` directory. Exclude volume roots, the user's home and
+its ancestors as temporary directories. An explicit start or rebuild,
+or an observed index larger than 64 entries, keeps the process resident.
+
+Stats requests do not extend this retirement deadline. Check for an
+active rebuild, pending transfers and arriving clients before exit.
+Recheck the index identity and count. If the cached version no longer
+matches, only reparse a local `.git/index` up to 64 KiB. An inconclusive
+check defers retirement. A connection that wins the accept cancellation
+race gets served. A retiring process keeps a `.retiring` event through
+log shutdown and release of the service mutex. Slow connections to
+an existing service recheck liveness within the original timeout.
 
 The helper resolves relative paths against `FASTGIT_REBUILD_ROOT`
 while its Windows current directory stays in the system directory.
@@ -733,9 +753,33 @@ live owner preview or worker ticket, root version, journal coverage, repository 
 same-volume index version and stat key again. A sampled hit with an
 all-zero token gives Git a read-only bitmap. The native preload skips
 only eligible positions after its pathspec, timestamp and FSMonitor
-checks. When a status walk will need the native FSCache, each thread
-keeps the first metadata lookup for each parent to warm its listing.
-Git handles the rest locally without a directory request or publication.
+checks. When a status walk needs the native FSCache, keep the first
+metadata lookup for each parent to warm its listing.
+Git handles the rest locally without a directory request or a normal
+publication ticket.
+
+During a live preview, an unscoped parallel preload for `status`,
+`diff`, `diff-index` or `diff-files` can contribute independent checks
+of missing positions. `Service.Supplements.cs` arms at most two
+concurrent transfers per job. Each mapping is bound to the endpoint,
+job, client PID and request nonce. The DLL replaces the zero token with
+this nonce only if it can open the armed mapping. Other readers can
+still use the bitmap. A transfer holds up to 20 bytes per missing
+position, capped at 64 MiB. It cannot carry revocations or listings.
+
+Discard older path lookups before collecting new single-link matches.
+Never return a borrowed bit, even if Git looked it up to warm FSCache.
+Keep Git's FSCache route and worker limit even for `diff-files`, where
+the workers may be the only FSCache users. Spare workers can verify
+new candidates until the last worker finishes.
+The reader stages its frame and signals the service without waiting
+for validation. The service checks the root, journal, index and live
+tickets again, filtering changes since the offer. A recovered boundary
+can require a fresh index read during import, outside the reader's
+probe. The helper retains its own ticket and change history.
+Withdrawing a preview or completing the tracked publication revokes
+outstanding offers.
+
 A confirmed index replacement or loss of the original tracked ticket
 revokes the preview and cancels that helper. During an active preview
 the background collector checks new notifications for the actual index
@@ -861,12 +905,10 @@ discards the cache.
   child names and types. A page never supplies stat data or UNTR validity.
   Git excludes local ignore files and metadata, validates every page,
   removes dirty ancestors and descendants, and checks a worktree watch
-  armed before Begin. Sampling every 32nd index entry identifies large
-  top-level branches for separate watches. A sample only suggests a
-  watch to install. If the recursive worktree watch fires, reuse needs
-  an exact prefix match and uninterrupted protection from both the
-  nonrecursive root watch and that branch's recursive watch. These
-  checks cover directory opens and evidence of a missing ignore file.
+  armed before Begin. Sample every 32nd index entry to plan watches.
+  Match each clean page to its longest protected directory prefix by
+  exact spelling. These checks cover directory opens and evidence of
+  a missing ignore file.
   Git still applies its own patterns, rules and output ordering.
   The first parallel prefetch excludes directories already covered
   by verified listings. If those listings expire during prefetch,
@@ -908,14 +950,40 @@ discards the cache.
 - Git skips predictions for parents of tracked `.gitignore` files.
   It accepts only complete, exact-name listings that fit in one buffer
   and contain no `.gitignore`. The worktree watch covers every page.
-  Guard up to 255 top-level branches with at least 64 predictions,
-  largest first. Arm a nonrecursive parent watch before these branch
-  watches to catch directory replacement. A worktree change disables
-  all speculative stat data. A listing can still use a page if both
-  its branch and the parent watch remain clear. An unguarded branch
-  loses all its predictions on that first change. A watch error never
-  authorizes reuse. Git chooses where to descend, reads the ignore
-  rules and builds UNTR in its usual order.
+  A worktree change disables all speculative stat data. A listing
+  can still use a page under continuous protection of its branch and
+  the nonrecursive root watch. Git chooses where to descend, reads
+  the ignore rules and builds UNTR in its usual order.
+- `compat/win32/fscache.c` plans up to 255 scopes per watch, largest
+  first, down to four components. A branch needs 64 predicted
+  directories to qualify and 1,024 to consider its children. For
+  sampled `RAW1` requests these thresholds are 2 and 32 samples.
+  Arm the nonrecursive root watch before the recursive top-level
+  watches. Use a 512 KiB recursive `ReadDirectoryChangesW` stream on
+  each of up to 16 top-level branches to distinguish changes below
+  them. Holding handles on deeper directories can block an ancestor
+  rename on NTFS. If setup fails, keep the nearest protected prefix.
+- When a top-level watch fires, drain its relative names before
+  accepting or lending a page in a child scope. Revoke affected
+  prefixes in both directions, including case variants. On NTFS,
+  keep ambiguous short names under a coarser guard. An overflow,
+  incomplete rename or missing detail invalidates the branch.
+  A root replacement signal prevents reuse across all branches.
+- On ReFS the name of an open file or directory can disappear before
+  either watch fires. Unless the worktree is confirmed to be on NTFS,
+  check speculative and `RAW1` pages against the reader's expanded
+  index. Each file must exactly match a stage-zero regular file.
+  Git skips such names in `treat_path` whether present or absent.
+  Keep speculative metadata out of the normal stat cache.
+- A confirmed ReFS volume can also lend a page with one subdirectory.
+  Require a valid path, no conflicting index entry and an exact
+  slash-delimited prefix leading to a stage-zero regular file.
+  Before lending the listing, use `GetFileInformationByName` to confirm
+  a physical directory on the worktree volume and recheck the watches.
+  Checking for a missing ignore file requires index and watch evidence
+  but no additional child lookup. A page with multiple subdirectories
+  or insufficient evidence goes to `dirent_opendir` for a fresh read,
+  bypassing even a warm local listing.
 - An index-only `ls-files` can seed the service's index. When there
   is no watch, Git hands off the request and returns its own listing.
   The daemon checks the requested version before serving the index.
@@ -1058,6 +1126,19 @@ names, single-link files, explicit deletions and the journal suffix.
 Unresolved moves, missing records and conflicting IDs invalidate the
 whole observation.
 
+In a deletion batch, check every intermediate parent of a file that
+moves more than once. A new file can visit one disappearing directory
+if its entire life ends in this batch. Verify the temporary directory's
+creation, close and deletion, including every file that used it.
+Check accumulated security and rename reasons through close for a
+same-parent replacement. Accept `Normal` attributes only for a non-root
+file's complete same-parent cleanup sequence of basic attribute change,
+its close and final deletion. A repeated bare close in the journal
+suffix can match an already closed, physically verified single-link
+file with the same ID, parent and `Archive` attributes. This exception
+excludes directory moves, root changes and link checks. Suffix checks
+leave the active cursor in place.
+
 When a delayed ReFS deletion spans an independent move, bind each
 file's last link change to its physical parent and parentless close.
 If the unlink is in this batch, require a matching record for each
@@ -1156,6 +1237,23 @@ read when the same journal still holds an earlier range. A local
 directory move can share a batch with unrelated final deletions
 only after each unlink is proved to predate the active interval and
 the directory moves pass their own boundary checks.
+
+`Monitoring/DeleteReplay.cs` selects a common lookback for the whole
+group of final closes. Each remembered history must cover the earliest
+creation and the prefix a fresh replay would check for conflicting IDs.
+Keep the original retention bound when the journal rolls or a subset
+closes. Only continuous reads of the same journal by this service
+extend the proof. Drop an unverified link change that rolls out of
+retention while its file is still pending.
+
+When a local file's placement spans reads, `Monitoring/LinkHistory.cs`
+replays all affected IDs together, starting with 512 KiB, then 4 MiB
+and finally the budgeted window. Require the creation, direct write,
+close and any same-parent rename. For an unlink, reopen by ID and
+verify the zero-link state and exact parent and record USN. Check live
+names, input identities and the journal suffix before retaining the
+unlink. Missing or conflicting evidence still forces fallback.
+
 `Monitoring/RemovedParents.cs` handles batches with both surviving and
 deleted parents. It follows each file and directory lifetime back to
 a verified exterior parent and checks for concurrent changes without
@@ -1338,16 +1436,29 @@ same failure. To replay one case in PowerShell, use the printed value.
 
 ```powershell
 $env:FASTGIT_TEST_INTERLEAVING = 'None:|UONEDR'
-try { just test 'FullyQualifiedName~JournalInterleavingReplay' }
+try { just test 'FullyQualifiedName=FastGit.JournalInterleavingTests.JournalInterleavingReplay' }
 finally { $env:FASTGIT_TEST_INTERLEAVING = $null }
 ```
 
 `|` marks the start of the final drain. `UD` removes an open file's
 name and closes it. `ONR` moves a directory and closes it. `E` edits
 a tracked file and `L` changes another link. `CWF` interleaves the
-file's creation, write and first close with the move. Use
-`just test-portable AdaptiveScans` to check prefetch reduction and
-immediate recovery when a previously excluded branch becomes visible.
+file's creation, write and first close with the move.
+
+The [ReFS cases](tests/FastGit.Tests/JournalInterleavingReFSTests.cs)
+interleave temporary trees, replacements and delayed deletions seen
+from different worktrees. Copy the reduced `FASTGIT_TEST_REFS` value
+from a failure and run `just test 'FullyQualifiedName~JournalInterleavingReplayReFS'`.
+The `DirectoryBoundary`, `LinkHistory` and `DeleteHistoryWindow`
+filters cover incomplete operations, competing IDs and journal rollover.
+Use `RebuildProgressTests` for overlapping offers and revocations and
+`TemporaryServiceTests` for the idle deadline and accept race.
+
+For diagnostic changes, `FillTimingTests` and `ForegroundSamplesTests`
+check binary layouts. Use `LogCommandTests`, `DirectoryReportTests`
+and `RebuildReportTests` for built-in summaries. Compare with the
+[offline activity tests](tests/ActivityImpact.ps1) and use
+`TraceAuditTests` for missing, contradictory or repeated counters.
 
 `just test 'FullyQualifiedName~CacheInterleaving'` applies the same
 event ordering and failure reduction to a tracked read, a directory
@@ -1403,6 +1514,17 @@ changing behavior that differs between them.
 Use `just test-portable PortableTrackedLinks` for writes through a
 hard link outside the worktree while the writer remains open and for
 long paths where only the parent directory can be enumerated.
+Use `just test-portable RebuildSharing` for a held trigger, scoped and
+unscoped readers, later changes and an index switch. On NTFS, select
+`ScopedDirectoryWatch` for writes and renames within a large branch.
+On ReFS, `HeldDirectoryListings` removes an open file's name and
+also tests removing its parent while both handles remain open.
+Compare stderr as well as visible names. A stale parent can cause an
+extra warning. Do not probe the directory before Git opens it. Both
+directory tests need at least two processors. `AdaptiveScans` checks
+prefetch reduction and recovery when a previously excluded branch
+becomes visible.
+
 `just test-lfs` covers the Go protocol, snapshots, local transfers,
 checkout, index handoff, volume flushes and `gitobj` pack delta reuse.
 Use `just test 'FullyQualifiedName~LfsCleanCacheTests'` for the managed
@@ -1460,6 +1582,37 @@ walk and UNTR costs, and `service` for repeated starts and stops.
 Under `rebuilds.outcomes`, compare `startup`, `queue`, `worker` and
 `validation`. `firstVerified` starts at queuing and can overlap the
 worker. Each distribution uses only recorded durations.
+Use `foregroundOffers`, `foregroundBatches` and `foregroundRejected`
+to distinguish offered, merged and rejected transfers. Check the last
+`foregroundRejectReason` for an empty frame, a stale ticket or another
+failure. `foregroundVerified` and `workerVerified` accumulate increases
+in clean positions at each merge. Later changes can revoke them.
+Compare `service` stops for `temporary idle` with their index counts.
+
+For directory queries, compare `prefetchRechecked` and
+`listingsRechecked` with the separate watch losses. These optional
+counters require the corresponding prefetch or listing measurements.
+They count opens forced back to Git by the page eligibility check.
+A repeated open can count again without any watch firing.
+
+In `monitoring`, group gaps by `gapDetail` and `boundaryDetail`.
+The latter identifies the failed step in the ReFS boundary check.
+For gaps and invalidations with `deleteStage`, compare pending and
+reused histories, replay attempts, retained bytes, lookback and bytes
+read. Retried reads can cover the same bytes more than once.
+
+On a journal gap, distinguish an unavailable cursor, failed query,
+changed journal, overrun and cursor mismatch. Only a `journal overrun`
+row with `0 <= usnStart < usnFirst <= usnEnd` contributes
+`usnFirst - usnStart` to `usnMissingBytesMax`. These positions are the
+starting cursor, retention floor and end of the queried interval.
+`usnCursorAgeMs` measures time since initialization or the last
+completed observation. A deferred probe or read-ahead cannot refresh
+it. `queuedWorktreePaths` and `queuedIndexPaths` count notifications
+already collected before the check. The latter requires a separate
+index watch. These counts exclude the kernel queue. Each maximum can
+come from a different event.
+
 In the offline audit, `workerFills` and
 `slowWorkerFills` are subsets of `fills` and `slowFills`.
 `workerFillMs` totals the recorded worker fill times.
@@ -1504,14 +1657,18 @@ A bypass alone contributes no tracked or directory batch.
 Earlier batches still count toward the work observed in that command.
 `RebuildPartials` counts commands that received a read-only bitmap.
 Use `TrackedHits` to check how many entries Git actually skipped.
+`SupplementBatches` counts `tracked/supplement` reports, including
+zeroes. `SupplementEntries` counts the positive records staged by
+those readers before validation. The audit checks them against the
+same partial read's checks and frame size.
 `StagedEntries`, `StagedListings` and `StagedListingBytes` describe
 the trigger's transfer before service validation. `ListingsAvailable`
 counts distinct pages per walk and `ListingsReused` counts opens,
 including repeated visits. Neither contributes to `DirectoryHits` or
-`DirectoryReused`. `ListingScopes` counts independent branch watches
-reported with shared listings. `ListingWatchChanges` counts worktree
-watches that stopped protecting those listings. `ScopedListingOpens`
-counts the subset of opens protected by branch watches after that
+`DirectoryReused`. `ListingScopes` counts guarded prefixes reported
+with shared listings, including nested scopes. `ListingWatchChanges`
+counts worktree watches that stopped protecting those listings.
+`ScopedListingOpens` counts opens protected by branch watches after that
 point. `ListingRetryCandidates` counts directories selected for an
 additional prefetch pass.
 `PreloadRoutes` counts cost-based decisions and `FsCacheRoutes`
@@ -1520,6 +1677,14 @@ after repeated deferral. `ScanBudgets` counts parallel worker
 requests and `LimitedScans` the subset that received fewer workers.
 `PrefetchPlans` counts passes that reported a plan. `PrefetchOmitted`
 counts predictions left for Git to read on demand.
+`PrefetchWalks` and `ListingWalks` count walks with the corresponding
+scope reports. `PrefetchReadFirst`, `PrefetchAcceptFirst` and
+`PrefetchBorrowFirst` count walks by their first observed loss.
+The audit checks coverage against planned reads or available pages
+and verifies that consumed prefetch results passed acceptance.
+`PrefetchRechecked` and `ListingsRechecked` total forced rereads.
+`PrefetchChildProbes` and `ListingsChildProbes` total individual
+child lookups. A missing counter stays null.
 Check `TrackedBatches` and `DirectoryBatches` before interpreting a
 zero. A missing category has no measured hit rate. In particular, a
 shallow trace can omit directory data. `IndexWrites` counts Git's
@@ -1583,9 +1748,26 @@ include paths and arguments.
   Subtract `directory/prefetch_unused` from `directory/prefetched` for
   the number of listings Git consumed. `directory/prefetch_changed`
   marks an observed change and reports the unused total, possibly zero.
-  `directory/prefetch_scopes` counts independent branch watches and
+  `directory/prefetch_scopes` counts guarded prefixes and
   `directory/prefetch_scoped_used` counts pages used under their
-  protection after a change. Check `directory/prefetch_scope_failures`
+  protection after a change. For both `directory/prefetch_*` and
+  `directory/listings_*`, `subscopes` counts nested prefixes, `covered`
+  counts planned reads or distinct pages under them, `invalidated`
+  counts observed scope losses and `expired` counts refused opens.
+  Count `rechecked` separately for pages requiring a fresh read under
+  the non-NTFS rule. One page can be requested repeatedly.
+  `directory/prefetch_child_probes` and `directory/listings_child_probes`
+  follow the corresponding `*_rechecked` counter. These Trace2-only
+  counters measure attempted child lookups, successful or failed.
+  Prefetch includes the retry. Each open attempts at most one such
+  lookup, even when the page ultimately needs a full read.
+  `directory/prefetch_stage` reports the first loss across the
+  initial pass and retry. A value of 1 means reads were skipped
+  (`prefetch_skipped`), 2 means fewer pages were accepted
+  (`prefetch_accepted`) than completed, and 3
+  means a later loan failed. A failed ignore-file check alone can
+  produce stage 3 with no expired open. Zero means no observed loss.
+  Check `directory/prefetch_scope_failures`
   and `directory/prefetch_scope_error` for unavailable branch guards,
   and `directory/prefetch_watch_error` for a failed watch.
   `directory/prepare_us` includes `directory/prefetch_us` and

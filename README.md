@@ -58,9 +58,11 @@ offline. The installer does not schedule automatic updates.
   `git ls-files --others --exclude-standard` can reuse Git's directory
   records. The cache never stores command output or exit codes.
 - **Each worktree has its own daemon.** It watches for changes and
-  invalidates affected records. During a rebuild, Git continues with
-  its own checks. A read-only helper verifies files and directories
-  for later commands without replaying your command.
+  invalidates affected records. During a rebuild, Git can reuse file
+  checks from the read-only helper and other readers. It checks the
+  remaining files itself. The daemon normally stays running. In a
+  [small temporary worktree](contrib/fastgit/PORTABLE.md#manage-the-service)
+  it can exit after five idle minutes.
 - **Git owns staging.** Ordinary `status` can refresh verified file
   metadata. Use `--no-optional-locks` for read-only status.
 - **Concurrent writers can queue.** Ordinary `add`, `stage`, `rm` and

@@ -230,10 +230,15 @@ If the first command finished too early or the evidence was lost,
 this can still cost a full scan. A monitoring gap can also trigger
 a rebuild. Only one rebuild can run per worktree. Other commands need
 not wait. Matching Git preloads can borrow subsequent batches too.
-This requires a continuous journal, a stable
-worktree root, the same index on the worktree volume and matching
-stat settings. Git checks the remaining files and walks directories
-itself. Writers receive no cache hints and Git LFS skips cached clean
+This requires a continuous journal, a stable worktree root, the same
+index on the worktree volume and matching stat settings.
+
+Git checks the remaining files and walks directories itself. A
+whole-worktree reader that borrowed some matches can offer newly
+verified single-link matches to the same rebuild. After rechecking the
+root, index and intervening changes, the daemon can share those matches
+with later readers. Directory listings cannot travel with these
+updates. Writers receive no cache hints and Git LFS skips cached clean
 results. The daemon checks monitoring and the index again before
 normal cache service resumes.
 
@@ -283,10 +288,23 @@ normal cache service resumes.
   Separate queries on the same worktree can also reuse complete
   listings of names and types from an earlier verified walk. A cold
   `status -uno` can contribute listings from its parallel FSCache
-  after monitoring starts. Independent watches on large top-level
-  directories can keep these listings usable when another directory
-  changes. If many listings expire during parallel prefetch, Git can
-  prefetch those directories once more under a fresh watch.
+  after monitoring starts. For both prefetch and shared listings,
+  FastGit can divide a large branch into smaller watched subtrees
+  based on how many directories it expects to read. A write in one
+  subtree can leave listings usable in a sibling under the same
+  top-level directory. If monitoring cannot distinguish them, Git
+  rechecks the wider area. If many shared listings expire during
+  prefetch, Git can prefetch those directories once more under a
+  fresh watch.
+  On ReFS, a deleted name can disappear while another process
+  still holds the file open, before the directory watch reports it.
+  FastGit can lend a listing of regular files whose names match the
+  current index exactly. On a confirmed ReFS volume the listing may
+  also have one subdirectory with a tracked file below it. FastGit
+  checks that the subdirectory still exists on the same volume, then
+  checks the watch again. If it cannot confirm the volume type, only
+  the regular files qualify. Wide or mixed directories may require a
+  second enumeration.
   If comparable queries repeatedly use very few prefetched directories
   and the current command still excludes the predicted top-level
   directories, Git can prefetch a rotating subset. It watches the full set of
@@ -336,9 +354,11 @@ their directory notifications. It can also recognize the creation,
 renaming and cleanup of files inside a temporary directory. When the
 journal and file identities establish which parent directories contain
 all changes, Git can recheck those subtrees and keep verified data for
-the rest of the worktree. This includes a move between verified
-directories even when other directories were created or removed
-during the same interval. A delayed deletion elsewhere on the volume
+the rest of the worktree. This can include files moved through several
+verified directories during a replacement, or files whose attributes
+are reset to `Normal` just before deletion. A temporary directory
+can disappear in the same batch if the journal accounts for the
+files that passed through it. A delayed deletion elsewhere on the volume
 can be checked independently if the file's original parent and its
 ancestors stayed in place. If any of these checks fail, Git can
 still need a full scan.
@@ -348,7 +368,10 @@ ID. Services on the same volume can advertise the physical IDs of their
 indexes and parent directories. Each recipient verifies the file itself.
 Continuous journal coverage from a verified single-link observation can
 account for a delayed close even after the creation record has expired.
-Missing evidence or an intervening alias change can still force a scan.
+For groups of delayed deletions, each daemon can reuse its own verified
+history across batches or look farther back in the retained journal.
+The history must cover the whole group. Missing evidence or an
+intervening alias change can still force a scan.
 
 An unrelated temporary file can be rewritten several times, lose its
 name and close after its parent directories disappear. For these
@@ -425,18 +448,26 @@ a rename or deletion of the worktree root. If the worktree is still in
 use, run `git fastgit stop` at the root and retry.
 Moving, deleting or replacing the worktree retires the old daemon.
 
-The cache stays in memory. The private executable lives under
-`%LOCALAPPDATA%\FastGit\runtime`. By default the daemon keeps the
-cache and watches across idle periods of any length. The next read
-still checks the index and changes since the previous read. A gap in
-monitoring can invalidate the cache.
+The private executable lives under `%LOCALAPPDATA%\FastGit\runtime`.
+The daemon normally keeps its in-memory cache and watches while idle.
+The next read still checks the index and intervening changes.
 
-To release the cache and watches after inactivity, set
-`FASTGIT_IDLE_TIMEOUT_MS` to a positive number of milliseconds before
-starting the daemon. An unset, zero or invalid value disables idle
-eviction. Polling `stats` and receiving file notifications do not reset
-a configured timeout. The daemon stays running and keeps its counters
-after an idle release.
+An on-demand daemon can exit after five idle minutes if the worktree
+lies below a directory named by `TMP`, `TEMP` or `TMPDIR` and FastGit
+can verify an index of at most 64 entries. The temporary directory must
+have an absolute path. A volume root, the user profile and its
+ancestors do not qualify. A busy rebuild or transfer postpones the
+check. Loading a larger index disables idle exit for that daemon, as
+does running `git fastgit start`, `git fastgit restart` or
+`git fastgit cache rebuild`. An automatic exit leaves the worktree
+intact. The next eligible query can start a fresh daemon.
+
+Setting `FASTGIT_IDLE_TIMEOUT_MS` before startup disables this automatic
+exit, even with a value of `0`. A positive number of milliseconds
+releases just the cache and watches after inactivity. The daemon keeps
+running with its counters. An unset, zero or invalid value disables
+this cache release. Neither `stats` nor file notifications reset either
+idle timer.
 
 ### Read the counters
 
@@ -464,9 +495,10 @@ Use [Trace2](#trace-a-git-command) to see what Git actually reused.
 | `watching`, `journal` | Whether the directory watch and USN journal are active. |
 | `matchedWriteParents` | Parent lookups avoided when an exact notification and the journal agree on a previously verified file ID. |
 | `overflows`, `lastGap`, `lastGapPhase`, `lastGapDetail` | Monitoring gaps and the most recent reason, operation and detail. |
+| `lastBoundaryDetail` | The directory boundary check that failed during the most recent gap, when recorded. |
 | `deferredProbes` | Short writer or index lookup requests declined until a full journal check can run. These are separate from monitoring gaps. |
 | `lastInvalidation` | Most recent cache reset or index update. |
-| `idleEvictions`, `idleTimeoutMs` | Idle releases and the configured timeout in milliseconds. Zero disables idle eviction by default. |
+| `idleEvictions`, `idleTimeoutMs` | Cache releases and the configured timeout in milliseconds. Zero disables cache release. A temporary daemon can still exit when the variable is unset. |
 
 The daemon retains up to 32 sets of directory records with a combined
 limit of 256 MiB per worktree. A fixed local worktree normally uses a 16 MiB
@@ -696,10 +728,10 @@ if ($gap) {
   already have reused data. Compare `preloadLstat`, `refreshLstat`
   and `directoriesVisited` to see which checks Git performed.
   `preloadMs` measures elapsed time across the preload workers. It
-  excludes cache lookup and publication. `preloadRoute` appears only
-  when a partial hit led to a choice between direct checks (`direct`)
-  and enumeration (`fscache`). `mixed` means the command used both
-  choices. `limitedScans` counts parallel scans that received fewer
+  excludes cache lookup and publication. `preloadRoute` records direct
+  checks (`direct`) or enumeration (`fscache`) for adaptive partial
+  reads and readers contributing to a rebuild. `mixed` means the command
+  used both. `limitedScans` counts parallel scans that received fewer
   workers because another scan was using the same volume.
 - `rebuild` records `queued`, `started` and a final `completed`,
   `failed` or `cancelled` event. Check `trigger` and `rebuildDetail`.
@@ -712,7 +744,15 @@ if ($gap) {
   and helper respectively, when observed.
   `handoffEntries` counts tracked matches retained from the triggering
   Git after checking intervening changes. Zero can mean monitoring
-  started too late. Compare the helper's `trackedHits` and
+  started too late. On the final row, `foregroundOffers` counts
+  opportunities for other readers to contribute. `foregroundBatches`
+  counts accepted batches and `foregroundRejected` counts the rest.
+  `foregroundRejectReason` gives the last rejection, such as `no records`
+  when a reader returned no checks. `foregroundVerified` and
+  `workerVerified` count cumulative gains in verified entries from
+  those batches and the helper respectively. Later changes can revoke
+  them. Use `cleanEntries` for the final count.
+  Compare the helper's `trackedHits` and
   `trackedChecked` on its `cache` row to see how many entries it
   actually reused and checked. The helper can also warm a directory
   listing once per parent even when all its entries have proofs.
@@ -769,6 +809,8 @@ repeat. Check `preloadMs` before attributing time to those calls.
 `longBoth` counts the overlap, already included in both totals.
 
 `rebuilds.outcomes` counts each task once in the selected window.
+`supplementTasks` counts tasks with the foreground contribution counters,
+including those with zero offers.
 The `startup`, `queue`, `worker`, `validation` and `firstVerified`
 distributions use only recorded durations. A missing phase has
 `timed=0`. `workerFills` and `workerFillMs` identify the subset of
@@ -791,7 +833,9 @@ Check `kind`, `command` and `reason` together.
   `pid` and time. `serviceDetail` distinguishes `cold start` from
   `start`. A `stopped` event reports the lifetime in `elapsedMs` and
   a reason such as `stop` (stop request), `detached` (worktree changed),
-  `retire` (build changed) or `error`. In the `service` report,
+  `retire` (build changed) or `error`. A `temporary idle` stop includes
+  the verified `indexEntries` count. In the `service` report,
+  `indexSamples` and `indexEntriesMax` give its sample count and maximum.
   `withRebuildId` counts starts with an ID and `unlinked` counts those
   without a matching rebuild in the window. `earlierStartsWithoutStop`
   counts starts with an ID and a later start of that version but no
@@ -819,14 +863,22 @@ Check `kind`, `command` and `reason` together.
   the result. The initial request has its own timer.
 - For `gap`, `command=watch` indicates a loss of monitoring
   coverage. Check `gap` and `gapDetail` for the cause and `gapPhase` for
-  the check that detected it. When available, `mixedParents` counts mixed
-  deletion parents. For unmatched ReFS notifications, `late link`
+  the check that detected it. `boundaryDetail` can narrow a failed
+  directory check to a step such as `ancestry`, `attributes` or `suffix`.
+  When available, `mixedParents` counts mixed deletion parents.
+  For unmatched ReFS notifications, `late link`
   details identify a failed history, parent, file identity or creation
   notification check. A `late write` detail can also indicate an
   incomplete capture, failed final checks or a time limit.
-  `usnStart` and `usnEnd` describe the journal range
-  requested (exclusive end), updated to the range read before parent
-  resolution. A journal reset can make these cursors incomparable.
+  For a journal check, `usnStart` is the starting cursor, `usnFirst`
+  the oldest retained position and `usnEnd` the exclusive end of the
+  query or check. With `journal overrun`, the cursor fell behind the
+  retained journal. A `journal changed` event can make positions
+  incomparable. `usnCursorAgeMs` measures time since initialization
+  or the last successful full check. Journal prefetch and deferred probes
+  do not reset this clock. `queuedWorktreePaths` and, for a separate index
+  watch, `queuedIndexPaths` count notifications already collected by
+  FastGit at the start of the check. They exclude the kernel queue.
   `usnReadMs` includes `usnResolveMs` spent resolving parents.
   Compare `usnBudgetMs` and `usnTimeoutStage` (`pages`, `parents`,
   `history` or `boundaries`) with `usnPages`, `usnRecords`, `usnParents`, physical
@@ -837,6 +889,25 @@ Check `kind`, `command` and `reason` together.
   the process that changed the files.
 - For `lock`, `command` identifies the writer. `elapsedMs` covers
   the lock wait, including `queueMs` spent waiting for a turn.
+
+On ReFS `gap` and `invalidate` rows, `deleteStage` shows how far FastGit
+got in verifying delayed deletions or unlinks. For example, `memory`
+means it reused history, `window` means the lookup budget ran out and
+`missing` means the retained history lacked the start. `deleteFiles`
+counts targets, `deletePending` counts pending histories and `deleteReused`
+counts targets resolved from memory. Compare `deleteAttempts`, the
+available journal span (`deleteRetainedBytes`), the farthest lookback
+before the starting cursor (`deleteLookbackBytes`) and the journal
+data read across attempts (`deleteReadBytes`).
+
+In `report --json`, `monitoring` groups these diagnostics by version,
+event kind and recorded details. `largeGaps` counts gaps revoking at
+least 500,000 verified entries. For `journal overrun` rows with
+`0 <= usnStart < usnFirst <= usnEnd`, `usnMissingBytesMax` is the
+largest difference between `usnFirst` and `usnStart`. Check `usnCursorAgeMsMax`,
+`queuedWorktreePathsMax` and `queuedIndexPathsMax` separately. The
+maxima can come from different events. Use the individual log rows
+to check what happened together.
 
 Where present, `generation` identifies the cache generation within one
 daemon process. `changedPaths` counts path change records in a watch
@@ -885,6 +956,31 @@ under independent watches (`scoped reuse`), an additional parallel
 prefetch (`retry`) or both (`scoped reuse and retry`). This field is
 independent of `prefetchDetail`, which describes the current walk's
 own predictions. Missing fields in older logs are inconclusive.
+
+To locate the first prefetch invalidation, check `prefetchStage`.
+The counts include any retry. Compare `prefetchCandidates` with
+`prefetchPlanned` first to see whether Git selected a smaller sample.
+
+| Stage | What to check |
+| --- | --- |
+| `read` | Git skipped planned reads after a change. Compare `prefetchSkipped` with `prefetchAttempted`. |
+| `accept` | Monitoring ruled out completed listings. Compare `prefetched` with `prefetchAccepted`. |
+| `borrow` | A listing or ignore-file check lost protection during the walk. `prefetchExpired` counts refused directory opens. |
+
+Compare `prefetchInvalidated` with `prefetchScopes` to see how many
+watched branches lost protection. `prefetchCovered` counts planned
+directories covered by a watch below the top level. For shared listings,
+use `listingsInvalidated`, `listingsScopes`, `listingsCovered` and
+`listingsExpired` the same way. Repeated opens can expire more than
+once for a single directory. The report gives separate sample counts
+in `prefetchSamples` and `listingsSamples`.
+
+`prefetchRechecked` and `listingsRechecked` count attempts to use a
+listing that failed the checks for tracked names or a single subdirectory
+on ReFS or an unconfirmed volume. Git reads the directory again.
+Repeated visits can count the same directory more than once. Trace2
+counts attempted subdirectory lookups, including failed ones, in
+`directory/prefetch_child_probes` and `directory/listings_child_probes`.
 
 If few directories were visited but the command was slow, compare
 these times on a foreground, directory fill or rejection row.
@@ -1017,6 +1113,9 @@ try {
 rebuild was queued or running. This includes local bypasses missing
 from `rebuildBypasses`. `rebuild_partial=1` means Git received a
 read-only bitmap. Check `tracked/hits` for actual reuse.
+`tracked/supplement` counts additional file checks this reader sent.
+Check the [final rebuild event](#follow-a-rebuild) to see what the
+daemon accepted across all readers.
 `rebuild_transition=1` marks a command that already had a cache ticket
 when it encountered a rebuild. The helper never writes to the caller's trace.
 
@@ -1048,6 +1147,10 @@ UNTR nodes Git reused directly. `directory/untracked_candidates` and
 For a partial walk, `directory/reused` counts subtrees Git could skip.
 The subset in `directory/checks` needed only a decision about a
 directory's contents.
+`directory/prefetch_stage` uses 1 for `read`, 2 for `accept` and 3 for
+`borrow`. Zero means no invalidation was observed during those stages.
+`directory/prefetch_subscopes` and `directory/listings_subscopes`
+count watched branches below the top level.
 Fields appear only when the corresponding code runs. Unlike the
 activity log, a Git trace can include paths and command arguments.
 

@@ -24,7 +24,9 @@ git fastgit stats --wait --full --json
 
 首次查询已跟踪文件时, Git 可在服务启动的同时自行检查工作树. 服务建立监控后, Git 可把并行预加载中核实的单链接文件交给后台. 使用 FSCache 时, 先完成预加载的线程只在等待其他线程的空档做额外核验. 如果交接只包含文件检查结果, 服务可在触发命令遍历目录期间复查变化和索引, 让其他查询提前借用通过核验的条目. 携带目录列表的交接仍等触发命令退出.
 
-首次查询和监控缺口都可能触发重建, 每个工作树同时最多运行一次. 触发命令退出后, 后台 Git 读入当前索引并分批核验其余文件. 其他命令无需等它完成, 可只读借用已核实的条目, 自行检查其余文件. 重建期间索引被替换时, 服务立即撤回旧结果. 只有在监控连续且新索引与工作树均通过复查后, 才保留持久字段一致的条目. 目录记录仍须等重建通过最终核验.
+首次查询和监控缺口都可能触发重建, 每个工作树同时最多运行一次. 触发命令退出后, 后台 Git 读入当前索引并分批核验其余文件. 其他命令无需等它完成, 可只读借用已核实的条目, 自行检查其余文件. 借到部分结果的全树查询还可补交新核实的单链接文件. 服务复查工作树根目录、索引和期间变化后, 后续查询就能少查这些文件.
+
+重建期间索引被替换时, 服务立即撤回旧结果. 只有在监控连续且新索引与工作树均通过复查后, 才保留持久字段一致的条目. 目录记录仍须等重建通过最终核验.
 
 首次只读索引的 `git ls-files --stage` 也可把预热交给后台. 服务自行读取并核实索引, 不启动工作树扫描. 需要调用者路径参数或忽略规则的目录记录, 由实际查询时的 Git 按需提供.
 
@@ -46,13 +48,15 @@ git fastgit stats --wait --full --json
 
 `status --ignored=matching` 查询整棵工作树或重复使用同一组通配符时, Git 可以分别复用未跟踪项和忽略项. 首次查询或重建中没有可用目录视图时, 宽范围查询可并行预取目录. 例如一个输出目录正在写入时, Git 仍能读取其他独立监控且未变动的顶层目录下的预取结果. 需要重新判定折叠、忽略规则或目录身份时, 由 Git 重新检查.
 
-显示模式或路径条件改变时, 宽范围查询仍可共享同一工作树中已核实的目录列表. 即使前一次 `status -uno` 只检查了跟踪文件, 并行检查时读过的列表也可能可用. 若一个顶层目录持续写入, Git 可继续使用其他独立监控且未变动的顶层目录中的列表. 初次预取结束前失效的大批列表还可并行补取一次. 列表只含文件名和类型. Git 按本次参数和忽略规则重新筛选, 变化的目录由 Git 重新读取. 目录列表不能证明文件内容未变, 也不能替代索引写入核验.
+显示模式或路径条件改变时, 宽范围查询仍可共享同一工作树中已核实的目录列表. 即使前一次 `status -uno` 只检查了跟踪文件, 并行检查时读过的列表也可能可用. 预取和共享列表都可按预计读取的目录数细分监控范围. 同一顶层目录下, 持续写入一个子树时, Git 仍可使用监控确认未变的相邻子树的列表. 初次预取结束前失效的大批列表还可并行补取一次. 列表只含文件名和类型. Git 按本次参数和忽略规则重新筛选, 变化的目录由 Git 重新读取. 目录列表不能证明文件内容未变, 也不能替代索引写入核验.
+
+在 ReFS 上, 文件或目录的名称可能在最后一个读句柄关闭前就已消失, 此时目录通知仍可能没有到达. FastGit 只借用普通文件名均与当前索引精确相符的目录列表. 列表中还可有一个包含已跟踪文件的子目录, 借用前须按名确认它仍是同卷目录并复查监控. 无法确认卷类型时仅借用符合条件的普通文件列表. 其他目录由 Git 重新枚举. `prefetchRechecked` 和 `listingsRechecked` 分别记录因此拒用本地预取和共享列表的次数, 与监控失效分开统计.
 
 每个工作树有独立的服务. 即使 linked worktree 和主仓位于不同卷, FastGit 也能用工作树所在卷的 USN 日志和文件 ID 复用已跟踪文件的 stat 信息. 服务单独监控外置索引目录, 按 Git 实际打开的索引核对版本.
 
 在 ReFS 上, 一个仓库替换索引时, 旧文件可能等到最后一个读者退出才产生删除记录. 同卷服务可以交换索引文件和父目录的 ID, 各自打开文件核实, 并用连续的 USN 记录跟踪它. 即使创建记录已轮换, 核验通过的工作树仍可保留无关缓存. 仓内外硬链接同时变化时, 也要核对所有相关名称、父目录和仍在写入的文件.
 
-仓外文件经过多次改写, 甚至父目录先被删除时, 服务可沿文件和目录 ID 追溯到仍能核实的仓外祖先. 工作树内删除多棵目录时, 服务核对监控通知和卷日志, 撤销受影响的文件与子树. 无法确认别名、路径归属或日志连续性时仍会回退.
+仓外文件经过多次改写, 甚至父目录先被删除时, 服务可沿文件和目录 ID 追溯到仍能核实的仓外祖先. 对同一批延迟终删的文件, 服务可沿用自己核实过的历史, 也可向前追查更早的卷日志. 工作树内批量删除和替换文件时, 即使有的文件在删除前重置为 `Normal` 属性, 或曾移入同批创建又删除的临时目录, 服务也可核对监控通知和卷日志, 只撤销受影响的文件与子树. 无法确认别名、路径归属或日志连续性时仍会回退.
 
 当延迟关闭、文件替换和其他目录移动落在同一批记录时, 服务按文件 ID 核对解除链接、终删及父目录, 再核对移动两端和祖先. 即使事件交错, 只要能证明影响范围, 就按范围撤销现有缓存和在途填充. 祖先移出后原名移回、额外链接来历不明等情形仍可能完整重查.
 
@@ -77,9 +81,10 @@ git fastgit stats --wait --full --json
 在工作树根目录运行 `git fastgit report`, 可直接查看最近 1000 条[活动日志](PORTABLE.md#activity-logs). 排查卡顿时, 在 `git fastgit report --json` 中选同一版本和命令的样本.
 
 1. 在 `foreground` 中按触发原因比较重建前后的样本数、中位耗时和 P95. `rebuild in progress` 期间看 `trackedHits` 和 `trackedChecked`, 分别是复用和实查的条目数. `rebuild during command` 表示拿到票据后才遇到重建. 前台 `elapsedMs` 从原生 Git 入口计到退出回调, 包含 `cacheBegin` 和 `cachePublish`, 不含启动器、进入 Git 前的系统加载和末尾清理. 对至少 10 秒的样本, 用 `longDirectory` 查目录阶段占用过半的次数, 用 `longPreload` 查预加载调用量至少达到索引项数一半的次数. 两者交集为 `longBoth`. 用 `preload` 的实际计时核对开销.
-2. 在 [`foregroundDirectories`](PORTABLE.md#inspect-directory-queries) 中比较相同显示模式和路径条件的查询. `directoryRestore` 和 `directoryFallback` 说明复用情况和回退原因. 局部刷新看 `directoriesVisited` 和 `directoriesReused`. 只访问少量目录却仍很慢时, 看 `directoryPrepare` 和 `directoryEncode`, 其中已包含 UNTR 核验和编码. 跨查询复用看 `listingsAvailable` 和 `listingsReused`. 全树监控发现变化后, `listingsDetail` 说明是否继续使用独立监控的列表或再次预取. 同一目录可能打开多次. Git 仍会遍历这些列表, 访问目录数不等于磁盘读取次数.
-3. 在 `rebuilds.outcomes` 中看触发计划、退出码和重建结果. `handoffEntries` 是服务接收的条目数. 看后台 `cache` 行的 `trackedHits` 和 `trackedChecked` 确认实际复用和核验量. `firstVerified` 从入队计到首批已核实条目可借用. `completed` 只表示通过最终核验. 后台耗时与前台可重叠. 用 `git fastgit logs --jsonl --limit 1000` 按同一工作树、版本和 [`rebuildId`](PORTABLE.md#follow-a-rebuild) 关联监控缺口、回填和前台命令.
-4. 反复冷启动时, 查看 `rebuilds.queuedOnly` 和 `service` 中的 `earlierStartsWithoutStop`. 按 `serviceId` 配对启停, 结合系统运行时间和 Windows 作业信息排查. 不能仅凭缺少停止记录判断进程崩溃. 检查 `sampleDrops`、`queueDrops` 和 `rebuilds.missingEnd`. 异步日志可能延迟或缺失, 也会省略普通快速命中、路径和命令参数, 不能据此推算整体命中率.
+2. 在 [`foregroundDirectories`](PORTABLE.md#inspect-directory-queries) 中比较相同显示模式和路径条件的查询. `directoryRestore` 和 `directoryFallback` 说明复用情况和回退原因. 局部刷新看 `directoriesVisited` 和 `directoriesReused`. 只访问少量目录却仍很慢时, 看 `directoryPrepare` 和 `directoryEncode`, 其中已包含 UNTR 核验和编码. 跨查询复用看 `listingsAvailable` 和 `listingsReused`. `listingsDetail` 说明是否继续使用独立监控的列表或再次预取. `prefetchStage` 区分预取期间首次失效是在读取、接收还是借用时. 对比 `prefetchInvalidated` 和 `prefetchScopes` 看多少监控范围失效. 同一目录可能打开多次, 访问目录数不等于磁盘读取次数.
+3. 在 `rebuilds.outcomes` 中看触发计划、退出码和重建结果. `handoffEntries` 来自触发命令, `foregroundVerified` 和 `workerVerified` 分别统计后续前台查询和后台进程累计新增的已核实条目. 条目可能再次失效, 看各自的 `trackedHits` 和 `trackedChecked` 确认实际复用和核验量. `firstVerified` 从入队计到首批已核实条目可借用. `completed` 只表示通过最终核验. 后台耗时与前台可重叠. 用 `git fastgit logs --jsonl --limit 1000` 按同一工作树、版本和 [`rebuildId`](PORTABLE.md#follow-a-rebuild) 关联监控缺口、回填和前台命令.
+4. 重建频繁时, 在 [`monitoring`](PORTABLE.md#inspect-cache-events) 查看目录边界核验失败的步骤 `boundaryDetail` 和删除历史核验阶段 `deleteStage`. 遇到 `journal overrun`, 用同一条 `gap` 日志的 `usnFirst` 减去 `usnStart` 查看游标落后于现存日志的字节数. `usnCursorAgeMs` 是距初始化或上次完整核验成功的毫秒数. 汇总中的各项最大值可能来自不同事件.
+5. 反复冷启动时, 查看 `rebuilds.queuedOnly` 和 `service` 中的 `earlierStartsWithoutStop`. 按 `serviceId` 配对启停. `serviceDetail=temporary idle` 表示临时小仓服务正常退出. 其他情况结合系统运行时间和 Windows 作业信息排查, 不能仅凭缺少停止记录判断进程崩溃. 检查 `sampleDrops`、`queueDrops` 和 `rebuilds.missingEnd`. 异步日志可能延迟或缺失, 也会省略普通快速命中、路径和命令参数, 不能据此推算整体命中率.
 
 在 FastGit 源码根目录, 可按目的选用两种离线检查. 都不需要构建或重放 Git 命令.
 
@@ -111,7 +116,7 @@ just audit-trace $trace
 - `trackedHits`, `directoryHits`, `indexHits` 分别统计三类数据的命中请求. 一次命令可能请求多类数据. `directoryRefreshes` 统计命中目录记录时仍有路径待复查的次数.
 - `rebuilding` 表示重建已排队或正在执行. `rebuildPid` 是后台进程号. `rebuildsCompleted` 统计通过核验的重建, 其中可能只有索引可用. `rebuildBypasses` 统计服务处理的重建回退, 包括启动时接收的首次请求. 其他客户端直接跳过请求时, 前台 Trace2 也会记录 `rebuild_bypass=1`.
 - `cleanEntries` 和 `directoryViews` 表示当前保留的已核实条目数和目录视图数. 重建中两者都显示 0, 此时看 Trace2 的 `rebuild_partial=1` 和 `tracked/hits` 核对借用情况. `trackedPublishes` 和 `directoryPublishes` 统计服务接受的正式更新次数, `rejectedPublishes` 统计拒绝次数.
-- `watching` 和 `journal` 显示目录监控和 USN 是否生效. `matchedWriteParents` 统计批量修改时通过通知和文件 ID 核对而省去的父目录查询. 命中减少时可检查 `overflows`, `lastGap`, `lastGapPhase` 和 `lastInvalidation`.
+- `watching` 和 `journal` 显示目录监控和 USN 是否生效. `matchedWriteParents` 统计批量修改时通过通知和文件 ID 核对而省去的父目录查询. 命中减少时可检查 `overflows`、`lastGap`、`lastGapPhase` 和 `lastInvalidation`. 最近一次缺口的具体原因和目录边界核验步骤见 `lastGapDetail` 和 `lastBoundaryDetail`.
 - `deferredProbes` 统计因短时 USN 检查超时而暂缓的单对象查询或写入提示请求. Git 立即自行核对, 服务保留原游标, 等下次完整读取时核验全部变化. 监控确实中断时仍会丢弃缓存.
 
 在 Trace2 的同一 `sid` 下, `tracked/hits` 和 `tracked/checked` 分别统计直接复用和需检查的已跟踪条目. `tracked/workers` 表示预加载线程数, 上限为物理核心数. `tracked/fscache` 统计 Git 原生预加载的 `lstat` 次数. `directory/preload_fscache=1` 表示目录查询获准沿用预加载结果, `directory/preload_local=1` 表示仅供本次 Git 使用. `directory/untracked_nodes` 统计直接复用的 UNTR 节点. 其他字段见 [Trace2 说明](PORTABLE.md#trace-a-git-command).
@@ -142,9 +147,11 @@ just audit-trace $trace
 
 `verify` 按默认未跟踪模式对照磁盘, `verify --full` 使用 `-uall`. 磁盘对照绕过 FastGit, 同时关闭 `core.fsmonitor`, `core.untrackedCache` 和 `core.fscache`. 状态与磁盘对照不符时返回非零码. 集成版的 `--full` 还会单独运行保留当前 Git 配置且绕过 FastGit 的对照. 仅这份对照不一致时打印警告. 通过硬链接别名写入后怀疑 `core.fscache` 信息过期时, 可先用 `check` 核对单个文件.
 
-默认一直保留空闲工作树的缓存和监控. 再次读取时仍会核对索引和文件变化. 可用 `git fastgit cache invalidate` 主动释放缓存和监控, 工作树被移动、删除或替换时服务会自行退出.
+普通工作树默认在空闲时保留缓存和监控. 再次读取时仍会核对索引和文件变化. 可用 `git fastgit cache invalidate` 主动释放缓存和监控, 工作树被移动、删除或替换时服务会自行退出.
 
-需要定时释放时, 在启动服务前将 `FASTGIT_IDLE_TIMEOUT_MS` 设为正整数毫秒数. 未设置、设为 0 或值无效时均禁用空闲释放, `git fastgit stats --full` 显示 `eviction disabled`.
+若工作树位于 `TMP`、`TEMP` 或 `TMPDIR` 指向的[临时目录](PORTABLE.md#manage-the-service)之下, 按需启动的服务空闲 5 分钟后可在核实索引不超过 64 项时退出. 重建或传输期间会推迟检查. 服务加载过更大的索引, 或手动执行过 `start`、`restart`、`cache rebuild` 时, 本次服务不会因空闲退出. `stats` 和文件通知均不重置空闲计时.
+
+在启动服务前显式设置 `FASTGIT_IDLE_TIMEOUT_MS` 可禁用临时小仓的空闲退出. 设为正整数毫秒数时, 超时仅释放缓存和监控, 服务继续运行并保留计数. 未设置、设为 0 或值无效时, `git fastgit stats --full` 显示的 `eviction disabled` 仅指禁用定时释放缓存.
 
 后台进程的 Windows 当前目录位于工作树外. 收到根目录即将改名或删除的通知时, 服务会尝试中止扫描. 若工作树仍被占用, 可用 `git fastgit stop` 停止服务后重试.
 
