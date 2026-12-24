@@ -195,6 +195,30 @@ internal static partial class Service
         return true;
     }
 
+    // A listener can retire after the first liveness check, including
+    // while another reader occupies the pipe. Only a slow connection
+    // rechecks the service. A new startup keeps its own full budget.
+    private static bool ConnectExisting(NamedPipeClientStream pipe, string name, ServiceCommand command)
+    {
+        long until = Environment.TickCount64 + ExchangeTimeoutMs;
+        try { pipe.Connect(ProbeTimeoutMs); return true; }
+        catch (TimeoutException) { return WaitForExisting(name, command, until, pipe.Connect); }
+    }
+
+    internal static bool WaitForExisting(string name, ServiceCommand command, long until, Action<int> connect)
+    {
+        int wait = ProbeTimeoutMs;
+        while (Running(name) || (command is ServiceCommand.Stats or ServiceCommand.Stop) && Rebuild.Busy(name))
+        {
+            long left = until - Environment.TickCount64;
+            if (left <= 0) throw new TimeoutException();
+            wait = (int)Math.Min(left, Math.Min(wait * 2, 250));
+            try { connect(wait); return true; }
+            catch (TimeoutException) { }
+        }
+        return false;
+    }
+
     private static Packet? Exchange(string root, ServiceCommand command, ReadOnlyMemory<byte> data,
         ReadOnlyMemory<byte> extra, out (string Name, ulong Volume) endpoint, Guid ticket = default,
         CacheRequest? query = null, int hintLimit = 0, string[]? args = null, FillTiming timing = default,
@@ -219,10 +243,9 @@ internal static partial class Service
              ServiceCommand.RebuildProgress);
         // A new daemon can already own the pending request before its
         // pipe and mutex exist. Management must still reach that instance.
-        if (!canStart &&
-            (command is not (ServiceCommand.Stats or ServiceCommand.Stop) || !Rebuild.Busy(name)) &&
-            !Running(name))
-            return null;
+        bool joiningStartup = !canStart && (command is ServiceCommand.Stats or ServiceCommand.Stop) &&
+            Rebuild.Busy(name);
+        if (!canStart && !joiningStartup && !Running(name)) return null;
         // One small write on the hot path. Publish sends the supplied
         // buffers directly, without concatenating the large binary fields.
         bool inline = clean || command is ServiceCommand.Begin or ServiceCommand.RebuildBegin or
@@ -240,7 +263,12 @@ internal static partial class Service
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             int timeout = probe ? ProbeTimeoutMs : ExchangeTimeoutMs;
             using var deadline = new CancellationTokenSource(timeout);
-            try { pipe.Connect(canStart || command == ServiceCommand.RebuildRead ? 0 : timeout); }
+            try
+            {
+                if (canStart || command == ServiceCommand.RebuildRead) pipe.Connect(0);
+                else if (probe || joiningStartup) pipe.Connect(timeout);
+                else if (!ConnectExisting(pipe, name, command)) return null;
+            }
             catch (TimeoutException) when (canStart)
             {
                 if (command == ServiceCommand.Begin && Rebuild.Busy(name))
@@ -297,9 +325,20 @@ internal static partial class Service
                         timeout = StartTimeoutMs;
                         deadline.CancelAfter(timeout);
                     }
+                    pipe.Connect(timeout);
                 }
-                else if (seed) timeout = ProbeTimeoutMs;
-                pipe.Connect(timeout);
+                // An idle temporary daemon closes its listener before
+                // flushing diagnostics. Do not wait for a vanished pipe.
+                else if (command == ServiceCommand.Begin &&
+                    (TemporaryService.Retiring(name) || !Running(name))) return null;
+                else if (seed || probe) pipe.Connect(ProbeTimeoutMs);
+                else if (!ConnectExisting(pipe, name, command))
+                {
+                    // Only an explicit management command can still
+                    // start a service here. No frame has been sent.
+                    if (command == ServiceCommand.Begin || attempt != 0) return null;
+                    continue;
+                }
             }
 
             // ls-files already has its index. Allow a cold start and the
@@ -546,6 +585,7 @@ internal static partial class Service
         private readonly long started = Stopwatch.GetTimestamp();
         private readonly long id = ForegroundSamples.IdAt(DateTime.UtcNow);
         internal string? Reason { get; set; }
+        internal int? IndexEntries { get; set; }
 
         internal Lifetime(Action<ActivityEntry> log, (int Pid, long IssuedAt) owner)
         {
@@ -562,7 +602,7 @@ internal static partial class Service
 
         public void Dispose() => log(new ActivityEntry("service", "watch",
             Math.Round(Stopwatch.GetElapsedTime(started).TotalMilliseconds, 2), "stopped")
-        { ServiceId = id, ServiceDetail = Reason ?? "error" });
+        { ServiceId = id, ServiceDetail = Reason ?? "error", IndexEntries = IndexEntries });
     }
 
     // Keep native per-volume timing hints alive between commands. The
@@ -607,6 +647,7 @@ internal static partial class Service
         }
         if (initial != null)
             VerifyImage(Git.ServiceExecutable, Convert.FromHexString(ReleaseHashes.Value[2]));
+        using var temporary = TemporaryService.Create(root);
         using var mutex = new Mutex(true, name, out bool created);
         if (!created) return 0;
 
@@ -652,6 +693,7 @@ internal static partial class Service
             if (repository.Begin(owner.Pid, initial) != CacheReply.Rebuilding) return 1;
             checkPreviousAt = 0;
             CheckPreviousService();
+            temporary?.Request(ServiceCommand.Begin, Environment.TickCount64);
             if (repository.IdleTimeoutMs > 0)
                 idleAt = Environment.TickCount64 + repository.IdleTimeoutMs;
         }
@@ -669,9 +711,11 @@ internal static partial class Service
             var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 9, PipeTransmissionMode.Byte,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous, 4096, 128 * 1024);
             bool active = false;
+            ServiceCommand command = default;
             try
             {
-                var connected = pipe.WaitForConnectionAsync();
+                using var listening = temporary is { Enabled: true } ? new CancellationTokenSource() : null;
+                var connected = pipe.WaitForConnectionAsync(listening?.Token ?? default);
                 rebuild.WatchTrigger(repository, rootId);
                 var incoming = ((IAsyncResult)connected).AsyncWaitHandle;
                 WaitHandle[] foreground = samples?.Signal is { } posted ?
@@ -685,6 +729,18 @@ internal static partial class Service
                     clean.Sweep();
                     // No request is executing here. Check before accepting
                     // the next one, even when stats are polled continuously.
+                    if (listening != null && temporary != null && temporary.CheckIdle(Environment.TickCount64,
+                        repository.RebuildState.Entries, rebuild.Active, connected, transfers) && !stop.WaitOne(0))
+                    {
+                        if (!Attached()) break;
+                        if (repository.IdleIndexEntries() is { } entries &&
+                            temporary.CancelAccept(name, connected, listening))
+                        {
+                            lifetime.Reason = "temporary idle";
+                            lifetime.IndexEntries = entries;
+                            return 0;
+                        }
+                    }
                     if (!rebuild.Active && Environment.TickCount64 >= idleAt && !stop.WaitOne(0) &&
                         transfers.TrueForAll(t => t.IsCompleted))
                     {
@@ -745,7 +801,7 @@ internal static partial class Service
                 byte[] request = Read(pipe, RequestHeader, deadline.Token);
                 var header = CacheHeader.Read(request);
                 if (!header.ValidRequest()) continue;
-                var command = (ServiceCommand)header.Code;
+                command = (ServiceCommand)header.Code;
                 bool sameBuild = request.AsSpan(CacheHeader.Size).SequenceEqual(build);
                 var query = command is ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.RebuildRead
                     ? CacheProtocol.Decode(Read(pipe, header.Length, deadline.Token)) : null;
@@ -852,6 +908,7 @@ internal static partial class Service
             finally
             {
                 pipe?.Dispose();
+                if (active) temporary?.Request(command, Environment.TickCount64);
                 if (active && repository.IdleTimeoutMs > 0)
                     idleAt = Environment.TickCount64 + repository.IdleTimeoutMs;
             }

@@ -395,7 +395,8 @@ internal sealed class ActivityEntry(string kind, string command,
         value is "changed" or "scoped reuse" or "retry" or "scoped reuse and retry" ? value : null;
 
     internal static string? SafeServiceDetail(string? value) =>
-        value is "cold start" or "start" or "stop" or "detached" or "retire" or "error" ? value : null;
+        value is "cold start" or "start" or "stop" or "detached" or "retire" or "error" or
+            "temporary idle" ? value : null;
 
     internal static string? SafeJobObject(string? value) =>
         value is "none" or "member" or "kill on close" ? value : null;
