@@ -34,11 +34,12 @@ int common_exit(const char *file, int line, int code)
 	code &= 0xff;
 
 	check_bug_if_BUG();
-	trace2_cmd_exit_fl(file, line, code);
 #ifdef WITH_FASTGIT
+	/* Finish the foreground counters before Trace2 closes this command. */
 	if (fastgit_command_exit)
 		fastgit_command_exit();
 #endif
+	trace2_cmd_exit_fl(file, line, code);
 
 	return code;
 }

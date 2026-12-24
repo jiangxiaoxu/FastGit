@@ -234,11 +234,12 @@ public sealed class TrackedCacheTests
         Assert.Equal(new[] { "b", "d", "e", "f", "g" }, cache.UnverifiedPaths());
 
         Assert.True(cache.Apply(Records((2, 0u), (7, high + 3)), []));
-        cache.Invalidate((UInt128)3);
-        cache.Invalidate(high + 1);
+        Assert.Equal(-1, cache.Invalidate((UInt128)3));
+        Assert.Equal(8, cache.Invalidate(high + 1));
+        Assert.Equal(-1, cache.Invalidate(high + 1));
         Assert.Equal(new byte[] { 0x81, 2 }, cache.Bitmap());
         Assert.Equal(new byte[] { 0x85, 3 }, snapshot);
-        cache.Invalidate(high + 3);
+        Assert.Equal(7, cache.Invalidate(high + 3));
         Assert.Equal(new byte[] { 1, 2 }, cache.Bitmap());
         Assert.Equal(2, cache.Count);
     }

@@ -258,12 +258,14 @@ internal sealed class TrackedCache
         if (ids[position] != 0) Invalidate(ids[position]);
     }
 
-    public void Invalidate(UInt128 id)
+    // Only the first revocation of a verified ID identifies a live slot.
+    public int Invalidate(UInt128 id)
     {
-        if (!verified.Remove(id, out int position)) return;
+        if (!verified.Remove(id, out int position)) return -1;
         ids[position] = 0;
         clean[position >> 3] &= (byte)~(1 << (position & 7));
         if (win32Only != null) win32Only[position >> 3] &= clean[position >> 3];
+        return position;
     }
 
     public void Invalidate(IReadOnlyList<PathChange> changes)

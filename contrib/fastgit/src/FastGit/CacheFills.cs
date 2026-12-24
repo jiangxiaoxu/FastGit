@@ -7,7 +7,11 @@ namespace FastGit;
 internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
 {
     internal sealed record Ticket(int Pid, CacheKind Kind, string Key, bool Hit, long Start,
-        bool Preload, int ColdInFlight, bool Win32Names);
+        bool Preload, int ColdInFlight, bool Win32Names)
+    {
+        // One late read never renews the ticket or advances its history.
+        internal bool Refreshable { get; set; }
+    }
 
     // Each reader holds the first batch it needs. Once a reader goes away,
     // its private prefix can be collected without copying the remaining log.
@@ -63,7 +67,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     private long oldest, end;
 
     internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false,
-        long? started = null, bool win32Names = false)
+        long? started = null, bool win32Names = false, bool refreshable = false)
     {
         long now = started ?? Stopwatch.GetTimestamp();
         int cold = 0;
@@ -80,7 +84,8 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         if (tail == null) tail = new(end);
         else if (tail.Offset != end) tail = tail.Next = new(end);
         var id = Guid.NewGuid();
-        pending.Add(id, (new(pid, kind, key, hit, now, preload, cold, win32Names), tail, null));
+        pending.Add(id, (new Ticket(pid, kind, key, hit, now, preload, cold, win32Names)
+            { Refreshable = refreshable }, tail, null));
         return id;
     }
 

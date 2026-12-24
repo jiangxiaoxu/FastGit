@@ -125,6 +125,8 @@ struct fastgit_view {
 	const unsigned char *data;
 	/* Worker scheduling only. Never merge this with the Begin bitmap. */
 	const unsigned char *progress_hints;
+	/* A foreground reader's second look at already published matches. */
+	const unsigned char *refreshed;
 	size_t len;
 	const char *dirty;
 	size_t dirty_len;
@@ -146,6 +148,9 @@ struct fastgit_view {
 void fastgit_bind_index(struct index_state *istate, const char *path,
 			int fd, unsigned int entries, const void *data, size_t len);
 void fastgit_end_index(void);
+/* Recheck withdrawn paths only after Git has found their exact spelling. */
+void fastgit_prepare_rechecks(struct index_state *istate, const unsigned char *bits);
+void fastgit_end_rechecks(int exiting);
 int fastgit_verify_index(const struct index_state *istate, int fd);
 int fastgit_cache_enabled(struct index_state *istate);
 int fastgit_preload_reader(void);
@@ -155,6 +160,7 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len);
 int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t len);
+const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view);
 void fastgit_cache_release(struct fastgit_view *view);
 void fastgit_seed_index(struct index_state *istate);
 int fastgit_lookup_index(struct repository *repo, const char *name,

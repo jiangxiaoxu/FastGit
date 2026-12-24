@@ -9,6 +9,7 @@
 #include "../../environment.h"
 #include "../../name-hash.h"
 #include "../../read-cache-ll.h"
+#include "../../strmap.h"
 #include "../../trace2.h"
 #include "../../utf8.h"
 #include "fastgit.h"
@@ -1986,6 +1987,46 @@ void fscache_flush(void)
 	}
 }
 
+#ifdef WITH_FASTGIT
+/* Only the coordinating thread builds or clears the set. Copy the exact
+ * names before Git starts its workers. Refresh and diff can ask again
+ * after their thread-local listings have been merged. */
+static struct strset recheck_paths = STRSET_INIT;
+static unsigned int recheck_lstat;
+
+void fastgit_prepare_rechecks(struct index_state *istate, const unsigned char *bits)
+{
+	for (unsigned int i = 0; i < istate->cache_nr; i += 8) {
+		unsigned int mask = bits[i / 8];
+
+		while (mask) {
+			unsigned int pos = i + __builtin_ctz(mask);
+
+			if (pos < istate->cache_nr)
+				strset_add(&recheck_paths, istate->cache[pos]->name);
+			mask &= mask - 1;
+		}
+	}
+	trace2_data_intmax("fastgit", istate->repo, "tracked/recheck_paths",
+			   strset_get_size(&recheck_paths));
+}
+
+void fastgit_end_rechecks(int exiting)
+{
+	if (strset_empty(&recheck_paths))
+		return;
+	trace2_data_intmax("fastgit", NULL, "tracked/recheck_lstat",
+			   __atomic_load_n(&recheck_lstat, __ATOMIC_RELAXED));
+	/* A fatal thread-creation error can exit with other workers still
+	 * reading the set. Only an index rebind needs to reclaim it. */
+	if (exiting)
+		return;
+	recheck_lstat = 0;
+	strset_clear(&recheck_paths);
+	strset_init(&recheck_paths);
+}
+#endif
+
 /*
  * Lstat replacement, uses the cache if enabled, otherwise redirects to
  * mingw_lstat.
@@ -2053,9 +2094,23 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 
 #ifdef WITH_FASTGIT
 	/* The normal cache lookup may have folded the case of either key. */
-	if ((coherent || id) && fse->list &&
+	if ((coherent || id || !strset_empty(&recheck_paths)) && fse->list &&
 	    !strcmp(fse->list->dirent.d_name, key[0].u.ent.dirent.d_name) &&
 	    !strcmp(fse->dirent.d_name, key[1].u.ent.dirent.d_name)) {
+		/* A write through an alias can leave directory metadata stale
+		 * even after close. Preserve Git's spelling and missing-path
+		 * decisions, including names too long for a direct lookup. */
+		if (!strset_empty(&recheck_paths) && S_ISREG(st->st_mode) &&
+		    strset_contains(&recheck_paths, filename)) {
+			int saved_errno = errno;
+			struct stat current;
+
+			if (!mingw_lstat(filename, &current) && S_ISREG(current.st_mode)) {
+				*st = current;
+				__atomic_add_fetch(&recheck_lstat, 1, __ATOMIC_RELAXED);
+			}
+			errno = saved_errno;
+		}
 		if (coherent && fse->coherent_directory && S_ISDIR(st->st_mode))
 			*coherent = 1;
 		if (id && cache->collect_file_ids && fse->has_file_id && S_ISREG(st->st_mode)) {

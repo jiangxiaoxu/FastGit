@@ -50,8 +50,10 @@ struct fastgit_listing {
 	unsigned int nr, hits, checked;
 	int filtered, use_fscache, warm_fscache, collect_pages;
 	struct {
+		HANDLE published;
+		const unsigned char *latest;
 		unsigned int pending, parents, bucket;
-		int deferred;
+		int deferred, probed;
 	} route;
 	struct cache_def leading;
 };
@@ -648,6 +650,52 @@ void fastgit_end_foreground_scan(HANDLE reader)
 	CloseHandle(reader);
 }
 
+#define EARLY_PROGRESS 1024u
+#define MIN_PROGRESS (16u * 1024)
+#define MAX_PROGRESS (128u * 1024)
+
+/* A large, nearly cold direct scan may overlap another such reader.
+ * Group by the open worktree and index hints. Even a collision can
+ * only prompt a probe on this reader's own original ticket. */
+static HANDLE publication_event(struct fastgit_listing *scan)
+{
+	FILE_ID_INFO id;
+	uint64_t halves[2];
+	char name[128];
+
+	/* CacheProtocol.HintBitmapSize caps the optional second bitmap. */
+	if (scan->nr < MIN_PROGRESS || scan->nr < scan->full_nr - scan->full_nr / 16 ||
+	    scan->view.len > 4u * 1024 * 1024 || !repo_ignore_case(scan->index->repo) ||
+	    !GetFileInformationByHandleEx(scan->root, FileIdInfo, &id, sizeof(id)) ||
+	    id.VolumeSerialNumber != scan->view.volume)
+		return NULL;
+	memcpy(halves, id.FileId.Identifier, sizeof(halves));
+	xsnprintf(name, sizeof(name), "Local\\FastGit.refresh.v1.%016" PRIX64
+		  ".%016" PRIX64 "%016" PRIX64 ".%08X.%08X.%08X",
+		  scan->view.volume, halves[1], halves[0], scan->full_nr,
+		  oidhash(&scan->index->oid),
+		  memhash(&scan->index->timestamp, sizeof(scan->index->timestamp)));
+	return CreateEventA(NULL, TRUE, FALSE, name);
+}
+
+/* Only the coordinator probes. Wait no longer than the pending join:
+ * a paused or failed publisher cannot stall this Git. Workers continue
+ * their own checks during the probe. The view lives through all joins. */
+void fastgit_wait_preload_worker(struct fastgit_listing *scan, HANDLE thread)
+{
+	HANDLE handles[] = { thread, scan->route.published };
+	const unsigned char *bits;
+
+	if (!scan->route.published || scan->route.probed)
+		return;
+	if (WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+		return;
+	scan->route.probed = 1;
+	bits = fastgit_refresh_tracked(&scan->view);
+	if (bits)
+		__atomic_store_n(&scan->route.latest, bits, __ATOMIC_RELEASE);
+}
+
 /* Estimate only the work left after the ordinary hit/racy/path checks.
  * A parent that occurs in several runs is counted more than once: Git
  * may split the runs between workers with independent directory caches.
@@ -696,6 +744,8 @@ static int prefer_fscache(struct fastgit_listing *scan)
 	scan->route.pending = scan->nr;
 	scan->route.parents = parents;
 	scan->route.bucket = bucket;
+	if (!prefer)
+		scan->route.published = publication_event(scan);
 	trace2_data_intmax("fastgit", repo, "tracked/route_pending", scan->nr);
 	trace2_data_intmax("fastgit", repo, "tracked/route_parents", parents);
 	trace2_data_intmax("fastgit", repo, "tracked/route_direct_us", direct_us);
@@ -877,10 +927,6 @@ void fastgit_collect_preload_ids(const struct fastgit_listing *scan)
 	fscache_collect_file_ids(scan->collect_pages);
 }
 
-#define EARLY_PROGRESS 1024u
-#define MIN_PROGRESS (16u * 1024)
-#define MAX_PROGRESS (128u * 1024)
-
 /* Each worker thread reports only its own completed, contiguous range.
  * Coalesce busy ranges up to one bounded frame. The final publication
  * includes all records and uses the original observation window. */
@@ -1004,6 +1050,25 @@ static void verify_preload_entry(struct fastgit_listing *scan, unsigned int pos,
 		scan->entries[pos] = entry;
 }
 
+/* A rejected Begin bit may need a revocation. Keep those checks and all
+ * ambiguous spellings, even if a later reader got a positive match. */
+static int new_pending_bit(const struct fastgit_listing *scan, unsigned int pos,
+			   const unsigned char *bits)
+{
+	const struct cache_entry *ce;
+
+	if (!bits || !(bits[pos / 8] & (1u << (pos % 8))) || bit_set(scan, pos))
+		return 0;
+	ce = scan->index->cache[pos];
+	return reusable_slot(scan, pos, ce) && !needs_spelling_check(ce->name);
+}
+
+static int skip_pending_check(const struct fastgit_listing *scan, unsigned int pos)
+{
+	return new_pending_bit(scan, pos,
+			       __atomic_load_n(&scan->view.progress_hints, __ATOMIC_ACQUIRE));
+}
+
 void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 			    const unsigned char id[16], struct fastgit_lookup *lookup)
 {
@@ -1012,6 +1077,13 @@ void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 	if (!regular_entry(scan->index->cache[pos]) || !memcmp(id, zero, sizeof(zero)) ||
 	    (scan->view.supplement && bit_set(scan, pos)))
 		return;
+	if (fastgit_rebuild_key && skip_pending_check(scan, pos)) {
+		/* Git already warmed the parent and matched this exact entry.
+		 * Omit only our extra by-name verification. Neither the listing
+		 * ID nor the hint is a proof we can send back to the service. */
+		scan->entries[pos].pos = UINT_MAX;
+		return;
+	}
 	if (scan->view.handoff || scan->view.supplement ||
 	    (scan->route.deferred && !bit_set(scan, pos) &&
 	     !fastgit_first_in_parent(scan->index->cache[pos], lookup))) {
@@ -1135,19 +1207,6 @@ void fastgit_end_serial(struct index_state *istate)
 		fastgit_end_listing(serial);
 }
 
-/* A rejected Begin bit may need a revocation. Keep those checks and all
- * ambiguous spellings, even if a later reader got a positive match. */
-static int skip_pending_check(const struct fastgit_listing *scan, unsigned int pos)
-{
-	const unsigned char *hints = __atomic_load_n(&scan->view.progress_hints, __ATOMIC_ACQUIRE);
-	const struct cache_entry *ce;
-
-	if (!hints || !(hints[pos / 8] & (1u << (pos % 8))) || bit_set(scan, pos))
-		return 0;
-	ce = scan->index->cache[pos];
-	return reusable_slot(scan, pos, ce) && !needs_spelling_check(ce->name);
-}
-
 /* Incremental and direct lookups have no directory listings to merge. */
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count)
@@ -1171,6 +1230,18 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 		if (tracked_only && skip_pending_check(scan, scan->entries[i].pos)) {
 			/* The queue may be compact. Suppress both publication and
 			 * the final monitor update for this physical index slot. */
+			scan->entries[i].pos = UINT_MAX;
+			continue;
+		}
+		if (scan->route.published &&
+		    new_pending_bit(scan, scan->entries[i].pos,
+				    __atomic_load_n(&scan->route.latest, __ATOMIC_ACQUIRE))) {
+			struct cache_entry *ce = scan->index->cache[scan->entries[i].pos];
+
+			/* Only a fresh service hit can replace a foreground check.
+			 * Never publish a borrowed position as this reader's proof. */
+			ce_mark_uptodate(ce);
+			mark_fsmonitor_valid(scan->index, ce);
 			scan->entries[i].pos = UINT_MAX;
 			continue;
 		}
@@ -1212,17 +1283,13 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 			 uint64_t verify_ns, uint64_t sample_ns)
 {
-	unsigned int added = 0, deferred = 0;
+	unsigned int added = 0, deferred = 0, late_hits = 0;
 
 	finish_traversal(scan, verify_ns);
 	if (scan->unverified)
 		direct = NULL;
-	if (scan->relative_stat) {
+	if (scan->relative_stat)
 		CloseHandle(scan->root);
-		if (!scan->use_fscache)
-			trace2_data_intmax("fastgit", scan->index->repo, "tracked/by_name",
-					   scan->by_name);
-	}
 
 	if (scan->use_fscache) {
 		if (scan->view.handoff || scan->view.supplement || scan->route.deferred) {
@@ -1239,8 +1306,14 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 
 		if (entry->pos == UINT_MAX) {
 			if (!scan->use_fscache) {
-				scan->view.fill.reused_checks++;
+				if (fastgit_rebuild_key)
+					scan->view.fill.reused_checks++;
+				else
+					late_hits++;
 				scan->checked--;
+			} else if (fastgit_rebuild_key && !bit_set(scan, i)) {
+				/* Exclude initial hits. Git's lstat still counts. */
+				scan->view.fill.reused_checks++;
 			} else if (scan->route.deferred && has_id(entry))
 				deferred++;
 			continue;
@@ -1255,7 +1328,13 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 		    has_id(entry) || bit_set(scan, entry->pos))
 			scan->entries[added++] = *entry;
 	}
-	if (scan->route.pending && sample_ns && nr_lstat) {
+	if (scan->route.probed) {
+		scan->hits += late_hits;
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/late_hits", late_hits);
+	}
+	if (scan->relative_stat && !scan->use_fscache)
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/by_name", scan->by_name);
+	if (scan->route.pending && !scan->route.probed && sample_ns && nr_lstat) {
 		enum fastgit_scan_metric metric = scan->route.deferred ?
 			FASTGIT_COST_PARENT_NS : FASTGIT_COST_DIRECT_NS;
 		unsigned int units = scan->route.deferred ? scan->route.parents : scan->route.pending;
@@ -1449,6 +1528,8 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 			ok = fastgit_cache_publish(&scan->view, scan->entries, len,
 						    count ? (void *)pages.buf : bits,
 						    count ? pages.len : extra);
+			if (ok && scan->route.published)
+				SetEvent(scan->route.published);
 			if (scan->collect_pages) {
 				trace2_data_intmax("fastgit", scan->index->repo,
 						   "tracked/handoff_listings", ok ? count : 0);
@@ -1471,6 +1552,8 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 		if (bits != notified.bits)
 			free(bits);
 	}
+	if (scan->route.published)
+		CloseHandle(scan->route.published);
 	fastgit_cache_release(&scan->view);
 	cache_def_clear(&scan->leading);
 	free(scan->entries);

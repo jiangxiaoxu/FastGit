@@ -376,6 +376,46 @@ public sealed class TraceAuditTests
     }
 
     [Fact]
+    public void WithdrawnNamesOnlyCountAsAdditionalLookups()
+    {
+        var paths = Data("tracked/recheck_paths", 1, 2);
+        var bypass = Data("rebuild_bypass", 1, 2);
+        var lookups = Data("tracked/recheck_lstat", 3, repo: null);
+        var audit = TraceAudit.Read([.. Start(), paths, bypass, lookups, Exit()]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(1, audit.TrackedRecheckPaths);
+        Assert.Equal(3, audit.TrackedRecheckLstat);
+        Assert.Equal(0, audit.TrackedHits + audit.TrackedChecked + audit.TrackedBatches);
+        Assert.Null(audit.TrackedLateHits);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), paths, bypass, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), paths, lookups, Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. Start(), Data("tracked/recheck_paths", 0), bypass, lookups, Exit()]).ExitCode);
+        Assert.Equal(0, TraceAudit.Read([.. Start(), paths, Data("rebuild_transition", 1, 2),
+            Data("tracked/recheck_lstat", 0, repo: null), Exit()]).ExitCode);
+    }
+
+    [Fact]
+    public void LateHitsConsumeOnlyPendingDirectChecks()
+    {
+        TraceAudit Read(int route, int hits, int checks, int late) => TraceAudit.Read([
+            .. Start(), .. Route(route), Region("region_enter", "index", "preload", null),
+            Data("tracked/late_hits", late, 2), Data("tracked/by_name", checks, 2),
+            Data("tracked/hits", hits, 2), Data("tracked/checked", checks, 2),
+            Region("region_leave", "index", "preload", null), Exit()
+        ]);
+        var audit = Read(0, 49, 2000, 48);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(49, audit.TrackedHits);
+        Assert.Equal(48, audit.TrackedLateHits);
+        Assert.Equal(2000, audit.TrackedChecked);
+        Assert.Equal(0, Read(0, 1, 2048, 0).TrackedLateHits);
+        Assert.Equal(1, Read(0, 48, 2000, 48).ExitCode);
+        Assert.Equal(1, Read(0, 49, 2048, 48).ExitCode);
+        Assert.Equal(1, Read(1, 49, 2000, 48).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), Data("tracked/late_hits", 1), Exit()]).ExitCode);
+    }
+
+    [Fact]
     public void ShallowRouteStillNeedsBothPreloadBoundaries()
     {
         string[] start = [.. Start(), Data("tracked/hits", 0), Data("tracked/checked", 1), .. Route(1)];

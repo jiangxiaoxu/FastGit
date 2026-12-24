@@ -33,6 +33,7 @@ struct cache_reply {
 	unsigned char *block;
 	int32_t len, dirty_len, hit, refs;
 	uint64_t worktree_volume;
+	unsigned char *recheck;
 };
 
 /* Same-build diagnostics only. A missing phase is distinct from zero work. */
@@ -58,6 +59,7 @@ typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
 				  const struct fastgit_fill *);
 typedef int (__cdecl *progress_fn)(const char *, const unsigned char *,
 				   const void *, int, int, unsigned char **);
+typedef int (__cdecl *refresh_fn)(const char *, const unsigned char *, int, unsigned char **);
 typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
@@ -173,6 +175,7 @@ static void finish_activity(void)
 		return;
 	fastgit_command_exit = NULL;
 	activity.elapsed_ns = getnanotime() - fastgit_command_start;
+	fastgit_end_rechecks(1);
 	if (sample_requested || activity.elapsed_ns >= 500000000) {
 		activity_fn report = (activity_fn)(FARVOIDPROC)
 			GetProcAddress(command_client, "fastgit_command_activity_v4");
@@ -481,7 +484,7 @@ static void bind_cache(HMODULE module)
 		GetProcAddress(module, "fastgit_cache_free_v1");
 	if (cache_publish && cache_free && index_digest)
 		cache_begin = (begin_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_begin_v5");
+			GetProcAddress(module, "fastgit_cache_begin_v6");
 }
 
 /* No command dispatch, refresh_index(), worktree diff, or optional lock.
@@ -730,6 +733,7 @@ void fastgit_bind_index(struct index_state *istate, const char *path,
 	int saved_errno = errno;
 	struct repository *repo = istate->repo;
 
+	fastgit_end_rechecks(0);
 	bound = NULL;
 	if (!cache_begin || fd < 0 || entries > INT_MAX || len > INT_MAX ||
 	    !repo || repo->compat_hash_algo || !repo_get_work_tree(repo) ||
@@ -799,7 +803,8 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	int result, ok = 0;
 
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct index_version) == 88);
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 48);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 56);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct cache_reply, recheck) == 48);
 	if (fastgit_rebuild_bypass || !root || key_len > INT_MAX)
 		goto done;
 	if (fastgit_rebuild_key && fastgit_rebuild_key[0] && kind == FASTGIT_TRACKED &&
@@ -818,6 +823,17 @@ static int read_view(struct repository *repo, const struct index_version *v,
 		if (result == 2 || result == 4)
 			sample_requested = 1;
 	}
+	/* A gap invalidates the snapshot. The trigger may still know which
+	 * IDs were withdrawn. Use those slots only for additional lookups,
+	 * independently of the borrowed gate and any publication ticket. */
+	if (reply.recheck) {
+		if ((result == -1 || result == -3 || result == 3) &&
+		    kind == FASTGIT_TRACKED && command_reader && !fastgit_rebuild_key &&
+		    v == &version && bound && bound->repo == repo &&
+		    bound->cache_nr == (unsigned int)v->entries)
+			fastgit_prepare_rechecks(bound, reply.recheck);
+		cache_free(reply.recheck);
+	}
 	if (result == -2 && fastgit_rebuild_key && kind == FASTGIT_TRACKED) {
 		rebuilt_index_only = 1;
 	} else if (result == -1 || result == -3) {
@@ -825,6 +841,7 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	}
 	view->handoff = NULL;
 	view->progress_hints = NULL;
+	view->refreshed = NULL;
 	view->supplement = result == 4;
 	if (result == 3) {
 		/* Only the triggering reader needs a startup gate. The pointer
@@ -899,6 +916,36 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	return 1;
 }
 
+/* Only the coordinator may probe, and only while its own direct workers
+ * are running. The service revalidates the original foreground ticket.
+ * Keep the Begin bitmap intact for revocation and final publication. */
+const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view)
+{
+	int saved_errno = errno;
+	unsigned char *bits = NULL;
+	refresh_fn refresh;
+
+	if (!command_reader || !command_client || fastgit_rebuild_bypass ||
+	    fastgit_rebuild_key || view->kind != FASTGIT_TRACKED || !view->hit ||
+	    view->handoff || view->supplement || view->refreshed ||
+	    version.entries <= 0 || view->len != DIV_ROUND_UP((size_t)version.entries, 8))
+		return NULL;
+	refresh = (refresh_fn)(FARVOIDPROC)
+		GetProcAddress(command_client, "fastgit_cache_refresh_v1");
+	if (refresh) {
+		uint64_t start = getnanotime();
+		int ok = refresh(view->root, view->token, version.entries, &bits);
+
+		activity.begin_ns += getnanotime() - start;
+		if (ok == 1)
+			view->refreshed = bits;
+		else if (bits)
+			cache_free(bits);
+	}
+	errno = saved_errno;
+	return view->refreshed;
+}
+
 /* Checkpoints serialize on the progress lock. Publish at most one
  * immutable scheduling bitmap and retain it until every worker joins.
  * A later revocation still leaves the slot missing in the service. */
@@ -910,7 +957,7 @@ int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t
 		cache_progress(view->root, view->token, data, len, version.entries, &hints) == 1;
 
 	if (hints) {
-		if (ok && !fastgit_rebuild_key[8] && !fastgit_rebuild_key[10] &&
+		if (ok && (fastgit_rebuild_key[8] || !fastgit_rebuild_key[10]) &&
 		    !__atomic_load_n(&view->progress_hints, __ATOMIC_RELAXED))
 			__atomic_store_n(&view->progress_hints, hints, __ATOMIC_RELEASE);
 		else
@@ -968,6 +1015,8 @@ void fastgit_cache_release(struct fastgit_view *view)
 	cache_free(view->data);
 	if (view->progress_hints)
 		cache_free(view->progress_hints);
+	if (view->refreshed)
+		cache_free(view->refreshed);
 	memset(view, 0, sizeof(*view));
 	errno = saved_errno;
 }

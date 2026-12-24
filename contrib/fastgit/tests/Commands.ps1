@@ -226,6 +226,7 @@ function Assert-RebuildTrace([string]$Path) {
     $count = 0
     $unexpected = $null
     $tracked = @{}
+    $recheck = @{}
     $budgetKeys = 'scan/requested_workers', 'scan/granted_workers', 'scan/contention'
     $budget = @()
     $candidates = $null
@@ -263,6 +264,13 @@ function Assert-RebuildTrace([string]$Path) {
               $event.key -cmatch '^directory/(reused_directory_lookups|inline_leaves)$' -or
               $event.key -cmatch '^directory/reopen_(root|walk|times|names|open_us|rules_us)$') -and
              [long]$event.value -ge 0)) { continue }
+        if ($event.key -cmatch '^tracked/recheck_(paths|lstat)$') {
+            if ([long]$event.value -lt 0 -or $recheck.ContainsKey($Matches[1])) {
+                throw "Invalid gap recheck in $Path. $line"
+            }
+            $recheck[$Matches[1]] = [long]$event.value
+            continue
+        }
         if ($event.key -cmatch '^tracked/(workers|by_parent|by_name|fscache|hits|checked|handoff|handoff_listings|handoff_listing_bytes|git_us|fastgit_client_us)$') {
             if ([long]$event.value -lt 0 -or $tracked.ContainsKey($Matches[1])) {
                 throw "Invalid foreground check in $Path. $line"
@@ -279,6 +287,9 @@ function Assert-RebuildTrace([string]$Path) {
     if ($budget.Count) { throw "Incomplete scan budget in $Path. $budget" }
     if ($unexpected) { throw "Unexpected FastGit data during native fallback in $Path. $unexpected" }
     if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
+    if ($recheck.Count -and ($recheck.Count -ne 2 -or $recheck.paths -le 0)) {
+        throw "Incomplete gap recheck in $Path"
+    }
     if ($tracked.ContainsKey('handoff_listings') -or $tracked.ContainsKey('handoff_listing_bytes')) {
         if (!$tracked.ContainsKey('fscache') -or !$tracked.ContainsKey('handoff_listings') -or
             !$tracked.ContainsKey('handoff_listing_bytes') -or $tracked.handoff_listings -gt $tracked.checked -or

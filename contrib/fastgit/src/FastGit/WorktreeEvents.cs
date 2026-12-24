@@ -32,8 +32,11 @@ internal sealed partial class Repository
     // directory queue. Every data kind sees the same invalidations.
     private enum WatchRead { Begin, Publish, Lookup, Writer, Prefetch, Background }
 
-    private bool Drain(WatchRead phase, int? pid = null, CacheRequest? reader = null)
+    private bool Drain(WatchRead phase, int? pid = null) => Drain(phase, pid, null, out _);
+
+    private bool Drain(WatchRead phase, int? pid, CacheRequest? reader, out byte[]? recheck)
     {
+        recheck = null;
         if (watch == null) return false;
         if (!watch.HasJournal && Environment.TickCount64 - openedAt >= Observation.WatchOnlyLifetimeMs)
         {
@@ -45,6 +48,13 @@ internal sealed partial class Repository
         // The journal can withdraw IDs before returning any paths, even
         // for a write through a hard link outside this worktree.
         int cleanBefore = tracked?.Count ?? 0;
+        // Begin has already matched the worktree and index layout. Keep
+        // only IDs we actually withdraw from this reader's exact index.
+        int bytes = cleanBefore > 0 && phase == WatchRead.Begin && rebuild is { Active: false } &&
+            reader is { Kind: CacheKind.Tracked } && reader.Version == version &&
+            watch.HasJournal && version.Id.Volume == watch.RootIdentity.Volume
+            ? CacheProtocol.HintBitmapSize(version.Entries) : 0;
+        List<int>? withdrawn = null;
         var changes = watch.Drain(Observe, !probe, tracked);
         if (changes.Outcome == DrainOutcome.Deferred)
         {
@@ -69,6 +79,14 @@ internal sealed partial class Repository
                     retryJournalAt = now + Observation.WatchOnlyLifetimeMs;
                 blockedAt = now;
             }
+            // A gap discards the whole snapshot. An alias write can still
+            // leave a stale directory listing in Git's fallback. Ask just
+            // this caller to stat these slots by name, never to skip them.
+            if (withdrawn != null && !changes.Index && CurrentTrackedIndex())
+            {
+                recheck = new byte[bytes];
+                foreach (int pos in withdrawn) recheck[pos >> 3] |= (byte)(1 << (pos & 7));
+            }
             Lost(changes.Reason ?? "watcher overflow", changes.GapDetail, phase, cleanBefore,
                 (changes.GapContext ?? new GapContext()) with { ClientPid = pid }, reader);
             return false;
@@ -79,9 +97,22 @@ internal sealed partial class Repository
 
         void Observe(UInt128 id)
         {
-            tracked?.Invalidate(id);
+            int pos = tracked?.Invalidate(id) ?? -1;
+            if (pos >= 0 && bytes != 0) (withdrawn ??= []).Add(pos);
             fills.Observe(id);
         }
+    }
+
+    // The .git file may have been redirected in place. A failed probe
+    // must neither reattach a different index nor interrupt Lost above.
+    private bool CurrentTrackedIndex()
+    {
+        try
+        {
+            return !checkIndex && layout != null && watch?.StillWatchingOriginalPaths() == true &&
+                layout.IndexPath == IndexLock.DefaultIndex(root) && CurrentIndex(layout);
+        }
+        catch (Exception e) when (Unavailable(e)) { return false; }
     }
 
     // The journal has already revoked affected file IDs. An index

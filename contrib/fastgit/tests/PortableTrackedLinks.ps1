@@ -43,8 +43,10 @@ function Read-Candidate([string]$Step, [string[]]$Command) {
 	}
 }
 
-function Assert-Read($Read, [string]$Pattern) {
-	$expected = Invoke-Program $Git $Read.Command -Environment @{ GIT_TEST_PRELOAD_INDEX = '1' }
+function Assert-Read($Read, [string]$Pattern, [switch]$Direct) {
+	$command = $Read.Command
+	if ($Direct) { $command = @('-c', 'core.fscache=false') + $command }
+	$expected = Invoke-Program $Git $command -Environment @{ GIT_TEST_PRELOAD_INDEX = '1' }
 	Assert-Index "Git $($Read.Step)"
 	$context = "$($Read.Step) on $format, hits=$($Read.Hits), checked=$($Read.Checked)"
 	Assert-ProgramEqual $Read.Actual $expected $context
@@ -91,6 +93,64 @@ function Test-LongLeaf([string]$Repo) {
 		($before.journal -and ($before.cleanEntries -ne 1 -or $hot.Hits -ne 1 -or $hot.Checked -ne 1))) {
 		throw "Expected only anchor.txt to be reusable next to the long name on $format"
 	}
+}
+
+function Test-GapRecheck([string]$Repo) {
+	# Start with a certified single-link file and an unrelated clean sibling.
+	[void][Directory]::CreateDirectory("$repo/Anchor")
+	Initialize-Tree 'Anchor/primary.txt'
+	$index = "$repo/.git/index"
+	$initial = [File]::ReadAllBytes($index)
+	$stamp = [File]::GetLastWriteTimeUtc($index)
+	$cold = Read-Candidate gap-cold $status
+	Assert-Read $cold '\A\z'
+	$before = Get-Stats -Wait
+	Assert-InitialRebuild $before $cold.Trace
+	Assert-Index 'Gap recheck rebuild'
+	if (!$before.journal) {
+		Write-Output 'Skipping hard-link gap recheck. No USN journal.'
+		return
+	}
+	if ($before.cleanEntries -ne 2) { throw 'Expected two certified paths before creating the alias' }
+
+	# ReFS can unlink an open directory with LINK|CLOSE. The vanished
+	# parent forces a gap in the same batch as the external alias write.
+	$dir = "$sandbox/transient"
+	[void][Directory]::CreateDirectory($dir)
+	$null = New-Item -ItemType HardLink -Path "$sandbox/new.tmp" -Target "$repo/Anchor/primary.txt"
+	[File]::Move("$sandbox/new.tmp", "$dir/alias.bin")
+	[File]::AppendAllText("$dir/alias.bin", ' edit')
+	$entries = [Directory]::EnumerateFileSystemEntries($dir).GetEnumerator()
+	try {
+		if (!$entries.MoveNext()) { throw 'Missing temporary alias' }
+		[File]::Delete("$dir/alias.bin")
+		[Directory]::Delete($dir)
+	} finally { $entries.Dispose() }
+
+	# Opening the original name can refresh its stale directory entry.
+	# FastGit must see the edit on its first read, before the direct oracle.
+	$read = Read-Candidate gap-first $status
+	Assert-Read $read '\A1 \.M [^\0]+ Anchor/primary\.txt\0\z' -Direct
+	if ([File]::ReadAllText("$repo/Anchor/primary.txt") -cne 'original text edit') {
+		throw 'Unexpected contents after editing the external alias'
+	}
+	$after = Get-Stats -Wait
+	Assert-Index 'Gap recheck'
+	if (!$after.running -or $after.pid -ne $before.pid) { throw 'Lost the original hard-link watch' }
+	$paths = Get-FastGitTraceValue $read.Trace 'tracked/recheck_paths'
+	$lstats = Get-FastGitTraceValue $read.Trace 'tracked/recheck_lstat'
+	# Some ReFS versions deliver a regular directory delete even with an
+	# enumeration open. A different drain can also consume the gap first.
+	if (!$paths -and !$lstats -and
+		($after.overflows -eq $before.overflows -or $after.lastGapPhase -ne 'begin')) {
+		Write-Output 'Hard-link first read passed without a foreground rebuild gap. Recheck path not exercised.'
+		return
+	}
+	if ($paths -ne 1 -or $lstats -lt 1 -or $read.Hits -or $after.overflows -le $before.overflows -or
+		(Get-FastGitTraceValue $read.Trace 'rebuild_bypass') -ne 1) {
+		throw "Expected one withdrawn hard-link path and a direct recheck. Paths=$paths, lstat=$lstats, hits=$($read.Hits)"
+	}
+	Write-Host "Hard-link first read after a ReFS gap passed. Paths=$paths, lstat=$lstats."
 }
 
 $sandbox = New-TestSandbox
@@ -160,7 +220,8 @@ try {
 	$null = Invoke-Program $Exe @('self', 'stop')
 	# The open writer can revoke the directory handoff after the tracked scan.
 	Assert-RebuildPreload $before $cold.Trace 2 -TrackedOnly
+	if ($format -eq 'ReFS') { Test-GapRecheck "$sandbox/recheck" }
 	Write-Host "Tracked hard link, long leaf and single-link reuse passed on $format."
 } finally {
-	Remove-TestSandbox @($repo, "$sandbox/long")
+	Remove-TestSandbox @($repo, "$sandbox/long", "$sandbox/recheck")
 }

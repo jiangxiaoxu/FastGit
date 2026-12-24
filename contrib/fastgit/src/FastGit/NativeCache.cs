@@ -107,12 +107,12 @@ internal static unsafe partial class NativeClient
         finally { activityName = null; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v5")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v6")]
     public static int CacheBegin(byte* worktree, byte* gitDir, byte* commonDir,
         byte* index, byte* version, int kind, byte* key, int keyLength, byte* reply)
     {
         if (reply == null) return 0;
-        var output = new Span<byte>(reply, 48);
+        var output = new Span<byte>(reply, 56);
         output.Clear();
         byte* block = null;
         try
@@ -150,6 +150,16 @@ internal static unsafe partial class NativeClient
             }
             if (cache?.Code == CacheHeader.Rebuilding)
             {
+                // This separate allocation can only request more Git work.
+                // It belongs to the caller even on a bypass. The gate below
+                // still belongs to the handoff, never to CacheFree.
+                if (!rebuildWorker && cache.Data.Length != 0 &&
+                    CacheProtocol.ValidRecheck(request, cache.Data, cache.Job, Environment.ProcessId, endpoint.Volume))
+                {
+                    block = (byte*)NativeMemory.Alloc((nuint)cache.Data.Length);
+                    cache.Data.CopyTo(new Span<byte>(block, cache.Data.Length));
+                    WriteUInt64LittleEndian(output[48..], (ulong)block);
+                }
                 activityTag = receivedTicket ? cache.Job with { Phase = ForegroundSamples.Phase.Transition } : cache.Job;
                 // Only the trigger can start before the watch is armed.
                 // Its gate is borrowed until CachePublish, never a hit
@@ -210,6 +220,34 @@ internal static unsafe partial class NativeClient
         {
             NativeMemory.Free(block);
             output.Clear();
+            return 0;
+        }
+    }
+
+    // A concurrent publication can benefit the unfinished part of a
+    // foreground scan. No new ticket, fill or handoff is issued here.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_refresh_v1")]
+    public static int CacheRefresh(byte* worktree, byte* token, int entries, byte** bitmap)
+    {
+        if (bitmap == null) return 0;
+        *bitmap = null;
+        byte* block = null;
+        try
+        {
+            if (rebuildWorker || !receivedTicket || handoff != null || worktree == null || token == null ||
+                CacheProtocol.HintBitmapSize(entries) == 0) return 0;
+            Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
+            if (ticket == default) return 0;
+            var reply = Service.RefreshTracked(CacheRoot(worktree), ticket, entries);
+            if (reply == null || reply.Length == 0 || !CacheProtocol.ValidHintBitmap(reply, entries)) return 0;
+            block = (byte*)NativeMemory.Alloc((nuint)reply.Length);
+            reply.CopyTo(new Span<byte>(block, reply.Length));
+            *bitmap = block;
+            return 1;
+        }
+        catch (Exception)
+        {
+            NativeMemory.Free(block);
             return 0;
         }
     }

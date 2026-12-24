@@ -111,6 +111,40 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         !checkIndex && watch is { HasJournal: true } && tracked is { Count: > 0 } &&
         fills.Owns(pid, token) ? tracked.Bitmap() : null;
 
+    // Git also checks the actual direct queue after its native exclusions.
+    // Only whole-tree readers offer a nonce. Never refresh a raw spelling.
+    internal static bool CanRefreshTracked(CacheRequest request, int clean)
+    {
+        int entries = request.Version.Entries;
+        return clean > 0 && clean <= entries / 16 && entries - clean >= 16 * 1024 &&
+            CacheProtocol.HintBitmapSize(entries) != 0 && TrackedHandoff.CanSupplement(request) &&
+            request.Key[4] == 1 && request.Key[9] == 0 && request.Key[11] == 0;
+    }
+
+    // A peer's completion is only a wakeup. Revalidate the original
+    // reader's live ticket and return only committed, current proofs.
+    // Layout, index and stat-key transitions all retire this ticket.
+    internal byte[]? RefreshTracked(int pid, Guid token)
+    {
+        if (rebuild is not { Active: false } || checkIndex || tracked == null ||
+            watch is not { HasJournal: true } || version.Id.Volume != watch.RootIdentity.Volume ||
+            fills.Pending(pid, token) is not { Kind: CacheKind.Tracked, Hit: true, Preload: false,
+                Win32Names: false, Refreshable: true } ticket || ticket.Key != statKey) return null;
+        ticket.Refreshable = false;
+        try
+        {
+            if (!Drain(WatchRead.Lookup, pid) || !CurrentTrackedIndex() || !fills.Owns(pid, token))
+                return null;
+            tracked.RequireGitSpelling();
+            return tracked.Count > 0 ? tracked.Bitmap() : null;
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            Reset("cache read unavailable");
+            return null;
+        }
+    }
+
     // A supplement extends only the preview that issued it. The worker
     // retains its own ticket and its entire (usually longer) history.
     internal string? ImportSupplement(int pid, Guid token, IndexVersion original,
@@ -180,11 +214,12 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             }
             bool foreground = !worker && rebuild != null && request.Kind == CacheKind.Tracked;
             if (foreground) lastTracked = request;
-            if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin, pid, worker ? null : request))
+            if (watch != null && !Drain(probe ? WatchRead.Lookup : WatchRead.Begin,
+                pid, worker ? null : request, out var recheck))
             {
                 // A late reader may still name the index used before a
                 // .git file changed. Do not reattach it after the reset.
-                if (rebuild?.Active == true) return worker ? null : rebuild.Bypass();
+                if (rebuild?.Active == true) return worker ? null : rebuild.Bypass(recheck);
                 if (probe || target.IndexPath != IndexLock.DefaultIndex(root)) return null;
             }
             // Git already has its index. A cold watch and index read
@@ -198,7 +233,13 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             if (probe)
                 return LookupIndex(request);
 
-            if (!ReadIndex(target, request.Version, out bool existing)) return null;
+            if (!ReadIndex(target, request.Version, out bool existing))
+            {
+                if (worker && request.Kind == CacheKind.Tracked &&
+                    tracked is { Count: > 0 } && IndexReplaced())
+                    rebuild!.DeclineWorkerIndex();
+                return null;
+            }
             bool refs = watch!.VolumeFormat == "ReFS";
             if (request.Kind == CacheKind.Seed)
             {
@@ -316,7 +357,9 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             // parallel FSCache still needs the full observation window for
             // the following directory walk, even if no new files match.
             bool preload = batch && (worker || data == null);
-            var token = fills.Begin(pid, request.Kind, key, data != null, preload, issued, win32Names);
+            bool refreshable = foreground && version.Id.Volume == watch.RootIdentity.Volume &&
+                CanRefreshTracked(request, tracked!.Count);
+            var token = fills.Begin(pid, request.Kind, key, data != null, preload, issued, win32Names, refreshable);
             if (worker && request.Kind == CacheKind.Tracked)
             {
                 rebuild!.TrackedToken = token;
@@ -442,12 +485,13 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     // stats can survive, never the rejected batch, preload or directory
     // pages. The normal live-index transition retires every old ticket
     // and remaps just the entries with identical persisted fields.
-    internal bool RetainRebuildProgress()
+    internal bool RetainRebuildProgress(bool requireNewFile)
     {
         var previous = version;
         if (rebuild?.StableRoot() != true || watch is not { HasJournal: true } ||
             version.Id.Volume != watch.RootIdentity.Volume || tracked is not { Count: > 0 } ||
-            !ValidateRebuild() || version == previous || tracked.Count == 0 ||
+            !ValidateRebuild() || version == previous || requireNewFile && version.Id == previous.Id ||
+            tracked.Count == 0 ||
             version.Id.Volume != watch.RootIdentity.Volume || !rebuild.StableRoot()) return false;
         DropDirectories();
         return true;

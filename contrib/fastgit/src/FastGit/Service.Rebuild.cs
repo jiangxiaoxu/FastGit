@@ -139,6 +139,15 @@ internal static partial class Service
             progress = null;
         }
 
+        // The helper lost its index between Git's read and Begin. It has
+        // no ticket to revoke. Let it exit on the declined reply before
+        // revalidating any stats already accepted from its owner.
+        internal void DeclineWorkerIndex()
+        {
+            if (worker != null && TrackedToken == default && handoffEntries > 0)
+                revoked = "index unavailable";
+        }
+
         // Only an irrevocably lost original tracked fill warrants killing
         // the helper. A declined preview or broken pipe is not such proof.
         // Withdraw the preview immediately. An index replacement can still
@@ -181,10 +190,10 @@ internal static partial class Service
             }
         }
 
-        internal CacheReply Bypass()
+        internal CacheReply Bypass(byte[]? recheck = null)
         {
             Bypasses++;
-            return CacheReply.Rebuilding;
+            return recheck == null ? CacheReply.Rebuilding : CacheReply.Rebuilding with { Data = recheck };
         }
 
         internal void Queue(int pid, CacheRequest query, string cause = "cold cache") =>
@@ -349,13 +358,18 @@ internal static partial class Service
             if (root == null) return;
             try
             {
-                if (revoked != null)
+                // A declined Begin still waits for a normal worker exit
+                // within its original deadline. No ticket was cancelled.
+                if (revoked != null && (TrackedToken != default || !Expired))
                 {
+                    bool declined = TrackedToken == default;
+                    if (declined && worker is { HasExited: false }) return;
                     validationAt = Stopwatch.GetTimestamp();
                     bool retained = revoked == "index unavailable" && worker is { HasExited: true } &&
-                        repository.RetainRebuildProgress();
+                        (!declined || worker.ExitCode == 1) &&
+                        repository.RetainRebuildProgress(requireNewFile: declined);
                     if (!retained) repository.RejectRebuild();
-                    Release(revoked, retained ? repository : null);
+                    Release(declined && !retained ? "worker failed" : revoked, retained ? repository : null);
                     return;
                 }
                 if (Expired)

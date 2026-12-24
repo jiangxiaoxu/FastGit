@@ -23,6 +23,9 @@ public sealed class TraceAudit
     public int DirectoryBatches { get; private set; }
     public long TrackedHits { get; private set; }
     public long TrackedChecked { get; private set; }
+    public long? TrackedLateHits { get; private set; }
+    public long? TrackedRecheckPaths { get; private set; }
+    public long? TrackedRecheckLstat { get; private set; }
     public int SupplementBatches { get; private set; }
     public long SupplementEntries { get; private set; }
     public int PreloadRoutes { get; private set; }
@@ -111,6 +114,7 @@ public sealed class TraceAudit
     private sealed record Route(int Repo, bool FsCache, long Pending)
     {
         public bool Entered, Checked;
+        public long? Late;
     }
 
     private sealed class Sample
@@ -123,6 +127,7 @@ public sealed class TraceAudit
         public int Start, TrackedBatches, DirectoryBatches;
         public bool Partial, RebuildBypass, RebuildTransition, RebuildPartial;
         public long Hits, Checked, Full, Reused;
+        public long? LateHits, RecheckPaths, RecheckLstat;
         public int SupplementBatches;
         public long SupplementEntries;
         public int PreloadRoutes, FsCacheRoutes, StalledRoutes, ScanBudgets, LimitedScans, PrefetchPlans;
@@ -353,7 +358,8 @@ public sealed class TraceAudit
             or "scan/requested_workers" or "scan/granted_workers" or "scan/contention"
             or "tracked/route_stalled" or "tracked/route_pending" or "tracked/route_parents" or "tracked/route_direct_us"
             or "tracked/route_fscache_us" or "tracked/route_fscache"
-            or "tracked/hits" or "tracked/checked" or "tracked/supplement"
+            or "tracked/hits" or "tracked/checked" or "tracked/supplement" or "tracked/late_hits"
+            or "tracked/recheck_paths" or "tracked/recheck_lstat"
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
             or "directory/listings_available" or "directory/listings_reused"
@@ -365,7 +371,7 @@ public sealed class TraceAudit
         bool invalidRepo = watch ? item.TryGetProperty("repo", out _) : field switch
         {
             "scan/requested_workers" or "scan/granted_workers" or "scan/contention" or
-                "cow/bytes" or "cow/cloned" or "directory/reused" or "directory/checks" or
+                "cow/bytes" or "cow/cloned" or "tracked/recheck_lstat" or "directory/reused" or "directory/checks" or
                 "directory/listings_available" or "directory/listings_reused" or "directory/listings_scopes" or
                 "directory/listings_changed" or "directory/listings_scoped_used" or
                 "directory/listings_prefetch_retry" => item.TryGetProperty("repo", out _),
@@ -591,6 +597,29 @@ public sealed class TraceAudit
                 sample.ClonedBytes += n;
                 sample.Copies++;
                 break;
+            case "tracked/recheck_paths":
+                Check(n > 0 && n <= 4 * 1024 * 1024 * 8, "Invalid recheck bitmap population");
+                if (sample.RecheckPaths != null || sample.RecheckLstat != null) sample.Partial = true;
+                sample.RecheckPaths = n;
+                break;
+            case "tracked/recheck_lstat":
+                // Refresh and diff can revisit a marked path. A direct
+                // reader or a pathspec can also do no extra lookups.
+                if (sample.RecheckLstat != null) sample.Partial = true;
+                sample.RecheckLstat = n;
+                break;
+            case "tracked/late_hits":
+                if (!sample.Routes.TryGetValue((thread, depth), out var activeRoute) ||
+                    !activeRoute.Entered || activeRoute.Checked || activeRoute.Late != null ||
+                    activeRoute.Repo != repo)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                Check(!activeRoute.FsCache && n <= activeRoute.Pending, "Invalid late direct hits");
+                activeRoute.Late = n;
+                sample.Pairs[thread] = new(repo, depth, "tracked/by_name", n);
+                break;
             case "tracked/by_name":
             case "tracked/fscache":
                 sample.Pairs[thread] = new(repo, depth, "tracked/hits", 0, field, n);
@@ -612,8 +641,11 @@ public sealed class TraceAudit
                     {
                         Check(route.FsCache == (prior.Source == "tracked/fscache"),
                             "Tracked checks disagree with preload route");
-                        Check(prior.Value > 0, "Preload route without tracked hits");
-                        Check(route.FsCache || n == route.Pending, "Direct checks differ from pending queue");
+                        long late = route.Late ?? 0;
+                        Check(prior.Value > late, "Preload route without initial tracked hits");
+                        Check(route.FsCache || n == route.Pending - late,
+                            "Direct checks and late hits differ from pending queue");
+                        sample.LateHits = SumOptional(sample.LateHits, route.Late);
                     }
                     route.Checked = true;
                 }
@@ -860,6 +892,11 @@ public sealed class TraceAudit
 
     private void Finish(Sample sample, int code)
     {
+        // The optional bitmap and the bypass marker share the Begin
+        // depth. A shallow trace can show just the final lookup count.
+        if (sample.RecheckPaths != null &&
+            (sample.RecheckLstat == null || !(sample.RebuildBypass || sample.RebuildTransition)))
+            sample.Partial = true;
         if (code < 0 || sample.Partial || sample.Pairs.Count != 0 || sample.Walks.Count != 0 ||
             sample.Routes.Count != 0 || sample.MaxDepth > sample.ShallowLimit)
         {
@@ -881,6 +918,9 @@ public sealed class TraceAudit
         DirectoryBatches += sample.DirectoryBatches;
         TrackedHits += sample.Hits;
         TrackedChecked += sample.Checked;
+        TrackedLateHits = SumOptional(TrackedLateHits, sample.LateHits);
+        TrackedRecheckPaths = SumOptional(TrackedRecheckPaths, sample.RecheckPaths);
+        TrackedRecheckLstat = SumOptional(TrackedRecheckLstat, sample.RecheckLstat);
         SupplementBatches += sample.SupplementBatches;
         SupplementEntries += sample.SupplementEntries;
         PreloadRoutes += sample.PreloadRoutes;

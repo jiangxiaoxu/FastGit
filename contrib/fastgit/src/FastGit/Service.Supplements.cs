@@ -100,11 +100,13 @@ internal static partial class Service
                     foregroundVerified += added;
                     // The owner can contribute before the helper reads its
                     // index. Those bits already travel in Begin. Later,
-                    // coalesce accepted contributions until one checkpoint,
-                    // only for a direct helper with no directory walk.
+                    // coalesce accepted contributions until one checkpoint.
+                    // FSCache still runs Git's lstat for the walk. It can
+                    // omit the extra file ID and link-count verification.
                     if (added > 0 && !hintSent && TrackedToken != default &&
-                        request is { Kind: CacheKind.Tracked } && request.Key[8] == 0 && request.Key[10] == 0 &&
-                        CacheProtocol.ProgressHintSize(item.Version.Entries) != 0)
+                        request is { Kind: CacheKind.Tracked } &&
+                        (request.Key[8] == 1 || request.Key[8] == 0 && request.Key[10] == 0) &&
+                        CacheProtocol.HintBitmapSize(item.Version.Entries) != 0)
                         progressHint = (TrackedToken, item.Version);
                 }
             }

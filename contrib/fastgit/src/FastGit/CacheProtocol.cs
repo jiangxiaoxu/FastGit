@@ -63,8 +63,8 @@ internal enum FillFlags
     Prepare = 16, Walk = 32, Hooks = 64, Encode = 128, Verify = 256, Write = 512,
     PrefetchChanged = 1024, PrefetchError = 2048, PrefetchScoped = 4096,
     // A listing-only reply uses Reused/ReusedChecks for available pages
-    // and page opens. A direct tracked helper uses ReusedChecks for
-    // outstanding checks it skipped, never for verified hits.
+    // and page opens. Tracked helpers use ReusedChecks for omitted
+    // direct checks or extra FSCache verifications, never for hits.
     Listings = 8192, ListingsChanged = 16384, ListingsScoped = 32768, ListingsRetry = 65536
 }
 
@@ -170,7 +170,7 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
 internal enum ServiceCommand
 {
     Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
-    LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead
+    LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead, TrackedRefresh
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
@@ -207,6 +207,7 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length is > 0 and <= CacheProtocol.RequestLimit,
         ServiceCommand.RebuildProgress => Token != default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.ProgressLimit && Length % 20 == 0,
+        ServiceCommand.TrackedRefresh => Token != default && Length == 0 && Extra == 0,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
         ServiceCommand.LfsClean => Extra == 0 &&
@@ -223,17 +224,22 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
     // A successful checkpoint carries either no data or a scheduling
     // bitmap for this exact index. Neither form grants a ticket or a hit.
     internal bool ValidProgressReply(int entries) =>
-        this == default || this == new CacheHeader(0, CacheProtocol.ProgressHintSize(entries));
+        this == default || this == new CacheHeader(0, CacheProtocol.HintBitmapSize(entries));
+
+    internal bool ValidTrackedRefresh(int entries) =>
+        Length > 0 && this == new CacheHeader(0, CacheProtocol.HintBitmapSize(entries), Hit: true);
 
     internal bool ValidReply(CacheRequest request, bool progress = false)
     {
-        // Only a separate progress probe can receive a read-only bitmap.
+        // Only a separate progress probe can receive a read-only hit.
         // Every ordinary tracked hit retains its publication ticket.
         if (progress)
             return request.Kind == CacheKind.Tracked && Code == 0 && Token == default && Hit && Sample &&
                 Extra == 0 && Length is > 0 and <= CacheProtocol.DataLimit &&
                 Length == (request.Version.Entries + 7L) / 8;
-        if (Code == Rebuilding) return this == new CacheHeader(Rebuilding);
+        if (Code == Rebuilding)
+            return this == new CacheHeader(Rebuilding) || request.Kind == CacheKind.Tracked &&
+                this == new CacheHeader(Rebuilding, CacheProtocol.HintBitmapSize(request.Version.Entries));
         if (Code == IndexOnly) return request.Kind == CacheKind.Tracked && this == new CacheHeader(IndexOnly);
         if (Sample && (!Hit || request.Kind is not (CacheKind.Tracked or CacheKind.Directory))) return false;
         if (Code != 0 || (uint)Length > CacheProtocol.DataLimit ||
@@ -271,12 +277,18 @@ internal static class CacheProtocol
     private const int Prefix = sizeof(int) + VersionSize;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
-    internal static int ProgressHintSize(int entries) =>
+    internal static int HintBitmapSize(int entries) =>
         entries > 0 && entries <= ExtraLimit * 8 ? (entries + 7) / 8 : 0;
 
-    internal static bool ValidProgressHints(ReadOnlySpan<byte> hints, int entries) =>
-        hints.IsEmpty || hints.Length == ProgressHintSize(entries) &&
+    internal static bool ValidHintBitmap(ReadOnlySpan<byte> hints, int entries) =>
+        hints.IsEmpty || hints.Length == HintBitmapSize(entries) &&
         ((entries & 7) == 0 || (hints[^1] >> (entries & 7)) == 0);
+
+    internal static bool ValidRecheck(CacheRequest request, ReadOnlySpan<byte> data,
+        ForegroundSamples.Tag job, int pid, ulong volume) =>
+        request.Kind == CacheKind.Tracked && request.Version.Id.Volume == volume &&
+        job is { Id: > 0, Owner: > 0, Phase: ForegroundSamples.Phase.Trigger } && job.Owner == pid &&
+        ValidHintBitmap(data, request.Version.Entries);
 
     // The writer can outlive a change of .git. Preserve the exact spelling
     // it resolved before waiting for the lock or reading pathspecs.

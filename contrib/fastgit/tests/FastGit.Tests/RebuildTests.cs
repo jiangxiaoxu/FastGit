@@ -407,11 +407,13 @@ public sealed class RebuildTests
                 job.Queue(Environment.ProcessId, query);
                 var reply = Service.Begin(query, out var endpoint)!;
                 Assert.Equal(CacheHeader.Rebuilding, reply.Code);
+                Assert.Empty(reply.Data);
                 Assert.Equal(job.Job, reply.Job);
                 Assert.Equal(ForegroundSamples.Phase.Bypass, reply.Job.Phase);
                 Assert.Equal(FileIdentity.At(view.Root)!.Value.Volume, endpoint.Volume);
                 Assert.False(Service.Publish(view.Root, Guid.NewGuid(), new byte[1], default, default,
                     worker: false, out var tag));
+                Assert.Null(Service.RefreshTracked(view.Root, Guid.NewGuid(), query.Version.Entries));
                 Assert.Equal(job.Job, tag);
                 byte[] hints = new byte[2];
                 Assert.Null(Service.WriterHints(view.Root, view.IndexPath, hints));
@@ -435,10 +437,32 @@ public sealed class RebuildTests
                 Assert.Equal(code == CacheHeader.Rebuilding, reply.ValidReply(view));
                 Assert.False((reply with { Hit = true }).ValidReply(tracked));
                 Assert.False((reply with { Refs = true }).ValidReply(tracked));
-                Assert.False((reply with { Length = 1 }).ValidReply(tracked));
+                var bitmap = reply with { Length = 1 };
+                Assert.Equal(code == CacheHeader.Rebuilding, bitmap.ValidReply(tracked));
+                Assert.False(bitmap.ValidReply(view));
+                Assert.False(bitmap.ValidReply(tracked, progress: true));
+                Assert.False((bitmap with { Length = 2 }).ValidReply(tracked));
+                Assert.False((bitmap with { Token = Guid.NewGuid() }).ValidReply(tracked));
+                Assert.False((bitmap with { Hit = true }).ValidReply(tracked));
+                Assert.False((bitmap with { Refs = true }).ValidReply(tracked));
+                Assert.False((bitmap with { Sample = true }).ValidReply(tracked));
+                Assert.False((bitmap with { Extra = 1 }).ValidReply(tracked));
                 Assert.False((reply with { Extra = 1 }).ValidReply(tracked));
                 Assert.False((reply with { Token = Guid.NewGuid() }).ValidReply(tracked));
             }
+            int pid = Environment.ProcessId;
+            ulong volume = tracked.Version.Id.Volume;
+            var trigger = ForegroundSamples.Tag.Job(1, pid, "monitoring gap") with
+                { Phase = ForegroundSamples.Phase.Trigger };
+            Assert.True(CacheProtocol.ValidRecheck(tracked, [1], trigger, pid, volume));
+            Assert.False(CacheProtocol.ValidRecheck(tracked, [2], trigger, pid, volume));
+            Assert.False(CacheProtocol.ValidRecheck(tracked, [1, 0], trigger, pid, volume));
+            Assert.False(CacheProtocol.ValidRecheck(view, [1], trigger, pid, volume));
+            Assert.False(CacheProtocol.ValidRecheck(tracked, [1], trigger, pid + 1, volume));
+            Assert.False(CacheProtocol.ValidRecheck(tracked, [1], trigger, pid, volume ^ 1));
+            Assert.False(CacheProtocol.ValidRecheck(tracked, [1], trigger with { Id = 0 }, pid, volume));
+            Assert.False(CacheProtocol.ValidRecheck(tracked, [1],
+                trigger with { Phase = ForegroundSamples.Phase.Bypass }, pid, volume));
             var header = new CacheHeader((int)ServiceCommand.RebuildBegin, CacheProtocol.Encode(tracked).Length);
             Assert.True(header.ValidRequest());
             Assert.False((header with { Token = Guid.NewGuid() }).ValidRequest());

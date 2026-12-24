@@ -50,9 +50,9 @@ internal static partial class Service
         // the installed fingerprint and this process's loaded version.
         string release = File.ReadAllText(Git.BuildFile);
         var version = typeof(Program).Assembly.GetName().Version;
-        // A same-version client can still have a different Publish prefix
-        // or expect an empty acknowledgement for every worker checkpoint.
-        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1");
+        // A same-version client can still expect a different Publish
+        // prefix, checkpoint acknowledgement or rebuilding reply.
+        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1+recheck-v1+refresh-v1");
     }
 
     private sealed record Packet(CacheHeader Header, byte[] Data, byte[] Extra, ForegroundSamples.Tag Job = default)
@@ -99,10 +99,16 @@ internal static partial class Service
             bytes, default, out endpoint, query: request);
         if (reply?.Header.Code == CacheHeader.Rebuilding)
         {
+            if (worker) return null;
+            // A recheck belongs to this exact trigger. It must not be
+            // replaced by a later preview or interpreted as a hit.
+            if (reply.Data.Length != 0)
+                return CacheProtocol.ValidRecheck(request, reply.Data, reply.Job, Environment.ProcessId, endpoint.Volume)
+                    ? CacheReply.Rebuilding with { Job = reply.Job, Data = reply.Data } : null;
             // Once a verified owner or worker batch is available, try
             // the idle pipe exactly once, never queue
             // behind a publication, startup or the worker's final check.
-            if (allowProgress && !worker && request.Kind == CacheKind.Tracked &&
+            if (allowProgress && request.Kind == CacheKind.Tracked &&
                 request.Version.Id.Volume == endpoint.Volume && Rebuild.HasProgress(endpoint.Name))
             {
                 try
@@ -116,7 +122,7 @@ internal static partial class Service
                 catch (Exception e) when (e is TimeoutException or IOException or OperationCanceledException or
                     InvalidDataException or UnauthorizedAccessException) { }
             }
-            return worker ? null : CacheReply.Rebuilding with { Job = reply.Job };
+            return CacheReply.Rebuilding with { Job = reply.Job };
         }
         if (reply?.Header.Code == CacheHeader.IndexOnly)
             return worker ? CacheReply.IndexOnly : null;
@@ -141,8 +147,23 @@ internal static partial class Service
     internal static byte[]? Progress(string root, Guid ticket, ReadOnlyMemory<byte> data, int entries)
     {
         var reply = Exchange(root, ServiceCommand.RebuildProgress, data, default, out _, ticket,
-            worker: true, progressEntries: entries);
-        return reply != null && CacheProtocol.ValidProgressHints(reply.Data, entries) ? reply.Data : null;
+            worker: true, bitmapEntries: entries);
+        return reply != null && CacheProtocol.ValidHintBitmap(reply.Data, entries) ? reply.Data : null;
+    }
+
+    // A late foreground read may only take an idle pipe. Its failure
+    // does not cancel or change the original publication.
+    internal static byte[]? RefreshTracked(string root, Guid ticket, int entries)
+    {
+        if (CacheProtocol.HintBitmapSize(entries) == 0) return null;
+        try
+        {
+            var reply = Exchange(root, ServiceCommand.TrackedRefresh, default, default, out _, ticket,
+                bitmapEntries: entries);
+            return reply != null && CacheProtocol.ValidHintBitmap(reply.Data, entries) ? reply.Data : null;
+        }
+        catch (Exception e) when (e is TimeoutException or IOException or OperationCanceledException or
+            InvalidDataException or UnauthorizedAccessException) { return null; }
     }
 
     public static string? WriterHints(string root, string indexPath, Span<byte> output)
@@ -226,7 +247,7 @@ internal static partial class Service
     private static Packet? Exchange(string root, ServiceCommand command, ReadOnlyMemory<byte> data,
         ReadOnlyMemory<byte> extra, out (string Name, ulong Volume) endpoint, Guid ticket = default,
         CacheRequest? query = null, int hintLimit = 0, string[]? args = null, FillTiming timing = default,
-        bool worker = false, int progressEntries = 0)
+        bool worker = false, int bitmapEntries = 0)
     {
         endpoint = default;
         var header = new CacheHeader((int)command, data.Length, extra.Length, ticket);
@@ -235,12 +256,13 @@ internal static partial class Service
         string name = Id(root, rootId);
         endpoint = (name, rootId.Volume);
         bool clean = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
+        bool refresh = command == ServiceCommand.TrackedRefresh;
         if ((command == ServiceCommand.Begin || command == ServiceCommand.Publish && !worker) &&
             Rebuild.Busy(name)) return Packet.Busy(name);
-        if ((clean || command == ServiceCommand.Writer) && Rebuild.Busy(name)) return null;
+        if ((clean || refresh || command == ServiceCommand.Writer) && Rebuild.Busy(name)) return null;
         if (command == ServiceCommand.Stop) StopPreviousService(name, wait: true);
         bool seed = query?.Kind == CacheKind.Seed;
-        bool probe = clean || command is ServiceCommand.Writer or ServiceCommand.RebuildRead ||
+        bool probe = clean || refresh || command is ServiceCommand.Writer or ServiceCommand.RebuildRead ||
             query?.Kind == CacheKind.Lookup;
         bool canStart = command == ServiceCommand.LfsClean ? ticket == default : !probe && command is not
             (ServiceCommand.Publish or ServiceCommand.Stop or ServiceCommand.Stats or ServiceCommand.RebuildBegin or
@@ -269,7 +291,7 @@ internal static partial class Service
             using var deadline = new CancellationTokenSource(timeout);
             try
             {
-                if (canStart || command == ServiceCommand.RebuildRead) pipe.Connect(0);
+                if (canStart || refresh || command == ServiceCommand.RebuildRead) pipe.Connect(0);
                 else if (probe || joiningStartup) pipe.Connect(timeout);
                 else if (!ConnectExisting(pipe, name, command)) return null;
             }
@@ -385,7 +407,11 @@ internal static partial class Service
             }
             else if (command == ServiceCommand.RebuildProgress)
             {
-                if (!response.ValidProgressReply(progressEntries)) return null;
+                if (!response.ValidProgressReply(bitmapEntries)) return null;
+            }
+            else if (refresh)
+            {
+                if (!response.ValidTrackedRefresh(bitmapEntries)) return null;
             }
             else if (response.Token != default || response.Hit || response.Refs || response.Sample ||
                 response.Code is < 0 or > 255 ||
@@ -817,7 +843,8 @@ internal static partial class Service
                 // A helper from an older installation cannot start or
                 // retire another daemon after an update.
                 bool probe = lfs || command is ServiceCommand.Writer or ServiceCommand.Publish or
-                    ServiceCommand.RebuildBegin or ServiceCommand.RebuildProgress or ServiceCommand.RebuildRead ||
+                    ServiceCommand.RebuildBegin or ServiceCommand.RebuildProgress or ServiceCommand.RebuildRead or
+                    ServiceCommand.TrackedRefresh ||
                     query?.Kind == CacheKind.Lookup;
                 if (command == ServiceCommand.Stop || !Attached() ||
                     !sameBuild && !probe && command != ServiceCommand.Stats)
@@ -841,7 +868,8 @@ internal static partial class Service
                 }
                 if (probe && !sameBuild)
                     reply = Packet.Empty(Declined);
-                else if (query != null || command is ServiceCommand.Publish or ServiceCommand.RebuildProgress || lfs)
+                else if (query != null || lfs || command is ServiceCommand.Publish or
+                    ServiceCommand.RebuildProgress or ServiceCommand.TrackedRefresh)
                 {
                     // A client cannot claim another process's outstanding
                     // token. Both connections obtain their PID from Windows.
@@ -856,6 +884,9 @@ internal static partial class Service
                             ? clean.Exchange(root, rootId.Volume, pid, header.Token, data, allowFill) : null;
                         reply = result == null ? Packet.Empty(Declined) : Packet.From(Result.Ok(result));
                     }
+                    else if (command == ServiceCommand.TrackedRefresh)
+                        reply = repository.RefreshTracked(pid, header.Token) is { } bitmap
+                            ? new(new(0, bitmap.Length, Hit: true), bitmap, []) : Packet.Empty(Declined);
                     else if (command == ServiceCommand.RebuildRead && query != null)
                         reply = Packet.From(query, repository.BorrowProgress(pid, query), progress: true);
                     else if (query != null)
@@ -863,10 +894,14 @@ internal static partial class Service
                         bool worker = command == ServiceCommand.RebuildBegin;
                         bool busy = rebuild.Active;
                         var data = query.Root == root ? repository.Begin(pid, query, worker) : null;
-                        reply = data?.Code == CacheHeader.Rebuilding ?
-                            Packet.Bypass(busy ? rebuild.Job :
-                                rebuild.Job with { Phase = ForegroundSamples.Phase.Trigger }) :
-                            Packet.From(query, data);
+                        if (data?.Code == CacheHeader.Rebuilding)
+                        {
+                            var job = busy ? rebuild.Job : rebuild.Job with { Phase = ForegroundSamples.Phase.Trigger };
+                            reply = data.Data.Length != 0 &&
+                                CacheProtocol.ValidRecheck(query, data.Data, job, pid, rootId.Volume)
+                                ? Packet.From(query, data with { Job = job }) : Packet.Bypass(job);
+                        }
+                        else reply = Packet.From(query, data);
                     }
                     else if ((rebuild.Active || command == ServiceCommand.RebuildProgress) && rebuild.Pid != pid)
                         continue; // An old publication predates the new baseline.

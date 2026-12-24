@@ -319,6 +319,10 @@ void preload_index(struct index_state *index,
 	}
 	for (i = 0; i < threads; i++) {
 		struct thread_data *p = data+i;
+#if defined(WITH_FASTGIT) && !defined(NO_PTHREADS)
+		if (scan)
+			fastgit_wait_preload_worker(scan, p->pthread.handle);
+#endif
 		if (pthread_join(p->pthread, NULL))
 			die("unable to join threaded lstat");
 		t2_sum_lstat += p->t2_nr_lstat;
