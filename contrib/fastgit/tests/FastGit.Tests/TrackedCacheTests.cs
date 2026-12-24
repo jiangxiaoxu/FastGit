@@ -74,6 +74,87 @@ public sealed class TrackedCacheTests
         Assert.Equal(new byte[] { 9 }, cache.Bitmap());
     }
 
+    [Fact]
+    public void RejectedProgressStillBlocksAnOlderFinalReport()
+    {
+        var cache = new TrackedCache(Index("a", "b", "c"));
+        var fills = new CacheFills();
+        var token = fills.Begin(1, CacheKind.Tracked, "stat", false);
+        fills.Observe([new("a", ChangeKind.RenamedFrom)]);
+        fills.Observe(2u);
+        Assert.NotNull(fills.TakePublication(1, token, true, cache, out var preview));
+        Assert.False(cache.Apply(Records((2, 3), (1, 2)), preview.Files,
+            progress: true, rebuilding: true, blocked: preview.Blocked));
+        Assert.NotNull(fills.TakePublication(1, token, false, cache, out var final));
+        Assert.True(cache.Apply(Records((0, 1), (1, 2), (2, 3)), final.Files,
+            rebuilding: true, blocked: final.Blocked));
+        Assert.Equal(new byte[] { 4 }, cache.Bitmap());
+    }
+
+    [Fact]
+    public void CumulativeVetoesAgreeWithFullReplayAcrossReadersAndDirectoryChanges()
+    {
+        var index = Index("A/one", "A/two", "a/three", "b", "c", "d");
+        var cache = new TrackedCache(index);
+        var replay = new TrackedCache(index);
+        var fills = new CacheFills();
+        var token = fills.Begin(1, CacheKind.Tracked, "stat", true);
+        var ids = new HashSet<UInt128>();
+        var paths = new List<PathChange>();
+        var data = Records((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6));
+
+        Watch(new("A", ChangeKind.Modified));
+        Report(data, 0x3f);
+        Watch(new("A/one", ChangeKind.RenamedFrom));
+        cache.Invalidate(4u);
+        replay.Invalidate(4u);
+        fills.Observe(4u);
+        ids.Add(4u);
+        Report(data, 0x36);
+        // A new reader starts a batch and can certify the replacement and
+        // the same ID after a write through an outside hard link.
+        Supplement(Records((0, 91), (3, 4)));
+        Report(data, 0x3f);
+        Assert.Equal((UInt128)91, cache.VerifiedId("A/one"));
+        // A different slot for ID 4 still revokes both slots.
+        Report(Records((4, 4)), 0x27);
+        Watch(new("A", ChangeKind.Removed));
+        Report(data, 0x30);
+        Watch(new(".", ChangeKind.Removed));
+        Supplement(Records((5, 96)));
+        Report(data, 0x20, progress: false);
+        Assert.Equal((UInt128)96, cache.VerifiedId("d"));
+
+        void Watch(PathChange change)
+        {
+            cache.Invalidate([change]);
+            replay.Invalidate([change]);
+            fills.Observe([change]);
+            paths.Add(change);
+        }
+
+        void Supplement(byte[] records)
+        {
+            var fresh = fills.Begin(2, CacheKind.Tracked, "stat", true);
+            Assert.NotNull(fills.Take(2, fresh, out var changed, out var delta));
+            Assert.Empty(changed);
+            Assert.Empty(delta);
+            var borrowed = cache.Bitmap();
+            Assert.True(cache.Apply(records, changed, delta, progress: true, rebuilding: true, borrowed: borrowed));
+            Assert.True(replay.Apply(records, [], progress: true, rebuilding: true, borrowed: borrowed));
+        }
+
+        void Report(byte[] records, byte expected, bool progress = true)
+        {
+            Assert.NotNull(fills.TakePublication(1, token, progress, cache, out var changes));
+            Assert.True(cache.Apply(records, changes.Files, changes.Paths, progress: progress,
+                rebuilding: true, blocked: changes.Blocked));
+            Assert.True(replay.Apply(records, ids, paths, progress: progress, rebuilding: true));
+            Assert.Equal(replay.Bitmap(), cache.Bitmap());
+            Assert.Equal(new[] { expected }, cache.Bitmap());
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]

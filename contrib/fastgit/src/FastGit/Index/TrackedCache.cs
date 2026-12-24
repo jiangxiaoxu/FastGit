@@ -97,7 +97,8 @@ internal sealed class TrackedCache
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
         IReadOnlyList<PathChange>? concurrent = null,
         ReadOnlySpan<byte> revoked = default, bool singleLink = true, bool win32Names = false,
-        bool progress = false, bool rebuilding = false, ReadOnlySpan<byte> borrowed = default)
+        bool progress = false, bool rebuilding = false, ReadOnlySpan<byte> borrowed = default,
+        byte[]? blocked = null)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
@@ -136,19 +137,19 @@ internal sealed class TrackedCache
         if (!revoked.IsEmpty) Revoke(revoked);
         if (data.IsEmpty) return true;
 
+        // A worker can probe a few repeated IDs hundreds of thousands of
+        // times. Keep those buckets sparse, requesting at most one slot
+        // per eight records in this batch. Supplements have a borrowed map.
+        if (progress && rebuilding && borrowed.IsEmpty &&
+            changedIds.Count > 0 && changedIds.Count <= data.Length / (64 * RecordSize))
+            changedIds.EnsureCapacity(8 * changedIds.Count);
+
         paths ??= IndexPaths(index.Entries);
         // Drain already invalidated the live bitmap. Apply the same
         // events only to incoming certifications. A faster reader can
         // have rechecked those paths since this scan began.
-        byte[]? blocked = null;
         if (concurrent is { Count: > 0 })
-        {
-            var mask = new byte[clean.Length];
-            if (!VisitChanges(concurrent,
-                pos => mask[pos >> 3] |= (byte)(1 << (pos & 7))))
-                Array.Fill(mask, byte.MaxValue);
-            blocked = mask;
-        }
+            blocked = BlockChanges(blocked, concurrent, 0);
         for (int i = 0; i < data.Length; i += RecordSize)
         {
             int position = ReadInt32LittleEndian(data[i..]);
@@ -275,10 +276,22 @@ internal sealed class TrackedCache
         win32Only = null;
     }
 
-    private bool VisitChanges(IReadOnlyList<PathChange> changes, Action<int> visit)
+    internal byte[] BlockChanges(byte[]? blocked, IReadOnlyList<PathChange> changes, int start)
     {
-        foreach (var item in changes)
+        // A worker can see a path before its first valid batch. Remember
+        // even a miss so an empty final report cannot imply a quiet tree.
+        paths ??= IndexPaths(index.Entries);
+        var mask = blocked ?? new byte[clean.Length];
+        if (!VisitChanges(changes, pos => mask[pos >> 3] |= (byte)(1 << (pos & 7)), start))
+            Array.Fill(mask, byte.MaxValue);
+        return mask;
+    }
+
+    private bool VisitChanges(IReadOnlyList<PathChange> changes, Action<int> visit, int offset = 0)
+    {
+        for (int i = offset; i < changes.Count; i++)
         {
+            var item = changes[i];
             var name = item.Path.TrimEnd('/').AsMemory();
             if (name.IsEmpty || name.Span is ".") return false;
 

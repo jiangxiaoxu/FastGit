@@ -223,6 +223,7 @@ internal static partial class Service
             foregroundOffers = foregroundBatches = foregroundRejected = 0;
             foregroundVerified = workerVerified = 0;
             foregroundRejectReason = null;
+            hintSent = false;
             ClearSample();
             moving = 0;
             workerAt = validationAt = 0;

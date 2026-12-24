@@ -103,6 +103,14 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         }
     }
 
+    // Called immediately after an accepted worker checkpoint. Its drain
+    // has already removed intervening changes from this live snapshot.
+    // Never reuse an earlier reader's bitmap or advance the fill ticket.
+    internal byte[]? TakeProgressHints(int pid, Guid token) =>
+        rebuild != null && rebuild.TakeProgressHint(pid, token, version) &&
+        !checkIndex && watch is { HasJournal: true } && tracked is { Count: > 0 } &&
+        fills.Owns(pid, token) ? tracked.Bitmap() : null;
+
     // A supplement extends only the preview that issued it. The worker
     // retains its own ticket and its entire (usually longer) history.
     internal string? ImportSupplement(int pid, Guid token, IndexVersion original,
@@ -489,8 +497,9 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             // Do not allow a concurrent Begin or a writer probe to consume
             // changes needed to verify this fill, including outside aliases.
             if (!Drain(WatchRead.Publish, pid) ||
-                fills.Take(pid, token, out var changed, out var delta, progress) is not { } ticket)
+                fills.TakePublication(pid, token, progress, worker ? tracked : null, out var changes) is not { } ticket)
                 return false;
+            var (changed, delta, blocked) = changes;
             source = Source(ticket.Kind);
             if (checkIndex ? !ReadIndex(layout, version, out _) : !CurrentIndex(layout))
             {
@@ -505,7 +514,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 if (tracked == null || statKey != ticket.Key ||
                     (extra.Length == 0 ? data.Length == 0 && !worker : !ticket.Hit) ||
                     !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload,
-                        win32Names: ticket.Win32Names, progress: progress, rebuilding: worker))
+                        win32Names: ticket.Win32Names, progress: progress, rebuilding: worker, blocked: blocked))
                     return false;
                 if (worker) rebuild!.WorkerApplied(before, tracked.Count, final: !progress,
                     preview: version.Id.Volume == watch!.RootIdentity.Volume);
@@ -519,7 +528,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 if (ticket.Preload && preloads.TryGetValue(token, out var preload) &&
                     preload.Revoked == null) preload.Published = true;
                 if (worker) rebuild!.Published = true;
-                emptyBaseline = worker && !ticket.Hit && tracked.Count == 0 && delta.Count == 0;
+                // A skipped check may have lost its foreground proof to
+                // an ID collision without leaving a path in the delta.
+                emptyBaseline = worker && !ticket.Hit && tracked.Count == 0 && !changes.HasPaths &&
+                    timing.ReusedChecks == 0;
                 trackedPublishes++;
             }
             else

@@ -50,8 +50,9 @@ internal static partial class Service
         // the installed fingerprint and this process's loaded version.
         string release = File.ReadAllText(Git.BuildFile);
         var version = typeof(Program).Assembly.GetName().Version;
-        // A same-version client can still have a different Publish prefix.
-        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}");
+        // A same-version client can still have a different Publish prefix
+        // or expect an empty acknowledgement for every worker checkpoint.
+        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1");
     }
 
     private sealed record Packet(CacheHeader Header, byte[] Data, byte[] Extra, ForegroundSamples.Tag Job = default)
@@ -137,9 +138,12 @@ internal static partial class Service
         return reply?.Header.Code == 0;
     }
 
-    internal static bool Progress(string root, Guid ticket, ReadOnlyMemory<byte> data) =>
-        Exchange(root, ServiceCommand.RebuildProgress, data, default, out _, ticket, worker: true)
-            ?.Header.Code == 0;
+    internal static byte[]? Progress(string root, Guid ticket, ReadOnlyMemory<byte> data, int entries)
+    {
+        var reply = Exchange(root, ServiceCommand.RebuildProgress, data, default, out _, ticket,
+            worker: true, progressEntries: entries);
+        return reply != null && CacheProtocol.ValidProgressHints(reply.Data, entries) ? reply.Data : null;
+    }
 
     public static string? WriterHints(string root, string indexPath, Span<byte> output)
     {
@@ -222,7 +226,7 @@ internal static partial class Service
     private static Packet? Exchange(string root, ServiceCommand command, ReadOnlyMemory<byte> data,
         ReadOnlyMemory<byte> extra, out (string Name, ulong Volume) endpoint, Guid ticket = default,
         CacheRequest? query = null, int hintLimit = 0, string[]? args = null, FillTiming timing = default,
-        bool worker = false)
+        bool worker = false, int progressEntries = 0)
     {
         endpoint = default;
         var header = new CacheHeader((int)command, data.Length, extra.Length, ticket);
@@ -379,10 +383,14 @@ internal static partial class Service
             {
                 if (!response.ValidReply(query, progress: command == ServiceCommand.RebuildRead)) return null;
             }
+            else if (command == ServiceCommand.RebuildProgress)
+            {
+                if (!response.ValidProgressReply(progressEntries)) return null;
+            }
             else if (response.Token != default || response.Hit || response.Refs || response.Sample ||
                 response.Code is < 0 or > 255 ||
                 (uint)response.Length > ReplyLimit || (uint)response.Extra > ReplyLimit ||
-                command is ServiceCommand.Publish or ServiceCommand.RebuildProgress && response != default ||
+                command == ServiceCommand.Publish && response != default ||
                 command == ServiceCommand.LfsLookup && response.Length != LfsCleanCache.HitSize ||
                 clean && (response.Code != 0 || response.Extra != 0 ||
                     (ticket == default ? response.Length is not (16 or LfsCleanCache.HitSize)
@@ -865,8 +873,12 @@ internal static partial class Service
                     else
                     {
                         bool accepted = ReceivePublish(repository, pid, pipe, header, deadline.Token);
-                        reply = !accepted && rebuild.Active && pid != rebuild.Pid ?
-                            Packet.Bypass(rebuild.Job) : Packet.Empty(accepted ? 0 : Declined);
+                        if (accepted && command == ServiceCommand.RebuildProgress &&
+                            repository.TakeProgressHints(pid, header.Token) is { } progressHints)
+                            reply = new(new(0, progressHints.Length), progressHints, []);
+                        else
+                            reply = !accepted && rebuild.Active && pid != rebuild.Pid ?
+                                Packet.Bypass(rebuild.Job) : Packet.Empty(accepted ? 0 : Declined);
                     }
                 }
                 else if (command == ServiceCommand.Writer)

@@ -19,9 +19,46 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         internal Batch? Next;
     }
 
+    // Consumed synchronously on the service thread. A preview borrows its
+    // ticket's mutable ID set and mask, never the live clean bitmap.
+    internal readonly record struct Publication(HashSet<UInt128> Files, List<PathChange> Paths,
+        byte[]? Blocked = null)
+    {
+        internal bool HasPaths => Blocked != null || Paths.Count != 0;
+    }
+
+    // Only the worker reports multiple times on the same ticket. Its threads
+    // finish out of order, so each batch and the final report need the union
+    // of every change since Begin, even if a previous report was rejected.
+    private sealed class Preview(Batch first)
+    {
+        private Batch current = first;
+        private int files, paths;
+        private readonly HashSet<UInt128> changed = [];
+        private byte[]? blocked;
+
+        internal Publication Read(TrackedCache cache)
+        {
+            while (true)
+            {
+                for (; files < current.Files.Count; files++) changed.Add(current.Files[files]);
+                if (paths < current.Paths.Count)
+                {
+                    blocked = cache.BlockChanges(blocked, current.Paths, paths);
+                    paths = current.Paths.Count;
+                }
+                // Observe can keep appending to either list until another
+                // reader starts. Only a sealed batch can be skipped wholesale.
+                if (current.Next == null) return new(changed, [], blocked);
+                current = current.Next;
+                files = paths = 0;
+            }
+        }
+    }
+
     internal const int Capacity = 128;
     internal const int LifetimeMs = 180_000;
-    private readonly Dictionary<Guid, (Ticket Ticket, Batch From)> pending = [];
+    private readonly Dictionary<Guid, (Ticket Ticket, Batch From, Preview? Preview)> pending = [];
     private Batch? tail;
     private long oldest, end;
 
@@ -43,7 +80,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         if (tail == null) tail = new(end);
         else if (tail.Offset != end) tail = tail.Next = new(end);
         var id = Guid.NewGuid();
-        pending.Add(id, (new(pid, kind, key, hit, now, preload, cold, win32Names), tail));
+        pending.Add(id, (new(pid, kind, key, hit, now, preload, cold, win32Names), tail, null));
         return id;
     }
 
@@ -66,8 +103,9 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
 
     internal bool Owns(int pid, Guid token) => Pending(pid, token) != null;
 
-    // Allow for list growth (32 bytes per slot) and Take's pre-sized
-    // hash set (48) or path list and string overhead (16 + 32).
+    // Allow for list growth (32 bytes per slot) and Collect's pre-sized
+    // hash set (48) or path list and string overhead (16 + 32). Only the
+    // active worker can additionally retain a preview's set and bitmap.
     internal void Observe(UInt128 id) => Reserve(80)?.Files.Add(id);
 
     internal void Observe(List<PathChange> changes)
@@ -105,34 +143,59 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         return tail;
     }
 
-    internal Ticket? Take(int pid, Guid token,
-        out HashSet<UInt128> changed, out List<PathChange> delta, bool progress = false)
+    internal Ticket? TakePublication(int pid, Guid token, bool progress, TrackedCache? worker,
+        out Publication changes)
     {
-        // A worker can report disjoint batches from several threads.
-        // Every one needs the whole history since the original Begin,
-        // including events preceding a different thread's first stat.
-        if (!Owns(pid, token) || !pending.TryGetValue(token, out var item))
+        changes = default;
+        if (Pending(pid, token) is not { } ticket) return null;
+        var item = pending[token];
+        if (progress || item.Preview != null)
         {
-            changed = [];
-            delta = [];
-            return null;
+            if (worker == null || ticket.Kind != CacheKind.Tracked) return null;
+            if (item.Preview == null)
+            {
+                item.Preview = new(item.From);
+                // Keep From intact. Reserve must still evict the whole ticket
+                // if the shared history no longer covers its original Begin.
+                pending[token] = item;
+            }
+            changes = item.Preview.Read(worker);
         }
-        if (!progress) pending.Remove(token);
+        else changes = Collect(item.From);
+        if (!progress)
+        {
+            pending.Remove(token);
+            if (pending.Count == 0) Clear();
+        }
+        return ticket;
+    }
+
+    // One-shot handoffs and supplements have their own observation windows.
+    internal Ticket? Take(int pid, Guid token,
+        out HashSet<UInt128> changed, out List<PathChange> delta)
+    {
+        var ticket = TakePublication(pid, token, false, null, out var changes);
+        changed = changes.Files ?? [];
+        delta = changes.Paths ?? [];
+        return ticket;
+    }
+
+    private static Publication Collect(Batch first)
+    {
         int files = 0, paths = 0;
-        for (var batch = item.From; batch != null; batch = batch.Next)
+        for (var batch = first; batch != null; batch = batch.Next)
         {
             files += batch.Files.Count;
             paths += batch.Paths.Count;
         }
-        changed = new(files);
-        delta = new(paths);
-        for (var batch = item.From; batch != null; batch = batch.Next)
+        var changed = new HashSet<UInt128>(files);
+        var delta = new List<PathChange>(paths);
+        for (var batch = first; batch != null; batch = batch.Next)
         {
             foreach (var id in batch.Files) changed.Add(id);
             delta.AddRange(batch.Paths);
         }
-        if (pending.Count == 0) Clear();
-        return item.Ticket;
+        return new(changed, delta);
     }
 
     internal void Drop(CacheKind kind)

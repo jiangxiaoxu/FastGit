@@ -273,18 +273,24 @@ static int bit_set(const struct fastgit_listing *scan, unsigned int pos)
 	return scan->view.hit && (scan->view.data[pos / 8] & (1u << (pos % 8)));
 }
 
-static int verified_hit(const struct fastgit_listing *scan, unsigned int pos,
-		     const struct cache_entry *ce)
+static int reusable_slot(const struct fastgit_listing *scan, unsigned int pos,
+			 const struct cache_entry *ce)
 {
 	struct index_state *istate = scan->index;
 
-	if (scan->filtered || !bit_set(scan, pos) || is_racy_timestamp(istate, ce) ||
+	if (scan->filtered || is_racy_timestamp(istate, ce) ||
 	    (!ce->ce_stat_data.sd_size &&
 	     !is_empty_blob_oid(&ce->oid, istate->repo->hash_algo)) ||
 	    (notified.entries == istate->cache && pos < notified.nr &&
 	     (notified.bits[pos / 8] & (1u << (pos % 8)))))
 		return 0;
 	return 1;
+}
+
+static int verified_hit(const struct fastgit_listing *scan, unsigned int pos,
+			const struct cache_entry *ce)
+{
+	return bit_set(scan, pos) && reusable_slot(scan, pos, ce);
 }
 
 static int clean_hit(struct fastgit_listing *scan, unsigned int pos,
@@ -1129,6 +1135,19 @@ void fastgit_end_serial(struct index_state *istate)
 		fastgit_end_listing(serial);
 }
 
+/* A rejected Begin bit may need a revocation. Keep those checks and all
+ * ambiguous spellings, even if a later reader got a positive match. */
+static int skip_pending_check(const struct fastgit_listing *scan, unsigned int pos)
+{
+	const unsigned char *hints = __atomic_load_n(&scan->view.progress_hints, __ATOMIC_ACQUIRE);
+	const struct cache_entry *ce;
+
+	if (!hints || !(hints[pos / 8] & (1u << (pos % 8))) || bit_set(scan, pos))
+		return 0;
+	ce = scan->index->cache[pos];
+	return reusable_slot(scan, pos, ce) && !needs_spelling_check(ce->name);
+}
+
 /* Incremental and direct lookups have no directory listings to merge. */
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 			   unsigned int count)
@@ -1139,6 +1158,8 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 	struct fastgit_lookup lookup = { 0 };
 	int checked = 0, local_fscache = 0;
 	int capture = !scan->view.handoff;
+	int tracked_only = fastgit_rebuild_key &&
+		!fastgit_rebuild_key[8] && !fastgit_rebuild_key[10];
 
 	if (offset >= scan->nr)
 		return 0;
@@ -1147,6 +1168,12 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 	for (unsigned int i = offset; i < offset + count; i++) {
 		if (i == next)
 			next += fastgit_rebuild_batch(scan, &batch, i);
+		if (tracked_only && skip_pending_check(scan, scan->entries[i].pos)) {
+			/* The queue may be compact. Suppress both publication and
+			 * the final monitor update for this physical index slot. */
+			scan->entries[i].pos = UINT_MAX;
+			continue;
+		}
 		if (!capture && fastgit_preload_ready(scan)) {
 			/* Spelling and leading-path checks can both be cached. */
 			if (core_fscache && is_fscache_enabled("."))
@@ -1211,7 +1238,10 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 		struct tracked_entry *entry = scan->entries + i;
 
 		if (entry->pos == UINT_MAX) {
-			if (scan->route.deferred && has_id(entry))
+			if (!scan->use_fscache) {
+				scan->view.fill.reused_checks++;
+				scan->checked--;
+			} else if (scan->route.deferred && has_id(entry))
 				deferred++;
 			continue;
 		}

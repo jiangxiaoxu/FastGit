@@ -6,6 +6,28 @@ namespace FastGit;
 public sealed class FillTimingTests
 {
     [Fact]
+    public void OnlyDirectWorkerChecksCanBeSkippedByAProgressHint()
+    {
+        var timing = new FillTiming(100, 0, FillMode.Direct, Checked: 7, Reused: 3, ReusedChecks: 2);
+        Span<byte> bytes = stackalloc byte[FillTiming.Size];
+        timing.Write(bytes);
+        var worker = new ActivityEntry("cache", "tracked", 1, "partial fill") { WorkerPid = 1 };
+        worker.FillTime(FillTiming.Read(bytes), TimeSpan.FromMilliseconds(1));
+        Assert.Equal(7, worker.TrackedChecked);
+        Assert.Equal(3, worker.TrackedHits);
+        Assert.Equal(2, worker.TrackedSkipped);
+        var line = JsonSerializer.Serialize(worker, ActivityJson.Default.ActivityEntry);
+        Assert.Contains("trackedSkipped=2", LogCommand.Format([line], LogFormat.Text).Utf8);
+
+        var reader = new ActivityEntry("cache", "tracked", 1, "partial fill");
+        reader.FillTime(timing, TimeSpan.Zero);
+        Assert.Null(reader.TrackedSkipped);
+        var warm = new ActivityEntry("cache", "tracked", 1, "cold fill") { WorkerPid = 1 };
+        warm.FillTime(timing with { Mode = FillMode.FsCache }, TimeSpan.Zero);
+        Assert.Null(warm.TrackedSkipped);
+    }
+
+    [Fact]
     public void PublishPrefixIsIndependentOfTheTwoBinarySections()
     {
         // Durations above 4 s must survive the DLL / daemon boundary.
@@ -390,7 +412,7 @@ public sealed class FillTimingTests
     {
         const string line = """
             {"kind":"cache","command":"tracked","reason":"partial fill",
-             "trackedMode":"private-path","trackedHits":-1,"trackedChecked":11,
+             "trackedMode":"private-path","trackedHits":-1,"trackedChecked":11,"trackedSkipped":-1,
              "pathspecItems":["private"],"directoryRestore":"private","checksReused":4294967296,
              "preloaded":"private","untrackedNodes":1.5,"prefetched":null,"prefetchDetail":"private","listingsDetail":"private"}
             """;
@@ -400,6 +422,7 @@ public sealed class FillTimingTests
             Assert.Contains("trackedChecked", output);
             Assert.DoesNotContain("private", output);
             Assert.DoesNotContain("trackedHits", output);
+            Assert.DoesNotContain("trackedSkipped", output);
             Assert.DoesNotContain("checksReused", output);
             Assert.DoesNotContain("untrackedNodes", output);
             Assert.DoesNotContain("prefetched", output);

@@ -56,6 +56,8 @@ typedef int (__cdecl *begin_fn)(const char *, const char *, const char *,
 typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
 				  const void *, int, const void *, int,
 				  const struct fastgit_fill *);
+typedef int (__cdecl *progress_fn)(const char *, const unsigned char *,
+				   const void *, int, int, unsigned char **);
 typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
@@ -65,6 +67,7 @@ static before_write_fn before_write;
 static digest_fn index_digest;
 static begin_fn cache_begin;
 static publish_fn cache_publish;
+static progress_fn cache_progress;
 static free_fn cache_free;
 static const char *lookup_name;
 static lock_index_fn lock_index;
@@ -515,6 +518,8 @@ int fastgit_rebuild(struct repository *repo)
 	bind_cache(module);
 	if (!cache_begin)
 		return 1;
+	cache_progress = (progress_fn)(FARVOIDPROC)
+		GetProcAddress(module, "fastgit_cache_progress_v1");
 
 	len = GetEnvironmentVariableW(L"FASTGIT_REBUILD_ROOT", root, ARRAY_SIZE(root));
 	if (len < 3 || len >= ARRAY_SIZE(root) ||
@@ -819,6 +824,7 @@ static int read_view(struct repository *repo, const struct index_version *v,
 		bypass_rebuild(repo, result == -3);
 	}
 	view->handoff = NULL;
+	view->progress_hints = NULL;
 	view->supplement = result == 4;
 	if (result == 3) {
 		/* Only the triggering reader needs a startup gate. The pointer
@@ -893,13 +899,23 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	return 1;
 }
 
-/* A worker checkpoint never consumes the original publication ticket.
- * It does not change the foreground counters or the final worker result. */
-int fastgit_rebuild_progress(const struct fastgit_view *view, const void *data, size_t len)
+/* Checkpoints serialize on the progress lock. Publish at most one
+ * immutable scheduling bitmap and retain it until every worker joins.
+ * A later revocation still leaves the slot missing in the service. */
+int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t len)
 {
 	int saved_errno = errno;
-	int ok = fastgit_rebuild_key && len <= INT_MAX &&
-		cache_publish(view->root, view->token, data, len, NULL, 0, NULL) == 1;
+	unsigned char *hints = NULL;
+	int ok = fastgit_rebuild_key && cache_progress && len <= INT_MAX &&
+		cache_progress(view->root, view->token, data, len, version.entries, &hints) == 1;
+
+	if (hints) {
+		if (ok && !fastgit_rebuild_key[8] && !fastgit_rebuild_key[10] &&
+		    !__atomic_load_n(&view->progress_hints, __ATOMIC_RELAXED))
+			__atomic_store_n(&view->progress_hints, hints, __ATOMIC_RELEASE);
+		else
+			cache_free(hints);
+	}
 
 	errno = saved_errno;
 	return ok;
@@ -950,6 +966,8 @@ void fastgit_cache_release(struct fastgit_view *view)
 	int saved_errno = errno;
 
 	cache_free(view->data);
+	if (view->progress_hints)
+		cache_free(view->progress_hints);
 	memset(view, 0, sizeof(*view));
 	errno = saved_errno;
 }

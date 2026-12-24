@@ -214,6 +214,36 @@ internal static unsafe partial class NativeClient
         }
     }
 
+    // Only the worker can send intermediate records. A scheduling hint
+    // is independent of the original view and has its own native lifetime.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_progress_v1")]
+    public static int CacheProgress(byte* worktree, byte* token, byte* data, int length,
+        int entries, byte** hints)
+    {
+        if (hints == null) return 0;
+        *hints = null;
+        byte* block = null;
+        try
+        {
+            if (!rebuildWorker || !receivedTicket || worktree == null || token == null || data == null ||
+                length is <= 0 or > CacheProtocol.ProgressLimit || entries <= 0) return 0;
+            Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
+            using var body = new BorrowedBuffer(data, length);
+            var reply = Service.Progress(CacheRoot(worktree), ticket, body.Memory, entries);
+            if (reply == null) return 0;
+            if (reply.Length == 0) return 1;
+            block = (byte*)NativeMemory.Alloc((nuint)reply.Length);
+            reply.CopyTo(new Span<byte>(block, reply.Length));
+            *hints = block;
+            return 1;
+        }
+        catch (Exception)
+        {
+            NativeMemory.Free(block);
+            return 0;
+        }
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_publish_v5")]
     public static int CachePublish(byte* worktree, byte* token, byte* data,
         int length, byte* extra, int extraLength, byte* timing)
@@ -235,13 +265,12 @@ internal static unsafe partial class NativeClient
                 using (transfer)
                     return (!transfer.IsSupplement || extraLength == 0) && transfer.Stage(new(data, length), pages) ? 1 : 0;
             }
-            if ((uint)extraLength > CacheProtocol.ExtraLimit || extra == null && extraLength != 0) return 0;
+            // An older helper used a missing timing prefix for progress.
+            // Never consume the final publication ticket on such a call.
+            if (rebuildWorker && timing == null || (uint)extraLength > CacheProtocol.ExtraLimit ||
+                extra == null && extraLength != 0) return 0;
             using var body = new BorrowedBuffer(data, length);
             using var rules = new BorrowedBuffer(extra, extraLength);
-            // Only the private helper submits intermediate batches. Never
-            // interpret a missing timing record as a final publication there.
-            if (rebuildWorker && timing == null)
-                return extraLength == 0 && Service.Progress(CacheRoot(worktree), ticket, body.Memory) ? 1 : 0;
             if (Service.Publish(CacheRoot(worktree), ticket, body.Memory, rules.Memory,
                 timing == null ? default : FillTiming.Read(new(timing, FillTiming.Size)), rebuildWorker,
                 out var job)) return 1;

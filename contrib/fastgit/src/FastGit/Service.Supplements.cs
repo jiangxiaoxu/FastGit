@@ -13,6 +13,8 @@ internal static partial class Service
         private int foregroundOffers, foregroundBatches, foregroundRejected;
         private long foregroundVerified, workerVerified;
         private string? foregroundRejectReason;
+        private (Guid Ticket, IndexVersion Version) progressHint;
+        private bool hintSent;
         private EventWaitHandle? SupplementSignal => supplements.Count == 0 ? null : supplements[0].Frame.Staged;
 
         private sealed record Supplement(ProcessExit Client, TrackedHandoff Frame, int Pid,
@@ -96,8 +98,26 @@ internal static partial class Service
                 {
                     foregroundBatches++;
                     foregroundVerified += added;
+                    // The owner can contribute before the helper reads its
+                    // index. Those bits already travel in Begin. Later,
+                    // coalesce accepted contributions until one checkpoint,
+                    // only for a direct helper with no directory walk.
+                    if (added > 0 && !hintSent && TrackedToken != default &&
+                        request is { Kind: CacheKind.Tracked } && request.Key[8] == 0 && request.Key[10] == 0 &&
+                        CacheProtocol.ProgressHintSize(item.Version.Entries) != 0)
+                        progressHint = (TrackedToken, item.Version);
                 }
             }
+        }
+
+        internal bool TakeProgressHint(int pid, Guid ticket, in IndexVersion version)
+        {
+            if (progressHint.Ticket == default || progressHint.Ticket != ticket || ticket != TrackedToken ||
+                progressHint.Version != version || !Active || !Readable || Published || Expired || Pid != pid)
+                return false;
+            progressHint = default;
+            hintSent = true;
+            return true;
         }
 
         private void RejectSupplement(string reason)
@@ -108,6 +128,7 @@ internal static partial class Service
 
         private void DropSupplements(string reason)
         {
+            progressHint = default;
             foreach (var item in supplements)
             {
                 item.Dispose();

@@ -23,33 +23,70 @@ public sealed class RebuildTests
     [InlineData(true)]
     public void IntermediateBatchesRetainEveryChangeFromTheOriginalTicket(bool hit)
     {
+        var cache = new TrackedCache(GitIndex.Parse(IndexFixture.Create(2,
+            [IndexFixture.Entry("one"), IndexFixture.Entry("two")])));
         var fills = new CacheFills(historyBudget: 2048);
         var token = fills.Begin(15, CacheKind.Tracked, "key", hit);
         fills.Observe(1u);
         var first = new PathChange("one", ChangeKind.Modified);
         var next = new PathChange("two", ChangeKind.Removed);
         fills.Observe([first]);
-        Assert.Null(fills.Take(2, token, out _, out _, progress: true));
-        Assert.NotNull(fills.Take(15, token, out var ids, out var paths, progress: true));
-        Assert.True(ids.SetEquals([1u]));
-        Assert.Equal([first], paths);
+        Assert.Null(fills.TakePublication(2, token, true, cache, out _));
+        Assert.NotNull(fills.TakePublication(15, token, true, cache, out var before));
+        Assert.True(before.Files.SetEquals([1u]));
+        Assert.Equal(new byte[] { 1 }, before.Blocked);
         fills.Observe(2u);
         fills.Observe([next]);
-        Assert.NotNull(fills.Take(15, token, out ids, out paths, progress: true));
-        Assert.True(ids.SetEquals([1u, 2u]));
-        Assert.Equal([first, next], paths);
+        Assert.NotNull(fills.TakePublication(15, token, true, cache, out var after));
+        Assert.True(after.Files.SetEquals([1u, 2u]));
+        Assert.Equal(new byte[] { 3 }, after.Blocked);
+        Assert.Same(before.Blocked, after.Blocked);
+        Assert.Same(before.Files, after.Files);
         fills.Observe(3u);
-        Assert.NotNull(fills.Take(15, token, out ids, out paths));
-        Assert.True(ids.SetEquals([1u, 2u, 3u]));
-        Assert.Equal([first, next], paths);
-        Assert.Null(fills.Take(15, token, out _, out _, progress: true));
+        Assert.NotNull(fills.TakePublication(15, token, false, cache, out var final));
+        Assert.True(final.Files.SetEquals([1u, 2u, 3u]));
+        Assert.Equal(new byte[] { 3 }, final.Blocked);
+        Assert.True(final.HasPaths);
+        Assert.Null(fills.TakePublication(15, token, true, cache, out _));
 
         token = fills.Begin(15, CacheKind.Tracked, "key", hit);
         fills.Observe(1u);
-        Assert.NotNull(fills.Take(15, token, out _, out _, progress: true));
+        Assert.NotNull(fills.TakePublication(15, token, true, cache, out var fresh));
+        Assert.False(fresh.HasPaths);
         fills.Observe([new(new string('a', 1024), ChangeKind.Modified)]);
-        Assert.Null(fills.Take(15, token, out _, out _, progress: true));
-        Assert.Null(fills.Take(15, token, out _, out _));
+        Assert.Null(fills.TakePublication(15, token, true, cache, out _));
+        Assert.Null(fills.TakePublication(15, token, false, cache, out _));
+    }
+
+    [Fact]
+    public void APreviewCannotOutliveTheOriginalHistoryOrIndex()
+    {
+        var cache = new TrackedCache(GitIndex.Parse(IndexFixture.Create(2, [IndexFixture.Entry("one")])));
+        var fills = new CacheFills(historyBudget: 2048);
+        var old = fills.Begin(1, CacheKind.Tracked, "stat", false);
+        fills.Observe([new(new string('a', 500), ChangeKind.Added)]);
+        Assert.NotNull(fills.TakePublication(1, old, true, cache, out var unknown));
+        Assert.True(unknown.HasPaths);
+        Assert.Equal(new byte[] { 0 }, unknown.Blocked);
+        var fresh = fills.Begin(2, CacheKind.Tracked, "stat", false);
+        fills.Observe(7u);
+        Assert.NotNull(fills.TakePublication(1, old, true, cache, out _));
+        // The cursor advanced into the new batch but the old start must
+        // still lose the entire ticket when the first batch is evicted.
+        fills.Observe([new(new string('b', 400), ChangeKind.Removed)]);
+        Assert.Null(fills.TakePublication(1, old, false, cache, out _));
+        Assert.NotNull(fills.TakePublication(2, fresh, true, cache, out var retained));
+        Assert.True(retained.Files.SetEquals([7u]));
+        fills.Clear();
+        cache.Transition(GitIndex.Parse(IndexFixture.Create(2, [IndexFixture.Entry("other")])), ["one", "other"]);
+        Assert.Null(fills.TakePublication(2, fresh, false, cache, out _));
+        var replacement = fills.Begin(2, CacheKind.Tracked, "stat", false);
+        Assert.NotNull(fills.TakePublication(2, replacement, true, cache, out var empty));
+        Assert.Empty(empty.Files);
+        Assert.False(empty.HasPaths);
+        fills.Begin(3, CacheKind.Directory, "dir", false, started: System.Diagnostics.Stopwatch.GetTimestamp() +
+            System.Diagnostics.Stopwatch.Frequency * (CacheFills.LifetimeMs / 1000 + 1));
+        Assert.Null(fills.TakePublication(2, replacement, false, cache, out _));
     }
 
     [Fact]

@@ -63,7 +63,8 @@ internal enum FillFlags
     Prepare = 16, Walk = 32, Hooks = 64, Encode = 128, Verify = 256, Write = 512,
     PrefetchChanged = 1024, PrefetchError = 2048, PrefetchScoped = 4096,
     // A listing-only reply uses Reused/ReusedChecks for available pages
-    // and page opens. It cannot also restore exact subtrees.
+    // and page opens. A direct tracked helper uses ReusedChecks for
+    // outstanding checks it skipped, never for verified hits.
     Listings = 8192, ListingsChanged = 16384, ListingsScoped = 32768, ListingsRetry = 65536
 }
 
@@ -219,6 +220,11 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
         _ => false
     });
 
+    // A successful checkpoint carries either no data or a scheduling
+    // bitmap for this exact index. Neither form grants a ticket or a hit.
+    internal bool ValidProgressReply(int entries) =>
+        this == default || this == new CacheHeader(0, CacheProtocol.ProgressHintSize(entries));
+
     internal bool ValidReply(CacheRequest request, bool progress = false)
     {
         // Only a separate progress probe can receive a read-only bitmap.
@@ -264,6 +270,13 @@ internal static class CacheProtocol
     internal const int VersionSize = 88;
     private const int Prefix = sizeof(int) + VersionSize;
     private static readonly UTF8Encoding Utf8 = new(false, true);
+
+    internal static int ProgressHintSize(int entries) =>
+        entries > 0 && entries <= ExtraLimit * 8 ? (entries + 7) / 8 : 0;
+
+    internal static bool ValidProgressHints(ReadOnlySpan<byte> hints, int entries) =>
+        hints.IsEmpty || hints.Length == ProgressHintSize(entries) &&
+        ((entries & 7) == 0 || (hints[^1] >> (entries & 7)) == 0);
 
     // The writer can outlive a change of .git. Preserve the exact spelling
     // it resolved before waiting for the lock or reading pathspecs.

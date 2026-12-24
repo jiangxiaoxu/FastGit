@@ -279,7 +279,7 @@ internal static class LogCommand
 			"directoryPrepareMs" or "directoryPrefetchMs" or "directoryWalkMs" or "directoryHooksMs" or
 				"directoryEncodeMs" or "untrackedVerifyMs" or "untrackedEncodeMs" => Milliseconds(value) != null,
 			"prefetchUnused" or "untrackedCopied" => Counter(entry, field.Name) != null,
-			"pathspecItems" or "trackedHits" or "trackedChecked" or "directoriesVisited" or
+			"pathspecItems" or "trackedHits" or "trackedChecked" or "trackedSkipped" or "directoriesVisited" or
 				"directoriesReused" or "checksReused" or "listingsAvailable" or "listingsReused" or
 				"prefetched" or "untrackedCandidates" or
 				"untrackedHits" or "untrackedNodes" or "untrackedVerified" or "untrackedEncoded" =>

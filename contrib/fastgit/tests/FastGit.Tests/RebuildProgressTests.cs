@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.IndexFixture;
 using static FastGit.RepositoryFixture;
@@ -7,6 +9,32 @@ namespace FastGit;
 [Collection("Volume journal")]
 public sealed class RebuildProgressTests
 {
+    [Fact]
+    public void ProgressAcknowledgementsOnlyCarryAnExactBoundedBitmap()
+    {
+        var ack = new CacheHeader(0, 2);
+        Assert.True(default(CacheHeader).ValidProgressReply(9));
+        Assert.True(ack.ValidProgressReply(9));
+        Assert.True(ack.ValidProgressReply(16));
+        Assert.False(ack.ValidProgressReply(8));
+        Assert.False(ack.ValidProgressReply(17));
+        Assert.False((ack with { Code = 1 }).ValidProgressReply(9));
+        Assert.False((ack with { Extra = 1 }).ValidProgressReply(9));
+        Assert.False((ack with { Token = Guid.NewGuid() }).ValidProgressReply(9));
+        Assert.False((ack with { Hit = true }).ValidProgressReply(9));
+        Assert.False((ack with { Refs = true }).ValidProgressReply(9));
+        Assert.False((ack with { Hit = true, Sample = true }).ValidProgressReply(9));
+        const int limit = CacheProtocol.ExtraLimit;
+        Assert.True(new CacheHeader(0, limit).ValidProgressReply(limit * 8));
+        Assert.False(new CacheHeader(0, limit + 1).ValidProgressReply(limit * 8 + 1));
+        Assert.Equal(0, CacheProtocol.ProgressHintSize(int.MaxValue));
+        Assert.True(CacheProtocol.ValidProgressHints([], 9));
+        Assert.True(CacheProtocol.ValidProgressHints([255, 1], 9));
+        Assert.True(CacheProtocol.ValidProgressHints([255, 255], 16));
+        Assert.False(CacheProtocol.ValidProgressHints([255, 2], 9));
+        Assert.False(CacheProtocol.ValidProgressHints([255], 9));
+    }
+
     private static CacheRequest Offer(CacheRequest view, out byte[] records)
     {
         records = new byte[40];
@@ -167,6 +195,76 @@ public sealed class RebuildProgressTests
         Assert.True(job.OwnerPreview);
         Assert.Equal(1, repo.RebuildState.Clean);
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "worker")]
+    private static extern ref Process? Worker(Service.Rebuild job);
+
+    [Fact]
+    public void AWorkerCanSkipOnlyOnceWithoutCertifyingAnEmptyBaseline() =>
+        WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            int pid = Environment.ProcessId;
+            string name = Guid.NewGuid().ToString("N");
+            var owner = Offer(view, out var records);
+            using var job = new Service.Rebuild(name);
+            using var repo = new Repository(view.Root, rebuild: job);
+            StartPreview(repo, job, owner, records);
+            job.WithdrawProgress();
+            repo.ApplyChanges(new(false, false, [new("a", ChangeKind.Modified)]));
+
+            // Use a distinct, already exited PID. Drive the actual worker
+            // checkpoints in process without launching a Git installation.
+            using var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                "/d /c exit 0") { UseShellExecute = false, CreateNoWindow = true })!;
+            child.WaitForExit();
+            Worker(job) = child;
+            int worker = child.Id;
+            var scan = repo.Begin(worker, owner with { Handoff = default }, worker: true)!;
+            Assert.False(scan.Hit);
+            var token = scan.Token;
+            Assert.NotEqual(default, token);
+            Contribute();
+            Assert.Null(repo.TakeProgressHints(pid, token));
+            Assert.Null(repo.TakeProgressHints(worker, Guid.NewGuid()));
+            Assert.False(job.TakeProgressHint(worker, token, owner.Version.Metadata));
+            Assert.False(repo.Publish(worker, token, new byte[20], [], progress: true));
+            Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+            var hints = repo.TakeProgressHints(worker, token);
+            Assert.Equal(new byte[] { 3 }, hints);
+            Assert.Null(repo.TakeProgressHints(worker, token));
+
+            // A later record for slot 0 collides with the ID accepted
+            // for slot 1. Neither slot may survive, even without a path
+            // event. No later contribution gets a second scheduling map.
+            var collision = records[20..];
+            WriteInt32LittleEndian(collision, 0);
+            Assert.True(repo.Publish(worker, token, collision, [], progress: true));
+            Assert.Equal(0, repo.RebuildState.Clean);
+            Assert.Equal(new byte[] { 3 }, hints);
+            Contribute();
+            Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+            Assert.Null(repo.TakeProgressHints(worker, token));
+            Assert.True(repo.Publish(worker, token, collision, [],
+                new FillTiming(1, 0, FillMode.Direct, Checked: 1, ReusedChecks: 1)));
+            job.Advance(repo);
+            Assert.Equal(1, job.Completed);
+            Assert.Equal(0, repo.RebuildState.Clean);
+            Assert.Same(CacheReply.Rebuilding, repo.Begin(pid, owner));
+
+            void Contribute()
+            {
+                Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+                Assert.Null(repo.TakeProgressHints(worker, token));
+                var reader = owner with { Handoff = Guid.NewGuid() };
+                Assert.Equal(new byte[] { 1 }, repo.BorrowProgress(pid, reader)!.Data);
+                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+                Assert.True(frame.Stage(records.AsSpan(20)));
+                job.Advance(repo);
+                Assert.Equal(2, repo.RebuildState.Clean);
+            }
+        }, twoEntries: true);
 
     [Theory]
     [InlineData("normal")]
