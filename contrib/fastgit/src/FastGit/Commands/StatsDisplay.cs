@@ -89,6 +89,12 @@ internal static class StatsDisplay
                 {
                     foreach (var field in root.EnumerateObject())
                         if (field.Name is not ("running" or "clientVersion" or "daemonVersion") &&
+                            (field.Name != "lastGapDetail" || field.Value.ValueKind == JsonValueKind.Null ||
+                                field.Value.ValueKind == JsonValueKind.String &&
+                                ActivityEntry.SafeGapDetail(field.Value.GetString()) != null) &&
+                            (field.Name != "lastBoundaryDetail" || field.Value.ValueKind == JsonValueKind.Null ||
+                                field.Value.ValueKind == JsonValueKind.String &&
+                                ActivityEntry.SafeBoundaryDetail(field.Value.GetString()) != null) &&
                             ActivityEntry.IsSafeRenewalField(root, field))
                             field.WriteTo(writer);
                 }
@@ -142,6 +148,7 @@ internal static class StatsDisplay
             Line("Invalidation", s.LastInvalidation);
             Line("Gap phase", s.LastGapPhase);
             Line("Gap detail", ActivityEntry.SafeGapDetail(s.LastGapDetail));
+            Line("Boundary detail", ActivityEntry.SafeBoundaryDetail(s.LastBoundaryDetail));
             if (hasCacheDetails)
             {
                 lines.Add("");

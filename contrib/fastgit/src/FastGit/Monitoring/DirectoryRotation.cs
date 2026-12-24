@@ -446,7 +446,8 @@ internal sealed unsafe partial class JournalFence
     // missing move. Keep the live cursor at the end of the original read.
     internal static bool CheckRotationSuffix(Watermark start, Watermark end,
         ReadBudget budget, IReadOnlySet<UInt128> members,
-        Func<long, ReadOnlyMemory<byte>> read, Func<Watermark?> query)
+        Func<long, ReadOnlyMemory<byte>> read, Func<Watermark?> query,
+        IReadOnlyDictionary<UInt128, UInt128>? closed = null)
     {
         budget.Extend(busy: true);
         if (start.Next < 0 || start.Next >= end.Next || !end.Covers(start) ||
@@ -459,7 +460,13 @@ internal sealed unsafe partial class JournalFence
             new HistoryReader(budget, read).Replay(ref position, mark.Next,
                 (_, child, parent, reason, source, attributes) =>
                     child != 0 && parent != 0 && child != parent && reason != 0 &&
-                    source == 0 && !members.Contains(child) && !members.Contains(parent) &&
+                    source == 0 &&
+                    // A boundary proof may see another read handle close
+                    // on the same verified file. Never exempt its siblings
+                    // or a close carrying any accumulated change.
+                    (!members.Contains(child) && !members.Contains(parent) ||
+                     reason == 0x80000000 && attributes == FileAttributes.Archive &&
+                     closed != null && closed.TryGetValue(child, out var owner) && owner == parent) &&
                     ((attributes & FileAttributes.Directory) == 0 ||
                      (reason & unsafeChange) == 0), int.MaxValue) &&
             query() is { } final && final.Covers(mark) &&

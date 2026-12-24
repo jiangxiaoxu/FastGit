@@ -58,6 +58,7 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     public long? DeferredProbes { get; init; }
     public string? LastGapPhase { get; init; }
     public string? LastGapDetail { get; init; }
+    public string? LastBoundaryDetail { get; init; }
     public int WatchBufferBytes { get; init; }
     public int PeakBatchBytes { get; init; }
     public int PeakQueueBytes { get; init; }
@@ -87,7 +88,7 @@ internal sealed partial class Repository
     private long priorNtfsUnlinks, priorNtfsUnlinksFromHistory;
     private long priorJournalPagesPrefetched, priorJournalPagesReused;
     private int peakBatchBytes, peakQueueBytes;
-    private string? lastGap, lastGapPhase, lastGapDetail, lastInvalidation;
+    private string? lastGap, lastGapPhase, lastGapDetail, lastBoundaryDetail, lastInvalidation;
 
     internal (long Generation, int Entries, int Clean, int Views, bool Journal) RebuildState =>
         (generation, index?.Entries.Length ?? 0, tracked?.Count ?? 0, directories.Count, watch?.HasJournal ?? false);
@@ -143,7 +144,10 @@ internal sealed partial class Repository
         (rebuild.Pid == pid || rebuild.Job.Owner == pid) ? rebuild.ActiveId : null;
 
     private void Invalidation(string source, string reason, int entries, int dropped,
-        int? paths = null, int? dirty = null, GapContext? gap = null, int? scopedParents = null) =>
+        int? paths = null, int? dirty = null, GapContext? gap = null, int? scopedParents = null,
+        JournalFence.DeleteMetrics? deletes = null)
+    {
+        deletes ??= gap?.Deletes;
         log?.Invoke(new ActivityEntry(gap != null ? "gap" : "invalidate", source, 0, reason)
         {
             Journal = watch?.HasJournal, Generation = generation, ChangedPaths = paths,
@@ -151,8 +155,15 @@ internal sealed partial class Repository
             ScopedParents = scopedParents,
             RebuildId = gap != null ? rebuild?.ActiveId : null,
             Gap = gap != null ? lastGap : null, GapDetail = gap != null ? lastGapDetail : null,
+            BoundaryDetail = gap != null ? lastBoundaryDetail : null,
+            DeleteStage = deletes?.Stage, DeleteFiles = deletes?.Files, DeletePending = deletes?.Pending,
+            DeleteReused = deletes?.Reused, DeleteAttempts = deletes?.Attempts,
+            DeleteRetainedBytes = deletes?.RetainedBytes, DeleteLookbackBytes = deletes?.LookbackBytes,
+            DeleteReadBytes = deletes?.ReadBytes,
             GapPhase = gap != null ? lastGapPhase : null, ClientPid = gap?.ClientPid,
             MixedParents = gap?.MixedParents, UsnStart = gap?.UsnStart, UsnEnd = gap?.UsnEnd,
+            UsnFirst = gap?.UsnFirst, UsnCursorAgeMs = gap?.UsnCursorAgeMs,
+            QueuedWorktreePaths = gap?.QueuedWorktreePaths, QueuedIndexPaths = gap?.QueuedIndexPaths,
             UsnReadMs = gap?.Read?.ElapsedMs, UsnResolveMs = gap?.Read?.ResolveMs,
             UsnPages = gap?.Read?.Pages, UsnRecords = gap?.Read?.Records,
             UsnParents = gap?.Read?.Parents, UsnLookups = gap?.Read?.Lookups,
@@ -160,6 +171,7 @@ internal sealed partial class Repository
             UsnTimeoutStage = gap?.Read?.TimeoutStage?.ToString().ToLowerInvariant(),
             Gaps = gap != null ? 1 : null
         });
+    }
 
     // Log the start of an unavailable period. A sustained fallback can
     // otherwise produce a diagnostic for every single Git invocation.
@@ -277,6 +289,7 @@ internal sealed partial class Repository
             DeferredProbes = deferredProbes,
             LastGapPhase = lastGapPhase,
             LastGapDetail = lastGapDetail,
+            LastBoundaryDetail = lastBoundaryDetail,
             WatchBufferBytes = watch?.BufferBytes ?? 0,
             PeakBatchBytes = Math.Max(peakBatchBytes, watch?.PeakBatchBytes ?? 0),
             PeakQueueBytes = Math.Max(peakQueueBytes, watch?.PeakQueueBytes ?? 0)

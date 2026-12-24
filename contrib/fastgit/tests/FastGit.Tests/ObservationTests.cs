@@ -5,6 +5,18 @@ namespace FastGit;
 [Collection("Volume journal")]
 public sealed class ObservationTests
 {
+    [Fact]
+    public void LinkHistoryProbeOnlyNeedsUnmatchedNonMetadataParents()
+    {
+        PathChange[] queued = [new("Cache/name", ChangeKind.Added),
+            new(".git/index", ChangeKind.Modified), new("src/deep/file", ChangeKind.Removed)];
+        Assert.False(MissingParents(["Cache", "src/deep", "Cache", ".git/refs"], queued));
+        Assert.True(MissingParents(["Cache", "src"], queued));
+        Assert.True(MissingParents(["cache"], queued));
+        Assert.True(MissingParents([""], queued));
+        Assert.False(MissingParents([""], [new("leaf", ChangeKind.Modified)]));
+    }
+
     private static List<PathChange> Removal(string parent)
     {
         string top = parent + "/Generated";
@@ -507,6 +519,14 @@ public sealed class ObservationTests
                 {
                     Assert.True(next.Lost);
                     Assert.Equal(expire ? "USN time limit" : "directory identity changed", next.Reason);
+                    if (expire)
+                    {
+                        var gap = Assert.IsType<GapContext>(next.GapContext);
+                        Assert.True(gap.UsnFirst <= gap.UsnStart && gap.UsnStart < gap.UsnEnd);
+                        Assert.True(gap.UsnCursorAgeMs >= 0);
+                        Assert.Equal(queued, gap.QueuedWorktreePaths);
+                        Assert.Equal(0, gap.QueuedIndexPaths);
+                    }
                     return;
                 }
                 Assert.False(next.Lost, next.Reason);

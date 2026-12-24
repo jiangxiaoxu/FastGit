@@ -141,15 +141,16 @@ internal sealed partial class DeferredDeletes
 
         internal long Terminal = terminal;
         internal readonly long From = from;
-        internal long Placed, Unlink;
+        internal long Born, Placed, Unlink;
         internal UInt128 Parent;
         internal int PrefixBytes;
-        internal bool Observed;
+        internal bool Observed, VerifiedUnlink;
         private RefsWrites writes;
         private Stage stage;
         internal bool Started => Observed || writes.Started;
         internal bool Complete => Observed || stage == Stage.Deleted;
         internal bool AwaitingClose => stage == Stage.Unlinked;
+        internal bool Renamed => stage == Stage.Renamed;
         internal bool Empty => writes.IsClosed && !writes.HasData;
         internal bool CanBeIndex => writes.CanBeIndex;
         internal bool Direct => writes.Direct;
@@ -160,8 +161,8 @@ internal sealed partial class DeferredDeletes
         {
             writes = default;
             stage = Stage.Writing;
-            Observed = false;
-            Placed = Unlink = 0;
+            Observed = VerifiedUnlink = false;
+            Born = Placed = Unlink = 0;
             Parent = 0;
         }
 
@@ -188,7 +189,11 @@ internal sealed partial class DeferredDeletes
                 stage = Stage.Deleted;
                 return true;
             }
-            if (!Started) Parent = parent;
+            if (!Started)
+            {
+                Parent = parent;
+                Born = usn;
+            }
             if (parent == 0 || parent != Parent || usn >= Terminal) return false;
             if (reason == (Link | Close))
             {
@@ -225,6 +230,8 @@ internal sealed partial class DeferredDeletes
     private bool verifiedMoves;
     private long prefixBytes;
     private long through;
+    private JournalFence.Watermark? published;
+    private long retainedFrom = long.MaxValue;
     internal long First { get; private set; } = long.MaxValue;
     internal int Count => files.Count;
     internal bool MissingStart { get; private set; }
@@ -238,8 +245,10 @@ internal sealed partial class DeferredDeletes
     // Only after ConfirmDeletes succeeds. The history rejects any use of
     // a file ID as a parent and any record after LINK except its exact
     // terminal close. Nothing else in this drain can belong to those IDs.
-    internal bool IndependentCloses(long start) =>
-        verifiedMoves && DirectOnly &&
+    internal bool IndependentCloses(long start) => verifiedMoves && OnlyTerminals(start);
+
+    internal bool OnlyTerminals(long start) =>
+        DirectOnly &&
         files.Values.All(file => file.Unlink < start && start <= file.Terminal);
 
     // Unlike a close on its own, a LINK in this interval also has a
@@ -393,6 +402,49 @@ internal sealed partial class DeferredDeletes
         return true;
     }
 
+    // Once the entire prefix has been consumed successfully, a rotating
+    // journal need only retain the next unread byte. Keep checking every
+    // intervening page, including the ID and parent vetoes in Replay.
+    private bool Continuous(long start, JournalFence.Watermark end) =>
+        published is { } mark && mark.Next == start && end.Covers(mark);
+
+    internal bool Covers(JournalFence.Watermark start, JournalFence.Watermark end) =>
+        through == start.Next && end.Covers(start) && Continuous(start.Next, end);
+
+    internal bool Publish(JournalFence.Watermark start, JournalFence.Watermark end)
+    {
+        if (through != end.Next || !end.Covers(start) ||
+            (published == null ? First < end.First : !Continuous(start.Next, end))) return false;
+        // A LINK may also be a permanent new alias. Once that record
+        // rolls off, only a physically verified zero-link file can wait
+        // indefinitely. Actual terminal closes were checked above.
+        if (published is { } mark && mark.First < end.First && First < end.First)
+        {
+            bool expired = false;
+            foreach (var (id, file) in files)
+            {
+                if (file.VerifiedUnlink || file.Unlink >= end.First) continue;
+                files.Remove(id);
+                prefixBytes -= file.PrefixBytes;
+                expired = true;
+            }
+            if (files.Count == 0) return false;
+            if (expired)
+            {
+                parents.Clear();
+                First = long.MaxValue;
+                foreach (var file in files.Values)
+                {
+                    parents.Add(file.Parent);
+                    First = Math.Min(First, file.From);
+                }
+            }
+        }
+        retainedFrom = Math.Min(retainedFrom, start.First);
+        published = end;
+        return true;
+    }
+
     // The original replay also checks for reused IDs before CREATE.
     // Every closing file must cover its entire lookback, even when an
     // earlier group in the same cache has a longer history.
@@ -412,13 +464,23 @@ internal sealed partial class DeferredDeletes
     internal bool Restore(DeferredDeletes pending, long start,
         JournalFence.Watermark end, int maxHistory)
     {
-        if (Count == 0 || pending.First < end.First || pending.through != end.Next)
+        if (Count == 0 || pending.through != end.Next ||
+            (pending.published == null ? pending.First < end.First : !pending.Continuous(start, end)))
             return false;
-        long first = ReplayStart(start, end, maxHistory);
+        // Advancing the retained floor cannot manufacture coverage that
+        // was missing at publication, even after older files closed.
+        // Every ID must also cover the oldest creation in this group.
+        long floor = Math.Min(end.First, pending.retainedFrom);
+        long first = ReplayStart(start, end with { First = floor }, maxHistory);
+        foreach (var id in files.Keys)
+        {
+            if (!pending.files.TryGetValue(id, out var saved)) return false;
+            first = Math.Min(first, saved.Born);
+        }
         foreach (var (id, file) in files)
         {
-            if (!pending.files.TryGetValue(id, out var saved) ||
-                saved.From > first || !saved.Complete ||
+            var saved = pending.files[id];
+            if (saved.From > first || !saved.Complete ||
                 saved.Terminal != file.Terminal)
                 return false;
             files[id] = saved.Copy();
@@ -429,7 +491,7 @@ internal sealed partial class DeferredDeletes
 
     internal DeferredDeletes? CopyExcept(DeferredDeletes? closing = null)
     {
-        var copy = new DeferredDeletes { through = through };
+        var copy = new DeferredDeletes { through = through, published = published, retainedFrom = retainedFrom };
         foreach (var (id, file) in files)
         {
             if (closing?.files.ContainsKey(id) == true) continue;
@@ -619,38 +681,47 @@ internal sealed unsafe partial class JournalFence
         Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
         bool allowScoped, bool requireMoveHistory, out bool probeRetry)
     {
+        var read = new DeleteRead(deletes.Count, pending?.Count ?? 0, start, end);
+        bool verified = VerifyDeletes(deletes, start, end, buffer, budget,
+            pending, allowScoped, requireMoveHistory, read, out probeRetry);
+        if (GapDetail == GapDetailCode.DeleteHistoryTimeLimit) read.Stage = "timeout";
+        LastDeletes = read.Result;
+        return verified;
+    }
+
+    private bool VerifyDeletes(DeferredDeletes deletes, long start,
+        Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
+        bool allowScoped, bool requireMoveHistory, DeleteRead read, out bool probeRetry)
+    {
         probeRetry = false;
         GapDetail = GapDetailCode.DeleteHistoryIncomplete;
         if (VolumeFormat != "ReFS") return false;
         int maxHistory = budget.BeginHistory();
         var local = allowScoped ? deletes : null;
         List<(string Location, FileIdentity Id)>? batch = deletes.Count > 1 ? [] : null;
-        long historyBytes = 0;
         bool witnessed = false;
         if (indexObservations is { } observations &&
             deletes.RestoreIndexes(observations, end, out long unlink))
         {
             witnessed = true;
             if (!Confirm(Math.Min(start, unlink))) return false;
-            RecoveredDeletesFromMemory += deletes.Count;
-            return true;
+            return FromMemory();
         }
         // Saved file histories start at CREATE and do not retain earlier
         // directory moves. The combined boundary needs the full interval.
-        if (!requireMoveHistory && pending != null && deletes.Restore(pending, start, end, maxHistory))
+        if (!requireMoveHistory && pending != null && deletes.RestoreWindow(pending, start, end, maxHistory))
         {
-            if (!Confirm(pending.First)) return false;
-            RecoveredDeletesFromMemory += deletes.Count;
-            return true;
+            if (!Confirm(Math.Max(pending.First, end.First))) return false;
+            return FromMemory();
         }
         var began = budget.Elapsed;
-        Span<int> distances = [512 * 1024, 4 * 1024 * 1024, maxHistory, 0];
+        Span<int> distances = [DeferredDeletes.Recent, DeferredDeletes.Earlier, maxHistory, 0];
         long previous = -1;
         for (int i = 0; i < distances.Length; i++)
         {
             if (i == distances.Length - 1)
             {
-                int estimate = budget.EstimateDeleteHistory(historyBytes, began, deletes.First - end.First);
+                int estimate = budget.EstimateDeleteHistory(read.Bytes, began, deletes.First - end.First);
                 if (estimate <= maxHistory) break;
                 distances[i] = maxHistory = estimate;
             }
@@ -659,34 +730,56 @@ internal sealed unsafe partial class JournalFence
             long first = deletes.ReplayStart(start, end, distances[i]);
             if (first == previous) continue;
             previous = first;
+            read.Begin(first);
+            read.Stage = "replay";
             deletes.Rewind();
             if (!Replay(first, end.Next, collectRemoved: true))
             {
                 if (deletes.MissingStart && first != end.First) continue;
+                if (deletes.MissingStart) read.Stage = "missing";
                 return false;
             }
             if (!deletes.CheckRemoved) return Confirm(first);
+            read.Stage = "parent";
             GapDetail = GapDetailCode.DeleteHistoryParentChanged;
             if (!InBudget() || _layout == null || FileIdentity.At(_root) is not { } root ||
                 _layout.InputAnchors(root.Volume) is not { } anchors) return false;
-            if (!deletes.VerifyRemovedParents(first, start, end, budget, maxHistory, anchors,
-                position => ReadPage(_volume, end.Journal, position,
-                    buffer.AsSpan(0, PageSize), out int size)
-                    ? buffer.AsMemory(0, size) : default,
+            if (!deletes.VerifyRemovedParents(first, start, end, budget, maxHistory, anchors, Read,
                 ConfirmExterior, () => Query(_volume), out bool timedOut))
             {
                 if (timedOut) GapDetail = GapDetailCode.DeleteHistoryTimeLimit;
                 else if (deletes.MissingStart && first != end.First) continue;
+                else if (deletes.MissingStart) read.Stage = "missing";
                 return false;
             }
             GapDetail = null;
+            read.Stage = "verified";
             return true;
         }
         // The start of the unlink predates this read's history budget.
+        read.Stage = "window";
         GapDetail = GapDetailCode.DeleteHistoryWindowExhausted;
         probeRetry = maxHistory < ReadBudget.MaxHistoryBytes &&
             deletes.CanWidenProbe(start, end, previous, Query(_volume));
         return false;
+
+        bool FromMemory()
+        {
+            read.Reused = deletes.Count;
+            read.Stage = "memory";
+            return true;
+        }
+
+        ReadOnlyMemory<byte> Read(long position)
+        {
+            if (!ReadPage(_volume, end.Journal, position, buffer.AsSpan(0, PageSize), out int size))
+            {
+                read.Stage = "read";
+                return default;
+            }
+            read.Bytes += size - 8;
+            return buffer.AsMemory(0, size);
+        }
 
         // Resolve every parent by ID first, then compare the entire
         // batch with one reading of the Git and input directories.
@@ -703,6 +796,7 @@ internal sealed unsafe partial class JournalFence
 
         bool Confirm(long first)
         {
+            read.Stage = "parent";
             if (deletes.CheckMoves)
             {
                 GapDetail = GapDetailCode.DeleteHistoryDirectoryRename;
@@ -714,6 +808,7 @@ internal sealed unsafe partial class JournalFence
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
             // appended during resolution without advancing the real cursor.
+            read.Stage = "suffix";
             if (Query(_volume) is not { } mark || !mark.Covers(end) ||
                 mark.First > first || mark.Next != end.Next &&
                 (!Replay(end.Next, mark.Next) ||
@@ -727,6 +822,7 @@ internal sealed unsafe partial class JournalFence
             }
             if (!InBudget()) return false;
             GapDetail = null;
+            read.Stage = "verified";
             return true;
         }
 
@@ -784,12 +880,13 @@ internal sealed unsafe partial class JournalFence
             }
             while (position < through)
             {
-                if (!InBudget() || !ReadPage(_volume, end.Journal, position,
-                    buffer.AsSpan(0, PageSize), out int size)) return false;
-                historyBytes += size - 8;
-                if (!deletes.Replay(buffer.AsSpan(0, size), ref position, through,
+                if (!InBudget()) return false;
+                var page = Read(position);
+                if (page.IsEmpty) return false;
+                if (!deletes.Replay(page.Span, ref position, through,
                     collectRemoved: collectRemoved, moveStart: requireMoveHistory ? start : long.MaxValue))
                 {
+                    if (collectRemoved) read.Stage = "mismatch";
                     if (!deletes.MissingStart)
                         GapDetail = deletes.RejectDetail ?? GapDetailCode.DeleteHistoryMismatch;
                     return false;

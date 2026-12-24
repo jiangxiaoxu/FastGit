@@ -3,7 +3,10 @@ namespace FastGit;
 internal sealed record ListingWrite(string Path, JournalFence.FileWrite File);
 
 internal sealed record GapContext(long? UsnStart = null, long? UsnEnd = null,
-    int? MixedParents = null, int? ClientPid = null, JournalFence.ReadMetrics? Read = null);
+    int? MixedParents = null, int? ClientPid = null, JournalFence.ReadMetrics? Read = null,
+    GapDetailCode? BoundaryFailure = null, JournalFence.DeleteMetrics? Deletes = null,
+    long? UsnFirst = null, long? UsnCursorAgeMs = null, int? QueuedWorktreePaths = null,
+    int? QueuedIndexPaths = null);
 
 internal sealed record Changes(bool Index, bool Rules, List<PathChange> Paths,
     DrainResult Result = default)
@@ -14,6 +17,7 @@ internal sealed record Changes(bool Index, bool Rules, List<PathChange> Paths,
     public string? Reason => Result.Gap?.Text(Result.Error);
     public string? GapDetail => Result.Detail?.Text();
     public GapContext? GapContext { get; init; }
+    internal JournalFence.DeleteMetrics? Deletes { get; init; }
     public bool Any => Lost || Index || Rules || Paths.Count != 0;
     public ListingWrite? ListingWrite { get; init; }
     public int ScopedParents { get; init; }
@@ -26,6 +30,7 @@ internal sealed class Observation : IDisposable
     private readonly DirectoryWatch worktree;
     private readonly DirectoryWatch? externalIndex;
     private readonly JournalFence? journal;
+    private long verifiedAt;
     private readonly FileIdentity? gitDirectory;
     private FileIdentity? expectedIndex;
     private LfsSnapshots? snapshots;
@@ -67,8 +72,11 @@ internal sealed class Observation : IDisposable
             Signals = externalIndex == null ? [worktree.Signal] :
                 [worktree.Signal, externalIndex.Signal];
             if (useJournal)
+            {
                 journal = JournalFence.TryOpen(layout.Root, layout,
                     initial?.Volume == RootIdentity.Volume ? initial : null);
+                verifiedAt = Environment.TickCount64;
+            }
             // ReFS can hide a removal while another reader holds the file.
             VolumeFormat = JournalFence.GetVolumeFormat(layout.Root);
             CanRetainWorktree = HasJournal || VolumeFormat is not ("ReFS" or null);
@@ -137,6 +145,12 @@ internal sealed class Observation : IDisposable
     {
         const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
         if (!largeRead && journal?.Deferred == true) return DeclineProbe();
+        // Count only notifications already collected by the service, before
+        // either queue is consumed. A warm read or a deferred probe does not
+        // certify the cursor, even if the volume itself has not advanced.
+        long age = Environment.TickCount64 - verifiedAt;
+        int queued = worktree.CollectedPaths.Length;
+        int? external = externalIndex == null ? null : externalIndex.CollectedPaths.Length;
         var current = FileIdentity.At(layout.IndexPath);
         bool index = current == null || current != expectedIndex;
         bool rules = false;
@@ -166,15 +180,21 @@ internal sealed class Observation : IDisposable
         void StageFile(UInt128 id) => (staged ??= []).Add(id);
         long? usnStart = journal?.NextUsn;
         GapContext? Context() => journal == null ? null :
-            new(usnStart, journal.BatchEnd, journal.MixedParents, Read: journal.LastRead);
+            new(usnStart, journal.BatchEnd, journal.MixedParents, Read: journal.LastRead,
+                BoundaryFailure: imports?.BoundaryFailure, Deletes: journal.LastDeletes,
+                UsnFirst: journal.BatchFirst, UsnCursorAgeMs: age,
+                QueuedWorktreePaths: queued, QueuedIndexPaths: external);
         var result = journal?.Drain(parents, out ambiguous, out deleted,
             out edits, imports, largeRead ? ObserveFile : StageFile, snapshots, largeRead, writes,
             clock, largeRead ? WorktreeChanges(worktree.CollectedPaths) : 0,
-            tracked?.Count ?? 0) ?? DrainResult.Complete;
+            tracked?.Count ?? 0, largeRead ? null : worktree) ?? DrainResult.Complete;
         if (result.Outcome == DrainOutcome.Deferred)
         {
             snapshots = snapshots?.ForProbe();
-            return DeclineProbe();
+            // This attempt actually observed the volume. A watch loss
+            // can override deferral, unlike a later skipped probe above.
+            var decline = DeclineProbe();
+            return decline.Lost ? decline with { GapContext = Context() } : decline;
         }
         if (snapshots != null) snapshots = snapshots.NextBatch();
         if (!StillWatchingOriginalPaths() && result.Outcome == DrainOutcome.Complete)
@@ -376,15 +396,21 @@ internal sealed class Observation : IDisposable
             if (edits.StructuralParents != null)
                 rules |= RelistParents(paths, edits.StructuralParents);
             rules |= ignoreInputs.Changed(layout.Root, RootIdentity.Volume, paths);
+            verifiedAt = Environment.TickCount64;
             // A late close can stand for an earlier name. Force another
             // index read and revisit every descendant, including rules.
             return new(true, rules, paths)
-                { ScopedParents = boundary.Scopes.Count + (boundary.RootChanged ? 1 : 0) + additional };
+            {
+                ScopedParents = boundary.Scopes.Count + (boundary.RootChanged ? 1 : 0) + additional,
+                Deletes = journal!.LastDeletes
+            };
         }
+        if (gap == null) verifiedAt = Environment.TickCount64;
         return new(index, rules, paths, gap is { } reason
             ? DrainResult.Lost(reason, detail) : DrainResult.Complete)
         {
-            ListingWrite = listingWrite, GapContext = gap == null ? null : Context()
+            ListingWrite = listingWrite, GapContext = gap == null ? null : Context(),
+            Deletes = gap == null ? journal?.LastDeletes : null
         };
 
         Changes DeclineProbe()
@@ -417,6 +443,30 @@ internal sealed class Observation : IDisposable
     internal static bool IsMetadata(string path) =>
         path.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(".git/", StringComparison.OrdinalIgnoreCase);
+
+    // Only a probe that might otherwise defer for an expensive history
+    // read needs this lookahead. Keep all events queued: the normal drain
+    // still has to check each event, the index and any watcher loss.
+    internal static bool MissingParents(List<string> parents, DirectoryWatch? notifications)
+    {
+        if (notifications == null) return true;
+        notifications.CollectWorktree();
+        return MissingParents(parents, notifications.CollectedPaths);
+    }
+
+    internal static bool MissingParents(List<string> parents, ReadOnlySpan<PathChange> queued)
+    {
+        var missing = new HashSet<string>(parents, StringComparer.Ordinal);
+        missing.RemoveWhere(IsMetadata);
+        var names = missing.GetAlternateLookup<ReadOnlySpan<char>>();
+        foreach (var change in queued)
+        {
+            if (missing.Count == 0) break;
+            if (!IsMetadata(change.Path))
+                names.Remove(change.Path.AsSpan(0, Math.Max(0, change.Path.LastIndexOf('/'))));
+        }
+        return missing.Count > 0;
+    }
 
     // A linked worktree's external index watch is a separate queue.
     internal static int WorktreeChanges(ReadOnlySpan<PathChange> queued)

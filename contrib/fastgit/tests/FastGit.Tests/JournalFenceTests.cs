@@ -528,6 +528,23 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void JournalLossDistinguishesAnOverrunFromGenerationAndCursorChanges()
+    {
+        var before = new Watermark(12, 1, 200);
+        Assert.Equal(GapDetailCode.JournalNoCursor, Discontinuity(null, before));
+        Assert.Equal(GapDetailCode.JournalUnavailable, Discontinuity(before, null));
+        Assert.Equal(GapDetailCode.JournalChanged, Discontinuity(before, new(13, 201, 400)));
+        Assert.Equal(GapDetailCode.JournalOverrun, Discontinuity(before, new(12, 201, 400)));
+        Assert.Equal(GapDetailCode.JournalRegression, Discontinuity(before, new(12, 1, 199)));
+
+        // The journal still covers the old cursor, but not the end of
+        // an extended read. The recorded lower bound did not overtake it.
+        var current = new Watermark(12, 200, 300);
+        Assert.Null(before.ReadThrough(301, current));
+        Assert.Equal(GapDetailCode.JournalRegression, Discontinuity(before, current));
+    }
+
+    [Fact]
     public void EveryGapHasADistinctLogDescription()
     {
         var reasons = new HashSet<string>();
@@ -543,7 +560,13 @@ public sealed partial class JournalFenceTests
         {
             var text = code.Text();
             Assert.True(details.Add(text));
-            Assert.Equal(text, ActivityEntry.SafeGapDetail(text));
+            Assert.NotEqual("other", text);
+            if (code >= GapDetailCode.BoundaryCapture)
+            {
+                Assert.Equal(text, ActivityEntry.SafeBoundaryDetail(text));
+                Assert.Null(ActivityEntry.SafeGapDetail(text));
+            }
+            else Assert.Equal(text, ActivityEntry.SafeGapDetail(text));
         }
     }
 

@@ -1,4 +1,3 @@
-using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.IndexFixture;
 using static FastGit.JournalFence;
 
@@ -42,27 +41,11 @@ public sealed partial class JournalFenceTests
         Entry("alias"), Entry("gone/old"), Entry("gone/sibling"), Entry("keep"),
         Entry("left/old/item"), Entry("left/other"), Entry("matched/edit"), Entry("right/other")
     ]));
-    private static readonly byte[] ReplayRecords = SeedReplay();
-
-    private static byte[] SeedReplay()
-    {
-        uint[] ids = [13, 42, 43, 50, 53, 51, 12, 52];
-        byte[] records = new byte[20 * ids.Length];
-        for (int i = 0; i < ids.Length; i++)
-        {
-            WriteInt32LittleEndian(records.AsSpan(i * 20), i);
-            WriteUInt128LittleEndian(records.AsSpan(i * 20 + 4), Id(ids[i]));
-        }
-        return records;
-    }
+    private static readonly byte[] ReplayRecords = SeedReplay(13, 42, 43, 50, 53, 51, 12, 52);
 
     internal static ReplayResult ReplayJournal(string order, Disturbance fault, int width)
     {
-        var cache = new TrackedCache(ReplayIndex);
-        Assert.True(cache.Apply(ReplayRecords, []));
-        var fills = new CacheFills();
-        var ticket = fills.Begin(1, CacheKind.Tracked, "stat", false);
-        void Observe(UInt128 id) { cache.Invalidate(id); fills.Observe(id); }
+        var cache = new ReplayCache(ReplayIndex, ReplayRecords);
 
         int cut = order.IndexOf('|');
         string prefix = order.Contains('C') ? "" : fault == Disturbance.NoBirth ? "WF" : "CWF";
@@ -78,110 +61,54 @@ public sealed partial class JournalFenceTests
             Disturbance.ReturnedAncestor => "left/old/gone",
             _ => "gone"
         };
-        byte[] Encode(string steps, long start)
-        {
-            var rows = steps.Select(c => JournalStep(c, fault)).ToArray();
-            var page = Page(start, start + rows.Length, rows.Select(r => ((ushort)3, Id(r.Parent))).ToArray());
-            for (int i = 0; i < rows.Length; i++)
-            {
-                var record = page.AsSpan(8 + i * 80);
-                WriteUInt128LittleEndian(record[8..], Id(rows[i].Child));
-                WriteUInt32LittleEndian(record[56..], rows[i].Reason);
-                WriteUInt32LittleEndian(record[68..], (uint)rows[i].Attributes);
-            }
-            return page;
-        }
-
         var batch = new ImportedDirectories();
-        var deletes = new DeferredDeletes();
         var budget = new ReadBudget(new TestClock(), largeRead: true);
         budget.Extend(busy: true);
         HashSet<string> links = new(StringComparer.Ordinal);
         List<PathChange> watch = [];
-        // ParsePage without a live volume dispatches the parentless close
-        // back to us as MissingParent. It still revokes the ID first.
-        void Drain(string steps, long cursor, bool current)
+        var rows = history.Select(c => JournalStep(c, fault)).ToArray();
+        if (cut > 0)
+            ReadReplay(rows.AsSpan(prefix.Length, cut), 100 + prefix.Length, width,
+                ref budget, cache.Observe, null, out _);
+        var parents = ReadReplay(rows.AsSpan(prefix.Length + cut), from, width,
+            ref budget, cache.Observe, batch, out var closing);
+        var deletes = Assert.IsType<DeferredDeletes>(closing);
+        foreach (char step in active)
         {
-            var parents = new ParentId[steps.Length];
-            int count = 0;
-            for (int i = 0; i < steps.Length;)
+            switch (step)
             {
-                int length = Math.Min(width, steps.Length - i);
-                int close = steps.IndexOf('D', i, length);
-                if (close >= 0) length = close - i + 1;
-                var page = Encode(steps.Substring(i, length), cursor);
-                bool parsed = JournalFence.ParsePage(page, ref cursor, parents, ref count,
-                    ref budget, out var error, observeFile: Observe);
-                if (close < 0) Assert.True(parsed);
-                else
-                {
-                    Assert.False(parsed);
-                    Assert.Equal(PageError.MissingParent, error);
-                    cursor += length;
-                    Assert.True(deletes.Add(Id(42), cursor - 1));
-                }
-                i += length;
-            }
-            if (!current) return;
-            foreach (char step in steps)
-            {
-                var row = JournalStep(step, fault);
-                if (row.Parent == 0) batch.RecordTerminal();
-                else batch.Record(new(Id(row.Parent), true), Id(row.Child), row.Reason, row.Attributes);
-                switch (step)
-                {
-                    case 'C': watch.Add(new(owner + "/old", ChangeKind.Added)); break;
-                    case 'U': watch.Add(new(owner + "/old", ChangeKind.Removed)); break;
-                    case 'O' when fault == Disturbance.ReturnedAncestor:
-                        watch.Add(new("left/old", ChangeKind.Removed)); break;
-                    case 'N' when fault == Disturbance.ReturnedAncestor: break;
-                    case 'n': watch.Add(new("left/old", ChangeKind.Added)); break;
-                    case 'O': watch.Add(new("left/old", ChangeKind.RenamedFrom)); break;
-                    case 'N': watch.Add(new("right/new", ChangeKind.RenamedTo)); break;
-                    case 'E': watch.Add(new("matched/edit", ChangeKind.Modified)); break;
-                    case 'L': watch.Add(new("links/other", ChangeKind.Added)); break;
-                }
-            }
-            foreach (var parent in parents.AsSpan(0, count))
-            {
-                string? name = (uint)(parent.Value >> 80) switch
-                {
-                    1 => "left", 2 => "right", 3 => "left/old", 10 => "links",
-                    11 => "matched", 41 => owner, 77 => null,
-                    _ => throw new InvalidOperationException()
-                };
-                batch.Locate(parent, name);
-                if (parent.LinkChanged && name != null) links.Add(name);
+                case 'C': watch.Add(new(owner + "/old", ChangeKind.Added)); break;
+                case 'U': watch.Add(new(owner + "/old", ChangeKind.Removed)); break;
+                case 'O' when fault == Disturbance.ReturnedAncestor:
+                    watch.Add(new("left/old", ChangeKind.Removed)); break;
+                case 'N' when fault == Disturbance.ReturnedAncestor: break;
+                case 'n': watch.Add(new("left/old", ChangeKind.Added)); break;
+                case 'O': watch.Add(new("left/old", ChangeKind.RenamedFrom)); break;
+                case 'N': watch.Add(new("right/new", ChangeKind.RenamedTo)); break;
+                case 'E': watch.Add(new("matched/edit", ChangeKind.Modified)); break;
+                case 'L': watch.Add(new("links/other", ChangeKind.Added)); break;
             }
         }
+        foreach (var parent in parents)
+        {
+            string? name = (uint)(parent.Value >> 80) switch
+            {
+                1 => "left", 2 => "right", 3 => "left/old", 10 => "links",
+                11 => "matched", 41 => owner, 77 => null,
+                _ => throw new InvalidOperationException()
+            };
+            batch.Locate(parent, name);
+            if (parent.LinkChanged && name != null) links.Add(name);
+        }
 
-        Drain(order[..cut], 100 + prefix.Length, false);
-        Drain(active, from, true);
-        byte byId = cache.Bitmap()[0];
+        byte byId = cache.Bits;
         if (fault == Disturbance.Gap) batch.RejectIncompleteJournal();
-
-        ReplayResult Finish(string decision)
-        {
-            if (decision == "scoped")
-            {
-                cache.Invalidate(watch);
-                fills.Observe(watch);
-            }
-            else
-            {
-                fills.Clear();
-                cache = new(ReplayIndex);
-            }
-            byte live = cache.Bitmap()[0];
-            if (fills.Take(1, ticket, out var ids, out var paths) != null)
-                Assert.True(cache.Apply(ReplayRecords, ids, paths));
-            return new(decision, byId, live, cache.Bitmap()[0]);
-        }
+        ReplayResult Finish(string decision) => cache.Finish(decision, watch, byId);
 
         // Historical pages must never deliver active notifications twice.
         long position = 100;
-        foreach (var steps in history.Chunk(width))
-            if (!deletes.Replay(Encode(new(steps), position), ref position, end,
+        foreach (var steps in rows.Chunk(width))
+            if (!deletes.Replay(ReplayPage(position, steps), ref position, end,
                 collectRemoved: true, moveStart: from))
                 return Finish("history");
         Assert.Equal(end, position);
@@ -209,7 +136,7 @@ public sealed partial class JournalFenceTests
         var plan = batch.CheckBoundaries([], true, (file, _) => file.Parent + "/new",
             checks, budget, new(watch, _ => false));
         if (plan == null) return Finish("boundaries");
-        plan.Value.Apply(watch, Observe);
+        plan.Value.Apply(watch, cache.Observe);
         foreach (string parent in deletes.ScopedParents!)
             watch.Add(new(parent, ChangeKind.Removed));
         return Finish("scoped");

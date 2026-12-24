@@ -95,11 +95,24 @@ internal sealed class ActivityEntry(string kind, string command,
     public long? SampleDrops { get; internal set; }
     public string? Gap { get; init => field = SafeReason(value); }
     public string? GapDetail { get; init => field = SafeGapDetail(value); }
+    public string? BoundaryDetail { get; init => field = SafeBoundaryDetail(value); }
+    public string? DeleteStage { get; init => field = SafeDeleteStage(value); }
+    public int? DeleteFiles { get; init; }
+    public int? DeletePending { get; init; }
+    public int? DeleteReused { get; init; }
+    public int? DeleteAttempts { get; init; }
+    public long? DeleteRetainedBytes { get; init; }
+    public long? DeleteLookbackBytes { get; init; }
+    public long? DeleteReadBytes { get; init; }
     public string? GapPhase { get; init; }
     public int? MixedParents { get; init; }
     public int? ScopedParents { get; init; }
     public long? UsnStart { get; init; }
     public long? UsnEnd { get; init; }
+    public long? UsnFirst { get; init; }
+    public long? UsnCursorAgeMs { get; init; }
+    public int? QueuedWorktreePaths { get; init; }
+    public int? QueuedIndexPaths { get; init; }
     public double? UsnReadMs { get; init; }
     public double? UsnResolveMs { get; init; }
     public int? UsnPages { get; init; }
@@ -368,6 +381,16 @@ internal sealed class ActivityEntry(string kind, string command,
     internal static string? SafePrefetchDetail(string? value) =>
         value is "changed" or "scoped change" or "watch error" ? value : null;
 
+    internal static string? SafeBoundaryDetail(string? value) => value is
+        "capture" or "scope" or "ancestry" or "attributes" or "sequence" or "exterior" or
+        "parent" or "gone" or "live" or "root" or "suffix" or "time limit" ? value : null;
+
+    internal static string? SafeDeleteStage(string? value) => value is
+        "capture" or "memory" or "replay" or "missing" or "window" or "read" or
+        "mismatch" or "parent" or "suffix" or "timeout" or "verified" or "link replay" or
+        "link missing" or "link window" or "link mismatch" or "link read" or
+        "link timeout" or "link identity" or "link verified" ? value : null;
+
     internal static string? SafeListingsDetail(string? value) =>
         value is "changed" or "scoped reuse" or "retry" or "scoped reuse and retry" ? value : null;
 
@@ -407,6 +430,8 @@ internal sealed class ActivityEntry(string kind, string command,
 
     internal static string? SafeGapDetail(string? detail) => detail switch
     {
+        "journal cursor unavailable" or "journal query failed" or "journal changed" or
+        "journal overrun" or "journal cursor mismatch" => detail,
         "directory casing" or "root deletion" or "mixed deletion" or
         "mixed parent count" or "mixed candidate" or "mixed origin" or "mixed capture" or
         "mixed overlap" or "mixed staged" or "mixed sibling" or "mixed suffix" or

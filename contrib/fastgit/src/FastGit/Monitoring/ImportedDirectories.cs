@@ -38,9 +38,11 @@ internal sealed partial class ImportedDirectories
     {
         source = null;
         LateWriteFailure = null;
+        BoundaryFailure = null;
         lateCloses = terminals = 0;
         rejected = invalidJournal = false;
         verifiedRecords = -1;
+        lateTerminalRecords = -1;
         unlinkParents = null;
         records.Clear();
         locations.Clear();

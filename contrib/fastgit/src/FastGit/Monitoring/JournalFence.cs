@@ -22,6 +22,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly RepositoryLayout? _layout;
     private string? volumeFormat;
     private Watermark? _cursor;
+    internal long? BatchFirst { get; private set; }
     internal long? BatchEnd { get; private set; }
     internal long? NextUsn => _cursor?.Next;
     internal int? MixedParents { get; private set; }
@@ -560,7 +561,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ImportedDirectories? imports = null,
         Action<UInt128>? observeFile = null,
         LfsSnapshots? lfs = null, bool largeRead = false, TrackedWrites? trackedWrites = null,
-        TimeProvider? clock = null, int worktreeChanges = 0, int cleanEntries = 0)
+        TimeProvider? clock = null, int worktreeChanges = 0, int cleanEntries = 0,
+        DirectoryWatch? notifications = null)
     {
         // A writer or :path probe has less time than a foreground scan.
         // Decline a probe without consuming any part of the interval.
@@ -572,7 +574,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         {
             var result = ReadChanges(directories, out ambiguous, out deleted, out edits,
                 imports, observeFile, lfs, largeRead, trackedWrites, clock ?? TimeProvider.System,
-                worktreeChanges, cleanEntries);
+                worktreeChanges, cleanEntries, notifications);
             if (LastRead is { } read && result.Gap != GapReason.TimeLimit &&
                 result.Detail is not (GapDetailCode.TransientTimeLimit or GapDetailCode.DeleteHistoryTimeLimit))
                 LastRead = read with { TimeoutStage = null };
@@ -597,16 +599,34 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private DrainResult Lost(GapReason reason, int error = 0) =>
         DrainResult.Lost(reason, GapDetail, error);
 
+    // Capture the failed observation itself. Asking the volume again
+    // could hide an overrun or report a different journal generation.
+    internal static GapDetailCode Discontinuity(Watermark? before, Watermark? after) =>
+        after is not { } current ? GapDetailCode.JournalUnavailable :
+        before is not { } previous ? GapDetailCode.JournalNoCursor :
+        current.Journal != previous.Journal ? GapDetailCode.JournalChanged :
+        current.First > previous.Next ? GapDetailCode.JournalOverrun :
+        GapDetailCode.JournalRegression;
+
+    private DrainResult LostCoverage(Watermark? before, Watermark? after)
+    {
+        BatchFirst = after?.First;
+        BatchEnd = after?.Next;
+        return DrainResult.Lost(GapReason.JournalDiscontinuity, Discontinuity(before, after));
+    }
+
     private DrainResult ReadChanges(HashSet<string> directories, out bool ambiguous,
         out List<DeletedTree>? deleted, out FileEdits edits, ImportedDirectories? imports,
         Action<UInt128>? observeFile, LfsSnapshots? lfs, bool largeRead,
-        TrackedWrites? trackedWrites, TimeProvider clock, int worktreeChanges, int cleanEntries)
+        TrackedWrites? trackedWrites, TimeProvider clock, int worktreeChanges, int cleanEntries,
+        DirectoryWatch? notifications)
     {
         Batch++;
         using var preview = TakeJournalCache();
         LinksChanged = false;
         MixedParents = null;
         GapDetail = null;
+        LastDeletes = null;
         imports?.Begin();
         ambiguous = false;
         deleted = null;
@@ -616,12 +636,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
         pendingDeletes = null;
         var previous = _cursor;
         _cursor = Query(_volume);
+        BatchFirst = _cursor?.First;
         BatchEnd = _cursor?.Next;
         if (previous is not { } start || _cursor is not { } end ||
             !end.Covers(start))
-            return Lost(GapReason.JournalDiscontinuity);
+            return LostCoverage(previous, _cursor);
         locations.BeginBatch(start);
-        if (pending != null && pending.First < end.First) pending = null;
+        if (pending != null && !pending.Covers(start, end)) pending = null;
         if (pendingNtfs?.First < end.First) pendingNtfs = null;
         if (ntfsDestination is { } seed && (!seed.CoveredBy(start) || !seed.CoveredBy(end)))
             ntfsDestination = null;
@@ -705,19 +726,20 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 var consumed = end;
                 if (budget.Extended || position > end.Next)
                 {
-                    if (start.ReadThrough(position, Query(_volume))
-                        is not { } confirmed)
-                        return Lost(GapReason.JournalDiscontinuity);
+                    var observed = Query(_volume);
+                    if (start.ReadThrough(position, observed) is not { } confirmed)
+                        return LostCoverage(start, observed);
                     consumed = confirmed;
                 }
 
+                BatchFirst = consumed.First;
+                BatchEnd = consumed.Next;
                 if (!parents.CanResolve)
                 {
                     GapDetail = GapDetailCode.TransientDeletionUnconfirmed;
                     return Lost(GapReason.ParentOpenFailed, 87);
                 }
 
-                BatchEnd = consumed.Next;
                 progress.Stage = ReadStage.Parents;
                 var resolution = budget.Elapsed;
                 budget.PlanParents(parents.Items, locations, writes);
@@ -745,6 +767,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
                             allowScoped, allowScoped && files.UnsafeDirectory && LinksChanged, out bool probeRetry))
                             return probeRetry && !largeRead ? DrainResult.Deferred : Lost(GapReason.MissingParent);
+                        // A terminal from a previous unlink can only be
+                        // discounted by the independent late-write check.
+                        capture?.VerifyLateTerminals(deferred, start.Next);
+                        if (!largeRead && !files.UnsafeDirectory && candidate == null &&
+                            !LinksChanged && changed.Count != 0 &&
+                            capture?.NeedsFullCloseRead(budget) == true &&
+                            Observation.MissingParents(changed, notifications))
+                            return DrainResult.Deferred;
                         if (files.UnsafeDirectory && allowScoped)
                         {
                             // The independent history excludes moves of
@@ -770,6 +800,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             files.ScopedDeletes = scopes;
                         }
                         RecoveredDeletes += deferred.Count;
+                        RecoveredDeletesFromMemory += LastDeletes?.Reused ?? 0;
                         if (indexObservations != null) deferred.ForgetIndexes(indexObservations);
                         pending = pending?.CopyExcept(deferred);
                     }
@@ -781,10 +812,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             ? CanCheckImport(capture) && (capture.NeedsFullRead(budget) ||
                                 VolumeFormat == "ReFS" && capture.NeedsMoveRead(budget))
                             : changed.Count != 0 && VolumeFormat == "ReFS" &&
-                                capture.NeedsFullCloseRead(budget) && CanCheckImport(capture))))
+                                (capture.NeedsFullCloseRead(budget) && CanCheckImport(capture) ||
+                                    candidate == null && capture.NeedsLinkHistory(files.LinkParents, budget) &&
+                                    Observation.MissingParents(changed, notifications)))))
                         return DrainResult.Deferred;
                     _cursor = consumed;
-                    if (pending != null && pending.First >= consumed.First)
+                    if (pending != null && pending.Publish(start, consumed))
                         pendingDeletes = pending;
                     ambiguous = uncertain;
                     deleted = candidate;
@@ -810,9 +843,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 capture = null;
                 locations.Clear();
                 if (budget.Expired) return Lost(GapReason.TimeLimit);
-                if (Query(_volume) is not { } latest ||
+                var retry = Query(_volume);
+                if (retry is not { } latest ||
                     !latest.Covers(start) || latest.Next < position)
-                    return Lost(GapReason.JournalDiscontinuity);
+                    return LostCoverage(start, retry);
+                BatchFirst = latest.First;
+                BatchEnd = latest.Next;
                 if (latest.Next == position) return result;
                 end = latest;
                 GapDetail = null;
@@ -825,6 +861,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 Math.Round(progress.Resolve.TotalMilliseconds, 2), progress.Pages, budget.Records,
                 parents.Items.Length, progress.Lookups, progress.OutsideHits, budget.LimitMs,
                 progress.Stage);
+            RecordDeleteBatch(deferred, pending, start, end);
             capture = null;
             writes = null;
             snapshots = null;

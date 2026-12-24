@@ -103,10 +103,12 @@ internal sealed partial class Repository
         }
 
         int removed = clean - (tracked?.Count ?? 0), dropped = views - directories.Count;
-        if (removed != 0 || dropped != 0 || dirty != 0 || changes.ScopedParents != 0)
+        if (removed != 0 || dropped != 0 || dirty != 0 || changes.ScopedParents != 0 ||
+            changes.Deletes != null)
             Invalidation("watch", changes.Rules ? "configuration or rule changed" : "worktree change",
                 removed, dropped, changes.Paths.Count, dirty,
-                scopedParents: changes.ScopedParents == 0 ? null : changes.ScopedParents);
+                scopedParents: changes.ScopedParents == 0 ? null : changes.ScopedParents,
+                deletes: changes.Deletes);
     }
 
     private void Lost(string reason, string? detail, WatchRead phase, int? cleanBefore = null,
@@ -114,6 +116,7 @@ internal sealed partial class Repository
     {
         lastGap = ActivityEntry.SafeReason(reason);
         lastGapDetail = ActivityEntry.SafeGapDetail(detail);
+        lastBoundaryDetail = ActivityEntry.SafeBoundaryDetail(context?.BoundaryFailure?.Text());
         lastGapPhase = phase.ToString().ToLowerInvariant();
         overflows++;
         if (rebuild is { Active: false } && lastTracked is { } request)

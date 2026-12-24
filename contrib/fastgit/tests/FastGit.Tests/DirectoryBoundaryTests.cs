@@ -27,6 +27,7 @@ public sealed partial class JournalFenceTests
         {
             Confirm = (_, _) => { clock.Milliseconds = 43; return true; }
         }, budget));
+        Assert.Equal(GapDetailCode.BoundaryTimeLimit, batch.BoundaryFailure);
         Assert.Equal(read with { ElapsedMs = 43, BudgetMs = 42, TimeoutStage = ReadStage.Boundaries },
             fence.LastRead);
     }
@@ -94,6 +95,7 @@ public sealed partial class JournalFenceTests
         var valid = Sample(0x80002000);
         Assert.NotNull(Check(valid));
         Assert.Null(valid.CheckBoundaries(["a", "missing"], false, BoundaryName, BoundaryChecks));
+        Assert.Equal(GapDetailCode.BoundaryScope, valid.BoundaryFailure);
         foreach (uint[] reasons in new uint[][]
         {
             [0x1000], [0x2000], [0x1000, 0x2000], [0x1000, 0x80002000],
@@ -126,6 +128,9 @@ public sealed partial class JournalFenceTests
             (file, _) => file.Child == 3 ? "a/live" : "a/LIVE", BoundaryChecks));
         valid.RejectIncompleteJournal();
         Assert.Null(Check(valid));
+        Assert.Equal(GapDetailCode.BoundaryCapture, valid.BoundaryFailure);
+        valid.Begin();
+        Assert.Null(valid.BoundaryFailure);
     }
 
     [Fact]
@@ -279,6 +284,7 @@ public sealed partial class JournalFenceTests
             watch with { Paths = [new(".git", ChangeKind.Removed), .. events] }
         })
             Assert.Null(batch.CheckBoundaries([], true, Resolve, checks, watch: bad));
+        Assert.Equal(GapDetailCode.BoundaryRoot, batch.BoundaryFailure);
         Assert.Null(batch.CheckBoundaries([], true, Resolve, checks));
         Assert.Null(batch.CheckBoundaries([], true, Resolve, checks with
             { Gone = id => id != 3 }, watch: watch));

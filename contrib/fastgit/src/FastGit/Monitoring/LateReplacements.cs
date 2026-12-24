@@ -121,7 +121,7 @@ internal sealed unsafe partial class JournalFence
     }
 
     internal bool ConfirmLateBatch(Watermark start, IReadOnlySet<UInt128> members, ReadBudget budget,
-        FileIdentity? watchedRoot = null)
+        FileIdentity? watchedRoot = null, IReadOnlyDictionary<UInt128, UInt128>? closed = null)
     {
         if (_cursor is not { } end || FileIdentity.At(_root) is not { } root ||
             _layout?.InputAnchors(root.Volume) is not { } anchors) return false;
@@ -136,7 +136,7 @@ internal sealed unsafe partial class JournalFence
             return CheckRotationSuffix(start, end, budget, members,
                 position => ReadPage(_volume, start.Journal, position,
                     (buffer ??= ArrayPool<byte>.Shared.Rent(PageSize)).AsSpan(0, PageSize),
-                    out int size) ? buffer.AsMemory(0, size) : default, () => Query(_volume));
+                    out int size) ? buffer.AsMemory(0, size) : default, () => Query(_volume), closed);
         }
         finally
         {

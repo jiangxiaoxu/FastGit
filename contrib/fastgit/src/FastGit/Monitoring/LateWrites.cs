@@ -5,6 +5,21 @@ namespace FastGit;
 internal sealed partial class ImportedDirectories
 {
     internal GapDetailCode? LateWriteFailure { get; private set; }
+    private int lateTerminalRecords = -1, lateTerminalCount;
+    private bool ValidLateCapture => !invalidJournal && (terminals == 0 ||
+        !rejected && lateTerminalRecords == records.Count && lateTerminalCount == terminals);
+
+    // A separately verified final close from an earlier unlink has no
+    // name in the active batch. It can neither explain a missing watch
+    // event nor relax the independent move or import proofs.
+    internal void VerifyLateTerminals(DeferredDeletes deletes, long from)
+    {
+        if (!rejected && !invalidJournal && terminals == deletes.Count && deletes.OnlyTerminals(from))
+        {
+            lateTerminalRecords = records.Count;
+            lateTerminalCount = terminals;
+        }
+    }
 
     // A close can arrive after the notification for the original open or
     // rename. Count the potential lookups without trusting it as proof.
@@ -13,7 +28,7 @@ internal sealed partial class ImportedDirectories
 
     internal bool NeedsFullCloseRead(ReadBudget budget)
     {
-        if (lateCloses < 2 || incompleteJournal || budget.CanProbeImport(lateCloses))
+        if (lateCloses < 2 || !ValidLateCapture || budget.CanProbeImport(lateCloses))
             return false;
         HashSet<UInt128>? files = null;
         foreach (var entry in records)
@@ -45,11 +60,20 @@ internal sealed partial class ImportedDirectories
         var budget = readBudget;
         budget.Extend(busy: true);
         bool checkLinks = !journal.CanCheckImport(this);
-        return CheckWrites(unmatched, journal.ResolveChild, budget,
+        DeferredDeletes? history = null;
+        var plan = CheckWrites(unmatched, journal.ResolveChild, budget,
             new(journal.ConfirmedGone, journal.ConfirmLateParent, journal.CheckExterior,
-                checkLinks ? ConfirmPhysicalBatch : ConfirmLateBatch,
-                checkLinks ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
+                checkLinks ? ConfirmLinks : ConfirmLateBatch,
+                checkLinks ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile,
+                    (targets, limit) => (history = journal.LinkHistory(start, targets, limit)) != null) : null),
             checkLinks);
+        if (plan != null && history != null) journal.RememberLinks(history, start);
+        return plan;
+
+        bool ConfirmLinks(IReadOnlySet<UInt128> members, ReadBudget limit) =>
+            history == null ? ConfirmPhysicalBatch(members, limit) :
+                source == journal && batch == journal.Batch &&
+                journal.ConfirmLateBatch(start with { Next = history.First }, members, limit);
     }
 
     internal readonly record struct LateChild(FileWrite File, bool Directory, uint Reason, int First);
@@ -135,7 +159,8 @@ internal sealed partial class ImportedDirectories
         Func<FileWrite, bool, string?> resolveChild, ref ReadBudget budget,
         LateWriteChecks? checks, bool checkLinks)
     {
-        if (incompleteJournal || unmatched.Count == 0 ||
+        if (!ValidLateCapture || terminals != 0 && (checkLinks || checks == null) ||
+            unmatched.Count == 0 ||
             !ReadBudget.CanGrow((long)records.Count * 160)) return null;
 
         LateWriteFailure = GapDetailCode.LateWriteHistory;
@@ -252,7 +277,7 @@ internal sealed partial class ImportedDirectories
             if (scopes?.ContainsKey(file.ParentId) != true)
                 recovered.Add(new(path, (reason & Create) != 0 ? ChangeKind.Added : ChangeKind.Modified));
         }
-        if (scopes != null || exterior != null || linkMembers != null)
+        if (scopes != null || exterior != null || linkMembers != null || terminals != 0)
         {
             var members = exterior ?? [];
             if (linkMembers != null) members.UnionWith(linkMembers);

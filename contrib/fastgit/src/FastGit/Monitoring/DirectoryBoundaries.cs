@@ -4,6 +4,8 @@ namespace FastGit;
 
 internal sealed partial class ImportedDirectories
 {
+    internal GapDetailCode? BoundaryFailure { get; private set; }
+
     // When the exact walk cannot be reconstructed, bound its effects.
     // The order of two different files' operations is immaterial. Each ID
     // must have a verified parent on each side of a move and a verifiable end state.
@@ -32,7 +34,27 @@ internal sealed partial class ImportedDirectories
         internal bool Observed;
         internal bool Born;
         internal bool Moved;
+        internal bool ViaTemporary;
+        internal bool Clearing;
         internal string? LiveName;
+
+        // Clearing Archive before deleting a replacement reports Normal
+        // on all three records. Never accept Normal as a live file or
+        // combine it with a rename, write, link change or another handle.
+        internal bool ClearAndDelete(Entry entry)
+        {
+            if (Directory || entry.Attributes != FileAttributes.Normal ||
+                entry.Parent != Parent || Last == ClosedDelete) return false;
+            if (Clearing)
+            {
+                if (entry.Reason != (Last == Basic ? Basic | Close : ClosedDelete)) return false;
+            }
+            else if (entry.Reason != Basic || Last != 0 && !Closed) return false;
+            Last = entry.Reason;
+            Clearing = Last != ClosedDelete;
+            Observed = true;
+            return true;
+        }
 
         internal bool Add(Entry entry, bool allowMove = false, bool verifiedUnlink = false)
         {
@@ -45,23 +67,28 @@ internal sealed partial class ImportedDirectories
             uint reason = verifiedUnlink ? ClosedDelete : entry.Reason;
             if (entry.Parent != Parent)
             {
-                if (!allowMove || Moved || Last != OldName || reason != NewName) return false;
+                if (!allowMove || Directory && Moved || Last != OldName || reason != NewName)
+                    return false;
                 Parent = entry.Parent;
             }
             if (Last == 0 && reason == Create) Born = true;
-            // A permissions change can accumulate on the same handle as
-            // a replace. Only the complete, same-parent file sequence is valid.
-            const uint secured = Basic | 0x800, securedOld = secured | OldName, securedNew = secured | NewName;
+            // A replacement can preserve security alone or basic attributes
+            // and then security. Require each accumulated reason on the same
+            // parent, including the close.
+            const uint security = 0x800, secured = Basic | security;
+            const uint aclOld = security | OldName, aclNew = security | NewName;
+            const uint securedOld = secured | OldName, securedNew = secured | NewName;
             // A NEW_NAME close can arrive alone in the next read. Never
             // use it to repair a broken rename within the current read.
             bool valid = Last switch
             {
                 Basic when reason == secured => !Directory && allowMove,
-                secured => reason == securedOld,
-                securedOld => reason == securedNew,
-                securedNew => reason == (securedNew | Close),
+                security or secured => reason == (Last | OldName),
+                aclOld or securedOld => reason == ((Last & ~OldName) | NewName),
+                aclNew or securedNew => reason == (Last | Close),
                 OldName => reason == NewName,
                 NewName => reason == (NewName | Close),
+                _ when reason == security => !Directory && allowMove && (Last == 0 || Closed),
                 _ when reason == OldName => (!Directory || allowMove && !Moved) && (Last == 0 || Closed),
                 _ when reason == (NewName | Close) => !Directory && Last == 0,
                 _ when reason == ClosedDelete => (!Directory || !Moved) && (Last == 0 || Closed),
@@ -105,10 +132,12 @@ internal sealed partial class ImportedDirectories
     internal BoundaryPlan? RecoverBoundaries(JournalFence journal, string root, FileIdentity identity,
         HashSet<string> unmatched, List<PathChange> paths, bool deletion)
     {
+        BoundaryFailure = GapDetailCode.BoundaryCapture;
         if (source != journal || batch != journal.Batch || !journal.Watches(root)) return null;
         var budget = readBudget;
         budget.Extend(busy: true);
         FileIdentity? watchedRoot = null;
+        Dictionary<UInt128, UInt128>? closed = deletion && lateCloses != 0 ? [] : null;
         bool Parent(FileWrite file)
         {
             if (file.Parent.Length != 0) return journal.ConfirmLateParent(file);
@@ -124,28 +153,42 @@ internal sealed partial class ImportedDirectories
         return CheckBoundaries(unmatched, deletion, journal.ResolveChild,
             new(journal.ConfirmedGone, Parent, journal.CheckExterior,
                 (ids, deadline) => source == journal && batch == journal.Batch &&
-                    journal.ConfirmLateBatch(start, ids, deadline, watchedRoot),
+                    journal.ConfirmLateBatch(start, ids, deadline, watchedRoot, closed),
                 journal.LinksChanged ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
-            budget, new(paths, Missing, removedNames, rootMove));
+            budget, new(paths, Missing, removedNames, rootMove), closed);
     }
 
     internal BoundaryPlan? CheckBoundaries(HashSet<string> unmatched, bool deletion,
         Func<FileWrite, bool, string?> resolve, LateWriteChecks checks,
-        ReadBudget budget = default, RootWatch? watch = null)
+        ReadBudget budget = default, RootWatch? watch = null, Dictionary<UInt128, UInt128>? closed = null)
     {
-        var plan = BuildBoundaryPlan(unmatched, deletion, resolve, checks, ref budget, watch);
+        BoundaryFailure = GapDetailCode.BoundaryCapture;
+        closed?.Clear();
+        var plan = BuildBoundaryPlan(unmatched, deletion, resolve, checks, ref budget, watch, closed);
+        closed?.Clear();
         // The journal read has already completed. A later timeout during
         // physical verification must include its actual, possibly larger budget.
-        if (plan == null && budget.Expired && source?.Batch == batch)
-            source.RecordBoundaryTimeout(budget);
+        if (plan != null) BoundaryFailure = null;
+        else if (budget.Expired)
+        {
+            BoundaryFailure = GapDetailCode.BoundaryTimeLimit;
+            if (source?.Batch == batch) source.RecordBoundaryTimeout(budget);
+        }
         return plan;
+    }
+
+    private BoundaryPlan? FailBoundary(GapDetailCode stage)
+    {
+        BoundaryFailure = stage;
+        return null;
     }
 
     private BoundaryPlan? BuildBoundaryPlan(HashSet<string> unmatched, bool deletion,
         Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ref ReadBudget budget,
-        RootWatch? watch)
+        RootWatch? watch, Dictionary<UInt128, UInt128>? closed)
     {
         if (!CanVerifyBoundaries || !ReadBudget.CanGrow((long)records.Count * 320)) return null;
+        BoundaryFailure = GapDetailCode.BoundaryScope;
         var roots = new Dictionary<UInt128, string>();
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var missing = new HashSet<string>(unmatched, StringComparer.Ordinal);
@@ -222,8 +265,9 @@ internal sealed partial class ImportedDirectories
                 // A moved ancestor could have changed the scope of even
                 // an earlier write. Aggregate parent flags lose this fact
                 // when ParsePage folds a removed directory into its parent.
-                if (entry.Attributes != FileAttributes.Directory || entry.Reason == 0)
-                    return null;
+                if (entry.Attributes != FileAttributes.Directory)
+                    return FailBoundary(GapDetailCode.BoundaryAttributes);
+                if (entry.Reason == 0) return FailBoundary(GapDetailCode.BoundarySequence);
                 if ((entry.Reason & (OldName | NewName)) != 0)
                 {
                     // Invalidate both full parents, even when one already
@@ -236,7 +280,8 @@ internal sealed partial class ImportedDirectories
                     roots.TryAdd(entry.Parent, area);
                 }
                 else if (entry.Reason != ClosedDelete &&
-                    (entry.Reason & ~(Create | Basic | Close)) != 0) return null;
+                    (entry.Reason & ~(Create | Basic | Close)) != 0)
+                    return FailBoundary(GapDetailCode.BoundarySequence);
             }
             else if (deletion && (entry.Reason & (OldName | NewName)) != 0 &&
                 locations.GetValueOrDefault((entry.Parent, true)) is { } path &&
@@ -257,6 +302,7 @@ internal sealed partial class ImportedDirectories
         // Follow explicit directory deletions backwards to the first
         // surviving parent. A missing edge, cycle or reuse after removal
         // leaves an unaccounted parent and invalidates the whole proof.
+        BoundaryFailure = GapDetailCode.BoundaryAncestry;
         var removed = new HashSet<UInt128>();
         var members = new HashSet<UInt128>(roots.Keys);
         for (int i = records.Count - 1; i >= 0; i--)
@@ -272,6 +318,8 @@ internal sealed partial class ImportedDirectories
 
         var nodes = new Dictionary<UInt128, BoundaryNode>();
         var observed = new HashSet<UInt128>();
+        Dictionary<UInt128, uint>? temporary = null;
+        HashSet<UInt128>? transit = null;
         foreach (var entry in records)
         {
             if (budget.Expired) return null;
@@ -288,15 +336,30 @@ internal sealed partial class ImportedDirectories
                 if (directory && (entry.Reason & Create) != 0 && observed.Contains(entry.Child)) return null;
                 nodes.Add(entry.Child, child = new(entry.Parent, directory));
             }
+            if (entry.Attributes == FileAttributes.Normal || child.Clearing)
+            {
+                if (!deletion || entry.Parent == root || !child.ClearAndDelete(entry))
+                    return FailBoundary(GapDetailCode.BoundaryAttributes);
+                if (entry.Reason == Basic && !child.ViaTemporary)
+                    (transit ??= []).Add(entry.Parent);
+                continue;
+            }
+            if (entry.Attributes != (child.Directory ? FileAttributes.Directory : FileAttributes.Archive))
+                return FailBoundary(GapDetailCode.BoundaryAttributes);
+            if (!child.Directory && entry.Parent != child.Parent && !FileMove(child, entry.Parent))
+                return null;
             if (!child.Add(entry, allowMove: true,
-                verifiedUnlink: unlinkParents != null && entry.Reason == ClosedLink)) return null;
+                verifiedUnlink: unlinkParents != null && entry.Reason == ClosedLink))
+                return FailBoundary(GapDetailCode.BoundarySequence);
         }
         if (!observed.IsSupersetOf(roots.Keys)) return null;
 
         budget = budget.ForImport(roots.Count + nodes.Count + (links?.Count ?? 0));
+        HashSet<UInt128>? outside = null;
         if (exterior)
         {
-            var outside = DeletedOutside(checks.Outside, budget, members);
+            BoundaryFailure = GapDetailCode.BoundaryExterior;
+            outside = DeletedOutside(checks.Outside, budget, members);
             if (outside == null || members.Overlaps(outside)) return null;
             // When combining local unlinks with folded exterior trees,
             // prove each exterior file's lifetime as well. No exterior
@@ -315,14 +378,22 @@ internal sealed partial class ImportedDirectories
                 }
                 budget = budget.ForImport(roots.Count + nodes.Count);
             }
-            members.UnionWith(outside);
         }
-        // A conflicting earlier use outside the branch can precede its
-        // discovery. No occurrence of a child ID may escape its owner.
+        // An earlier use outside the branch can precede its discovery.
+        // Every intermediate file parent must have participated in the
+        // ordered proof above. Do not count exterior or suffix-only IDs.
+        BoundaryFailure = GapDetailCode.BoundaryAncestry;
         foreach (var entry in records)
+        {
             if (budget.Expired || nodes.TryGetValue(entry.Child, out var child) &&
-                child.Parent != entry.Parent && child.Origin != entry.Parent) return null;
+                child.Parent != entry.Parent &&
+                (child.Directory ? child.Origin != entry.Parent : !members.Contains(entry.Parent)))
+                return null;
+            if (temporary != null && !CheckTemporary(temporary, entry)) return null;
+        }
+        if (outside != null) members.UnionWith(outside);
 
+        BoundaryFailure = GapDetailCode.BoundaryParent;
         var changes = new List<PathChange>(scopes.Count);
         foreach (var (id, name) in roots)
         {
@@ -332,17 +403,21 @@ internal sealed partial class ImportedDirectories
         }
         List<UInt128> unseen = [];
         HashSet<string>? moved = null;
+        if (!deletion || root != 0 || terminals != 0 || checks.Watch != null) closed = null;
         foreach (var (id, node) in nodes)
         {
-            if (budget.Expired || !node.Closed) return null;
-            if (node.Parent != node.Origin &&
-                (!roots.ContainsKey(node.Origin) || !roots.ContainsKey(node.Parent))) return null;
+            if (budget.Expired || !node.Closed || node.Clearing ||
+                node.ViaTemporary && node.Last != ClosedDelete)
+                return FailBoundary(GapDetailCode.BoundarySequence);
+            if (node.Directory && node.Parent != node.Origin &&
+                (!roots.ContainsKey(node.Origin) || !roots.ContainsKey(node.Parent)))
+                return FailBoundary(GapDetailCode.BoundaryAncestry);
             members.Add(id);
             // ParsePage already withdrew writes, deletes and renames.
             if (!node.Directory && !node.Observed) unseen.Add(id);
             if (node.Last == ClosedDelete)
             {
-                if (!checks.Gone(id)) return null;
+                if (!checks.Gone(id)) return FailBoundary(GapDetailCode.BoundaryGone);
                 continue;
             }
             if (!roots.TryGetValue(node.Parent, out var parent))
@@ -351,14 +426,17 @@ internal sealed partial class ImportedDirectories
                 // complete history and confirm its exact live location.
                 if (!node.Directory || !roots.ContainsKey(id) ||
                     !locations.TryGetValue((node.Parent, true), out parent) || parent == null)
-                    return null;
+                    return FailBoundary(GapDetailCode.BoundaryAncestry);
                 members.Add(node.Parent);
             }
             if (resolve(new(parent, id, node.Parent, true), node.Directory) is not { } name ||
                 !(node.Parent == root ? !name.Contains('/') && RepositoryLayout.OrdinaryPath(name)
                     : DirectoryRotation.Direct(parent, name)) ||
                 (roots.TryGetValue(id, out var known) ? name != known : !names.Add(name)))
-                return null;
+                return FailBoundary(GapDetailCode.BoundaryLive);
+            // Only this exact ordinary file and physical parent were just
+            // verified. A repeated bare close cannot repair an open write.
+            if (!node.Directory && node.Last == Close) closed?.Add(id, node.Parent);
             if (node.Directory && node.Moved)
             {
                 node.LiveName = name;
@@ -370,13 +448,18 @@ internal sealed partial class ImportedDirectories
                 if (!roots.ContainsKey(id)) changes.Add(new(name, ChangeKind.Removed));
             }
         }
+        BoundaryFailure = GapDetailCode.BoundaryAncestry;
         if (terminals != 0 && moved == null) return null;
         if (moved != null)
         {
+            closed?.Clear();
             // A move before the first CREATE need not be in the file's
             // history. Check each live owner against the whole interval.
             if (unlinkParents != null)
                 foreach (var id in unlinkParents.Keys)
+                    if (budget.Expired || !Stable(id, moved)) return null;
+            if (transit != null)
+                foreach (var id in transit)
                     if (budget.Expired || !Stable(id, moved)) return null;
             foreach (var node in nodes.Values)
             {
@@ -389,8 +472,11 @@ internal sealed partial class ImportedDirectories
                 ? nodes.TryGetValue(origin.Child, out var departing) && departing.Origin == root &&
                     departing.Directory && departing.Moved && departing.LiveName is { } target &&
                     MatchRootMove(origin.Name, target, watch!.Value, budget)
-                : MatchRoot(root, watch!.Value, nodes, names, budget))) return null;
-        if (links != null && !CheckExteriorLinks(links, null, members, checks, budget)) return null;
+                : MatchRoot(root, watch!.Value, nodes, names, budget)))
+            return FailBoundary(GapDetailCode.BoundaryRoot);
+        if (links != null && !CheckExteriorLinks(links, null, members, checks, budget))
+            return FailBoundary(GapDetailCode.BoundaryExterior);
+        BoundaryFailure = GapDetailCode.BoundarySuffix;
         return !budget.Expired && checks.Confirm(members, budget) && !budget.Expired
             ? new(changes, unseen, root != 0) : null;
 
@@ -400,6 +486,44 @@ internal sealed partial class ImportedDirectories
         bool Stable(UInt128 id, HashSet<string> moves) =>
             !nodes.ContainsKey(id) && roots.TryGetValue(id, out var path) &&
             !moves.Contains(path) && !Below(path, moves);
+
+        bool FileMove(BoundaryNode file, UInt128 next)
+        {
+            if (file.Parent == root || next == root) return false;
+            bool fromLive = roots.ContainsKey(file.Parent), toLive = roots.ContainsKey(next);
+            if (!deletion && (file.Moved || !fromLive || !toLive)) return false;
+            // Allow one visit to a disappearing directory. Bind it to one
+            // surviving, revoked parent and require the file's entire life.
+            if (!fromLive || !toLive)
+            {
+                UInt128 folder = fromLive ? next : file.Parent;
+                if (fromLive == toLive || fromLive && file.ViaTemporary ||
+                    !file.Born || !roots.ContainsKey(file.Origin) ||
+                    !removed.Contains(folder) || !nodes.TryGetValue(folder, out var owner) ||
+                    !owner.Directory || owner.Parent == root || !roots.ContainsKey(owner.Parent))
+                    return false;
+                file.ViaTemporary = true;
+                (temporary ??= []).TryAdd(folder, 0);
+                (transit ??= []).Add(owner.Parent);
+            }
+            (transit ??= []).Add(file.Origin);
+            if (fromLive) transit.Add(file.Parent);
+            if (toLive) transit.Add(next);
+            return true;
+        }
+    }
+
+    // Replay all users of a temporary stop, including those seen before
+    // the first cross-parent rename. The reverse pass required its DELETE.
+    private static bool CheckTemporary(Dictionary<UInt128, uint> states, Entry entry)
+    {
+        const uint created = Create | Close;
+        if (states.TryGetValue(entry.Parent, out uint state) && state != created) return false;
+        if (!states.TryGetValue(entry.Child, out state)) return true;
+        if ((state, entry.Reason) is not ((0, Create) or (Create, created) or (created, ClosedDelete)))
+            return false;
+        states[entry.Child] = entry.Reason;
+        return true;
     }
 
     // At the watch root, retiring the entire parent would discard every

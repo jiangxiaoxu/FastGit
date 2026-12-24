@@ -15,7 +15,13 @@ internal enum GapDetailCode : byte
     TransientInputUnavailable, TransientHistoryMismatch, TransientHistoryWindow,
     TransientTimeLimit, TransientSuffixChanged,
     LateLinkHistory, LateLinkParent, LateLinkIdentity, LateLinkNotifications,
-    LateWriteCapture, LateWriteHistory, LateWriteIdentity, LateWriteConfirmation, LateWriteTimeLimit
+    LateWriteCapture, LateWriteHistory, LateWriteIdentity, LateWriteConfirmation, LateWriteTimeLimit,
+    JournalNoCursor, JournalUnavailable, JournalChanged, JournalOverrun, JournalRegression,
+    // The original journal/notification conflict and the failure of
+    // its independent scope proof must remain distinguishable.
+    BoundaryCapture, BoundaryScope, BoundaryAncestry, BoundaryAttributes, BoundarySequence,
+    BoundaryExterior, BoundaryParent, BoundaryGone, BoundaryLive, BoundaryRoot,
+    BoundarySuffix, BoundaryTimeLimit
 }
 
 internal static class GapDetailCodes
@@ -69,6 +75,23 @@ internal static class GapDetailCodes
         GapDetailCode.LateWriteIdentity => "late write identity",
         GapDetailCode.LateWriteConfirmation => "late write confirmation",
         GapDetailCode.LateWriteTimeLimit => "late write time limit",
+        GapDetailCode.JournalNoCursor => "journal cursor unavailable",
+        GapDetailCode.JournalUnavailable => "journal query failed",
+        GapDetailCode.JournalChanged => "journal changed",
+        GapDetailCode.JournalOverrun => "journal overrun",
+        GapDetailCode.JournalRegression => "journal cursor mismatch",
+        GapDetailCode.BoundaryCapture => "capture",
+        GapDetailCode.BoundaryScope => "scope",
+        GapDetailCode.BoundaryAncestry => "ancestry",
+        GapDetailCode.BoundaryAttributes => "attributes",
+        GapDetailCode.BoundarySequence => "sequence",
+        GapDetailCode.BoundaryExterior => "exterior",
+        GapDetailCode.BoundaryParent => "parent",
+        GapDetailCode.BoundaryGone => "gone",
+        GapDetailCode.BoundaryLive => "live",
+        GapDetailCode.BoundaryRoot => "root",
+        GapDetailCode.BoundarySuffix => "suffix",
+        GapDetailCode.BoundaryTimeLimit => "time limit",
         _ => "other"
     };
 }
