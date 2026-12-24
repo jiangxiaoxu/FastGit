@@ -254,6 +254,9 @@ normal cache service resumes.
   entries. A directory listing alone cannot establish a clean match for
   another command. When repeated listings leave most entries unverified,
   a later query can check the remaining files by name.
+  During a large direct scan, Git can ask once for new matches that
+  another reader has already published. It continues checking files
+  while the daemon rechecks the original request.
 - **Directories.** Git can reuse records from its own directory walks
   for `status` and `ls-files --others --exclude-standard`. Changes to
   ignore rules, pathspecs or traversal options can require a new walk.
@@ -280,8 +283,14 @@ normal cache service resumes.
   require opening directories that the default view collapsed.
   With FSCache and index preload enabled, a cold `status` or
   `ls-files` listing can prefetch directory entries in parallel.
-  A broad matching glob or an `ls-files` listing can also prefetch
-  during a rebuild. Those listings are private to the current walk.
+  With `git --no-optional-locks status --ignored=matching -- Content`,
+  a top-level directory can qualify if its name matches exactly on disk
+  and it covers more than half of a large index.
+  A broad matching glob or an `ls-files` listing can also
+  prefetch during a rebuild. Those listings are private to the current
+  walk. Git can use a complete listing after rechecking its watch to
+  confirm that `.gitignore` is missing on disk. It still checks the
+  index for a rule marked `skip-worktree`.
   Narrow queries can skip prefetch. After a change, only independently
   watched, unchanged branches can still supply directory listings.
   Git reads any other directories itself.
@@ -343,9 +352,14 @@ FastGit also skips directory reuse on ReFS. A monitoring gap discards
 the cache. Git may need to scan again on the next request.
 
 FastGit only reuses a tracked file's clean status across commands after
-confirming it has a single link. Git's own FSCache can still use stale
-directory metadata during a write through another hard link. To check
-a suspected discrepancy without either cache, use
+confirming it has a single link. After a write through another hard link,
+Git's FSCache can see stale directory metadata even after the writer
+closes. If a tracked request discovers a monitoring gap and the same
+journal read withdraws verified file IDs, the daemon can ask that Git
+process to recheck the corresponding files by name. This requires the
+same index on the worktree volume. A cold start or a reader skipping
+the daemon has no such information. To check a suspected discrepancy
+without either cache, use
 `git -c core.fscache=false -c core.untrackedCache=false -c core.fsmonitor=false --no-optional-locks status`
 with `FASTGIT_BYPASS=1` set for that command.
 
@@ -357,8 +371,11 @@ all changes, Git can recheck those subtrees and keep verified data for
 the rest of the worktree. This can include files moved through several
 verified directories during a replacement, or files whose attributes
 are reset to `Normal` just before deletion. A temporary directory
-can disappear in the same batch if the journal accounts for the
-files that passed through it. A delayed deletion elsewhere on the volume
+can disappear with its children, even after a newly written file moved
+in from another directory. FastGit checks both parents, the file and
+directory histories and any later changes. It can then isolate activity
+outside the worktree or recheck both affected subtrees inside it.
+A delayed deletion elsewhere on the volume
 can be checked independently if the file's original parent and its
 ancestors stayed in place. If any of these checks fail, Git can
 still need a full scan.
@@ -728,11 +745,14 @@ if ($gap) {
   already have reused data. Compare `preloadLstat`, `refreshLstat`
   and `directoriesVisited` to see which checks Git performed.
   `preloadMs` measures elapsed time across the preload workers. It
-  excludes cache lookup and publication. `preloadRoute` records direct
-  checks (`direct`) or enumeration (`fscache`) for adaptive partial
-  reads and readers contributing to a rebuild. `mixed` means the command
-  used both. `limitedScans` counts parallel scans that received fewer
-  workers because another scan was using the same volume.
+  excludes the initial lookup and final publication. A request for
+  new matches during preload counts toward both `preloadMs` and
+  `cacheBeginMs`. Do not add these times.
+  `preloadRoute` records direct checks (`direct`) or enumeration
+  (`fscache`) for adaptive partial reads and readers contributing to
+  a rebuild. `mixed` means the command used both. `limitedScans` counts
+  parallel scans that received fewer workers because another scan was
+  using the same volume.
 - `rebuild` records `queued`, `started` and a final `completed`,
   `failed` or `cancelled` event. Check `trigger` and `rebuildDetail`.
   `triggerKind` distinguishes a tracked request, index seed or manual
@@ -754,16 +774,19 @@ if ($gap) {
   them. Use `cleanEntries` for the final count.
   On the helper's `cache` row, `trackedHits` counts entries reused
   from the initial snapshot and `trackedChecked` counts actual checks.
-  A direct helper with no directory walk can receive a single update
-  after a foreground reader contributes new matches. When present,
-  `trackedSkipped` counts checks the helper omitted before starting
-  them. These skips add no cache entries. A later edit can still
-  invalidate the reader's match. FSCache workers continue to warm a
-  directory listing once per parent even when all entries have proofs.
+  After a foreground reader contributes new matches, the helper can
+  receive one update. For direct checks without a directory walk,
+  `trackedSkipped` counts lookups the helper omitted. With FSCache,
+  `trackedVerifySkipped` counts only extra verifications saved. Git
+  still warms the parent listing and its `lstat` calls still count
+  toward `trackedChecked`. Neither kind of skip adds a cache entry.
+  A later edit can still invalidate the reader's match.
   For a cancellation, `index unavailable` means that the original
   index could no longer be verified. If a replacement passed a new
   check after the helper exited, `cleanEntries` shows how many verified
-  matches survived the index change. The old ticket stays invalid.
+  matches survived the index change. This can include matches from
+  the trigger when the index changed before the helper got its first
+  ticket. The old ticket stays invalid.
   `ticket invalidated` means that
   the original observation was lost before the tracked fill completed.
   Even a completed rebuild can leave `index only`, `directory only`
@@ -818,7 +841,8 @@ including those with zero offers.
 The `startup`, `queue`, `worker`, `validation` and `firstVerified`
 distributions use only recorded durations. A missing phase has
 `timed=0`. `workerFills` and `workerFillMs` identify the subset of
-cache events and time spent on background fills.
+cache events and time spent on background fills. The report totals
+`trackedSkipped` and `trackedVerifySkipped` separately across those fills.
 The report separates `cancelled` from `failed`. The daemon's cumulative
 `rebuildsFailed` counter includes cancellations, even manual ones.
 Check `missingQueue`, `missingStart`, `missingEnd` and `conflictingEnds`
@@ -1053,7 +1077,9 @@ daemon. `triggerPid`, when present, identifies the initiating process.
 The daemon carries known losses forward to a later successful write.
 The report sums losses recorded in the selected window. An unavailable
 channel, abrupt exit or a final failed write can leave no record.
-Rare lock diagnostics are written by the Git process before it exits.
+The daemon can wait up to one second for the shared log lock without
+blocking the foreground Git process. Git itself waits at most 5 ms
+for that lock when writing a lock diagnostic before exit.
 
 In `report --json`, `invalidationEvents`, `rejectedEvents` and
 `bypassEvents` count event rows. Foreground rebuild samples count toward
@@ -1120,14 +1146,18 @@ try {
 rebuild was queued or running. This includes local bypasses missing
 from `rebuildBypasses`. `rebuild_partial=1` means Git received a
 read-only bitmap. Check `tracked/hits` for actual reuse.
+`tracked/recheck_paths` counts names marked for extra checks after a gap.
+When there are marked names, `tracked/recheck_lstat` counts successful
+refreshes by name, including repeat lookups. Neither counts cache hits.
 `tracked/supplement` counts additional file checks this reader sent.
 Check the [final rebuild event](#follow-a-rebuild) to see what the
 daemon accepted across all readers.
 `rebuild_transition=1` marks a command that already had a cache ticket
 when it encountered a rebuild. The helper never writes to the caller's trace.
 
-`tracked/hits` counts entries Git could skip and `tracked/checked`
-counts entries selected for checking. `tracked/by_name` counts checks
+`tracked/hits` counts entries Git could skip, including any
+`tracked/late_hits` from a second lookup during direct preload.
+`tracked/checked` counts entries checked. `tracked/by_name` counts checks
 that used a worktree-relative lookup. `tracked/workers` reports the
 number of preload threads, limited by the amount of work and the
 number of physical CPU cores. `tracked/fscache` counts `lstat` calls
