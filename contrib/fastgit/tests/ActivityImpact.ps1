@@ -255,6 +255,152 @@ try {
 		$s.directRoutes -ne 1 -or $s.fsCacheRoutes -ne 1 -or $s.mixedRoutes -ne 1) {
 		throw 'Unexpected preload timing, route or scan counts.'
 	}
+
+	# Refused opens can repeat. A malformed subset must not erase the
+	# original prefetch pair, or be balanced against a second command.
+	@'
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"read","prefetched":8,"prefetchUnused":2,"prefetchCandidates":12,"prefetchPlanned":10,"prefetchAttempted":9,"prefetchSkipped":1,"prefetchAccepted":7,"prefetchCovered":6,"prefetchScopes":3,"prefetchInvalidated":2,"prefetchExpired":9,"listingsAvailable":8,"listingsReused":11,"listingsCovered":6,"listingsScopes":1,"listingsInvalidated":1,"listingsExpired":16,"prefetchRechecked":15,"listingsRechecked":23}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"read","prefetched":1,"prefetchUnused":0,"prefetchCandidates":2,"prefetchPlanned":2,"prefetchAttempted":1,"prefetchSkipped":0,"prefetchAccepted":0,"prefetchCovered":2,"prefetchScopes":1,"prefetchInvalidated":0,"prefetchExpired":0,"listingsAvailable":8,"listingsReused":0,"listingsCovered":9,"listingsScopes":1,"listingsInvalidated":0,"listingsExpired":0,"prefetchRechecked":55,"listingsRechecked":66}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"accept","prefetched":1,"prefetchUnused":1,"prefetchCandidates":2,"prefetchPlanned":2,"prefetchAttempted":1,"prefetchSkipped":1,"prefetchAccepted":0,"prefetchCovered":0,"prefetchScopes":0,"prefetchInvalidated":0,"prefetchExpired":0,"prefetchRechecked":0,"listingsRechecked":7}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"borrow","prefetchCandidates":1,"prefetchRechecked":5,"listingsAvailable":1,"listingsReused":0,"listingsCovered":0,"listingsScopes":0,"listingsInvalidated":0,"listingsExpired":0,"listingsRechecked":0}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"private","listingsAvailable":1,"listingsReused":1,"listingsScopes":1,"listingsInvalidated":2,"listingsCovered":1,"listingsExpired":0}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"accept","prefetched":0,"prefetchUnused":0,"prefetchCandidates":1,"prefetchPlanned":1,"prefetchAttempted":0,"prefetchSkipped":1,"prefetchAccepted":0,"prefetchCovered":0,"prefetchScopes":0,"prefetchInvalidated":0,"prefetchExpired":0,"prefetchRechecked":-1}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"read","prefetched":1,"prefetchUnused":0,"prefetchCandidates":1,"prefetchPlanned":1,"prefetchAttempted":1,"prefetchSkipped":0,"prefetchAccepted":1,"prefetchCovered":0,"prefetchScopes":0,"prefetchInvalidated":0,"prefetchExpired":0,"prefetchRechecked":"1","listingsAvailable":1,"listingsReused":0,"listingsCovered":0,"listingsScopes":0,"listingsInvalidated":0,"listingsExpired":0,"listingsRechecked":2147483648}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"borrow","prefetched":1,"prefetchUnused":1,"prefetchCandidates":1,"prefetchPlanned":1,"prefetchAttempted":1,"prefetchSkipped":0,"prefetchAccepted":0,"prefetchCovered":0,"prefetchScopes":0,"prefetchInvalidated":0,"prefetchExpired":0}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":61,"foregroundOffers":3,"foregroundBatches":2,"foregroundRejected":1,"foregroundVerified":23,"workerVerified":41,"foregroundRejectReason":"stale ticket"}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"queued","rebuildId":61,"foregroundOffers":1,"foregroundBatches":1,"foregroundRejected":0,"foregroundVerified":99,"workerVerified":42}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":61,"foregroundOffers":3,"foregroundBatches":2,"foregroundRejected":1,"foregroundVerified":23,"workerVerified":41,"foregroundRejectReason":"stale ticket"}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"cancelled","rebuildId":62,"foregroundOffers":0,"foregroundBatches":0,"foregroundRejected":0,"foregroundVerified":0,"workerVerified":0,"foregroundRejectReason":"capacity"}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":63,"foregroundOffers":1,"foregroundBatches":1,"foregroundRejected":0,"foregroundVerified":1,"workerVerified":20}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":63,"foregroundOffers":1,"foregroundBatches":1,"foregroundRejected":0,"foregroundVerified":1,"workerVerified":21}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"failed","rebuildId":64,"foregroundOffers":1,"foregroundBatches":0,"foregroundRejected":1,"foregroundVerified":9,"workerVerified":0,"foregroundRejectReason":"private"}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":65,"foregroundOffers":0,"foregroundBatches":0,"foregroundRejected":0,"foregroundVerified":0,"workerVerified":0}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":65,"foregroundRejected":1,"foregroundRejectReason":"capacity"}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":66,"foregroundRejected":1,"foregroundRejectReason":"capacity"}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":66,"foregroundOffers":0,"foregroundBatches":0,"foregroundRejected":0,"foregroundVerified":0,"workerVerified":0}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":67,"foregroundRejected":1,"foregroundRejectReason":"capacity","ForegroundRejected":0,"elapsedMs":"2026-12-24T01:00:00Z","extra":{"foregroundRejected":0}}
+{"version":"0.5.36","kind":"rebuild","command":"watch","reason":"completed","rebuildId":68,"rebuild\u0049d":69}
+{"version":"0.5.36","kind":"gap","pid":1,"generation":1}
+{"version":"0.5.36","kind":"foreground","command":"status","directoryQuery":"status","prefetchStage":"read","prefetchStage":"borrow"}
+{"version":"0.5.36","kind":"cache","reason":"cold fill","pid":1,"generation":2}
+'@ | Set-Content -LiteralPath $raw
+	$json = & $measure -Path $raw
+	$report = $json | ConvertFrom-Json
+	$g = $report.groups[0]
+	if ($report.skippedLines -ne 2 -or $g.runs -ne 2 -or $g.nextFills -or $g.foregroundEvents -ne 8) {
+		throw 'Repeated JSON names must break attribution without discarding unrelated rows.'
+	}
+	$read = $g.foregroundDirectories | Where-Object prefetchStage -EQ 'read'
+	$accept = $g.foregroundDirectories | Where-Object prefetchStage -EQ 'accept'
+	$borrow = $g.foregroundDirectories | Where-Object prefetchStage -EQ 'borrow'
+	$unknown = $g.foregroundDirectories | Where-Object { $null -eq $_.prefetchStage }
+	if ($json -match 'private' -or $g.foregroundDirectories.Count -ne 4 -or $read.samples -ne 2 -or
+		$read.prefetchSamples -ne 1 -or $read.prefetchCandidates -ne 12 -or $read.prefetchPlanned -ne 10 -or
+		$read.prefetchAttempted -ne 9 -or $read.prefetched -ne 8 -or $read.prefetchAccepted -ne 7 -or
+		$read.prefetchSkipped -ne 1 -or $read.prefetchExpired -ne 9 -or $read.prefetchCovered -ne 6 -or
+		$read.prefetchScopes -ne 3 -or $read.prefetchInvalidated -ne 2 -or $read.prefetchUsed -ne 7 -or
+		$read.listingsSamples -ne 1 -or $read.listingsCovered -ne 6 -or $read.listingsScopes -ne 1 -or
+		$read.listingsInvalidated -ne 1 -or $read.listingsExpired -ne 16 -or $read.listingsReused -ne 11 -or
+		$accept.prefetchSamples -ne 1 -or $accept.prefetchAccepted -ne 0 -or $borrow.prefetchSamples -or
+		$borrow.PSObject.Properties['prefetchAccepted'] -or $unknown.samples -ne 4 -or
+		$unknown.prefetchSamples -ne 3 -or $unknown.prefetchAccepted -ne 1 -or $unknown.listingsSamples -ne 1) {
+		throw 'Unexpected prefetch stage, scope loss or handling of partial command observations.'
+	}
+	if ($read.prefetchRechecked -ne 15 -or $read.listingsRechecked -ne 23 -or
+		$accept.prefetchRechecked -ne 0 -or $accept.PSObject.Properties['listingsRechecked'] -or
+		$borrow.listingsRechecked -ne 0 -or $borrow.PSObject.Properties['prefetchRechecked'] -or
+		$unknown.PSObject.Properties['prefetchRechecked'] -or $unknown.PSObject.Properties['listingsRechecked']) {
+		throw 'Policy rechecks require complete counters for the same source and may exceed unique pages.'
+	}
+	$r = $g.rebuilds
+	$done = $r.outcomes | Where-Object foregroundRejectReason -EQ 'stale ticket'
+	$partial = $r.outcomes | Where-Object foregroundRejectReason -EQ 'capacity'
+	$cancelled = $r.outcomes | Where-Object reason -EQ cancelled
+	$failed = $r.outcomes | Where-Object reason -EQ failed
+	$conflict = $r.outcomes | Where-Object reason -EQ 'conflicting ends'
+	if ($r.tasks -ne 7 -or $r.conflictingEnds -ne 3 -or $done.supplementTasks -ne 1 -or
+		$partial.tasks -ne 1 -or $partial.timed -or $partial.supplementTasks -or $conflict.foregroundRejectReason -or
+		$done.foregroundOffers -ne 3 -or $done.foregroundBatches -ne 2 -or $done.foregroundRejected -ne 1 -or
+		$done.foregroundVerified -ne 23 -or $done.workerVerified -ne 41 -or $done.foregroundRejectReason -ne 'stale ticket' -or
+		$cancelled.supplementTasks -ne 1 -or $cancelled.foregroundRejectReason -or $cancelled.foregroundVerified -ne 0 -or
+		$failed.supplementTasks -or $conflict.supplementTasks -or $conflict.PSObject.Properties['workerVerified']) {
+		throw 'Unexpected cumulative foreground progress or conflicting terminal records.'
+	}
+
+	# Gaps can share a delete stage with successful invalidations. Only
+	# service IDs identify matching stops when the same PID starts again.
+	@'
+{"version":"0.5.36","kind":"service","command":"watch","reason":"started","serviceDetail":"cold start","serviceId":111,"pid":8,"indexEntries":999}
+{"version":"0.5.36","kind":"gap","command":"watch","pid":8,"generation":1,"gapDetail":"mixed sibling","boundaryDetail":"attributes","deleteStage":"window","invalidatedEntries":10,"deleteFiles":4,"deletePending":2,"deleteReused":3,"deleteAttempts":1,"deleteRetainedBytes":9223372036854775807,"deleteLookbackBytes":4294967296,"deleteReadBytes":0}
+{"version":"0.5.36","kind":"service","command":"watch","reason":"stopped","serviceDetail":"temporary idle","serviceId":111,"pid":8,"indexEntries":0}
+{"version":"0.5.36","kind":"service","command":"watch","reason":"started","serviceDetail":"cold start","serviceId":222,"pid":8}
+{"version":"0.5.36","kind":"cache","command":"tracked","pid":8,"generation":2,"reason":"cold fill","elapsedMs":12000,"deleteStage":"window"}
+{"version":"0.5.36","kind":"gap","command":"publish","pid":8,"generation":2,"gapDetail":"mixed sibling","boundaryDetail":"attributes","deleteStage":"window","invalidatedEntries":0,"deleteFiles":2,"deletePending":0,"deleteReused":2,"deleteAttempts":0,"deleteRetainedBytes":9223372036854775807,"deleteLookbackBytes":0,"deleteReadBytes":1024}
+{"version":"0.5.36","kind":"invalidate","command":"watch","pid":8,"generation":2,"gapDetail":"mixed sibling","boundaryDetail":"attributes","deleteStage":"link verified","invalidatedEntries":10,"deleteFiles":1,"deletePending":0,"deleteReused":0,"deleteAttempts":0,"deleteRetainedBytes":0,"deleteLookbackBytes":0,"deleteReadBytes":0}
+{"version":"0.5.36","kind":"gap","command":"watch","pid":8,"generation":3,"gapDetail":"private","boundaryDetail":"private","deleteStage":"link missing","deleteFiles":4,"deletePending":0,"deleteReused":"0","deleteAttempts":0,"deleteRetainedBytes":0,"deleteLookbackBytes":0,"deleteReadBytes":0}
+{"version":"0.5.36","kind":"gap","command":"watch","pid":8,"generation":3,"deleteStage":"link missing","deleteFiles":4,"deletePending":0,"deleteReused":5,"deleteAttempts":0,"deleteRetainedBytes":0,"deleteLookbackBytes":0,"deleteReadBytes":0}
+{"version":"0.5.36","kind":"gap","command":"watch","pid":8,"generation":4,"deleteStage":"private","deleteFiles":4,"deletePending":0,"deleteReused":0,"deleteAttempts":0,"deleteRetainedBytes":0,"deleteLookbackBytes":0,"deleteReadBytes":-1}
+{"version":"0.5.36","kind":"service","command":"watch","reason":"stopped","serviceDetail":"temporary idle","serviceId":222,"pid":8,"indexEntries":2}
+{"version":"0.5.36","kind":"service","command":"watch","reason":"stopped","serviceDetail":"temporary idle","indexEntries":2147483648}
+'@ | Set-Content -LiteralPath $raw
+	$json = & $measure -Path $raw -LargeEntries 10
+	$g = ($json | ConvertFrom-Json).groups[0]
+	$loss = $g.monitoring | Where-Object deleteStage -EQ window
+	$verified = $g.monitoring | Where-Object deleteStage -EQ 'link verified'
+	$missing = $g.monitoring | Where-Object deleteStage -EQ 'link missing'
+	if ($json -match 'private' -or $json -notmatch '"deleteRetainedBytes"\s*:\s*18446744073709551614\b' -or
+		$g.monitoring.Count -ne 3 -or $loss.kind -ne 'gap' -or $loss.gapDetail -ne 'mixed sibling' -or
+		$loss.boundaryDetail -ne 'attributes' -or $loss.events -ne 2 -or $loss.invalidatedEntries -ne 10 -or
+		$loss.largeGaps -ne 1 -or $loss.deleteSamples -ne 2 -or $loss.deleteFiles -ne 6 -or
+		$loss.deletePending -ne 2 -or $loss.deleteReused -ne 5 -or $loss.deleteAttempts -ne 1 -or
+		$loss.deleteLookbackBytes -ne 4294967296 -or $loss.deleteReadBytes -ne 1024 -or
+		$verified.kind -ne 'invalidate' -or $verified.largeGaps -or $verified.gapDetail -or $verified.boundaryDetail -or
+		$verified.deleteSamples -ne 1 -or $verified.deleteReadBytes -ne 0 -or
+		$missing.deleteSamples -or $null -ne $missing.invalidatedEntries -or $missing.PSObject.Properties['deleteFiles']) {
+		throw 'Unexpected boundary, deletion or invalidation diagnostics.'
+	}
+	$started, $stopped = $g.service
+	if ($g.runs -ne 2 -or $g.nextFills -or $started.earlierStartsWithoutStop -or $started.indexSamples -or
+		$stopped.serviceDetail -ne 'temporary idle' -or $stopped.events -ne 3 -or
+		$stopped.indexSamples -ne 2 -or $stopped.indexEntriesMax -ne 2) {
+		throw 'Unexpected service boundary or temporary checkout size.'
+	}
+
+	# A discontinuity can have other causes even when the old cursor is
+	# numerically below the current window. Peaks need not occur together.
+	@'
+{"version":"0.5.35","kind":"gap","command":"watch","gapDetail":"mixed sibling","usnStart":1,"usnEnd":20}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":4,"usnFirst":4294967300,"usnEnd":4294967300,"usnCursorAgeMs":0,"queuedWorktreePaths":7,"queuedIndexPaths":1}
+{"version":"0.5.36","kind":"gap","command":"publish","gapDetail":"journal overrun","usnStart":9007199254740993,"usnFirst":9007199254741003,"usnEnd":9007199254741010,"usnCursorAgeMs":4294967297,"queuedWorktreePaths":5,"queuedIndexPaths":9}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":0,"usnFirst":5000000000,"queuedWorktreePaths":2147483648,"queuedIndexPaths":9.1,"usnCursorAgeMs":"5000000000"}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":0,"usnFirst":6000000000,"usnEnd":5999999999,"usnCursorAgeMs":9223372036854775808}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":-1,"usnFirst":9223372036854775807,"usnEnd":9223372036854775807}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal changed","usnStart":0,"usnFirst":10,"usnEnd":12,"usnMissingBytesMax":10,"invalidatedEntries":2147483648,"droppedViews":2147483648}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal cursor mismatch","usnCursorAgeMs":-1,"queuedWorktreePaths":"5","queuedIndexPaths":-1}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal query failed"}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"journal cursor unavailable"}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"mixed sibling","usnCursorAgeMs":0,"queuedWorktreePaths":0}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"private","queuedIndexPaths":0}
+{"version":"0.5.36","kind":"invalidate","command":"watch","gapDetail":"journal overrun","deleteStage":"memory","usnStart":0,"usnFirst":3,"usnEnd":8,"usnCursorAgeMs":25,"queuedWorktreePaths":2,"queuedIndexPaths":1}
+{"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"Journal overrun","usnStart":0,"usnFirst":3,"usnEnd":8}
+'@ | Set-Content -LiteralPath $raw
+	$json = & $measure -Path $raw
+	$old, $g = ($json | ConvertFrom-Json).groups
+	$overrun = $g.monitoring | Where-Object gapDetail -EQ 'journal overrun'
+	$other = $g.monitoring | Where-Object gapDetail -NE 'journal overrun'
+	$mixed = $other | Where-Object gapDetail -EQ 'mixed sibling'
+	$unknown = $other | Where-Object { $_.kind -eq 'gap' -and $null -eq $_.gapDetail }
+	if ($json -match 'private|"(usnStart|usnFirst|usnEnd)"' -or $old.monitoring.Count -or
+		$g.largeGaps -or $g.invalidatedEntries -or $g.droppedViews -or
+		$g.monitoring.Count -ne 8 -or $overrun.events -ne 5 -or $overrun.usnMissingBytesMax -ne 4294967296 -or
+		$overrun.usnCursorAgeMsMax -ne 4294967297 -or $overrun.queuedWorktreePathsMax -ne 7 -or
+		$overrun.queuedIndexPathsMax -ne 9 -or ($other | Where-Object { $null -ne $_.usnMissingBytesMax }) -or
+		$mixed.usnCursorAgeMsMax -ne 0 -or $mixed.queuedWorktreePathsMax -ne 0 -or $null -ne $mixed.queuedIndexPathsMax -or
+		$unknown.queuedIndexPathsMax -ne 0 -or $null -ne $unknown.queuedWorktreePathsMax -or
+		($other | Where-Object { ($_.gapDetail -like 'journal *' -or $_.kind -eq 'invalidate') -and
+			($null -ne $_.usnCursorAgeMsMax -or $null -ne $_.queuedWorktreePathsMax -or $null -ne $_.queuedIndexPathsMax) })) {
+		throw 'Unexpected journal discontinuity, missing byte count or queued notification peaks.'
+	}
 } finally {
 	[IO.File]::Delete($events)
 	[IO.File]::Delete($raw)

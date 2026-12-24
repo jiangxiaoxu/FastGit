@@ -23,6 +23,8 @@ public sealed class TraceAudit
     public int DirectoryBatches { get; private set; }
     public long TrackedHits { get; private set; }
     public long TrackedChecked { get; private set; }
+    public int SupplementBatches { get; private set; }
+    public long SupplementEntries { get; private set; }
     public int PreloadRoutes { get; private set; }
     public int FsCacheRoutes { get; private set; }
     public int StalledRoutes { get; private set; }
@@ -30,6 +32,22 @@ public sealed class TraceAudit
     public int LimitedScans { get; private set; }
     public int PrefetchPlans { get; private set; }
     public long PrefetchOmitted { get; private set; }
+    public int PrefetchWalks { get; private set; }
+    public long PrefetchAttempted { get; private set; }
+    public long Prefetched { get; private set; }
+    public long PrefetchUnused { get; private set; }
+    public long PrefetchCovered { get; private set; }
+    public long PrefetchSkipped { get; private set; }
+    public long PrefetchAccepted { get; private set; }
+    public long PrefetchExpired { get; private set; }
+    public long? PrefetchRechecked { get; private set; }
+    public long? PrefetchChildProbes { get; private set; }
+    public long PrefetchScopes { get; private set; }
+    public long PrefetchInvalidated { get; private set; }
+    public long PrefetchSubscopes { get; private set; }
+    public int PrefetchReadFirst { get; private set; }
+    public int PrefetchAcceptFirst { get; private set; }
+    public int PrefetchBorrowFirst { get; private set; }
     public long StagedEntries { get; private set; }
     public long StagedListings { get; private set; }
     public long StagedListingBytes { get; private set; }
@@ -41,6 +59,13 @@ public sealed class TraceAudit
     public long ListingWatchChanges { get; private set; }
     public long ScopedListingOpens { get; private set; }
     public long ListingRetryCandidates { get; private set; }
+    public int ListingWalks { get; private set; }
+    public long ListingsCovered { get; private set; }
+    public long ListingsExpired { get; private set; }
+    public long? ListingsRechecked { get; private set; }
+    public long? ListingsChildProbes { get; private set; }
+    public long ListingInvalidated { get; private set; }
+    public long ListingSubscopes { get; private set; }
     public int FileCopies { get; private set; }
     public long CopyBytes { get; private set; }
     public long ClonedBytes { get; private set; }
@@ -56,16 +81,26 @@ public sealed class TraceAudit
     // Each group is emitted by adjacent calls on the same thread. Other
     // threads and even child commands may interleave their own records.
     private sealed record Pending(int Repo, int Depth, string Next, long Value,
-        string? Source = null, long? Preload = null);
+        string? Source = null, long? Preload = null, bool Optional = false);
+
+    private sealed record PartialReply(int Repo, int Depth, long? Checked = null, bool Staged = false);
 
     private sealed class Walk
     {
         public int Repo;
-        public bool Full, Scanned, Directories, Paths, HasListings;
-        public long Opens, ScopedOpens, Scopes;
+        public bool Full, Scanned, Directories, Paths;
+        public long? Opens, ScopedOpens, Available, Scopes;
         public PrefetchPass? Pass;
         public long Planned;
-        public bool MissingPlan, HasAttempts;
+        public bool MissingPlan, Shallow;
+        public long? Attempted, Prefetched, Unused, PrefetchScopes, PrefetchScoped;
+        public WatchReport? Prefetch, Listings;
+    }
+
+    private sealed class WatchReport
+    {
+        public long Covered, Skipped, Accepted, Expired, Invalidated, Stage;
+        public long? Subscopes, Rechecked, ChildProbes;
     }
 
     private sealed class PrefetchPass
@@ -81,17 +116,27 @@ public sealed class TraceAudit
     private sealed class Sample
     {
         public readonly Dictionary<string, Pending> Pairs = new();
+        public readonly Dictionary<string, PartialReply> Replies = new();
         public readonly Dictionary<(string, int), Walk> Walks = new();
         public readonly Dictionary<(string, int), Route> Routes = new();
         public int MaxDepth, ShallowLimit = int.MaxValue;
         public int Start, TrackedBatches, DirectoryBatches;
         public bool Partial, RebuildBypass, RebuildTransition, RebuildPartial;
         public long Hits, Checked, Full, Reused;
+        public int SupplementBatches;
+        public long SupplementEntries;
         public int PreloadRoutes, FsCacheRoutes, StalledRoutes, ScanBudgets, LimitedScans, PrefetchPlans;
         public long PrefetchOmitted;
+        public int PrefetchWalks, PrefetchReadFirst, PrefetchAcceptFirst, PrefetchBorrowFirst;
+        public long PrefetchAttempted, Prefetched, PrefetchUnused, PrefetchCovered, PrefetchSkipped;
+        public long PrefetchAccepted, PrefetchExpired, PrefetchScopes, PrefetchInvalidated, PrefetchSubscopes;
+        public long? PrefetchRechecked, ListingsRechecked;
+        public long? PrefetchChildProbes, ListingsChildProbes;
         public long StagedEntries, StagedListings, StagedListingBytes;
         public long ListingsAvailable, ListingsReused;
         public long ListingScopes, ListingWatchChanges, ScopedListingOpens, ListingRetryCandidates;
+        public int ListingWalks;
+        public long ListingsCovered, ListingsExpired, ListingInvalidated, ListingSubscopes;
         public int Copies;
         public long CopyBytes, ClonedBytes;
         public int Writes, Prints;
@@ -104,6 +149,10 @@ public sealed class TraceAudit
     public static TraceAudit Read(IEnumerable<string> lines)
     {
         var audit = new TraceAudit();
+        // PowerShell 7.2 lacks JsonDocumentOptions.AllowDuplicateProperties.
+        // Check the flat event envelope before TryGetProperty can silently
+        // select the last copy. Nested payloads are not audit inputs.
+        var fields = new HashSet<string>(StringComparer.Ordinal);
         foreach (string text in lines)
         {
             audit.line++;
@@ -111,9 +160,13 @@ public sealed class TraceAudit
             try
             {
                 using var json = JsonDocument.Parse(text);
-                audit.Accept(json.RootElement);
+                audit.Accept(json.RootElement, fields);
             }
-            catch (JsonException) { audit.Invalid(); }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                // Escaped unpaired surrogates can fail only when decoded.
+                audit.Invalid();
+            }
         }
         foreach (var sample in audit.active.Values)
         {
@@ -131,7 +184,10 @@ public sealed class TraceAudit
         Malformed++;
         FirstProblem ??= $"Line {line}: invalid Trace2 event";
         foreach (var sample in active.Values)
+        {
             sample.Pairs.Clear();
+            sample.Replies.Clear();
+        }
     }
 
     private void Check(bool valid, string rule)
@@ -148,9 +204,12 @@ public sealed class TraceAudit
         item.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.Number
             && field.TryGetInt32(out int n) ? n : -1;
 
-    private void Accept(JsonElement item)
+    private void Accept(JsonElement item, HashSet<string> fields)
     {
         if (item.ValueKind != JsonValueKind.Object) { Invalid(); return; }
+        fields.Clear();
+        foreach (var property in item.EnumerateObject())
+            if (!fields.Add(property.Name)) { Invalid(); return; }
         string kind = Text(item, "event"), sid = Text(item, "sid");
         if (sid.Length == 0 || kind.Length == 0) { Invalid(); return; }
         if (kind == "start")
@@ -188,7 +247,7 @@ public sealed class TraceAudit
             (kind != "data" || category != "fastgit" || prior.Next != field ||
              prior.Repo != repo || prior.Depth != depth))
         {
-            sample.Partial = true;
+            if (!prior.Optional) sample.Partial = true;
             prior = null;
         }
         if (kind == "cmd_name")
@@ -198,6 +257,32 @@ public sealed class TraceAudit
             return;
         }
 
+        // A partial reply can lead to a serial check at the current depth
+        // or to the next index/preload. The publish region itself intervenes
+        // between checked and supplement, but neither may escape that batch.
+        if (sample.Replies.TryGetValue(thread, out var reply))
+        {
+            if (reply.Staged)
+            {
+                // An extra revocation bitmap would be reported immediately
+                // after the publish. Supplements are positive records only.
+                if (kind == "data" && category == "fastgit" && field == "tracked/revoked_bytes")
+                {
+                    if (repo != reply.Repo || depth != reply.Depth) sample.Partial = true;
+                    else Check(false, "Rebuild supplement included revocations");
+                }
+                sample.Replies.Remove(thread);
+            }
+            else if ((kind == "region_leave" && depth < reply.Depth) ||
+                (kind == "data" && category == "fastgit" && field is "tracked/published" or "tracked/handoff"))
+                sample.Replies.Remove(thread);
+            else if (kind == "region_enter" && depth == reply.Depth &&
+                     category == "index" && Text(item, "label") == "preload")
+            {
+                if (reply.Checked == null) sample.Replies[thread] = reply with { Depth = depth + 1 };
+                else sample.Replies.Remove(thread);
+            }
+        }
         if (kind == "data" && category == "index" && field == "write/cache_nr")
             sample.Writes++;
         if (kind == "region_enter" && category == "status" && Text(item, "label") == "print")
@@ -245,25 +330,30 @@ public sealed class TraceAudit
             else if (kind == "region_leave")
             {
                 if (!sample.Walks.Remove(scope, out var finished) || finished.Repo != repo ||
-                    finished.Pass != null || (finished.Planned > 0 && (finished.MissingPlan || !finished.HasAttempts)) ||
+                    finished.Pass != null || (finished.Planned > 0 && (finished.MissingPlan || finished.Attempted == null)) ||
                     (finished.Full && (!finished.Directories || !finished.Paths)))
                     sample.Partial = true;
                 else
-                    Check(finished.ScopedOpens <= finished.Opens &&
-                        (finished.ScopedOpens == 0 || finished.Scopes > 0),
-                        "Scoped listing opens exceed protected reuse");
+                    FinishWalk(sample, finished);
             }
             return;
         }
         if (kind != "data" || category is not ("fastgit" or "read_directory")) return;
         if (category == "read_directory" &&
             field is not ("directories-visited" or "paths-visited")) return;
-        if (category == "fastgit" && field is not ("rebuild_bypass" or "rebuild_transition" or "rebuild_partial"
+        bool watch = field is "directory/prefetch_scopes" or "directory/prefetch_scoped_used" or "directory/prefetch_unused"
+            or "directory/prefetch_covered" or "directory/prefetch_skipped" or "directory/prefetch_accepted"
+            or "directory/prefetch_expired" or "directory/prefetch_invalidated" or "directory/prefetch_stage"
+            or "directory/prefetch_subscopes" or "directory/listings_covered" or "directory/listings_expired"
+            or "directory/listings_invalidated" or "directory/listings_subscopes"
+            or "directory/prefetch_rechecked" or "directory/listings_rechecked"
+            or "directory/prefetch_child_probes" or "directory/listings_child_probes";
+        if (category == "fastgit" && !watch && field is not ("rebuild_bypass" or "rebuild_transition" or "rebuild_partial"
             or "cow/bytes" or "cow/cloned"
             or "scan/requested_workers" or "scan/granted_workers" or "scan/contention"
             or "tracked/route_stalled" or "tracked/route_pending" or "tracked/route_parents" or "tracked/route_direct_us"
             or "tracked/route_fscache_us" or "tracked/route_fscache"
-            or "tracked/hits" or "tracked/checked"
+            or "tracked/hits" or "tracked/checked" or "tracked/supplement"
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
             or "directory/listings_available" or "directory/listings_reused"
@@ -271,8 +361,8 @@ public sealed class TraceAudit
             or "directory/listings_scoped_used" or "directory/listings_prefetch_retry"
             or "directory/prefetch_candidates" or "directory/prefetch_previous_permille"
             or "directory/prefetch_planned" or "directory/prefetch_workers" or "directory/prefetch_attempted"
-            or "directory/reused" or "directory/checks")) return;
-        bool invalidRepo = field switch
+            or "directory/prefetched" or "directory/reused" or "directory/checks")) return;
+        bool invalidRepo = watch ? item.TryGetProperty("repo", out _) : field switch
         {
             "scan/requested_workers" or "scan/granted_workers" or "scan/contention" or
                 "cow/bytes" or "cow/cloned" or "directory/reused" or "directory/checks" or
@@ -307,7 +397,11 @@ public sealed class TraceAudit
             if (pass.Previous != null || pass.Granted != null ||
                 (pass.Candidates == null) != (pass.Workers == null))
                 sample.Partial = true;
-            if (pass.Candidates == null) sample.ShallowLimit = Math.Min(sample.ShallowLimit, depth);
+            if (pass.Candidates == null)
+            {
+                walk.Shallow = true;
+                sample.ShallowLimit = Math.Min(sample.ShallowLimit, depth);
+            }
             return;
         }
         if (pass.Candidates is not long candidates || pass.Workers == null)
@@ -324,9 +418,98 @@ public sealed class TraceAudit
         sample.PrefetchOmitted += candidates - planned;
     }
 
+    // A policy reread can repeat without a watch failure. Preserve an
+    // unreported counter separately from an observed zero, even across SIDs.
+    private static long? SumOptional(long? total, long? value) =>
+        value is long count ? (total ?? 0) + count : total;
+
+    private void FinishWalk(Sample sample, Walk walk)
+    {
+        // Older walks omit the entire report. Count the new metrics only
+        // when their corresponding totals are available in this walk.
+        if (walk.Listings is { } listings)
+        {
+            if (!walk.Scanned || walk.ScopedOpens == null || walk.Opens == null ||
+                walk.Available is not long available || walk.Scopes is not long scopes ||
+                listings.Subscopes is not long subscopes)
+            {
+                sample.Partial = true;
+                return;
+            }
+            Check(available > 0 && listings.Covered <= available && (listings.Covered == 0 || subscopes > 0),
+                "Invalid listing coverage");
+            Check(listings.Invalidated <= scopes && subscopes <= scopes, "Invalid listing watch counts");
+            sample.ListingWalks++;
+            sample.ListingsCovered += listings.Covered;
+            sample.ListingsExpired += listings.Expired;
+            sample.ListingsRechecked = SumOptional(sample.ListingsRechecked, listings.Rechecked);
+            sample.ListingsChildProbes = SumOptional(sample.ListingsChildProbes, listings.ChildProbes);
+            sample.ListingInvalidated += listings.Invalidated;
+            sample.ListingSubscopes += subscopes;
+        }
+        Check(walk.ScopedOpens is null or 0 || walk.Available > 0,
+            "Scoped listing used without an available page");
+        if (walk.ScopedOpens > 0 && (walk.Opens == null || walk.Scopes == null))
+        {
+            // An available page belongs to this walk, but its report
+            // was cut short. Do not infer a zero total for the missing tail.
+            sample.Partial = true;
+            return;
+        }
+        Check(walk.ScopedOpens is null or 0 || (walk.ScopedOpens <= walk.Opens && walk.Scopes > 0),
+            "Scoped listing opens exceed protected reuse");
+        if (walk.Prefetch is not { } prefetch) return;
+        if (walk.Attempted is not long attempted || walk.Prefetched is not long done ||
+            walk.Unused is not long unused || walk.PrefetchScopes is not long watches ||
+            walk.PrefetchScoped is not long scoped || prefetch.Subscopes is not long children ||
+            (!walk.Shallow && walk.Planned == 0))
+        {
+            sample.Partial = true;
+            return;
+        }
+        if (!walk.Shallow)
+        {
+            Check(prefetch.Covered <= walk.Planned, "Prefetch coverage exceeds plans");
+            Check(prefetch.Skipped <= walk.Planned - attempted, "Prefetch attempts and skips exceed plans");
+        }
+        Check(done <= attempted && prefetch.Accepted <= done, "Invalid prefetch acceptance");
+        Check(unused <= done && done - unused <= prefetch.Accepted, "Prefetch use exceeds acceptance");
+        Check(scoped == 0 || (watches > 0 && scoped <= done - unused), "Invalid scoped prefetch use");
+        Check(prefetch.Invalidated <= watches && children <= watches && (prefetch.Covered == 0 || children > 0),
+            "Invalid prefetch watch counts");
+        // An accept failure can precede skips in a retry. Both reads finish
+        // before borrowing, where even a .gitignore probe can fail without
+        // an expired open. A tree-wide rejection needs no branch failure.
+        Check(prefetch.Stage switch
+        {
+            0 => prefetch.Skipped == 0 && done == prefetch.Accepted && prefetch.Expired == 0,
+            1 => prefetch.Skipped > 0,
+            2 => done > prefetch.Accepted,
+            3 => prefetch.Skipped == 0 && done == prefetch.Accepted,
+            _ => false
+        }, "Invalid first prefetch rejection stage");
+        sample.PrefetchWalks++;
+        sample.PrefetchAttempted += attempted;
+        sample.Prefetched += done;
+        sample.PrefetchUnused += unused;
+        sample.PrefetchCovered += prefetch.Covered;
+        sample.PrefetchSkipped += prefetch.Skipped;
+        sample.PrefetchAccepted += prefetch.Accepted;
+        sample.PrefetchExpired += prefetch.Expired;
+        sample.PrefetchRechecked = SumOptional(sample.PrefetchRechecked, prefetch.Rechecked);
+        sample.PrefetchChildProbes = SumOptional(sample.PrefetchChildProbes, prefetch.ChildProbes);
+        sample.PrefetchScopes += watches;
+        sample.PrefetchInvalidated += prefetch.Invalidated;
+        sample.PrefetchSubscopes += children;
+        if (prefetch.Stage == 1) sample.PrefetchReadFirst++;
+        if (prefetch.Stage == 2) sample.PrefetchAcceptFirst++;
+        if (prefetch.Stage == 3) sample.PrefetchBorrowFirst++;
+    }
+
     private void Counter(Sample sample, string thread, int repo, int depth,
         string field, long n, Pending? prior)
     {
+        const int limit = 64 * 1024 * 1024;
         if (field == "rebuild_bypass")
         {
             // A command-level fallback is observable without a cache batch.
@@ -345,6 +528,7 @@ public sealed class TraceAudit
             // Receiving verified positions does not imply a pathspec matched any.
             Check(n == 1, "Invalid partial rebuild reply");
             sample.RebuildPartial |= n == 1;
+            if (n == 1) sample.Replies[thread] = new(repo, depth);
             return;
         }
         Check(n >= 0, "Negative counter");
@@ -437,9 +621,24 @@ public sealed class TraceAudit
                     Check(prior.Preload == n, "Preload count differs from checks");
                 if (prior.Source == "tracked/by_name")
                     Check(prior.Preload <= n, "Name checks exceed checks");
+                if (sample.Replies.Remove(thread, out var reply) && reply.Checked == null &&
+                    reply.Repo == repo && reply.Depth == depth)
+                    sample.Replies[thread] = reply with { Checked = n };
                 sample.Hits += prior.Value;
                 sample.Checked += n;
                 sample.TrackedBatches++;
+                break;
+            case "tracked/supplement":
+                if (!sample.Replies.Remove(thread, out var batch) || batch.Repo != repo ||
+                    batch.Depth != depth || batch.Checked is not long checks)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                Check(n <= checks && n <= limit / 20, "Invalid rebuild supplement");
+                sample.Replies[thread] = batch with { Staged = true };
+                sample.SupplementBatches++;
+                sample.SupplementEntries += n;
                 break;
             case "tracked/handoff_listings":
                 sample.Pairs[thread] = new(repo, depth, "tracked/handoff_listing_bytes", n);
@@ -457,27 +656,26 @@ public sealed class TraceAudit
                 // A command may stage only tracked records. A listing payload,
                 // when present, shares the same 64 MiB transfer.
                 long bytes = prior?.Value ?? 0;
-                const int limit = 64 * 1024 * 1024;
                 Check(n <= sample.Checked && bytes is >= 0 and <= limit && n <= (limit - bytes) / 20,
                     "Invalid tracked handoff");
                 sample.StagedEntries += n;
                 break;
             case "directory/listings_available":
-                if (walk == null) { sample.Partial = true; break; }
-                walk.HasListings = n > 0;
+                if (walk == null || walk.Available != null) { sample.Partial = true; break; }
+                walk.Available = n;
                 sample.ListingsAvailable += n;
                 break;
             case "directory/listings_reused":
-                if (walk == null || !walk.Scanned) { sample.Partial = true; break; }
+                if (walk == null || !walk.Scanned || walk.Opens != null) { sample.Partial = true; break; }
                 // A check-only visit and a later full visit can open the
-                // same listing twice. No upper bound follows from its count.
-                Check(n == 0 || walk.HasListings, "Directory listing used without an available page");
-                walk.Opens += n;
+                // same listing twice. Git emits one total for both visits.
+                Check(n == 0 || walk.Available > 0, "Directory listing used without an available page");
+                walk.Opens = n;
                 sample.ListingsReused += n;
                 break;
             case "directory/listings_scopes":
-                if (walk == null) { sample.Partial = true; break; }
-                walk.Scopes += n;
+                if (walk == null || walk.Scopes != null) { sample.Partial = true; break; }
+                walk.Scopes = n;
                 sample.ListingScopes += n;
                 break;
             case "directory/listings_changed":
@@ -486,13 +684,36 @@ public sealed class TraceAudit
                 sample.ListingWatchChanges += n;
                 break;
             case "directory/listings_scoped_used":
-                if (walk == null) { sample.Partial = true; break; }
-                walk.ScopedOpens += n;
+                if (walk == null || walk.ScopedOpens != null) { sample.Partial = true; break; }
+                walk.ScopedOpens = n;
                 sample.ScopedListingOpens += n;
+                break;
+            case "directory/listings_covered" when walk is { Listings: null }:
+                walk.Listings = new() { Covered = n };
+                sample.Pairs[thread] = new(repo, depth, "directory/listings_expired", n);
+                break;
+            case "directory/listings_expired" when prior != null && walk?.Listings != null:
+                walk.Listings.Expired = n;
+                sample.Pairs[thread] = prior with { Next = "directory/listings_invalidated" };
+                break;
+            case "directory/listings_invalidated" when prior != null && walk?.Listings != null:
+                walk.Listings.Invalidated = n;
+                sample.Pairs[thread] = prior with { Next = "directory/listings_subscopes" };
+                break;
+            case "directory/listings_subscopes" when prior != null && walk?.Listings != null:
+                walk.Listings.Subscopes = n;
+                sample.Pairs[thread] = prior with { Next = "directory/listings_rechecked", Optional = true };
+                break;
+            case "directory/listings_rechecked" when prior != null && walk?.Listings != null:
+                walk.Listings.Rechecked = n;
+                sample.Pairs[thread] = prior with { Next = "directory/listings_child_probes" };
+                break;
+            case "directory/listings_child_probes" when prior != null && walk?.Listings != null:
+                walk.Listings.ChildProbes = n;
                 break;
             case "directory/listings_prefetch_retry":
                 if (walk == null) { sample.Partial = true; break; }
-                Check(walk.HasListings && n > 0, "Empty directory listing retry");
+                Check(walk.Available > 0 && n > 0, "Empty directory listing retry");
                 sample.ListingRetryCandidates += n;
                 break;
             case "directory/prefetch_candidates" or "directory/prefetch_previous_permille"
@@ -529,13 +750,13 @@ public sealed class TraceAudit
                 // Before retry support, the single pass reported attempts
                 // inside directory-prefetch, after the worker count.
                 if (walk == null && sample.Walks.TryGetValue((thread, depth - 1), out var legacy) &&
-                    legacy.Repo == repo && !legacy.HasAttempts &&
+                    legacy.Repo == repo && legacy.Attempted == null &&
                     legacy.Pass is { Candidates: not null, Workers: not null, Planned: null })
                 {
-                    legacy.HasAttempts = true;
+                    legacy.Attempted = n;
                     break;
                 }
-                if (walk == null || walk.Repo != repo || walk.Pass != null || walk.HasAttempts)
+                if (walk == null || walk.Repo != repo || walk.Pass != null || walk.Attempted != null)
                 {
                     sample.Partial = true;
                     break;
@@ -543,7 +764,62 @@ public sealed class TraceAudit
                 // A retry has its own plan but shares the final total.
                 if (!walk.MissingPlan && walk.Planned > 0)
                     Check(n <= walk.Planned, "Directory prefetch attempts exceed plans");
-                walk.HasAttempts = true;
+                walk.Attempted = n;
+                break;
+            case "directory/prefetched":
+                if (walk == null && sample.Walks.TryGetValue((thread, depth - 1), out var old) &&
+                    old.Pass is { Planned: null } && old.Repo == repo)
+                    walk = old;
+                if (walk == null || walk.Repo != repo || walk.Prefetched != null)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                walk.Prefetched = n;
+                break;
+            case "directory/prefetch_scopes" when walk is { PrefetchScopes: null }:
+                walk.PrefetchScopes = n;
+                break;
+            case "directory/prefetch_scoped_used" when walk is { PrefetchScoped: null }:
+                walk.PrefetchScoped = n;
+                break;
+            case "directory/prefetch_unused" when walk is { Unused: null }:
+                walk.Unused = n;
+                break;
+            case "directory/prefetch_covered" when walk is { Prefetch: null }:
+                walk.Prefetch = new() { Covered = n };
+                sample.Pairs[thread] = new(repo, depth, "directory/prefetch_skipped", n);
+                break;
+            case "directory/prefetch_skipped" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Skipped = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_accepted" };
+                break;
+            case "directory/prefetch_accepted" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Accepted = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_expired" };
+                break;
+            case "directory/prefetch_expired" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Expired = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_invalidated" };
+                break;
+            case "directory/prefetch_invalidated" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Invalidated = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_stage" };
+                break;
+            case "directory/prefetch_stage" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Stage = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_subscopes" };
+                break;
+            case "directory/prefetch_subscopes" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Subscopes = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_rechecked", Optional = true };
+                break;
+            case "directory/prefetch_rechecked" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.Rechecked = n;
+                sample.Pairs[thread] = prior with { Next = "directory/prefetch_child_probes" };
+                break;
+            case "directory/prefetch_child_probes" when prior != null && walk?.Prefetch != null:
+                walk.Prefetch.ChildProbes = n;
                 break;
             case "directory/reused":
                 sample.Pairs[thread] = new(repo, depth, "directory/checks", n);
@@ -605,6 +881,8 @@ public sealed class TraceAudit
         DirectoryBatches += sample.DirectoryBatches;
         TrackedHits += sample.Hits;
         TrackedChecked += sample.Checked;
+        SupplementBatches += sample.SupplementBatches;
+        SupplementEntries += sample.SupplementEntries;
         PreloadRoutes += sample.PreloadRoutes;
         FsCacheRoutes += sample.FsCacheRoutes;
         StalledRoutes += sample.StalledRoutes;
@@ -612,6 +890,22 @@ public sealed class TraceAudit
         LimitedScans += sample.LimitedScans;
         PrefetchPlans += sample.PrefetchPlans;
         PrefetchOmitted += sample.PrefetchOmitted;
+        PrefetchWalks += sample.PrefetchWalks;
+        PrefetchAttempted += sample.PrefetchAttempted;
+        Prefetched += sample.Prefetched;
+        PrefetchUnused += sample.PrefetchUnused;
+        PrefetchCovered += sample.PrefetchCovered;
+        PrefetchSkipped += sample.PrefetchSkipped;
+        PrefetchAccepted += sample.PrefetchAccepted;
+        PrefetchExpired += sample.PrefetchExpired;
+        PrefetchRechecked = SumOptional(PrefetchRechecked, sample.PrefetchRechecked);
+        PrefetchChildProbes = SumOptional(PrefetchChildProbes, sample.PrefetchChildProbes);
+        PrefetchScopes += sample.PrefetchScopes;
+        PrefetchInvalidated += sample.PrefetchInvalidated;
+        PrefetchSubscopes += sample.PrefetchSubscopes;
+        PrefetchReadFirst += sample.PrefetchReadFirst;
+        PrefetchAcceptFirst += sample.PrefetchAcceptFirst;
+        PrefetchBorrowFirst += sample.PrefetchBorrowFirst;
         StagedEntries += sample.StagedEntries;
         StagedListings += sample.StagedListings;
         StagedListingBytes += sample.StagedListingBytes;
@@ -623,6 +917,13 @@ public sealed class TraceAudit
         ListingWatchChanges += sample.ListingWatchChanges;
         ScopedListingOpens += sample.ScopedListingOpens;
         ListingRetryCandidates += sample.ListingRetryCandidates;
+        ListingWalks += sample.ListingWalks;
+        ListingsCovered += sample.ListingsCovered;
+        ListingsExpired += sample.ListingsExpired;
+        ListingsRechecked = SumOptional(ListingsRechecked, sample.ListingsRechecked);
+        ListingsChildProbes = SumOptional(ListingsChildProbes, sample.ListingsChildProbes);
+        ListingInvalidated += sample.ListingInvalidated;
+        ListingSubscopes += sample.ListingSubscopes;
         IndexWrites += sample.Writes;
         if (sample.Command == "status")
         {

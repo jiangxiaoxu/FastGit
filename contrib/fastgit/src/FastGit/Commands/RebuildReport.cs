@@ -17,7 +17,9 @@ internal sealed record RebuildOutcome(string Version, string? Trigger, string Re
 	string? TriggerKind, string? TriggerPlan, string? TriggerCommand, int? WorkerExitCode, int? OwnerExitCode,
 	int Tasks, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
 	ActivityTiming Startup, ActivityTiming Queue, ActivityTiming Worker, ActivityTiming Validation,
-	long? ProgressBatches, ActivityTiming FirstVerified, long? HandoffEntries);
+	long? ProgressBatches, ActivityTiming FirstVerified, long? HandoffEntries,
+	int SupplementTasks, long? ForegroundOffers, long? ForegroundBatches, long? ForegroundVerified,
+	long? ForegroundRejected, string? ForegroundRejectReason, long? WorkerVerified);
 
 internal sealed record RebuildReport(int Tasks, int Queued, int Started, int Completed,
 	int Failed, int Cancelled, int MissingQueue, int MissingStart, int MissingEnd,
@@ -39,10 +41,14 @@ internal sealed partial class ActivityReport
 		public string? Trigger, Kind, Plan, Command, End, Detail;
 		public int? WorkerExitCode, OwnerExitCode;
 		public long? ProgressBatches, HandoffEntries;
+		public LogCommand.SupplementCounts? Supplement;
+		public string? RejectReason;
+		private long? rejections;
 		public decimal? Elapsed, Startup, Queue, Worker, Validation, FirstVerified;
 
 		public void Observe(string reason, string? trigger, string? kind, string? plan, string? command,
-			string? detail, decimal? elapsed, JsonElement entry)
+			string? detail, decimal? elapsed, JsonElement entry, LogCommand.SupplementCounts? supplement,
+			long? rejected, string? rejectReason)
 		{
 			static string? Merge(string? old, string? value) =>
 				old == null || old == value ? value : value == null ? old : "other";
@@ -70,17 +76,26 @@ internal sealed partial class ActivityReport
 				Detail != null && detail != null && Detail != detail ||
 				WorkerExitCode != null && worker != null && WorkerExitCode != worker ||
 				OwnerExitCode != null && owner != null && OwnerExitCode != owner ||
+				Supplement != null && supplement != null && Supplement != supplement ||
+				rejections != null && rejected != null && rejections != rejected ||
+				RejectReason != null && rejectReason != null && RejectReason != rejectReason ||
 				Elapsed != null && elapsed != null && Elapsed != elapsed))
 			{
 				End = "conflicting ends";
 				Detail = null;
 				Elapsed = null;
+				Supplement = null;
+				rejections = null;
+				RejectReason = null;
 			}
 			else
 			{
 				End = reason;
 				Detail ??= detail;
 				Elapsed ??= elapsed;
+				Supplement ??= supplement;
+				rejections ??= rejected;
+				RejectReason ??= rejectReason;
 			}
 			if (End == "conflicting ends") WorkerExitCode = OwnerExitCode = null;
 			else
@@ -139,6 +154,15 @@ internal sealed partial class ActivityReport
 		string? triggerKind = ActivityEntry.SafeTriggerKind(Text(entry, "triggerKind"));
 		string? plan = ActivityEntry.SafeTriggerPlan(Text(entry, "triggerPlan"));
 		string? source = ActivityEntry.SafeTriggerCommand(Text(entry, "triggerCommand"));
+		// These are cumulative contributions reported once at the end of a
+		// task. They can include progress invalidated before publication.
+		bool terminal = reason is "completed" or "failed" or "cancelled";
+		var supplement = terminal ? LogCommand.ReadSupplement(entry) : null;
+		// A partial end can still identify the last rejection. Keep the count
+		// with the label so a duplicate end reporting zero cannot inherit it.
+		long? rejected = terminal ? LogCommand.Counter(entry, "foregroundRejected") : null;
+		string? rejectReason = rejected > 0
+			? ActivityEntry.SafeForegroundRejectReason(Text(entry, "foregroundRejectReason")) : null;
 		RebuildEvents++;
 		if (id <= 0 || command != "watch" ||
 			reason is not ("queued" or "started" or "completed" or "failed" or "cancelled"))
@@ -148,7 +172,7 @@ internal sealed partial class ActivityReport
 		}
 		var key = (version, id);
 		if (!jobs.TryGetValue(key, out var job)) jobs.Add(key, job = new(version));
-		job.Observe(reason, trigger, triggerKind, plan, source, detail, elapsed, entry);
+		job.Observe(reason, trigger, triggerKind, plan, source, detail, elapsed, entry, supplement, rejected, rejectReason);
 	}
 
 	private static long? Total(IEnumerable<long?> values)
@@ -205,7 +229,7 @@ internal sealed partial class ActivityReport
 		{
 			var tasks = jobs.Values;
 			var outcomes = tasks.GroupBy(j => (j.Version, j.Trigger, Reason: j.End ?? "missing end", j.Detail,
-				j.Kind, j.Plan, j.Command, j.WorkerExitCode, j.OwnerExitCode))
+				j.Kind, j.Plan, j.Command, j.WorkerExitCode, j.OwnerExitCode, j.RejectReason))
 				.Select(g =>
 				{
 					var t = Timing(g.Select(j => j.Elapsed));
@@ -216,7 +240,11 @@ internal sealed partial class ActivityReport
 						Timing(g.Select(j => j.Startup)), Timing(g.Select(j => j.Queue)),
 						Timing(g.Select(j => j.Worker)), Timing(g.Select(j => j.Validation)),
 						Total(g.Select(j => j.ProgressBatches)), Timing(g.Select(j => j.FirstVerified)),
-						Total(g.Select(j => j.HandoffEntries)));
+						Total(g.Select(j => j.HandoffEntries)), g.Count(j => j.Supplement != null),
+						Total(g.Select(j => j.Supplement?.Offers)), Total(g.Select(j => j.Supplement?.Batches)),
+						Total(g.Select(j => j.Supplement?.ForegroundVerified)),
+						Total(g.Select(j => j.Supplement?.Rejected)), k.RejectReason,
+						Total(g.Select(j => j.Supplement?.WorkerVerified)));
 				})
 				.OrderBy(g => g.Trigger, StringComparer.Ordinal)
 				.ThenBy(g => g.Reason, StringComparer.Ordinal)
@@ -225,7 +253,8 @@ internal sealed partial class ActivityReport
 				.ThenBy(g => g.TriggerKind, StringComparer.Ordinal)
 				.ThenBy(g => g.TriggerPlan, StringComparer.Ordinal)
 				.ThenBy(g => g.TriggerCommand, StringComparer.Ordinal)
-				.ThenBy(g => g.WorkerExitCode).ThenBy(g => g.OwnerExitCode).ToArray();
+				.ThenBy(g => g.WorkerExitCode).ThenBy(g => g.OwnerExitCode)
+				.ThenBy(g => g.ForegroundRejectReason, StringComparer.Ordinal).ToArray();
 			int queued = tasks.Count(j => j.Queued), started = tasks.Count(j => j.Started);
 			return new(tasks.Count, queued, started, tasks.Count(j => j.End == "completed"),
 				tasks.Count(j => j.End == "failed"), tasks.Count(j => j.End == "cancelled"),
@@ -280,6 +309,7 @@ internal sealed partial class ActivityReport
 		if (r.Tasks == 0) return;
 		lines.Add("Tasks  Timed    Median       P95       Max  Outcome / Trigger (queue to end, ms)");
 		foreach (var g in r.Outcomes)
+		{
 			lines.Add($"{g.Tasks,5}  {g.Timed,5}  {Ms(g.MedianMs),8}  {Ms(g.P95Ms),8}  {Ms(g.MaxMs),8}" +
 				$"  {g.Reason}" + (g.RebuildDetail == null ? "" : $" ({g.RebuildDetail})") +
 				(g.Trigger == null ? "" : $" / {g.Trigger}") + VersionLabel(g.Version) +
@@ -291,5 +321,15 @@ internal sealed partial class ActivityReport
 				(g.FirstVerified.Timed == 0 ? "" : $"  first verified P95={Ms(g.FirstVerified.P95Ms)} ms") +
 				(g.WorkerExitCode == null ? "" : $"  worker exit={g.WorkerExitCode}") +
 				(g.OwnerExitCode == null ? "" : $"  owner exit={g.OwnerExitCode}"));
+			if (g.SupplementTasks > 0)
+			{
+				lines.Add($"             Cumulative verified (n={g.SupplementTasks})  worker {g.WorkerVerified}" +
+					$"  foreground {g.ForegroundVerified}");
+				lines.Add($"             Foreground offers {g.ForegroundOffers}  merged {g.ForegroundBatches}" +
+					$"  rejected {g.ForegroundRejected}");
+			}
+			if (g.ForegroundRejectReason != null)
+				lines.Add($"             Last foreground rejection: {g.ForegroundRejectReason}");
+		}
 	}
 }

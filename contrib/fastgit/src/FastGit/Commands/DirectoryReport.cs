@@ -10,7 +10,12 @@ internal sealed record DirectoryGroup(string Version, string Command, string Dir
 	ActivityTiming DirectoryHooks, ActivityTiming DirectoryEncode, ActivityTiming UntrackedEncode,
 	long? DirectoriesVisited, long? DirectoriesReused, long? UntrackedVerified, long? UntrackedEncoded,
 	long? UntrackedCopied, long? PrefetchUsed, long? PrefetchUnused,
-	long? ListingsAvailable, long? ListingsReused);
+	long? ListingsAvailable, long? ListingsReused, string? PrefetchStage,
+	int PrefetchSamples, long? PrefetchCandidates, long? PrefetchPlanned, long? PrefetchAttempted,
+	long? Prefetched, long? PrefetchAccepted, long? PrefetchSkipped, long? PrefetchExpired,
+	long? PrefetchCovered, long? PrefetchScopes, long? PrefetchInvalidated, long? PrefetchRechecked,
+	int ListingsSamples, long? ListingsCovered, long? ListingsScopes, long? ListingsInvalidated,
+	long? ListingsExpired, long? ListingsRechecked);
 
 internal sealed partial class ActivityReport
 {
@@ -20,7 +25,8 @@ internal sealed partial class ActivityReport
 		decimal? Elapsed, decimal? Walk, decimal? Prepare, decimal? Prefetch, decimal? Verify, decimal? Hooks,
 		decimal? Encode, decimal? Write, long? Visited, long? Reused, long? Verified, long? Encoded,
 		long? Copied, long? PrefetchUsed, long? PrefetchUnused,
-		long? ListingsAvailable, long? ListingsReused);
+		long? ListingsAvailable, long? ListingsReused, string? PrefetchStage,
+		LogCommand.PrefetchCounts? Reads, LogCommand.ListingsCounts? Listings);
 
 	private readonly List<DirectorySample> directories = [];
 
@@ -35,6 +41,7 @@ internal sealed partial class ActivityReport
 		// Counter validates the subset against its total in this row. An
 		// older prefetched count alone cannot establish how many were used.
 		long? unused = LogCommand.Counter(entry, "prefetchUnused");
+		var reads = LogCommand.ReadPrefetch(entry);
 		directories.Add(new(version, command, query,
 			ActivityEntry.SafeDirectoryDisplay(Text(entry, "directoryDisplay")),
 			ActivityEntry.SafeDirectoryRestore(Text(entry, "directoryRestore")),
@@ -50,12 +57,13 @@ internal sealed partial class ActivityReport
 			LogCommand.Counter(entry, "directoriesVisited"), LogCommand.Counter(entry, "directoriesReused"),
 			LogCommand.Counter(entry, "untrackedVerified"), LogCommand.Counter(entry, "untrackedEncoded"),
 			LogCommand.Counter(entry, "untrackedCopied"), LogCommand.Counter(entry, "prefetched") - unused, unused,
-			LogCommand.Counter(entry, "listingsAvailable"), LogCommand.Counter(entry, "listingsReused")));
+			LogCommand.Counter(entry, "listingsAvailable"), LogCommand.Counter(entry, "listingsReused"),
+			LogCommand.ReadPrefetchStage(entry, reads), reads, LogCommand.ReadListings(entry)));
 	}
 
 	public DirectoryGroup[] ForegroundDirectories => directories.GroupBy(d =>
 		(d.Version, d.Command, d.Query, d.Display, d.Restore, d.Fallback, d.Pathspec, d.PrefetchDetail,
-		 d.ListingsDetail, d.Prefix, d.Writable, d.Untracked))
+		 d.ListingsDetail, d.Prefix, d.Writable, d.Untracked, d.PrefetchStage))
 		.Select(g =>
 		{
 			var k = g.Key;
@@ -69,7 +77,17 @@ internal sealed partial class ActivityReport
 				Total(g.Select(d => d.Visited)), Total(g.Select(d => d.Reused)),
 				Total(g.Select(d => d.Verified)), Total(g.Select(d => d.Encoded)),
 				Total(g.Select(d => d.Copied)), Total(g.Select(d => d.PrefetchUsed)), Total(g.Select(d => d.PrefetchUnused)),
-				Total(g.Select(d => d.ListingsAvailable)), Total(g.Select(d => d.ListingsReused)));
+				Total(g.Select(d => d.ListingsAvailable)), Total(g.Select(d => d.ListingsReused)),
+				k.PrefetchStage, g.Count(d => d.Reads != null),
+				Total(g.Select(d => d.Reads?.Candidates)), Total(g.Select(d => d.Reads?.Planned)),
+				Total(g.Select(d => d.Reads?.Attempted)), Total(g.Select(d => d.Reads?.Prefetched)),
+				Total(g.Select(d => d.Reads?.Accepted)), Total(g.Select(d => d.Reads?.Skipped)),
+				Total(g.Select(d => d.Reads?.Expired)), Total(g.Select(d => d.Reads?.Covered)),
+				Total(g.Select(d => d.Reads?.Scopes)), Total(g.Select(d => d.Reads?.Invalidated)),
+				Total(g.Select(d => d.Reads?.Rechecked)),
+				g.Count(d => d.Listings != null), Total(g.Select(d => d.Listings?.Covered)),
+				Total(g.Select(d => d.Listings?.Scopes)), Total(g.Select(d => d.Listings?.Invalidated)),
+				Total(g.Select(d => d.Listings?.Expired)), Total(g.Select(d => d.Listings?.Rechecked)));
 		})
 		.OrderByDescending(g => g.P95Ms).ThenByDescending(g => g.Samples)
 		.ThenBy(g => g.Command, StringComparer.Ordinal).ThenBy(g => g.Version, StringComparer.Ordinal)
@@ -79,6 +97,7 @@ internal sealed partial class ActivityReport
 		.ThenBy(g => g.DirectoryDisplay, StringComparer.Ordinal)
 		.ThenBy(g => g.DirectoryRestore, StringComparer.Ordinal)
 		.ThenBy(g => g.PrefetchDetail, StringComparer.Ordinal)
+		.ThenBy(g => g.PrefetchStage, StringComparer.Ordinal)
 		.ThenBy(g => g.ListingsDetail, StringComparer.Ordinal)
 		.ThenBy(g => g.DirectoryPrefix).ThenBy(g => g.DirectoryWritable).ThenBy(g => g.DirectoryUntracked).ToArray();
 
@@ -126,7 +145,21 @@ internal sealed partial class ActivityReport
 			if (g.UntrackedCopied != null) details.Add($"copied {g.UntrackedCopied}");
 			if (g.PrefetchUsed is { } used) details.Add($"prefetch used {used}/{used + g.PrefetchUnused}");
 			if (g.PrefetchDetail is { } detail) details.Add($"prefetch {detail}");
+			if (g.PrefetchStage is { } stage) details.Add($"first invalidation at {stage}");
 			WriteDetails();
+			if (g.PrefetchSamples > 0)
+			{
+				lines.Add($"             Prefetch (n={g.PrefetchSamples})  candidates {g.PrefetchCandidates}" +
+					$"  planned {g.PrefetchPlanned}  attempted {g.PrefetchAttempted}  skipped {g.PrefetchSkipped}" +
+					$"  read {g.Prefetched}  accepted {g.PrefetchAccepted}");
+				lines.Add($"             Prefetch protection  covered {g.PrefetchCovered}" +
+					$"  scopes invalidated {g.PrefetchInvalidated}/{g.PrefetchScopes}  expired opens {g.PrefetchExpired}" +
+					(g.PrefetchRechecked == null ? "" : $"  policy rechecks {g.PrefetchRechecked}"));
+			}
+			if (g.ListingsSamples > 0)
+				lines.Add($"             Shared listings (n={g.ListingsSamples})  covered {g.ListingsCovered}" +
+					$"  scopes invalidated {g.ListingsInvalidated}/{g.ListingsScopes}  expired opens {g.ListingsExpired}" +
+					(g.ListingsRechecked == null ? "" : $"  policy rechecks {g.ListingsRechecked}"));
 		}
 	}
 }

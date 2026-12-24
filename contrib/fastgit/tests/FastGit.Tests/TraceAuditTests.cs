@@ -27,7 +27,7 @@ public sealed class TraceAuditTests
         JsonSerializer.Serialize(new { @event, sid = "a", thread = "main", repo,
             nesting, category, label }, Options);
 
-    private static string Data(string key, int value, int nesting = 1, string category = "fastgit",
+    private static string Data(string key, long value, int nesting = 1, string category = "fastgit",
         string sid = "a", int? repo = 1, string thread = "main") =>
         JsonSerializer.Serialize(new { @event = "data", sid, thread, repo, nesting,
             category, key, value = value.ToString() }, Options);
@@ -145,10 +145,21 @@ public sealed class TraceAuditTests
         Assert.Equal(4, audit.ScopedListingOpens);
         Assert.Equal(3, audit.ListingRetryCandidates);
         Assert.Equal(5, audit.ListingsReused);
+        foreach (string field in new[] { "listings_reused", "listings_scoped_used" })
+        {
+            var duplicate = TraceAudit.Read([.. enter, Data("directory/listings_scoped_used", 1, 2, repo: null),
+                Data("directory/" + field, 0, 2, repo: null), Region("region_leave"), Exit()]);
+            Assert.Equal(2, duplicate.ExitCode);
+            Assert.Equal(0, duplicate.ListingsReused);
+        }
         Assert.Equal(1, TraceAudit.Read([.. enter, Data("directory/listings_scoped_used", 6, 2, repo: null),
             Region("region_leave"), Exit()]).ExitCode);
         Assert.Equal(1, TraceAudit.Read([.. enter, Region("region_leave"), Region("region_enter"),
             Data("directory/listings_scoped_used", 1, 2, repo: null), Region("region_leave"), Exit()]).ExitCode);
+        var missingTail = TraceAudit.Read([.. enter[..^1], Data("directory/listings_scoped_used", 1, 2, repo: null),
+            Region("region_leave"), Exit()]);
+        Assert.Equal(2, missingTail.ExitCode);
+        Assert.Equal(0, missingTail.Violations);
         Assert.Equal(2, TraceAudit.Read([.. enter, Data("directory/listings_scopes", 2, 2),
             Region("region_leave"), Exit()]).ExitCode);
     }
@@ -188,6 +199,60 @@ public sealed class TraceAuditTests
         Assert.Equal(9, result.TrackedHits);
         Assert.Equal(7, result.TrackedChecked);
         Assert.Equal(1, TraceAudit.Read([.. Start(), Data("rebuild_partial", 2), Exit()]).ExitCode);
+    }
+
+    [Fact]
+    public void SupplementsCountStagedEntriesSeparatelyFromBorrowedHits()
+    {
+        var result = TraceAudit.Read([
+            .. Start(), Data("rebuild_partial", 1), Region("region_enter", "index", "preload", null),
+            Data("tracked/fscache", 10, 2), Data("tracked/hits", 9, 2), Data("tracked/checked", 10, 2),
+            Region("region_enter", "fastgit", "tracked-publish", null, 2),
+            .. Start("b"), Data("rebuild_partial", 1, sid: "b"), Data("tracked/hits", 4, sid: "b"),
+            Data("tracked/checked", 0, sid: "b"), Data("tracked/supplement", 0, sid: "b"), Exit("b"),
+            Region("region_leave", "fastgit", "tracked-publish", null, 2),
+            Data("tracked/git_us", 2, 2, repo: null), Data("tracked/fastgit_client_us", 1, 2, repo: null),
+            Data("tracked/supplement", 6, 2), Region("region_leave", "index", "preload", null), Exit(),
+            .. Start(), Data("rebuild_partial", 1), Data("tracked/hits", 1), Data("tracked/checked", 2), Exit()
+        ]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(3, result.RebuildPartials);
+        Assert.Equal(2, result.SupplementBatches);
+        Assert.Equal(6, result.SupplementEntries);
+        Assert.Equal(0, result.StagedEntries);
+        Assert.Equal(14, result.TrackedHits);
+        Assert.Equal(12, result.TrackedChecked);
+    }
+
+    [Fact]
+    public void SupplementsRequireTheirOwnPartialChecksAndFitOneMapping()
+    {
+        const int max = 64 * 1024 * 1024 / 20;
+        string[] marker = [.. Start(), Data("tracked/hits", 0), Data("tracked/checked", max),
+            Data("rebuild_partial", 1)];
+        string[] batch = [Data("tracked/hits", 1), Data("tracked/checked", 2)];
+        string entry = Data("tracked/supplement", 2);
+        Assert.Equal(0, TraceAudit.Read([.. marker, Data("tracked/hits", 1), Data("tracked/checked", max),
+            Data("tracked/supplement", max), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. marker, Data("tracked/hits", 1), Data("tracked/checked", max + 1),
+            Data("tracked/supplement", max + 1), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. marker, .. batch, Data("tracked/supplement", 3), Exit()]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. marker, .. batch, entry,
+            Data("tracked/revoked_bytes", 8), Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. marker, entry, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), .. batch, entry, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. marker, .. batch, entry, entry, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. marker, .. batch, .. batch, entry, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. marker, .. batch, Data("tracked/supplement", 2, repo: 2), Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. marker, .. batch, Data("tracked/supplement", 2, thread: "worker"), Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. marker, .. batch, Data("tracked/supplement", 2, 2), Exit()]).ExitCode);
+        var missing = TraceAudit.Read([.. marker, Region("region_enter", "index", "preload", null),
+            Data("tracked/hits", 1, 2), Data("tracked/checked", 2, 2),
+            Region("region_leave", "index", "preload", null), Region("region_enter", "index", "preload", null),
+            Data("tracked/supplement", 2, 2), Region("region_leave", "index", "preload", null), Exit()]);
+        Assert.Equal(2, missing.ExitCode);
+        Assert.Equal(0, missing.SupplementBatches);
+        Assert.Equal(0, missing.Covered);
     }
 
     [Fact]
@@ -480,6 +545,195 @@ public sealed class TraceAuditTests
         Assert.Equal(expected, audit.ExitCode);
     }
 
+    private static string[] WatchCounters(string? replace = null, int value = 0,
+        long? prefetchRechecked = null, long? listingsRechecked = null)
+    {
+        string Item(string key, int count, int? repo = null) =>
+            Data("directory/" + key, replace == key ? value : count, 2, repo: repo);
+        string[] Rechecks(string source, long? count) => count is long n
+            ? [Data("directory/" + source + "_rechecked", n, 2, repo: null)] : [];
+        return [
+            Item("prefetch_attempted", 5000, 1), Item("prefetched", 4900, 1),
+            Item("prefetch_scopes", 8), Item("prefetch_scoped_used", 40),
+            Item("prefetch_covered", 4500), Item("prefetch_skipped", 120), Item("prefetch_accepted", 4600),
+            Item("prefetch_expired", 5001), Item("prefetch_invalidated", 4),
+            Item("prefetch_stage", 2), Item("prefetch_subscopes", 6), .. Rechecks("prefetch", prefetchRechecked),
+            Item("prefetch_unused", 400),
+            Item("reused", 0), Item("checks", 0), Item("listings_scoped_used", 1),
+            Item("listings_covered", 4000), Item("listings_expired", 5001),
+            Item("listings_invalidated", 2), Item("listings_subscopes", 3), .. Rechecks("listings", listingsRechecked),
+            Item("listings_reused", 2)
+        ];
+    }
+
+    private static string[] WatchStart() => [.. Start(), .. WatchWalk()];
+
+    private static string[] WatchWalk() => [
+        Region("region_enter"), Data("directory/listings_available", 4096, 2, repo: null),
+        Data("directory/listings_scopes", 4, 2, repo: null), .. Prefetch(1024, 0),
+        Data("directory/listings_prefetch_retry", 4096, 2, repo: null), .. Prefetch(4096)
+    ];
+
+    [Fact]
+    public void WatchReportsCoverBothPassesAndKeepRepeatedExpirationsSeparate()
+    {
+        var audit = TraceAudit.Read([
+            .. WatchStart(), .. WatchCounters(), Region("region_leave"), Exit(),
+            .. Start(), Data("rebuild_bypass", 1), Region("region_enter"), .. Prefetch(4096),
+            Data("directory/prefetch_attempted", 50, 2), Data("directory/prefetched", 42, 2),
+            Data("directory/prefetch_scopes", 1, 2, repo: null), Data("directory/prefetch_unused", 4, 2, repo: null),
+            Region("region_leave"), Exit()
+        ]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(2, audit.Covered);
+        Assert.Equal(3, audit.PrefetchPlans);
+        Assert.Equal(1, audit.PrefetchWalks);
+        Assert.Equal(5000, audit.PrefetchAttempted);
+        Assert.Equal(4900, audit.Prefetched);
+        Assert.Equal(400, audit.PrefetchUnused);
+        Assert.Equal(4500, audit.PrefetchCovered);
+        Assert.Equal(120, audit.PrefetchSkipped);
+        Assert.Equal(4600, audit.PrefetchAccepted);
+        Assert.Equal(5001, audit.PrefetchExpired);
+        Assert.Equal(8, audit.PrefetchScopes);
+        Assert.Equal(4, audit.PrefetchInvalidated);
+        Assert.Equal(6, audit.PrefetchSubscopes);
+        Assert.Equal(1, audit.PrefetchAcceptFirst);
+        Assert.Equal(0, audit.PrefetchReadFirst + audit.PrefetchBorrowFirst);
+        Assert.Equal(1, audit.ListingWalks);
+        Assert.Equal(4000, audit.ListingsCovered);
+        Assert.Equal(5001, audit.ListingsExpired);
+        Assert.Equal(2, audit.ListingInvalidated);
+        Assert.Equal(3, audit.ListingSubscopes);
+        Assert.Null(audit.PrefetchRechecked);
+        Assert.Null(audit.ListingsRechecked);
+        Assert.Equal(0, audit.DirectoryHits + audit.DirectoryReused);
+    }
+
+    [Fact]
+    public void PolicyRechecksAreOptionalForEachSourceAndCanExceedDistinctPages()
+    {
+        string end = Region("region_leave");
+        var zero = TraceAudit.Read([.. WatchStart(), .. WatchCounters(listingsRechecked: 0), end, Exit()]);
+        Assert.Equal(0, zero.ExitCode);
+        Assert.Null(zero.PrefetchRechecked);
+        Assert.Equal(0L, zero.ListingsRechecked);
+        // Trace2 retains the raw count even when it exceeds the activity field.
+        const long large = (long)int.MaxValue + 1;
+        var audit = TraceAudit.Read([
+            .. WatchStart(), .. WatchCounters(prefetchRechecked: large), end,
+            .. WatchWalk(), .. WatchCounters(prefetchRechecked: 8, listingsRechecked: 12), end, Exit(),
+            .. WatchStart(), .. WatchCounters(listingsRechecked: 9000), end, Exit()
+        ]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(large + 8, audit.PrefetchRechecked);
+        Assert.Equal(9012L, audit.ListingsRechecked);
+        Assert.Equal(3 * 5001, audit.ListingsExpired);
+        Assert.Equal(3 * 5001, audit.PrefetchExpired);
+        Assert.Equal(3, audit.PrefetchAcceptFirst);
+    }
+
+    [Theory]
+    [InlineData("prefetch", 11)]
+    [InlineData("listings", 19)]
+    public void RechecksBelongImmediatelyAfterTheirOwnWatchReport(string source, int next)
+    {
+        string[] counts = WatchCounters();
+        string[] head = [.. WatchStart(), .. counts[..next]];
+        string[] tail = [.. counts[next..], Region("region_leave"), Exit()];
+        string key = "directory/" + source + "_rechecked";
+        string count = Data(key, 1, 2, repo: null);
+        string probe = Data("directory/" + source + "_child_probes", 24, 2, repo: null);
+        var measured = TraceAudit.Read([.. head, count, probe, .. tail]);
+        Assert.Equal(0, measured.ExitCode);
+        Assert.Equal(24L, source == "prefetch" ? measured.PrefetchChildProbes : measured.ListingsChildProbes);
+        Assert.Null(source == "prefetch" ? measured.ListingsChildProbes : measured.PrefetchChildProbes);
+        Assert.Equal(2, TraceAudit.Read([.. head, probe, .. tail]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. head, count, probe, probe, .. tail]).ExitCode);
+        Assert.Equal(0, TraceAudit.Read([.. head, Data("tracked/hits", 0, thread: "worker"), count,
+            Data("tracked/checked", 1, thread: "worker"), .. tail]).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. head, Data(key, -1, 2, repo: null), .. tail]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. head, Data(key, 1, 2), .. tail]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. head, count, count, .. tail]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. head, Data("other", 0, 2), count, .. tail]).ExitCode);
+        var split = TraceAudit.Read([.. WatchStart(), .. counts, Region("region_leave"),
+            Region("region_enter"), count, Region("region_leave"), Exit()]);
+        Assert.Equal(2, split.ExitCode);
+        Assert.Null(split.PrefetchRechecked);
+        Assert.Null(split.ListingsRechecked);
+    }
+
+    [Theory]
+    [InlineData("prefetch_covered", 5121)]
+    [InlineData("prefetch_skipped", 121)]
+    [InlineData("prefetched", 5001)]
+    [InlineData("prefetch_accepted", 4901)]
+    [InlineData("prefetch_accepted", 4499)]
+    [InlineData("prefetch_unused", 4901)]
+    [InlineData("prefetch_scoped_used", 4501)]
+    [InlineData("prefetch_invalidated", 9)]
+    [InlineData("prefetch_subscopes", 9)]
+    [InlineData("prefetch_subscopes", 0)]
+    [InlineData("prefetch_stage", 0)]
+    [InlineData("prefetch_stage", 3)]
+    [InlineData("prefetch_stage", 4)]
+    [InlineData("listings_covered", 4097)]
+    [InlineData("listings_invalidated", 5)]
+    [InlineData("listings_subscopes", 5)]
+    [InlineData("listings_subscopes", 0)]
+    [InlineData("listings_expired", -1)]
+    public void ImpossibleWatchTotalsAreContradictions(string field, int n)
+    {
+        var audit = TraceAudit.Read([.. WatchStart(), .. WatchCounters(field, n), Region("region_leave"), Exit()]);
+        Assert.Equal(1, audit.ExitCode);
+        Assert.Equal(0, audit.Incomplete);
+    }
+
+    [Theory]
+    [InlineData(0, 1, 0)]
+    [InlineData(1, 0, 200)]
+    [InlineData(3, 1, 0)]
+    public void ShallowTreeRejectionsNeedNoBranchWatchesOrExpiredOpens(int stage, int done, int skipped)
+    {
+        string Counter(string key, int n = 0) => Data("directory/prefetch_" + key, n, 2, repo: null);
+        var audit = TraceAudit.Read([
+            .. Start(), Data("rebuild_partial", 1), Region("region_enter"),
+            Region("region_enter", "fastgit", "directory-prefetch", nesting: 2),
+            Region("region_leave", "fastgit", "directory-prefetch", nesting: 2),
+            Data("directory/prefetch_attempted", done, 2), Data("directory/prefetched", done, 2),
+            Counter("scopes"), Counter("scoped_used"), Counter("covered"), Counter("skipped", skipped),
+            Counter("accepted", done), Counter("expired"), Counter("invalidated"), Counter("stage", stage),
+            Counter("subscopes"), Counter("rechecked", done * 5), Counter("unused", done),
+            Region("region_leave"), Exit()
+        ]);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(0, audit.PrefetchPlans);
+        Assert.Equal(1, audit.PrefetchWalks);
+        Assert.Equal(skipped, audit.PrefetchSkipped);
+        Assert.Equal(stage == 1 ? 1 : 0, audit.PrefetchReadFirst);
+        Assert.Equal(stage == 3 ? 1 : 0, audit.PrefetchBorrowFirst);
+        Assert.Equal(0, audit.PrefetchInvalidated);
+        Assert.Equal((long)done * 5, audit.PrefetchRechecked);
+    }
+
+    [Fact]
+    public void WatchReportsCannotBeSplitOrCompletedByAnotherWalk()
+    {
+        string[] counts = WatchCounters();
+        string[] end = [Region("region_leave"), Exit()];
+        for (int i = 0; i < counts.Length; i++)
+        {
+            // Each new group is optional as a whole, never piecemeal.
+            var audit = TraceAudit.Read([.. WatchStart(), .. counts[..i], .. counts[(i + 1)..], .. end]);
+            Assert.Equal(2, audit.ExitCode);
+            Assert.Equal(0, audit.PrefetchWalks + audit.ListingWalks);
+        }
+        Assert.Equal(2, TraceAudit.Read([.. WatchStart(), .. counts[..7],
+            Data("directory/prefetch_expired", 0, 2), .. counts[8..], .. end]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. WatchStart(), .. counts[..15], Region("region_leave"),
+            Region("region_enter"), .. counts[15..], .. end]).ExitCode);
+    }
+
     [Theory]
     [InlineData(0, 0, 0)]
     [InlineData(1, 0, 1)]
@@ -562,6 +816,25 @@ public sealed class TraceAuditTests
         ]);
         Assert.Equal(2, result.ExitCode);
         Assert.Equal(1, result.Malformed);
+        Assert.NotNull(result.FirstProblem);
+        Assert.DoesNotContain("private", result.FirstProblem);
+    }
+
+    [Fact]
+    public void DuplicateCountersAndInvalidSurrogatesDoNotMaskLaterEvidence()
+    {
+        const string duplicate = """
+            {"event":"data","sid":"a","thread":"main","nesting":2,"category":"fastgit","key":"directory/prefetch_stage","value":"99","\u0076alue":"0"}
+            """;
+        const string invalid = """{"event":"\ud800","sid":"private"}""";
+        var result = TraceAudit.Read([
+            .. Start(), Data("rebuild_partial", 1), duplicate, Exit(), invalid,
+            .. Start("b"), Data("tracked/hits", 1, sid: "b"), Data("tracked/checked", 2, sid: "b"), Exit("b")
+        ]);
+        Assert.Equal(2, result.ExitCode);
+        Assert.Equal(2, result.Malformed);
+        Assert.Equal(1, result.TrackedHits);
+        Assert.Equal(2, result.TrackedChecked);
         Assert.NotNull(result.FirstProblem);
         Assert.DoesNotContain("private", result.FirstProblem);
     }

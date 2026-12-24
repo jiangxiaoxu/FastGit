@@ -6,6 +6,97 @@ namespace FastGit;
 public sealed class LogCommandTests
 {
 	[Fact]
+	public void MonitoringSeparatesSecondaryFailuresFromSuccessfulHistoryAndPreservesWideTotals()
+	{
+		const string gap = """
+			{"kind":"gap","command":"watch","version":"0.5.36","gapDetail":"mixed sibling","boundaryDetail":"attributes",
+			 "invalidatedEntries":500000,"deleteStage":"link window","deleteFiles":4,"deletePending":0,
+			 "deleteReused":0,"deleteAttempts":2,"deleteRetainedBytes":4294967296,"deleteLookbackBytes":4000000000,
+			 "deleteReadBytes":9223372036854775807}
+			""";
+		const string recovered = """
+			{"kind":"invalidate","command":"watch","version":"0.5.36","invalidatedEntries":0,"deleteStage":"memory",
+			 "deleteFiles":4,"deletePending":1,"deleteReused":4,"deleteAttempts":0,"deleteRetainedBytes":1024,
+			 "deleteLookbackBytes":0,"deleteReadBytes":23}
+			""";
+		string[] lines =
+		[
+			gap, gap, recovered, gap.Replace("attributes", "sequence").Replace("500000", "4"),
+			recovered.Replace("\"deleteReused\":4", "\"deleteReused\":5"),
+			"""{"kind":"gap","command":"watch","version":"0.5.35","gapDetail":"mixed sibling","invalidatedEntries":800000}""",
+			"""{"kind":"gap","command":"watch","version":"0.5.36","boundaryDetail":"suffix","deleteStage":"verified","deleteFiles":99}"""
+		];
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		var groups = doc.RootElement.GetProperty("monitoring").EnumerateArray().ToArray();
+		Assert.Equal(4, groups.Length);
+		var failed = groups.Single(g => g.GetProperty("boundaryDetail").GetString() == "attributes");
+		Assert.Equal("mixed sibling", failed.GetProperty("gapDetail").GetString());
+		Assert.Equal("link window", failed.GetProperty("deleteStage").GetString());
+		Assert.Equal(2, failed.GetProperty("deleteSamples").GetInt32());
+		Assert.Equal(2, failed.GetProperty("largeGaps").GetInt32());
+		Assert.Equal(1000000, failed.GetProperty("invalidatedEntries").GetInt32());
+		Assert.Equal(8589934592L, failed.GetProperty("deleteRetainedBytes").GetInt64());
+		Assert.Equal(18446744073709551614m, failed.GetProperty("deleteReadBytes").GetDecimal());
+		Assert.Equal(0, failed.GetProperty("deleteReused").GetInt32());
+		var memory = groups.Single(g => g.GetProperty("kind").GetString() == "invalidate");
+		Assert.Equal(2, memory.GetProperty("events").GetInt32());
+		Assert.Equal(1, memory.GetProperty("deleteSamples").GetInt32());
+		Assert.Equal(4, memory.GetProperty("deleteReused").GetInt32());
+		Assert.Equal(0, memory.GetProperty("deleteAttempts").GetInt32());
+		Assert.Equal(23, memory.GetProperty("deleteReadBytes").GetInt32());
+		var incomplete = groups.Single(g => g.GetProperty("boundaryDetail").GetString() == "suffix");
+		Assert.Equal(0, incomplete.GetProperty("deleteSamples").GetInt32());
+		Assert.Equal(JsonValueKind.Null, incomplete.GetProperty("deleteFiles").ValueKind);
+		Assert.Equal(JsonValueKind.Null, incomplete.GetProperty("deleteReadBytes").ValueKind);
+		string text = ActivityReport.Format(lines, 100, false).Utf8;
+		Assert.Contains("(mixed sibling)  boundary attributes  delete link window", text);
+		Assert.Contains("files 4  pending 1  reused 4  attempts 0", text);
+		var log = LogCommand.Format([gap], LogFormat.Text).Utf8;
+		Assert.Contains("boundaryDetail=attributes", log);
+		Assert.Contains("deleteStage=link window", log);
+		Assert.Contains("deleteReadBytes=9223372036854775807", log);
+	}
+
+	[Fact]
+	public void LimitsNewLabelsAndCountersToTheirOwningEvents()
+	{
+		string[] lines =
+		[
+			"""{"kind":"gap","command":"watch","boundaryDetail":"private/file","deleteStage":"private","deleteReadBytes":"private"}""",
+			"""{"kind":"invalidate","command":"watch","boundaryDetail":"ancestry","deleteStage":"memory private","prefetchStage":"read"}""",
+			"""{"kind":"cache","command":"directory","reason":"cold fill","boundaryDetail":"capture","deleteStage":"verified","foregroundRejectReason":"capacity"}""",
+			"""{"kind":"rebuild","command":"watch","reason":"started","foregroundRejected":3,"foregroundRejectReason":"stale ticket"}""",
+			"""{"kind":"foreground","command":"status","prefetchStage":"private","foregroundOffers":22,"workerVerified":0}"""
+		];
+		foreach (var format in new[] { LogFormat.Json, LogFormat.JsonLines, LogFormat.Text })
+		{
+			var rendered = LogCommand.Format(lines, format).Utf8;
+			foreach (string field in new[] { "private", "deleteStage", "boundaryDetail", "deleteReadBytes",
+				"prefetchStage", "foregroundReject", "foregroundOffers", "workerVerified" })
+				Assert.DoesNotContain(field, rendered);
+		}
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		Assert.DoesNotContain("private", doc.RootElement.GetRawText());
+		Assert.Empty(doc.RootElement.GetProperty("monitoring").EnumerateArray());
+	}
+
+	[Fact]
+	public void FullStatsShowOnlyKnownSecondaryBoundaryDetails()
+	{
+		const string payload = """{"running":true,"pid":72,"lastGapDetail":"mixed sibling","lastBoundaryDetail":"sequence"}""";
+		static string Display(string json, params string[] options) =>
+			StatsDisplay.Format(["stats", .. options], Encoding.UTF8.GetBytes(json), null).Utf8;
+		Assert.Contains("Boundary detail", Display(payload, "--full"));
+		Assert.Contains("sequence", Display(payload, "--full", "--json"));
+		Assert.Contains("journal overrun", Display(payload.Replace("mixed sibling", "journal overrun"), "--full", "--json"));
+		Assert.DoesNotContain("sequence", Display(payload, "--json"));
+		string corrupt = payload.Replace("sequence", "unexpected/path").Replace("mixed sibling", "journal overrun: unexpected/path");
+		Assert.DoesNotContain("Boundary detail", Display(corrupt, "--full"));
+		Assert.DoesNotContain("unexpected/path", Display(corrupt, "--full"));
+		Assert.DoesNotContain("unexpected/path", Display(corrupt, "--full", "--json"));
+	}
+
+	[Fact]
 	public void ReadsUseBoundedLimitsInEitherOptionOrder()
 	{
 		Assert.Equal((LogFormat.Text, 20), LogCommand.Query([], report: false));
@@ -431,9 +522,52 @@ public sealed class LogCommandTests
 		Assert.Contains($"({detail})", text);
 		Assert.Contains("gapPhase=begin  clientPid=42  mixedParents=2", text);
 		Assert.Contains("usnStart=4294967296  usnEnd=4294967396", text);
+		foreach (var format in new[] { LogFormat.Json, LogFormat.JsonLines })
+			Assert.DoesNotContain("private", LogCommand.Format(lines, format).Utf8);
 		Assert.DoesNotContain("private", text);
 		Assert.DoesNotContain("mixedParents=-", text);
 		Assert.Null(ActivityEntry.SafeGapDetail(detail + ": private"));
+	}
+
+	[Fact]
+	public void JournalDiagnosticsNeverSubtractAcrossObservationsOrGenerations()
+	{
+		var gap = new ActivityEntry("gap", "watch", 0, GapReason.JournalDiscontinuity.Text())
+		{
+			GapDetail = "journal overrun", UsnStart = 7, UsnFirst = 4294967304, UsnEnd = 4294967304,
+			UsnCursorAgeMs = 4294967298, QueuedWorktreePaths = 0, QueuedIndexPaths = 3
+		};
+		string valid = JsonSerializer.Serialize(gap, ActivityJson.Default.ActivityEntry);
+		string[] rows =
+		[
+			valid,
+			valid.Replace("journal overrun", "journal changed"),
+			"""{"kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":0,"usnFirst":300}""",
+			"""{"kind":"gap","command":"watch","gapDetail":"journal overrun","usnFirst":300,"usnEnd":400}""",
+			"""{"kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":10,"usnFirst":1,"usnEnd":10}""",
+			"""{"kind":"gap","command":"watch","gapDetail":"journal overrun","usnStart":1,"usnFirst":9000000000,"usnEnd":1}""",
+			"""{"kind":"gap","command":"watch","usnCursorAgeMs":-1,"queuedIndexPaths":2147483648,"queuedWorktreePaths":"invalid"}""",
+			"""{"kind":"invalidate","command":"watch","usnFirst":20,"usnEnd":100,"usnCursorAgeMs":540,"queuedIndexPaths":40}"""
+		];
+		string text = LogCommand.Format(rows, LogFormat.Text).Utf8;
+		Assert.Contains("usnCursorAgeMs=4294967298  queuedWorktreePaths=0  queuedIndexPaths=3", text);
+		Assert.Contains("missingBytes=4294967297", text);
+		Assert.Single(text.Split('\n'), line => line.Contains("missingBytes="));
+		foreach (var format in new[] { LogFormat.Json, LogFormat.JsonLines, LogFormat.Text })
+		{
+			string rendered = LogCommand.Format(rows[6..], format).Utf8;
+			foreach (string field in new[] { "usnFirst", "usnEnd", "usnCursorAgeMs", "queuedIndexPaths", "queuedWorktreePaths" })
+				Assert.DoesNotContain(field, rendered);
+		}
+		using var doc = JsonDocument.Parse(ActivityReport.Format(rows, 100, true).Output);
+		var groups = doc.RootElement.GetProperty("monitoring").EnumerateArray().ToArray();
+		Assert.Equal(3, groups.Length);
+		var loss = groups.Single(g => g.GetProperty("usnMissingBytesMax").ValueKind == JsonValueKind.Number);
+		Assert.Equal(4294967297, loss.GetProperty("usnMissingBytesMax").GetInt64());
+		Assert.Equal(4294967298, loss.GetProperty("usnCursorAgeMsMax").GetInt64());
+		Assert.Equal(0, loss.GetProperty("queuedWorktreePathsMax").GetInt32());
+		Assert.Equal(3, loss.GetProperty("queuedIndexPathsMax").GetInt32());
+		Assert.Contains("missing bytes 4294967297  cursor age 4294967298 ms", ActivityReport.Format(rows, 100, false).Utf8);
 	}
 
 	[Fact]
@@ -486,6 +620,9 @@ public sealed class LogCommandTests
 		Assert.DoesNotContain("recoveredDeletes=-", result.Utf8);
 		using var doc = JsonDocument.Parse(LogCommand.Format(lines, LogFormat.Json).Output);
 		Assert.Equal(4, doc.RootElement.GetArrayLength());
+		Assert.Equal("delete history incomplete", doc.RootElement[0].GetProperty("gapDetail").GetString());
+		Assert.False(doc.RootElement[1].TryGetProperty("gapDetail", out _));
+		Assert.DoesNotContain("incomplete: private", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
 	}
 
 	[Fact]

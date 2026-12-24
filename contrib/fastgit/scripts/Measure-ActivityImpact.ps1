@@ -33,12 +33,37 @@ $directoryLabels = [ordered]@{
 		'nested','invalid','rebuild','unavailable','unsafe','unsupported'
 	pathspecKind = 'none','plain','literal','glob','icase','exclude','other'
 	prefetchDetail = 'changed','scoped change','watch error'
+	prefetchStage = 'read','accept','borrow'
 	listingsDetail = 'changed','scoped reuse','retry','scoped reuse and retry'
 }
 $directoryPhases = 'directoryWalk','directoryPrepare','directoryPrefetch','untrackedVerify',
 	'directoryHooks','directoryEncode','untrackedEncode'
 $directoryCounts = 'directoriesVisited','directoriesReused','listingsAvailable','listingsReused',
 	'untrackedVerified','untrackedEncoded','untrackedCopied','prefetchUnused'
+$prefetchCounts = 'prefetchCandidates','prefetchPlanned','prefetchAttempted','prefetched','prefetchAccepted',
+	'prefetchSkipped','prefetchExpired','prefetchCovered','prefetchScopes','prefetchInvalidated'
+$listingsCounts = 'listingsCovered','listingsScopes','listingsInvalidated','listingsExpired'
+$supplementCounts = 'foregroundOffers','foregroundBatches','foregroundRejected','foregroundVerified','workerVerified'
+$rejectReasons = 'capacity','transfer unavailable','no records','stale ticket','index unavailable',
+	'root changed','watch unavailable','invalid records','rebuild ended'
+$boundaryDetails = 'capture','scope','ancestry','attributes','sequence','exterior','parent','gone','live','root','suffix','time limit'
+$deleteStages = 'capture','memory','replay','missing','window','read','mismatch','parent','suffix','timeout','verified',
+	'link replay','link missing','link window','link mismatch','link read','link timeout','link identity','link verified'
+$deleteCounts = 'deleteFiles','deletePending','deleteReused','deleteAttempts'
+$deleteBytes = 'deleteRetainedBytes','deleteLookbackBytes','deleteReadBytes'
+$journalDetails = 'journal cursor unavailable','journal query failed','journal changed','journal overrun','journal cursor mismatch'
+$gapDetails = 'directory casing','root deletion','mixed deletion','mixed parent count','mixed candidate','mixed origin',
+	'mixed capture','mixed overlap','mixed staged','mixed sibling','mixed suffix','incomplete deletion','unmatched deletion',
+	'unverified ignored root','relist unavailable','NTFS unlink unavailable','transient unsupported ID','transient mixed edits',
+	'transient directory limit','transient deletion unconfirmed','transient input unavailable','transient history mismatch',
+	'transient history window','transient time limit','transient suffix changed','late link history','late link parent',
+	'late link identity','late link notifications','late write capture','late write history','late write identity',
+	'late write confirmation','late write time limit','parentless directory','parentless data change','parentless link change',
+	'unclassified parentless record','delete in Git metadata','delete history limit','delete file limit','delete parent limit',
+	'delete history time limit','delete history span limit','delete history incomplete','delete history window exhausted',
+	'delete history mismatch','delete history empty unlink','delete history parent changed','delete history directory rename',
+	'delete history changed','delete parent in scope','delete parent unavailable'
+$gapDetails += $journalDetails
 $foregroundCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat','limitedScans'
 $details = 'ready','index only','empty','directory only','stop','invalidate','superseded','root changed',
 	'worker timeout','owner timeout','launch','worker failed','no publication','validation','installation changed',
@@ -55,10 +80,33 @@ function Get-ActivityCounter($value) {
 	if ($value -is [long] -and $value -ge 0 -and $value -le [int]::MaxValue) { return $value }
 }
 
+# The new counters are emitted in sets. Never combine partial records to
+# manufacture a valid set or infer a zero from an older log.
+function Get-ActivityCounts($event, $fields, $bytes = @()) {
+	if ($null -eq $event[$fields[0]]) { return }
+	$counts = [ordered]@{}
+	foreach ($field in $fields) {
+		$value = Get-ActivityCounter $event[$field]
+		if ($null -eq $value) { return }
+		$counts[$field] = $value
+	}
+	foreach ($field in $bytes) {
+		$value = $event[$field]
+		if ($value -isnot [long] -or $value -lt 0) { return }
+		# Multiple valid byte counts can sum to more than Int64.MaxValue.
+		$counts[$field] = [decimal]$value
+	}
+	return $counts
+}
+
+function Add-ActivityTotals($bucket, $counts) {
+	foreach ($field in $counts.Keys) { $bucket[$field] += $counts[$field] }
+}
+
 function Get-ActivityTime($value) {
 	if ($value -is [long] -and $value -ge 0) { return [decimal]$value }
 	if ($value -is [double] -and $value -ge 0 -and $value -lt [long]::MaxValue) {
-		# ConvertFrom-Json reads fractional milliseconds as doubles. Casting
+		# The JSON reader returns fractional milliseconds as doubles. Casting
 		# directly to decimal exposes binary rounding noise in the JSON report.
 		$culture = [Globalization.CultureInfo]::InvariantCulture
 		return [decimal]::Parse($value.ToString('R', $culture), [Globalization.NumberStyles]::Float, $culture)
@@ -98,6 +146,29 @@ function Add-RebuildEvent($summary, $event, $id) {
 		$task[$reason] = $true
 		return
 	}
+	# Terminal counters are cumulative for one rebuild. A duplicate end is
+	# not another contribution, and two disagreeing ends have no winner.
+	$counts = Get-ActivityCounts $event $supplementCounts
+	if ($counts -and $counts.foregroundOffers -eq ($counts.foregroundBatches + $counts.foregroundRejected) -and
+		(!$counts.foregroundVerified -or $counts.foregroundBatches)) {
+		if ($task.supplement) {
+			foreach ($field in $supplementCounts) {
+				if ($task.supplement[$field] -ne $counts[$field]) { $conflict = $true }
+			}
+		} else { $task.supplement = $counts }
+	}
+	# A partial terminal record can still contradict the rejection count
+	# of a complete one. Compare it whichever record arrived first.
+	$rejected = Get-ActivityCounter $event.foregroundRejected
+	if ($null -ne $rejected) {
+		$task.rejected ??= $rejected
+		if ($task.rejected -ne $rejected) { $conflict = $true }
+	}
+	if ($rejected -gt 0) {
+		$reject = Get-ActivityLabel $event.foregroundRejectReason $rejectReasons
+		if ($reject -and $task.foregroundRejectReason -and $task.foregroundRejectReason -ne $reject) { $conflict = $true }
+		$task.foregroundRejectReason ??= $reject
+	}
 	$detail = Get-ActivityLabel $event.rebuildDetail $details
 	$elapsed = Get-ActivityTime $event.elapsedMs
 	if (($task.reason -and ($task.reason -ne $reason -or $conflict)) -or
@@ -106,6 +177,7 @@ function Add-RebuildEvent($summary, $event, $id) {
 		$task.reason = 'conflicting ends'
 		$task.rebuildDetail = $task.elapsedMs = $null
 		$task.workerExitCode = $task.ownerExitCode = $null
+		$task.supplement = $task.rejected = $task.foregroundRejectReason = $null
 	} else {
 		$task.reason = $reason
 		$task.rebuildDetail ??= $detail
@@ -125,10 +197,6 @@ function Add-ForegroundDirectory($group, $event, $sample) {
 	foreach ($field in 'directoryPrefix','directoryWritable','directoryUntracked') {
 		$labels[$field] = if ($event[$field] -is [bool]) { $event[$field] }
 	}
-	$key = $labels.Values -join '/'
-	$bucket = $group.foregroundDirectories[$key] ??= $labels + [ordered]@{
-		samples = 0; rows = [Collections.Generic.List[object]]::new()
-	}
 	$row = @{ elapsedMs = $sample.elapsedMs }
 	foreach ($phase in $directoryPhases) { $row["${phase}Ms"] = Get-ActivityTime $event["${phase}Ms"] }
 	foreach ($field in $directoryCounts) { $row[$field] = Get-ActivityCounter $event[$field] }
@@ -137,11 +205,94 @@ function Add-ForegroundDirectory($group, $event, $sample) {
 		$row.untrackedCopied = $null
 	}
 	$prefetched = Get-ActivityCounter $event.prefetched
+	$complete = $false
 	if ($null -ne $prefetched -and $null -ne $row.prefetchUnused -and $row.prefetchUnused -le $prefetched) {
 		$row.prefetchUsed = $prefetched - $row.prefetchUnused
+		$p = Get-ActivityCounts $event $prefetchCounts
+		$complete = $p -and $p.prefetchCandidates -ge $p.prefetchPlanned -and $p.prefetchPlanned -gt 0 -and
+			$p.prefetchPlanned -ge ($p.prefetchAttempted + $p.prefetchSkipped) -and
+			$p.prefetchAttempted -ge $prefetched -and $prefetched -ge $p.prefetchAccepted -and
+			$p.prefetchAccepted -ge $row.prefetchUsed -and $p.prefetchCovered -le $p.prefetchPlanned -and
+			$p.prefetchInvalidated -le $p.prefetchScopes
 	} else { $row.prefetchUnused = $null }
+	# A retry can skip reads after the first acceptance failed. A borrow
+	# can fail during an ignore check without expiring an open request.
+	if ($complete -and (
+		($labels.prefetchStage -eq 'read' -and !$p.prefetchSkipped) -or
+		($labels.prefetchStage -eq 'accept' -and $prefetched -eq $p.prefetchAccepted) -or
+		($labels.prefetchStage -eq 'borrow' -and ($p.prefetchSkipped -or $prefetched -ne $p.prefetchAccepted)))) {
+		$labels.prefetchStage = $null
+	}
+	$key = $labels.Values -join '/'
+	$bucket = $group.foregroundDirectories[$key] ??= $labels + [ordered]@{
+		samples = 0; prefetchSamples = 0; listingsSamples = 0; rows = [Collections.Generic.List[object]]::new()
+	}
+	if ($complete) {
+		$bucket.prefetchSamples++
+		Add-ActivityTotals $bucket $p
+		# Policy rechecks are optional and independent of watch failures.
+		$rechecked = Get-ActivityCounter $event.prefetchRechecked
+		if ($null -ne $rechecked) { $bucket.prefetchRechecked += $rechecked }
+	}
+	# A listing can be opened or refused more than once in one walk.
+	if ($row.listingsAvailable -gt 0 -and $null -ne $row.listingsReused) {
+		$l = Get-ActivityCounts $event $listingsCounts
+		if ($l -and $l.listingsCovered -le $row.listingsAvailable -and $l.listingsInvalidated -le $l.listingsScopes) {
+			$bucket.listingsSamples++
+			Add-ActivityTotals $bucket $l
+			$rechecked = Get-ActivityCounter $event.listingsRechecked
+			if ($null -ne $rechecked) { $bucket.listingsRechecked += $rechecked }
+		}
+	}
 	$bucket.rows.Add($row)
 	$bucket.samples++
+}
+
+function Add-MonitoringEvent($group, $event) {
+	$gap = $event.kind -eq 'gap'
+	$detail = $boundary = $age = $worktree = $index = $missing = $null
+	if ($gap) {
+		$detail = Get-ActivityLabel $event.gapDetail $gapDetails
+		$boundary = Get-ActivityLabel $event.boundaryDetail $boundaryDetails
+		if ($event.usnCursorAgeMs -is [long] -and $event.usnCursorAgeMs -ge 0) { $age = $event.usnCursorAgeMs }
+		$worktree = Get-ActivityCounter $event.queuedWorktreePaths
+		$index = Get-ActivityCounter $event.queuedIndexPaths
+		# Only a confirmed overrun relates these positions to the same
+		# journal. Never subtract cursors from separate observations.
+		if ($detail -eq 'journal overrun' -and $event.usnStart -is [long] -and
+			$event.usnFirst -is [long] -and $event.usnEnd -is [long] -and
+			$event.usnStart -ge 0 -and $event.usnStart -lt $event.usnFirst -and $event.usnFirst -le $event.usnEnd) {
+			$missing = $event.usnFirst - $event.usnStart
+		}
+	}
+	$stage = Get-ActivityLabel $event.deleteStage $deleteStages
+	$counts = Get-ActivityCounts $event $deleteCounts $deleteBytes
+	if ($counts -and $counts.deleteReused -gt $counts.deleteFiles) { $counts = $null }
+	if (!$boundary -and !$stage -and !$counts -and $detail -notin $journalDetails -and
+		$null -eq $age -and $null -eq $worktree -and $null -eq $index) { return }
+	$labels = [ordered]@{
+		version = $group.version; kind = $event.kind; gapDetail = $detail
+		boundaryDetail = $boundary; deleteStage = $stage
+	}
+	$key = $labels.Values -join '/'
+	$bucket = $group.monitoring[$key] ??= $labels + [ordered]@{
+		events = 0; invalidatedEntries = $null; largeGaps = 0; deleteSamples = 0
+	}
+	$bucket.events++
+	$entries = Get-ActivityCounter $event.invalidatedEntries
+	if ($null -ne $entries) { $bucket.invalidatedEntries += $entries }
+	if ($gap -and $entries -ge $LargeEntries) { $bucket.largeGaps++ }
+	$peaks = [ordered]@{
+		usnMissingBytesMax = $missing; usnCursorAgeMsMax = $age
+		queuedWorktreePathsMax = $worktree; queuedIndexPathsMax = $index
+	}
+	foreach ($field in $peaks.Keys) {
+		if ($null -eq $bucket[$field] -or $peaks[$field] -gt $bucket[$field]) { $bucket[$field] = $peaks[$field] }
+	}
+	if ($counts) {
+		$bucket.deleteSamples++
+		Add-ActivityTotals $bucket $counts
+	}
 }
 
 function Measure-ActivityTime($rows, $field) {
@@ -194,10 +345,13 @@ function Complete-ActivityGroup($group) {
 	$group.PSObject.Properties.Remove('lastStart')
 	$group.PSObject.Properties.Remove('stops')
 	$group.service = @($group.service.Values | ForEach-Object { [pscustomobject]$_ } | Sort-Object reason,serviceDetail)
+	$group.monitoring = @($group.monitoring.Values | ForEach-Object { [pscustomobject]$_ } |
+		Sort-Object @{ Expression = 'invalidatedEntries'; Descending = $true }, @{ Expression = 'events'; Descending = $true },
+			kind,gapDetail,boundaryDetail,deleteStage)
 	$group.foregroundDirectories = @(Complete-ActivityBuckets $group.foregroundDirectories $directoryPhases ($directoryCounts + 'prefetchUsed') |
 		Sort-Object @{ Expression = 'p95Ms'; Descending = $true }, @{ Expression = 'samples'; Descending = $true },
 			command,directoryFallback,pathspecKind,directoryQuery,directoryDisplay,directoryRestore,prefetchDetail,
-			listingsDetail,directoryPrefix,directoryWritable,directoryUntracked)
+			prefetchStage,listingsDetail,directoryPrefix,directoryWritable,directoryUntracked)
 	$buckets = @{}
 	foreach ($sample in $group.foreground) {
 		$task = $r.tasks[$sample.id]
@@ -252,22 +406,31 @@ function Complete-ActivityGroup($group) {
 			trigger = $task.trigger; reason = $reason; rebuildDetail = $task.rebuildDetail
 			triggerKind = $task.triggerKind; triggerPlan = $task.triggerPlan; triggerCommand = $task.triggerCommand
 			workerExitCode = $task.workerExitCode; ownerExitCode = $task.ownerExitCode
+			foregroundRejectReason = $task.foregroundRejectReason
 		}
 		$key = $labels.Values -join '/'
 		$b = $buckets[$key] ??= $labels + [ordered]@{
-			tasks = 0; rows = [Collections.Generic.List[object]]::new()
+			tasks = 0; supplementTasks = 0; rows = [Collections.Generic.List[object]]::new()
+		}
+		if ($task.supplement) {
+			$b.supplementTasks++
+			Add-ActivityTotals $b $task.supplement
 		}
 		$b.rows.Add($task)
 		$b.tasks++
 	}
 	$r.tasks = $r.tasks.Count
 	$r.outcomes = @(Complete-ActivityBuckets $buckets startup,queue,worker,validation,firstVerified progressBatches,handoffEntries |
-		Sort-Object trigger,reason,rebuildDetail,triggerKind,triggerPlan,triggerCommand,workerExitCode,ownerExitCode)
+		Sort-Object trigger,reason,rebuildDetail,triggerKind,triggerPlan,triggerCommand,workerExitCode,ownerExitCode,foregroundRejectReason)
 }
 
+# Use PowerShell's bundled JSON reader directly. ConvertFrom-Json keeps
+# only the last value of a repeated name, including escaped spellings.
+$reader = [Newtonsoft.Json.Linq.JsonLoadSettings]::new()
+$reader.DuplicatePropertyNameHandling = [Newtonsoft.Json.Linq.DuplicatePropertyNameHandling]::Error
 try {
 	foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $Path).FullName)) {
-		try { $e = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate }
+		try { $e = [Newtonsoft.Json.Linq.JObject]::Parse($line, $reader).ToObject([hashtable]) }
 		catch { $e = $null }
 		# No raw worktree identifiers may reach the report.
 		if ($e -isnot [System.Collections.IDictionary] -or
@@ -291,7 +454,7 @@ try {
 				nextFills = 0; nextSlowFills = 0; nextSlowGenerations = 0; unmatchedUsnNextSlowFills = 0
 				workerFills = 0; workerFillMs = 0D; slowWorkerFills = 0; foregroundEvents = 0; rebuildEvents = 0
 				foreground = [Collections.Generic.List[object]]::new()
-				foregroundDirectories = @{}; service = @{}
+				foregroundDirectories = @{}; service = @{}; monitoring = @{}
 				lastStart = 0; stops = [Collections.Generic.HashSet[long]]::new()
 				rebuilds = [ordered]@{
 					tasks = @{}; queued = 0; started = 0; completed = 0; failed = 0; cancelled = 0
@@ -316,11 +479,20 @@ try {
 			$runs.Remove($file)
 			$reason = Get-ActivityLabel $e.reason 'started','stopped'
 			if ($reason -and $e.command -is [string] -and $e.command -ceq 'watch') {
-				$detail = Get-ActivityLabel $e.serviceDetail 'cold start','start','stop','detached','retire','error'
+				$detail = Get-ActivityLabel $e.serviceDetail 'cold start','start','stop','detached','retire','error','temporary idle'
+				if ($reason -ne 'stopped' -and $detail -eq 'temporary idle') { $detail = $null }
 				$s = $g.service["$reason/$detail"] ??= [ordered]@{
 					version = $g.version; reason = $reason; serviceDetail = $detail; events = 0
+					indexSamples = 0; indexEntriesMax = $null
 					ids = [Collections.Generic.List[long]]::new(); unlinked = 0
 					starts = [Collections.Generic.List[long]]::new(); earlierStartsWithoutStop = 0; killOnClose = 0
+				}
+				if ($detail -eq 'temporary idle') {
+					$entries = Get-ActivityCounter $e.indexEntries
+					if ($null -ne $entries) {
+						$s.indexSamples++
+						if ($null -eq $s.indexEntriesMax -or $entries -gt $s.indexEntriesMax) { $s.indexEntriesMax = $entries }
+					}
 				}
 				if ($reason -eq 'started' -and $id) { $s.ids.Add($id) }
 				if ($e.serviceId -is [long] -and $e.serviceId -gt 0) {
@@ -390,6 +562,10 @@ try {
 			$run.gen = $gen
 		}
 
+		if ($e.kind -eq 'invalidate' -or ($e.kind -eq 'gap' -and $e.command -is [string] -and
+			$e.command -cin 'watch','directory','publish','index','tracked')) {
+			Add-MonitoringEvent $g $e
+		}
 		if ($e.kind -eq 'gap') {
 			$g.gaps++
 			$reason = $e.gap ?? $e.reason
@@ -399,10 +575,10 @@ try {
 				$run.gap = $true
 				if ($usn) { $run.usn = $true }
 			}
-			$entries = $e.invalidatedEntries
-			$views = $e.droppedViews
-			$hasEntries = $entries -is [long] -and $entries -ge 0
-			$hasViews = $views -is [long] -and $views -ge 0
+			$entries = Get-ActivityCounter $e.invalidatedEntries
+			$views = Get-ActivityCounter $e.droppedViews
+			$hasEntries = $null -ne $entries
+			$hasViews = $null -ne $views
 			if ($hasEntries) { $g.invalidatedEntries += $entries }
 			if ($hasViews) { $g.droppedViews += $views }
 			if (!$hasEntries -or !$hasViews) { $g.unknownLossGaps++ }
@@ -438,6 +614,6 @@ try {
 
 [ordered]@{
 	slowMs = $SlowMs; largeEntries = $LargeEntries; skippedLines = $skipped
-	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. For samples >=10 s, longDirectory counts those where walk and prefetch took at least half the elapsed time. LongPreload counts those where preload lstat calls reached at least half the number of index entries. LongBoth counts their overlap. Reused requires tracked hits or a directory hit. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. Counts sum recorded values only. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
+	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. For samples >=10 s, longDirectory counts those where walk and prefetch took at least half the elapsed time. LongPreload counts those where preload lstat calls reached at least half the number of index entries. LongBoth counts their overlap. Reused requires tracked hits or a directory hit. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. PrefetchStage is the first observed refusal. PrefetchSamples, listingsSamples, supplementTasks and deleteSamples count complete sets of counters. ForegroundRejectReason is the last rejection per task. Monitoring covers boundary, delete and journal diagnostics. Its maxima are independent. Missing bytes require a confirmed journal overrun. Queued paths count collected notifications before verification. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
 	groups = @($groups.Values | Sort-Object -Property @{ Expression = 'nextSlowFills'; Descending = $true }, file, version)
 } | ConvertTo-Json -Depth 8

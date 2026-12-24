@@ -9,7 +9,14 @@ internal sealed record EventReason(string Kind, string Command, string Reason,
 	string? GapDetail, int Events);
 
 internal sealed record ServiceEvent(string Version, string Reason, string? ServiceDetail,
-	int Events, int WithRebuildId, int Unlinked, int EarlierStartsWithoutStop, int KillOnClose);
+	int Events, int WithRebuildId, int Unlinked, int EarlierStartsWithoutStop, int KillOnClose,
+	int IndexSamples, long? IndexEntriesMax);
+
+internal sealed record MonitoringGroup(string Version, string Kind, string? GapDetail, string? BoundaryDetail,
+	string? DeleteStage, int Events, long? InvalidatedEntries, int LargeGaps, int DeleteSamples,
+	long? DeleteFiles, long? DeletePending, long? DeleteReused, long? DeleteAttempts,
+	decimal? DeleteRetainedBytes, decimal? DeleteLookbackBytes, decimal? DeleteReadBytes,
+	long? UsnMissingBytesMax, long? UsnCursorAgeMsMax, long? QueuedWorktreePathsMax, long? QueuedIndexPathsMax);
 
 internal sealed partial class ActivityReport(int limit)
 {
@@ -20,7 +27,7 @@ internal sealed partial class ActivityReport(int limit)
 	public string[] Versions => versions.Order(StringComparer.Ordinal).ToArray();
 	public bool MixedVersions => versions.Count > 1;
 	private sealed record ServiceRow(string Version, string Reason, string? Detail, long Id,
-		long? Run, bool KillOnClose);
+		long? Run, bool KillOnClose, long? IndexEntries);
 	private readonly List<ServiceRow> service = [];
 	private readonly Dictionary<string, long> latestStart = [];
 	private readonly HashSet<(string, long)> stops = [];
@@ -28,7 +35,8 @@ internal sealed partial class ActivityReport(int limit)
 		.Select(g => new ServiceEvent(g.Key.Version, g.Key.Reason, g.Key.Detail, g.Count(),
 			g.Count(e => e.Id > 0), g.Count(e => e.Id > 0 && !jobs.ContainsKey((e.Version, e.Id))),
 			g.Count(e => e.Reason == "started" && e.Run is { } run && run != latestStart[e.Version] &&
-				!stops.Contains((e.Version, run))), g.Count(e => e.KillOnClose)))
+				!stops.Contains((e.Version, run))), g.Count(e => e.KillOnClose),
+			g.Count(e => e.IndexEntries != null), g.Max(e => e.IndexEntries)))
 		.OrderBy(e => e.Version, StringComparer.Ordinal)
 		.ThenBy(e => e.Reason, StringComparer.Ordinal)
 		.ThenBy(e => e.ServiceDetail, StringComparer.Ordinal).ToArray();
@@ -54,6 +62,31 @@ internal sealed partial class ActivityReport(int limit)
 		.ThenBy(r => r.Command, StringComparer.Ordinal)
 		.ThenBy(r => r.Reason, StringComparer.Ordinal)
 		.ThenBy(r => r.GapDetail, StringComparer.Ordinal).ToArray();
+
+	private sealed record MonitoringRow(string Version, string Kind, string? GapDetail,
+		string? BoundaryDetail, string? DeleteStage, long? InvalidatedEntries, LogCommand.DeleteCounts? Deletes,
+		long? MissingBytes, long? CursorAge, long? Worktree, long? Index);
+	private readonly List<MonitoringRow> monitoring = [];
+	public MonitoringGroup[] Monitoring => monitoring.GroupBy(e =>
+		(e.Version, e.Kind, e.GapDetail, e.BoundaryDetail, e.DeleteStage))
+		.Select(g =>
+		{
+			var k = g.Key;
+			int measured = g.Count(e => e.Deletes != null);
+			return new MonitoringGroup(k.Version, k.Kind, k.GapDetail, k.BoundaryDetail, k.DeleteStage,
+				g.Count(), Total(g.Select(e => e.InvalidatedEntries)),
+				g.Count(e => e.Kind == "gap" && e.InvalidatedEntries >= 500000), measured,
+				Total(g.Select(e => e.Deletes?.Files)), Total(g.Select(e => e.Deletes?.Pending)),
+				Total(g.Select(e => e.Deletes?.Reused)), Total(g.Select(e => e.Deletes?.Attempts)),
+				measured == 0 ? null : g.Sum(e => (decimal?)e.Deletes?.RetainedBytes),
+				measured == 0 ? null : g.Sum(e => (decimal?)e.Deletes?.LookbackBytes),
+				measured == 0 ? null : g.Sum(e => (decimal?)e.Deletes?.ReadBytes),
+				g.Max(e => e.MissingBytes), g.Max(e => e.CursorAge), g.Max(e => e.Worktree), g.Max(e => e.Index));
+		})
+		.OrderByDescending(e => e.InvalidatedEntries)
+		.ThenBy(e => e.Version, StringComparer.Ordinal).ThenBy(e => e.Kind, StringComparer.Ordinal)
+		.ThenBy(e => e.GapDetail, StringComparer.Ordinal).ThenBy(e => e.BoundaryDetail, StringComparer.Ordinal)
+		.ThenBy(e => e.DeleteStage, StringComparer.Ordinal).ToArray();
 
 	// Up to 1000 positive Int64 deltas can exceed Int64 in a damaged log.
 	public decimal QueueDrops { get; private set; }
@@ -102,15 +135,18 @@ internal sealed partial class ActivityReport(int limit)
 			{
 				// The newest service may still be active. Pair earlier starts
 				// with stops anywhere in the window, independent of PID reuse.
+				string? detail = ActivityEntry.SafeServiceDetail(Text(entry, "serviceDetail"));
+				if (detail == "temporary idle" && reason != "stopped") detail = null;
 				long? run = LogCommand.Counter(entry, "serviceId");
 				if (run.HasValue)
 				{
 					if (reason == "started") latestStart[version] = run.Value;
 					else stops.Add((version, run.Value));
 				}
-				service.Add(new(version, reason, ActivityEntry.SafeServiceDetail(Text(entry, "serviceDetail")),
+				service.Add(new(version, reason, detail,
 					reason == "started" ? LogCommand.Counter(entry, "rebuildId") ?? 0 : 0, run,
-					reason == "started" && Text(entry, "jobObject") == "kill on close"));
+					reason == "started" && Text(entry, "jobObject") == "kill on close",
+					reason == "stopped" && detail == "temporary idle" ? LogCommand.Counter(entry, "indexEntries") : null));
 			}
 		}
 		else if (kind is "lock" or "invalidate" or "reject" or "bypass" ||
@@ -121,6 +157,20 @@ internal sealed partial class ActivityReport(int limit)
 			string reason = ActivityEntry.SafeReason(
 				(kind == "gap" ? Text(entry, "gap") : null) ?? Text(entry, "reason")) ?? "unknown";
 			string? detail = kind == "gap" ? ActivityEntry.SafeGapDetail(Text(entry, "gapDetail")) : null;
+			if (kind is "gap" or "invalidate")
+			{
+				string? boundary = kind == "gap" ? ActivityEntry.SafeBoundaryDetail(Text(entry, "boundaryDetail")) : null;
+				string? stage = ActivityEntry.SafeDeleteStage(Text(entry, "deleteStage"));
+				var deletes = LogCommand.ReadDeletes(entry);
+				long? age = kind == "gap" ? LogCommand.Counter(entry, "usnCursorAgeMs") : null;
+				long? worktree = kind == "gap" ? LogCommand.Counter(entry, "queuedWorktreePaths") : null;
+				long? index = kind == "gap" ? LogCommand.Counter(entry, "queuedIndexPaths") : null;
+				if (boundary != null || stage != null || deletes != null || age != null || worktree != null ||
+					index != null || detail?.StartsWith("journal ", StringComparison.Ordinal) == true)
+					monitoring.Add(new(version, kind, detail, boundary, stage,
+						LogCommand.Counter(entry, "invalidatedEntries"), deletes,
+						LogCommand.MissingBytes(entry, detail), age, worktree, index));
+			}
 			var key = (kind, name, reason, detail);
 			events.TryGetValue(key, out var prior);
 			events[key] = new(kind, name, reason, detail, (prior?.Events ?? 0) + 1);
@@ -242,7 +292,8 @@ internal sealed partial class ActivityReport(int limit)
 					(e.ServiceDetail == null ? "" : $" ({e.ServiceDetail})") + VersionLabel(e.Version) +
 					(e.WithRebuildId == 0 ? "" : $"   no matching rebuild {e.Unlinked}/{e.WithRebuildId}") +
 					(e.EarlierStartsWithoutStop == 0 ? "" : $"   earlier starts without stop {e.EarlierStartsWithoutStop}") +
-					(e.KillOnClose == 0 ? "" : $"   kill-on-close job {e.KillOnClose}"));
+					(e.KillOnClose == 0 ? "" : $"   kill-on-close job {e.KillOnClose}") +
+					(e.IndexSamples == 0 ? "" : $"   max index entries {e.IndexEntriesMax} (n={e.IndexSamples})"));
 		}
 		AddRebuildSummary(lines);
 		if (events.Count > 0)
@@ -262,6 +313,7 @@ internal sealed partial class ActivityReport(int limit)
 			foreach (var r in EventReasons)
 				lines.Add($"{r.Events,6}  {r.Kind,-10}  {r.Command,-15}  {r.Reason}" +
 					(r.GapDetail == null ? "" : $" ({r.GapDetail})"));
+			AddMonitoringSummary(lines);
 		}
 		if (StatusScans > 0)
 		{
@@ -284,4 +336,29 @@ internal sealed partial class ActivityReport(int limit)
 	}
 
 	private string VersionLabel(string version) => MixedVersions ? $"  [{version}]" : "";
+
+	private void AddMonitoringSummary(List<string> lines)
+	{
+		if (monitoring.Count == 0) return;
+		lines.Add("Monitoring details (totals and independent maxima by stage)");
+		foreach (var g in Monitoring)
+		{
+			lines.Add($"{g.Events,6}  {g.Kind}" + (g.GapDetail == null ? "" : $" ({g.GapDetail})") +
+				(g.BoundaryDetail == null ? "" : $"  boundary {g.BoundaryDetail}") +
+				(g.DeleteStage == null ? "" : $"  delete {g.DeleteStage}") + VersionLabel(g.Version) +
+				(g.InvalidatedEntries == null ? "" : $"  invalidated {g.InvalidatedEntries}") +
+				(g.LargeGaps == 0 ? "" : $"  gaps >=500000 entries {g.LargeGaps}"));
+			if (g.UsnMissingBytesMax != null || g.UsnCursorAgeMsMax != null ||
+				g.QueuedWorktreePathsMax != null || g.QueuedIndexPathsMax != null)
+				lines.Add("        Max" +
+					(g.UsnMissingBytesMax == null ? "" : $"  missing bytes {g.UsnMissingBytesMax}") +
+					(g.UsnCursorAgeMsMax == null ? "" : $"  cursor age {g.UsnCursorAgeMsMax} ms") +
+					(g.QueuedWorktreePathsMax == null ? "" : $"  queued worktree {g.QueuedWorktreePathsMax}") +
+					(g.QueuedIndexPathsMax == null ? "" : $"  queued index {g.QueuedIndexPathsMax}"));
+			if (g.DeleteSamples == 0) continue;
+			lines.Add($"        Delete history (n={g.DeleteSamples})  files {g.DeleteFiles}  pending {g.DeletePending}" +
+				$"  reused {g.DeleteReused}  attempts {g.DeleteAttempts}");
+			lines.Add($"        Bytes  retained {g.DeleteRetainedBytes}  lookback {g.DeleteLookbackBytes}  read {g.DeleteReadBytes}");
+		}
+	}
 }

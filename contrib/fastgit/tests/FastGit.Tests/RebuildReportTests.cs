@@ -7,6 +7,144 @@ public sealed class RebuildReportTests
 	private static JsonDocument Report(string[] lines) =>
 		JsonDocument.Parse(ActivityReport.Format(lines, lines.Length, true).Output);
 
+	private const string Contributions = """
+		{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":5,"indexEntries":10,
+		 "foregroundOffers":4,"foregroundBatches":2,"foregroundRejected":2,"foregroundRejectReason":"stale ticket",
+		 "foregroundVerified":9,"workerVerified":8}
+		""";
+
+	[Fact]
+	public void ReportsCumulativeContributionsOncePerTaskWithTheLastRejection()
+	{
+		string[] lines =
+		[
+			Contributions, Contributions, Contributions.Replace("completed", "started"),
+			Contributions.Replace(":5,", ":6,").Replace("stale ticket", "capacity"),
+			"""{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":7}""",
+			"""
+			{"kind":"rebuild","command":"watch","reason":"cancelled","rebuildId":8,
+			 "foregroundOffers":0,"foregroundBatches":0,"foregroundRejected":0,"foregroundRejectReason":"capacity",
+			 "foregroundVerified":0,"workerVerified":0}
+			"""
+		];
+		using var doc = Report(lines);
+		var rebuilds = doc.RootElement.GetProperty("rebuilds");
+		Assert.Equal(4, rebuilds.GetProperty("tasks").GetInt32());
+		var groups = rebuilds.GetProperty("outcomes").EnumerateArray().ToArray();
+		Assert.Equal(4, groups.Length);
+		Assert.Equal(3, groups.Sum(g => g.GetProperty("supplementTasks").GetInt32()));
+		var stale = groups.Single(g => g.GetProperty("foregroundRejectReason").GetString() == "stale ticket");
+		Assert.Equal(4, stale.GetProperty("foregroundOffers").GetInt32());
+		Assert.Equal(2, stale.GetProperty("foregroundBatches").GetInt32());
+		Assert.Equal(2, stale.GetProperty("foregroundRejected").GetInt32());
+		Assert.Equal(9, stale.GetProperty("foregroundVerified").GetInt32());
+		Assert.Equal(8, stale.GetProperty("workerVerified").GetInt32());
+		var cancelled = groups.Single(g => g.GetProperty("reason").GetString() == "cancelled");
+		Assert.Equal(0, cancelled.GetProperty("workerVerified").GetInt32());
+		Assert.Equal(JsonValueKind.Null, cancelled.GetProperty("foregroundRejectReason").ValueKind);
+		var missing = groups.Single(g => g.GetProperty("supplementTasks").GetInt32() == 0);
+		Assert.Equal(JsonValueKind.Null, missing.GetProperty("workerVerified").ValueKind);
+		var text = ActivityReport.Format(lines, lines.Length, false).Utf8;
+		Assert.Contains("Cumulative verified (n=1)  worker 8  foreground 9", text);
+		Assert.Contains("Foreground offers 4  merged 2  rejected 2", text);
+		Assert.Contains("Last foreground rejection: stale ticket", text);
+		using var logs = JsonDocument.Parse(LogCommand.Format(lines, LogFormat.Json).Output);
+		Assert.Equal(9, logs.RootElement[0].GetProperty("foregroundVerified").GetInt32());
+		Assert.False(logs.RootElement[2].TryGetProperty("foregroundVerified", out _));
+		Assert.False(logs.RootElement[5].TryGetProperty("foregroundRejectReason", out _));
+	}
+
+	[Theory]
+	[InlineData("stale ticket", "capacity")]
+	[InlineData("Verified\":9", "Verified\":11")]
+	public void ConflictingContributionsCannotSelectAnArbitraryTerminalRecord(string from, string to)
+	{
+		using var doc = Report([Contributions, Contributions.Replace(from, to), Contributions]);
+		var rebuilds = doc.RootElement.GetProperty("rebuilds");
+		Assert.Equal(1, rebuilds.GetProperty("conflictingEnds").GetInt32());
+		var result = Assert.Single(rebuilds.GetProperty("outcomes").EnumerateArray());
+		Assert.Equal(0, result.GetProperty("supplementTasks").GetInt32());
+		Assert.Equal(JsonValueKind.Null, result.GetProperty("foregroundVerified").ValueKind);
+		Assert.Equal(JsonValueKind.Null, result.GetProperty("foregroundRejectReason").ValueKind);
+	}
+
+	[Fact]
+	public void APartialEndCannotAttachARejectionToAZeroCountInEitherOrder()
+	{
+		const string zero = """
+			{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":5,
+			 "foregroundOffers":0,"foregroundBatches":0,"foregroundRejected":0,
+			 "foregroundVerified":0,"workerVerified":0}
+			""";
+		const string partial = """
+			{"kind":"rebuild","command":"watch","reason":"completed","rebuildId":5,
+			 "foregroundRejected":1,"foregroundRejectReason":"capacity"}
+			""";
+		foreach (var rows in new[] { new[] { zero, partial }, new[] { partial, zero } })
+		{
+			using var doc = Report(rows);
+			var rebuilds = doc.RootElement.GetProperty("rebuilds");
+			Assert.Equal(1, rebuilds.GetProperty("conflictingEnds").GetInt32());
+			var result = Assert.Single(rebuilds.GetProperty("outcomes").EnumerateArray());
+			Assert.Equal(0, result.GetProperty("supplementTasks").GetInt32());
+			Assert.Equal(JsonValueKind.Null, result.GetProperty("foregroundRejectReason").ValueKind);
+			Assert.DoesNotContain("capacity", ActivityReport.Format(rows, 10, false).Utf8);
+		}
+		using var single = Report([partial]);
+		var outcome = Assert.Single(single.RootElement.GetProperty("rebuilds").GetProperty("outcomes").EnumerateArray());
+		Assert.Equal("capacity", outcome.GetProperty("foregroundRejectReason").GetString());
+		Assert.Equal(0, outcome.GetProperty("supplementTasks").GetInt32());
+	}
+
+	[Fact]
+	public void DiscardsUnbalancedContributionsWithoutInventingZeroesOrLosingValidLabels()
+	{
+		string[] lines =
+		[
+			Contributions.Replace("Offers\":4", "Offers\":3"),
+			Contributions.Replace(":5,", ":6,").Replace("Batches\":2", "Batches\":0")
+				.Replace("Rejected\":2", "Rejected\":4").Replace("stale ticket", "private/path")
+		];
+		using var doc = Report(lines);
+		var groups = doc.RootElement.GetProperty("rebuilds").GetProperty("outcomes").EnumerateArray().ToArray();
+		Assert.Equal(2, groups.Length);
+		Assert.All(groups, g => Assert.Equal(0, g.GetProperty("supplementTasks").GetInt32()));
+		Assert.Contains("stale ticket", doc.RootElement.GetRawText());
+		Assert.DoesNotContain("private", doc.RootElement.GetRawText());
+		foreach (var format in new[] { LogFormat.Json, LogFormat.JsonLines, LogFormat.Text })
+		{
+			var log = LogCommand.Format(lines, format).Utf8;
+			Assert.DoesNotContain("foregroundVerified", log);
+			Assert.DoesNotContain("private", log);
+		}
+	}
+
+	[Fact]
+	public void TemporaryIdleExitsDistinguishEmptyIndexesFromMissingMeasurements()
+	{
+		const string stop = """{"kind":"service","command":"watch","reason":"stopped","serviceDetail":"temporary idle",""";
+		string[] lines =
+		[
+			stop + """ "indexEntries":0}""", stop + """ "indexEntries":7}""",
+			stop + """ "indexEntries":-1}""", stop + """ "serviceId":3}""",
+			stop.Replace("stopped", "started") + """ "indexEntries":900}""",
+			stop.Replace("temporary idle", "stop") + """ "indexEntries":800}"""
+		];
+		using var doc = Report(lines);
+		var groups = doc.RootElement.GetProperty("service").EnumerateArray().ToArray();
+		var idle = groups.Single(g => g.GetProperty("serviceDetail").GetString() == "temporary idle");
+		Assert.Equal(4, idle.GetProperty("events").GetInt32());
+		Assert.Equal(2, idle.GetProperty("indexSamples").GetInt32());
+		Assert.Equal(7, idle.GetProperty("indexEntriesMax").GetInt32());
+		Assert.Equal(2, groups.Sum(g => g.GetProperty("indexSamples").GetInt32()));
+		Assert.Contains("stopped (temporary idle)   max index entries 7 (n=2)",
+			ActivityReport.Format(lines, 100, false).Utf8);
+		var text = LogCommand.Format(lines, LogFormat.Text).Utf8;
+		Assert.Contains("serviceDetail=temporary idle  indexEntries=0", text);
+		Assert.DoesNotContain("indexEntries=900", text);
+		Assert.DoesNotContain("indexEntries=800", text);
+	}
+
 	[Fact]
 	public void CountsLongQueriesPerRowAndKeepsMeasuredPreloadTimesSeparateFromEstimates()
 	{
