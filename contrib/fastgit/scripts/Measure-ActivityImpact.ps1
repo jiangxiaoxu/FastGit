@@ -48,7 +48,8 @@ $rejectReasons = 'capacity','transfer unavailable','no records','stale ticket','
 	'root changed','watch unavailable','invalid records','rebuild ended'
 $boundaryDetails = 'capture','scope','ancestry','attributes','sequence','exterior','parent','gone','live','root','suffix','time limit'
 $deleteStages = 'capture','memory','replay','missing','window','read','mismatch','parent','suffix','timeout','verified',
-	'link replay','link missing','link window','link mismatch','link read','link timeout','link identity','link verified'
+	'link replay','link missing','link window','link mismatch','link read','link timeout','link identity','link verified',
+	'index sampled','index named'
 $deleteCounts = 'deleteFiles','deletePending','deleteReused','deleteAttempts'
 $deleteBytes = 'deleteRetainedBytes','deleteLookbackBytes','deleteReadBytes'
 $journalDetails = 'journal cursor unavailable','journal query failed','journal changed','journal overrun','journal cursor mismatch'
@@ -64,7 +65,9 @@ $gapDetails = 'directory casing','root deletion','mixed deletion','mixed parent 
 	'delete history mismatch','delete history empty unlink','delete history parent changed','delete history directory rename',
 	'delete history changed','delete parent in scope','delete parent unavailable'
 $gapDetails += $journalDetails
-$foregroundCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat','limitedScans'
+$foregroundCounts = 'trackedHits','trackedChecked','preloadLstat','refreshLstat','limitedScans',
+	'trackedLateHits','directoryOpenWarnings'
+$maxNanosecondsMs = 18446744073709.552D
 $details = 'ready','index only','empty','directory only','stop','invalidate','superseded','root changed',
 	'worker timeout','owner timeout','launch','worker failed','no publication','validation','installation changed',
 	'index unavailable','ticket invalidated','error'
@@ -360,7 +363,7 @@ function Complete-ActivityGroup($group) {
 		$b = $buckets[$key] ??= [ordered]@{
 			version = $group.version; reason = $sample.reason; command = $sample.command; trigger = $trigger
 			samples = 0; slow = 0; over10s = 0; reused = 0; reuseSamples = 0; unlinked = 0
-			trackedSamples = 0; trackedReused = 0
+			trackedSamples = 0; trackedReused = 0; trackedLateSamples = 0; directoryWarningSamples = 0
 			directRoutes = 0; fsCacheRoutes = 0; mixedRoutes = 0
 			longDirectory = 0; longPreload = 0; longBoth = 0
 			rows = [Collections.Generic.List[object]]::new()
@@ -383,9 +386,11 @@ function Complete-ActivityGroup($group) {
 		if ($sample.reuseObserved) { $b.reuseSamples++ }
 		if ($null -ne $sample.trackedHits) { $b.trackedSamples++ }
 		if ($sample.trackedHits -gt 0) { $b.trackedReused++ }
+		if ($null -ne $sample.trackedLateHits) { $b.trackedLateSamples++ }
+		if ($sample.directoryOpenWarnings -gt 0) { $b.directoryWarningSamples++ }
 		if (!$task -and $sample.reason -in $linkedReasons) { $b.unlinked++ }
 	}
-	$group.foreground = @(Complete-ActivityBuckets $buckets cacheBegin,cachePublish,preload $foregroundCounts |
+	$group.foreground = @(Complete-ActivityBuckets $buckets cacheBegin,cachePublish,preload,mainThreadCpu,directoryWarning $foregroundCounts |
 		Sort-Object { $foregroundReasons.IndexOf($_.reason) },command,trigger)
 
 	$buckets = @{}
@@ -436,7 +441,7 @@ try {
 		if ($e -isnot [System.Collections.IDictionary] -or
 			$e.version -isnot [string] -or $e.version -notmatch '\A[0-9]{1,5}(\.[0-9]{1,5}){2}\z' -or
 			($e.Contains('file') -and ($e.file -isnot [string] -or $e.file -notmatch '\A[0-9a-fA-F]{8,64}\z')) -or
-			$e.kind -isnot [string] -or $e.kind -cnotin 'cache','gap','invalidate','reject','bypass','lock','foreground','rebuild','service') {
+			$e.kind -isnot [string] -or $e.kind -cnotin 'cache','gap','invalidate','reject','bypass','lock','foreground','rebuild','service','usn') {
 			$skipped++
 			$runs.Clear()
 			continue
@@ -467,6 +472,16 @@ try {
 		if ($e.queueDrops -is [long] -and $e.queueDrops -gt 0) {
 			$g.queueDrops += $e.queueDrops
 			$runs.Remove($file)
+		}
+		if ($e.kind -eq 'usn') {
+			# Helper state has no cache generation. Only queue loss or an
+			# unrecognized event breaks this worktree's sequence.
+			if ($e.command -isnot [string] -or $e.command -cne 'watch' -or $e.reason -isnot [string] -or
+				$e.reason -cnotin 'requesting','ready','denied','failed','proven') {
+				$skipped++
+				$runs.Remove($file)
+			}
+			continue
 		}
 		if ($e.sampleDrops -is [long] -and $e.sampleDrops -gt 0) {
 			$g.sampleDrops += $e.sampleDrops
@@ -530,6 +545,18 @@ try {
 			foreach ($field in $foregroundCounts) { $sample[$field] = Get-ActivityCounter $e[$field] }
 			if ($sample.limitedScans -eq 0) { $sample.limitedScans = $null }
 			if ($null -eq $sample.elapsedMs -or $sample.preloadMs -gt $sample.elapsedMs) { $sample.preloadMs = $null }
+			if ($sample.preloadRoute -notin 'direct','mixed' -or $null -eq $sample.trackedHits -or
+				$sample.trackedLateHits -gt $sample.trackedHits) { $sample.trackedLateHits = $null }
+			if ($sample.elapsedMs -ge 500) {
+				$cpu = Get-ActivityTime $e.mainThreadCpuMs
+				if ($cpu -le $maxNanosecondsMs) { $sample.mainThreadCpuMs = $cpu }
+			}
+			if ($sample.directoryOpenWarnings -gt 0 -and $null -ne $sample.elapsedMs) {
+				$warning = Get-ActivityTime $e.directoryWarningMs
+				if ($warning -le $maxNanosecondsMs -and $warning -le $sample.elapsedMs) {
+					$sample.directoryWarningMs = $warning
+				}
+			}
 			if ($sample.elapsedMs -ge 10000) {
 				# Older rows can lack preload timing or a classified directory query.
 				$entries = Get-ActivityCounter $e.indexEntries
@@ -625,6 +652,6 @@ try {
 
 [ordered]@{
 	slowMs = $SlowMs; largeEntries = $LargeEntries; skippedLines = $skipped
-	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. For samples >=10 s, longDirectory counts those where walk and prefetch took at least half the elapsed time. LongPreload counts those where preload lstat calls reached at least half the number of index entries. LongBoth counts their overlap. Reused requires tracked hits or a directory hit. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. PrefetchStage is the first observed refusal. PrefetchSamples, listingsSamples, supplementTasks and deleteSamples count complete sets of counters. ForegroundRejectReason is the last rejection per task. Monitoring covers boundary, delete and journal diagnostics. Its maxima are independent. Missing bytes require a confirmed journal overrun. Queued paths count collected notifications before verification. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
+	note = 'Next counts fills in generation N+1 after a gap in N within one daemon PID run, including worker fills. Foreground measures sampled Git time (slow >=500 ms), including cache calls. For samples >=10 s, longDirectory counts those where walk and prefetch took at least half the elapsed time. LongPreload counts those where preload lstat calls reached at least half the number of index entries. LongBoth counts their overlap. Reused requires tracked hits or a directory hit. Late hits are part of tracked hits. TrackedLateSamples includes zero-hit probes. DirectoryWarningSamples counts commands with warnings. CPU and warning times are separate measurements and can overlap other phases. ForegroundDirectories includes only classified foreground samples. Prepare includes prefetch and UNTR verify. Encode includes UNTR encode. Copied nodes are a subset of encoded nodes. Prefetch used and unused require paired counts. PrefetchStage is the first observed refusal. PrefetchSamples, listingsSamples, supplementTasks and deleteSamples count complete sets of counters. ForegroundRejectReason is the last rejection per task. Monitoring covers boundary, delete and journal diagnostics. Its maxima are independent. Missing bytes require a confirmed journal overrun. Queued paths count collected notifications before verification. Rebuild time excludes startup. FirstVerified includes queue time. Missing events describe this input only. A service may still be running. Logs cannot establish causation or hit rate.'
 	groups = @($groups.Values | Sort-Object -Property @{ Expression = 'nextSlowFills'; Descending = $true }, file, version)
 } | ConvertTo-Json -Depth 8

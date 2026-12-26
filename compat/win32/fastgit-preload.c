@@ -119,6 +119,8 @@ int fastgit_take_preload_fscache(struct index_state *istate, unsigned char token
 void fastgit_enable_diff_files(const struct rev_info *revs)
 {
 	fastgit_enable_preload(revs->repo);
+	if (fastgit_active)
+		fastgit_note_diff_pathspec(&revs->diffopt.pathspec);
 	/* setup_revisions() copies prune_data for preload unless --full-diff. */
 	if (fastgit_active && !revs->full_diff && !revs->ps_matched)
 		literal.revs = revs;

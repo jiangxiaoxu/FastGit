@@ -3083,10 +3083,16 @@ static int open_cached_dir(struct cached_dir *cdir,
 		cdir->fdir = opendir(c_path);
 	if (!cdir->fdir) {
 #ifdef WITH_FASTGIT
+		uint64_t warning_start;
+
 		if (dir->internal.fastgit)
 			untracked_read_failed(dir, cdir);
+		warning_start = fastgit_directory_warning_begin();
 #endif
 		warning_errno(_("could not open directory '%s'"), c_path);
+#ifdef WITH_FASTGIT
+		fastgit_directory_warning_end(warning_start);
+#endif
 	}
 	if (dir->untracked) {
 		if (cdir->untracked)

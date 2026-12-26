@@ -268,6 +268,63 @@ try {
 		throw 'Unexpected preload timing, route or scan counts.'
 	}
 
+	# Match RebuildReportTests on zero, missing, and inconsistent measurements.
+	# Only queue loss or invalid events break the gap sequence across USN state.
+	@'
+{"version":"0.5.38","kind":"foreground","command":"status","elapsedMs":1200,"trackedHits":4}
+{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":500,"mainThreadCpuMs":500.002,"directoryQuery":"status","directoryWalkMs":10,"directoryOpenWarnings":2,"directoryWarningMs":100.125,"preloadRoute":"direct","trackedHits":7,"trackedLateHits":3}
+{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":600,"mainThreadCpuMs":0,"directoryWalkMs":5,"directoryOpenWarnings":0,"directoryWarningMs":1,"preloadRoute":"mixed","trackedHits":0,"trackedLateHits":0}
+{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":500,"mainThreadCpuMs":"private","directoryOpenWarnings":1,"directoryWarningMs":0,"preloadRoute":"direct","trackedLateHits":1}
+{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":499.999,"mainThreadCpuMs":8,"directoryOpenWarnings":4,"directoryWarningMs":500,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":3}
+{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":20000000000000,"mainThreadCpuMs":18446744073710,"directoryOpenWarnings":3,"directoryWarningMs":18446744073710,"preloadRoute":"fscache","trackedHits":5,"trackedLateHits":5}
+{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":"private","mainThreadCpuMs":4,"directoryOpenWarnings":2147483648,"directoryWarningMs":2,"trackedLateHits":true}
+{"version":"0.5.39","kind":"foreground","command":"diff-files","pathspecItems":3,"pathspecKind":"literal","preloadRoute":"direct","trackedHits":0,"trackedLateHits":0}
+{"version":"0.5.39","kind":"cache","command":"tracked","elapsedMs":700,"mainThreadCpuMs":8,"directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":1,"pid":7,"generation":10}
+{"version":"0.5.39","kind":"gap","command":"watch","pid":7,"generation":10,"deleteStage":"index named"}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"requesting"}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"ready","sampleDrops":9,"generation":99}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"denied","pid":8}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"failed","detail":"private"}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"proven","deleteStage":"index sampled"}
+{"version":"0.5.39","kind":"cache","command":"tracked","reason":"cold fill","pid":7,"generation":11,"elapsedMs":12000}
+{"version":"0.5.39","kind":"invalidate","command":"watch","pid":7,"generation":11,"deleteStage":"index named"}
+{"version":"0.5.39","kind":"invalidate","command":"watch","pid":7,"generation":11,"deleteStage":"index sampled"}
+{"version":"0.5.39","kind":"gap","command":"watch","pid":7,"generation":11}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"proven","queueDrops":3}
+{"version":"0.5.39","kind":"cache","command":"tracked","reason":"cold fill","pid":7,"generation":12,"elapsedMs":12000}
+{"version":"0.5.39","kind":"gap","command":"watch","pid":7,"generation":12}
+{"version":"0.5.39","kind":"usn","command":"status","reason":"ready"}
+{"version":"0.5.39","kind":"usn","command":"watch","reason":"private"}
+{"version":"0.5.39","kind":"cache","command":"tracked","reason":"cold fill","pid":7,"generation":13,"elapsedMs":12000}
+'@ | Set-Content -LiteralPath $raw
+	$json = & $measure -Path $raw
+	$report = $json | ConvertFrom-Json
+	$old, $g = $report.groups | Sort-Object version
+	$legacy = $old.foreground[0]
+	$diff, $s = $g.foreground
+	if ($json -match 'private' -or $null -ne $legacy.trackedLateHits -or $null -ne $legacy.directoryOpenWarnings -or
+		$legacy.mainThreadCpu.timed -or $legacy.directoryWarning.timed -or $g.foreground.Count -ne 2 -or
+		$diff.command -ne 'diff-files' -or $diff.trackedLateSamples -ne 1 -or $diff.trackedLateHits -ne 0 -or
+		$g.foregroundDirectories.Count -ne 1 -or $g.foregroundDirectories[0].directoryWalk.maxMs -ne 10) {
+		throw 'Unexpected missing observations or extra directory query.'
+	}
+	if ($s.samples -ne 6 -or $s.trackedHits -ne 14 -or $s.trackedReused -ne 3 -or
+		$s.trackedLateHits -ne 3 -or $s.trackedLateSamples -ne 2 -or
+		$s.directoryOpenWarnings -ne 10 -or $s.directoryWarningSamples -ne 4 -or
+		$s.mainThreadCpu.timed -ne 2 -or $s.mainThreadCpu.medianMs -ne 250.001 -or $s.mainThreadCpu.p95Ms -ne 500.002 -or
+		$s.directoryWarning.timed -ne 2 -or $s.directoryWarning.medianMs -ne 50.0625 -or $s.directoryWarning.maxMs -ne 100.125) {
+		throw 'Unexpected late tracked hits, main thread CPU, or directory warnings.'
+	}
+	if ($report.skippedLines -ne 2 -or $g.missingIdentity -or $g.runs -ne 3 -or $g.queueDrops -ne 3 -or
+		$g.sampleDrops -or $g.nextFills -ne 1 -or $g.nextSlowFills -ne 1 -or $g.gaps -ne 3 -or $g.service.Count) {
+		throw 'USN helper events affected the wrong generation or drop counts.'
+	}
+	$stages = $g.monitoring | ForEach-Object { "$($_.kind)/$($_.deleteStage)" }
+	if ($stages.Count -ne 3 -or 'gap/index named' -notin $stages -or 'invalidate/index named' -notin $stages -or
+		'invalidate/index sampled' -notin $stages) {
+		throw 'Index history stages did not stay grouped by event kind.'
+	}
+
 	# Refused opens can repeat. A malformed subset must not erase the
 	# original prefetch pair, or be balanced against a second command.
 	@'

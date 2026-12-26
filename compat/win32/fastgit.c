@@ -44,6 +44,9 @@ struct fastgit_command_activity {
 	struct fastgit_fill directory;
 	uint64_t preload_ns;
 	int32_t preload_routes, limited_scans;
+	uint64_t main_thread_cpu_ns, directory_warning_ns;
+	int32_t directory_open_warnings, tracked_late_hits, diff_pathspec_items;
+	uint32_t diff_pathspec_flags;
 };
 
 typedef void (__cdecl *activity_fn)(const char *, const struct fastgit_command_activity *);
@@ -105,7 +108,9 @@ static int sample_requested;
 static struct fastgit_command_activity activity = {
 	.tracked_hits = -1, .tracked_checked = -1,
 	.preload_lstat = -1, .refresh_lstat = -1,
-	.directories_visited = -1, .directory_hit = -1
+	.directories_visited = -1, .directory_hit = -1,
+	.main_thread_cpu_ns = UINT64_MAX, .directory_warning_ns = UINT64_MAX,
+	.directory_open_warnings = -1, .tracked_late_hits = -1, .diff_pathspec_items = -1
 };
 
 /* The main thread already aggregates Git's counters, even without Trace2. */
@@ -121,6 +126,19 @@ void fastgit_note_tracked(unsigned int hits, unsigned int checked)
 {
 	add_activity_count(&activity.tracked_hits, hits);
 	add_activity_count(&activity.tracked_checked, checked);
+}
+
+void fastgit_note_late_hits(unsigned int hits)
+{
+	add_activity_count(&activity.tracked_late_hits, hits);
+}
+
+/* diff-files supplies the effective preload pathspec before the first
+ * cache request has installed the exit callback. Retain no patterns. */
+void fastgit_note_diff_pathspec(const struct pathspec *ps)
+{
+	activity.diff_pathspec_items = ps->nr;
+	activity.diff_pathspec_flags = fastgit_pathspec_flags(ps);
 }
 
 int fastgit_preload_reader(void)
@@ -160,9 +178,67 @@ void fastgit_note_directory(unsigned int visited, int restored, const struct fas
 	 * query description must belong to one walk. Keep the longest one. */
 	if (fill && fill->client_ns >= activity.directory.client_ns)
 		activity.directory = *fill;
+	if (fill && (fill->flags & FASTGIT_FILL_WALK) && activity.directory_open_warnings < 0)
+		activity.directory_open_warnings = 0;
 	add_activity_count(&activity.directories_visited, visited);
 	if (restored || visited)
 		activity.directory_hit = restored || activity.directory_hit == 1;
+}
+
+/* A rebuild bypass clears fastgit_active, but still reports its native
+ * walk. Preserve the caller's errors on each side of warning_errno(). */
+uint64_t fastgit_directory_warning_begin(void)
+{
+	DWORD error = GetLastError();
+	int saved_errno = errno;
+	uint64_t start = 0;
+
+	if (GetCurrentThreadId() == command_thread && fastgit_command_exit) {
+		if (activity.directory_open_warnings <= 0)
+			activity.directory_warning_ns = 0;
+		add_activity_count(&activity.directory_open_warnings, 1);
+		start = getnanotime();
+		if (!start)
+			activity.directory_warning_ns = UINT64_MAX;
+	}
+	errno = saved_errno;
+	SetLastError(error);
+	return start;
+}
+
+void fastgit_directory_warning_end(uint64_t start)
+{
+	DWORD error;
+	int saved_errno;
+	uint64_t end;
+
+	if (!start)
+		return;
+	error = GetLastError();
+	saved_errno = errno;
+	end = getnanotime();
+	if (end < start || end - start > UINT64_MAX - activity.directory_warning_ns)
+		activity.directory_warning_ns = UINT64_MAX;
+	else
+		activity.directory_warning_ns += end - start;
+	errno = saved_errno;
+	SetLastError(error);
+}
+
+/* Thread lifetime, including startup before wmain. This can exceed the
+ * command timer and excludes any work performed on other threads. */
+static uint64_t main_thread_cpu_ns(void)
+{
+	FILETIME created, exited, kernel, user;
+	uint64_t k, u;
+
+	if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+		return UINT64_MAX;
+	k = (uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime;
+	u = (uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime;
+	if (k > UINT64_MAX - u || k + u > UINT64_MAX / 100)
+		return UINT64_MAX;
+	return (k + u) * 100;
 }
 
 static void finish_activity(void)
@@ -170,7 +246,13 @@ static void finish_activity(void)
 	int saved_errno = errno;
 	DWORD error = GetLastError();
 
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 256);
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct fastgit_command_activity) == 288);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct fastgit_command_activity, main_thread_cpu_ns) == 256);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct fastgit_command_activity, directory_warning_ns) == 264);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct fastgit_command_activity, directory_open_warnings) == 272);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct fastgit_command_activity, tracked_late_hits) == 276);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct fastgit_command_activity, diff_pathspec_items) == 280);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct fastgit_command_activity, diff_pathspec_flags) == 284);
 	if (GetCurrentThreadId() != command_thread)
 		return;
 	fastgit_command_exit = NULL;
@@ -178,10 +260,15 @@ static void finish_activity(void)
 	fastgit_end_rechecks(1);
 	if (sample_requested || activity.elapsed_ns >= 500000000) {
 		activity_fn report = (activity_fn)(FARVOIDPROC)
-			GetProcAddress(command_client, "fastgit_command_activity_v4");
+			GetProcAddress(command_client, "fastgit_command_activity_v5");
 
-		if (report)
+		if (report) {
+			if (activity.elapsed_ns >= 500000000)
+				activity.main_thread_cpu_ns = main_thread_cpu_ns();
+			if (activity.directory_warning_ns > activity.elapsed_ns)
+				activity.directory_warning_ns = UINT64_MAX;
 			report(command_name, &activity);
+		}
 	}
 	errno = saved_errno;
 	SetLastError(error);

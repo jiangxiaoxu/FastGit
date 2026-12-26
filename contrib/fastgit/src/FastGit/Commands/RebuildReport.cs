@@ -8,8 +8,10 @@ internal sealed record ForegroundGroup(string Version, string Reason, string Com
 	int Samples, int Timed, decimal? MedianMs, decimal? P95Ms, decimal? MaxMs,
 	int Slow, int Over10s, int ReuseSamples, int Reused, int Unlinked,
 	int TrackedSamples, int TrackedReused, long? TrackedHits, long? TrackedChecked,
+	int TrackedLateSamples, long? TrackedLateHits, int DirectoryWarningSamples, long? DirectoryOpenWarnings,
 	long? PreloadLstat, long? RefreshLstat,
 	ActivityTiming CacheBegin, ActivityTiming CachePublish, ActivityTiming Preload,
+	ActivityTiming MainThreadCpu, ActivityTiming DirectoryWarning,
 	int DirectRoutes, int FsCacheRoutes, int MixedRoutes, long? LimitedScans,
 	int LongDirectory, int LongPreload, int LongBoth);
 
@@ -30,6 +32,7 @@ internal sealed partial class ActivityReport
 	private sealed record Sample(string Version, long Id, string Reason, string Command, string? Trigger,
 		decimal? Elapsed, bool? Reused, decimal? Begin, decimal? Publish,
 		long? Hits, long? Checked, long? Preload, long? Refresh,
+		long? LateHits, long? OpenWarnings, decimal? MainThreadCpu, decimal? DirectoryWarning,
 		decimal? PreloadTime, string? Route, long? LimitedScans, bool LongDirectory, bool LongPreload);
 
 	// Events can arrive out of order. Count a task once even when a stage
@@ -145,6 +148,8 @@ internal sealed partial class ActivityReport
 			samples.Add(new(version, id, reason, name, trigger, elapsed, reused,
 				LogCommand.Milliseconds(entry, "cacheBeginMs"), LogCommand.Milliseconds(entry, "cachePublishMs"),
 				hits, LogCommand.Counter(entry, "trackedChecked"), preload, LogCommand.Counter(entry, "refreshLstat"),
+				LogCommand.Counter(entry, "trackedLateHits"), LogCommand.Counter(entry, "directoryOpenWarnings"),
+				LogCommand.Milliseconds(entry, "mainThreadCpuMs"), LogCommand.Milliseconds(entry, "directoryWarningMs"),
 				LogCommand.Milliseconds(entry, "preloadMs"), ActivityEntry.SafePreloadRoute(Text(entry, "preloadRoute")),
 				LogCommand.Counter(entry, "limitedScans"), longDirectory, longPreload));
 			return;
@@ -208,8 +213,11 @@ internal sealed partial class ActivityReport
 				g.Count(s => s.Reused.HasValue), g.Count(s => s.Reused == true), unlinked,
 				g.Count(s => s.Hits.HasValue), g.Count(s => s.Hits > 0),
 				Total(g.Select(s => s.Hits)), Total(g.Select(s => s.Checked)),
+				g.Count(s => s.LateHits.HasValue), Total(g.Select(s => s.LateHits)),
+				g.Count(s => s.OpenWarnings > 0), Total(g.Select(s => s.OpenWarnings)),
 				Total(g.Select(s => s.Preload)), Total(g.Select(s => s.Refresh)),
 				Timing(g.Select(s => s.Begin)), Timing(g.Select(s => s.Publish)), Timing(g.Select(s => s.PreloadTime)),
+				Timing(g.Select(s => s.MainThreadCpu)), Timing(g.Select(s => s.DirectoryWarning)),
 				g.Count(s => s.Route == "direct"), g.Count(s => s.Route == "fscache"), g.Count(s => s.Route == "mixed"),
 				Total(g.Select(s => s.LimitedScans)), g.Count(s => s.LongDirectory), g.Count(s => s.LongPreload),
 				g.Count(s => s.LongDirectory && s.LongPreload));
@@ -294,6 +302,14 @@ internal sealed partial class ActivityReport
 				if (g.TrackedSamples > 0 || g.TrackedChecked != null)
 					lines.Add($"             Tracked reuse {g.TrackedReused}/{g.TrackedSamples} samples" +
 						$"   hits {g.TrackedHits?.ToString() ?? "-"}   checked {g.TrackedChecked?.ToString() ?? "-"}");
+				if (g.TrackedLateSamples > 0)
+					lines.Add($"             Late tracked hits {g.TrackedLateHits} (n={g.TrackedLateSamples})");
+				if (g.MainThreadCpu.Timed > 0)
+					lines.Add($"             Main thread CPU P95 {Ms(g.MainThreadCpu.P95Ms)} ms (n={g.MainThreadCpu.Timed})");
+				if (g.DirectoryOpenWarnings != null)
+					lines.Add($"             Directory open warnings {g.DirectoryOpenWarnings} in {g.DirectoryWarningSamples} samples" +
+						(g.DirectoryWarning.Timed == 0 ? "" :
+							$"   warning P95 {Ms(g.DirectoryWarning.P95Ms)} ms (n={g.DirectoryWarning.Timed})"));
 			}
 			AddDirectorySummary(lines);
 		}

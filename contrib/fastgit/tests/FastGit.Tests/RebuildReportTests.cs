@@ -196,6 +196,87 @@ public sealed class RebuildReportTests
 	}
 
 	[Fact]
+	public void CountsOnlyObservedLateHitsAndIndependentCpuAndWarningMeasurements()
+	{
+		// Keep the same measurements in the offline ActivityImpact regression.
+		string[] lines =
+		[
+			"""{"version":"0.5.38","kind":"foreground","command":"status","elapsedMs":1200,"trackedHits":4}""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":500,"mainThreadCpuMs":500.002,
+			 "directoryQuery":"status","directoryWalkMs":10,"directoryOpenWarnings":2,"directoryWarningMs":100.125,
+			 "preloadRoute":"direct","trackedHits":7,"trackedLateHits":3}
+			""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":600,"mainThreadCpuMs":0,
+			 "directoryWalkMs":5,"directoryOpenWarnings":0,"directoryWarningMs":1,
+			 "preloadRoute":"mixed","trackedHits":0,"trackedLateHits":0}
+			""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":500,"mainThreadCpuMs":"private",
+			 "directoryOpenWarnings":1,"directoryWarningMs":0,"preloadRoute":"direct","trackedLateHits":1}
+			""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":499.999,"mainThreadCpuMs":8,
+			 "directoryOpenWarnings":4,"directoryWarningMs":500,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":3}
+			""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":20000000000000,"mainThreadCpuMs":18446744073710,
+			 "directoryOpenWarnings":3,"directoryWarningMs":18446744073710,"preloadRoute":"fscache","trackedHits":5,"trackedLateHits":5}
+			""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":"private","mainThreadCpuMs":4,
+			 "directoryOpenWarnings":2147483648,"directoryWarningMs":2,"trackedLateHits":true}
+			""",
+			"""
+			{"version":"0.5.39","kind":"foreground","command":"diff-files","pathspecItems":3,"pathspecKind":"literal",
+			 "preloadRoute":"direct","trackedHits":0,"trackedLateHits":0}
+			""",
+			"""
+			{"version":"0.5.39","kind":"cache","command":"tracked","elapsedMs":700,"mainThreadCpuMs":8,
+			 "directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":1}
+			"""
+		];
+		using var doc = Report(lines);
+		var groups = doc.RootElement.GetProperty("foreground");
+		Assert.Equal(3, groups.GetArrayLength());
+		var diff = groups[0];
+		Assert.Equal("diff-files", diff.GetProperty("command").GetString());
+		Assert.Equal(0, diff.GetProperty("trackedLateHits").GetInt32());
+		Assert.Equal(1, diff.GetProperty("trackedLateSamples").GetInt32());
+		var directory = Assert.Single(doc.RootElement.GetProperty("foregroundDirectories").EnumerateArray());
+		Assert.Equal("status", directory.GetProperty("command").GetString());
+		Assert.Equal(10, directory.GetProperty("directoryWalk").GetProperty("maxMs").GetDecimal());
+		var old = groups[1];
+		Assert.Equal(JsonValueKind.Null, old.GetProperty("trackedLateHits").ValueKind);
+		Assert.Equal(JsonValueKind.Null, old.GetProperty("directoryOpenWarnings").ValueKind);
+		Assert.Equal(0, old.GetProperty("mainThreadCpu").GetProperty("timed").GetInt32());
+		Assert.Equal(0, old.GetProperty("directoryWarning").GetProperty("timed").GetInt32());
+		var group = groups[2];
+		Assert.Equal(6, group.GetProperty("samples").GetInt32());
+		Assert.Equal(14, group.GetProperty("trackedHits").GetInt32());
+		Assert.Equal(3, group.GetProperty("trackedReused").GetInt32());
+		Assert.Equal(3, group.GetProperty("trackedLateHits").GetInt32());
+		Assert.Equal(2, group.GetProperty("trackedLateSamples").GetInt32());
+		Assert.Equal(10, group.GetProperty("directoryOpenWarnings").GetInt32());
+		Assert.Equal(4, group.GetProperty("directoryWarningSamples").GetInt32());
+		var cpu = group.GetProperty("mainThreadCpu");
+		Assert.Equal(2, cpu.GetProperty("timed").GetInt32());
+		Assert.Equal(250.001m, cpu.GetProperty("medianMs").GetDecimal());
+		Assert.Equal(500.002m, cpu.GetProperty("p95Ms").GetDecimal());
+		var warning = group.GetProperty("directoryWarning");
+		Assert.Equal(2, warning.GetProperty("timed").GetInt32());
+		Assert.Equal(50.0625m, warning.GetProperty("medianMs").GetDecimal());
+		Assert.Equal(100.125m, warning.GetProperty("maxMs").GetDecimal());
+		var text = ActivityReport.Format(lines, lines.Length, false).Utf8;
+		Assert.DoesNotContain("private", text);
+		Assert.Contains("Late tracked hits 3 (n=2)", text);
+		Assert.Contains("Main thread CPU P95", text);
+		Assert.Contains("Directory open warnings 10 in 4 samples", text);
+		Assert.DoesNotContain("Main thread CPU", ActivityReport.Format([lines[0]], 1, false).Utf8);
+	}
+
+	[Fact]
 	public void GapKeepsTheInitiatingCommandWhenNoForegroundSampleArrives()
 	{
 		using var doc = Report([

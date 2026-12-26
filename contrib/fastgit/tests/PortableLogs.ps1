@@ -90,13 +90,78 @@ function Read-Service([string]$Tree = $repo, [switch]$Wait) {
 	Get-Stats $Tree -Wait:$Wait -Environment $common
 }
 
-function Stop-Services {
-	foreach ($tree in $repo, $linked) {
-		if (Test-Path -LiteralPath "$tree/.git") {
-			$stop = 'self', 'stop'
-			$null = Invoke-Program $Exe $stop $tree $common
+function Stop-Services([int]$LogPid = 0) {
+	$daemon = if ($LogPid) { [Diagnostics.Process]::GetProcessById($LogPid) }
+	try {
+		foreach ($tree in $repo, $linked) {
+			if (Test-Path -LiteralPath "$tree/.git") {
+				$null = Invoke-Program $Exe @('self', 'stop') $tree $common
+			}
+		}
+		if ($daemon -and !$daemon.WaitForExit(5000)) { throw 'Log writer did not stop' }
+	} finally { if ($daemon) { $daemon.Dispose() } }
+}
+
+function Assert-DirectoryWarning {
+	# dirent_opendir includes the trailing slash in its MAX_PATH - 2 check.
+	# Force Git to open the directory itself, without an FSCache prefetch.
+	$rootPath = [Path]::GetFullPath($repo)
+	$short = [Path]::GetFullPath("$repo/recovered")
+	$length = 257 - $rootPath.Length - 1
+	if ($length -notin 1..255 -or $short.Length -ge 257) {
+		Write-Host 'Skipping directory warning. The temporary path cannot fit the boundary name.'
+		return
+	}
+	$name = 'p' * $length
+	$long = [Path]::GetFullPath("$repo/$name")
+	if ([Path]::GetDirectoryName($long) -cne $rootPath -or
+		[Path]::GetDirectoryName($short) -cne $rootPath) {
+		throw 'Expected both directory names inside the test worktree'
+	}
+	[void][Directory]::CreateDirectory($long)
+	[File]::WriteAllText("$long/u", 'untracked')
+	$index = "$repo/.git/index"
+	$before = [File]::ReadAllBytes($index)
+	$cmd = @('-c', 'core.longpaths=false', '-c', 'core.fscache=false') + $status + '-uall'
+	foreach ($step in 'warning', 'recovery') {
+		$want = Invoke-Program $Git $cmd $repo $common
+		if (![Linq.Enumerable]::SequenceEqual($before, [File]::ReadAllBytes($index))) {
+			throw "Reference directory $step changed the index"
+		}
+		if ($step -eq 'warning') {
+			$warnings = [regex]::Matches($utf8.GetString($want.Stderr), "(?m)^warning: could not open directory '$name/': ")
+			if ($warnings.Count -ne 1) { throw 'Expected one directory open warning from Git' }
+		} elseif ($want.Stderr.Length -or !$utf8.GetString($want.Stdout).Contains("? recovered/u`0")) {
+			throw 'Git did not recover the untracked file after shortening the directory name'
+		}
+		$got = Invoke-Program $client $cmd $repo $common
+		Assert-ProgramEqual $got $want "directory $step"
+		if (![Linq.Enumerable]::SequenceEqual($before, [File]::ReadAllBytes($index))) {
+			throw "Directory $step changed the index"
+		}
+		if ($step -eq 'warning') {
+			$state = Read-Service -Wait
+			Assert-InitialRebuild $state ''
+			if (!$state.journal -or $state.directoryPublishes -or $state.directoryViews) {
+				throw "Expected a journal-backed rebuild without publishing the failed walk. $state"
+			}
+			# Keep the same stat settings and query key for the next read.
+			[Directory]::Move($long, $short)
 		}
 	}
+	Stop-Services $state.pid
+	$raw = [File]::ReadAllText($file)
+	$events = Read-Events @('--limit', '1000')
+	$sample = @($events | Where-Object {
+		$_.kind -eq 'foreground' -and $_.pid -eq $state.pid -and $_.reason -eq 'rebuild trigger'
+	})
+	if ($raw.Contains($name) -or $raw.Contains('could not open directory') -or
+		$sample.Count -ne 1 -or $sample[0].directoryFallback -ne 'rebuild' -or
+		$sample[0].directoryDisplay -ne 'all' -or $sample[0].directoryOpenWarnings -ne $warnings.Count -or
+		$sample[0].directoryWarningMs -lt 0 -or $sample[0].directoryWarningMs -gt $sample[0].elapsedMs) {
+		throw 'Expected the rebuild bypass to record only the warning count and duration'
+	}
+	Write-Host 'Verified one directory open warning, unchanged Git output and index, and successful recovery.'
 }
 
 function Assert-Status([hashtable]$Settings = $common,
@@ -233,6 +298,7 @@ $trace = "$sandbox/status.jsonl"
 $clients = @{}
 $triggers = @{}
 $owners = @{}
+$finished = $false
 try {
 	[void][Directory]::CreateDirectory($local)
 	[void][Directory]::CreateDirectory($repo)
@@ -302,11 +368,7 @@ try {
 	$linkedState = Assert-Status $common $linked
 	Assert-InitialRebuild $linkedState $trace
 	if ($linkedState.pid -eq $hot.pid) { throw 'The linked tree reused the main daemon PID' }
-	$daemon = [Diagnostics.Process]::GetProcessById($hot.pid)
-	try {
-		Stop-Services
-		if (!$daemon.WaitForExit(5000)) { throw 'Log writer did not stop' }
-	} finally { $daemon.Dispose() }
+	Stop-Services $hot.pid
 	# The native timeout is synchronous. No queued daemon event can
 	# overtake it in the --limit 1 check after the service has exited.
 	Assert-LockEvent
@@ -365,6 +427,8 @@ try {
 			$sample[0].command -ne 'status' -or $sample[0].triggerPid -ne $owner -or
 			$sample[0].directoryQuery -ne 'status' -or $sample[0].directoryFallback -ne 'rebuild' -or
 			$sample[0].directoryWalkMs -lt 0 -or $sample[0].directoryWalkMs -gt $sample[0].elapsedMs -or
+			$sample[0].directoryOpenWarnings -ne 0 -or $sample[0].PSObject.Properties['directoryWarningMs'] -or
+			$sample[0].PSObject.Properties['trackedLateHits'] -or
 			$sample[0].cacheBeginMs -gt $sample[0].elapsedMs -or $sample[0].cachePublishMs -ne 0 -or
 			$sample[0].directoriesVisited -ne $triggers[$generation]['directories-visited'] -or
 			$sample[0].PSObject.Properties['trackedHits'] -or $sample[0].PSObject.Properties['trackedChecked']) {
@@ -385,6 +449,9 @@ try {
 			$reused[0].rebuildId -ne $ids[$hot.generation] -or !$reused[0].directoryHit -or
 			$reused[0].directoryRestore -ne 'restored' -or $reused[0].directoryPrepareMs -lt 0 -or
 			$reused[0].PSObject.Properties['directoryWalkMs'] -or
+			$reused[0].PSObject.Properties['directoryOpenWarnings'] -or
+			$reused[0].PSObject.Properties['directoryWarningMs'] -or
+			$reused[0].PSObject.Properties['trackedLateHits'] -or
 			$reused[0].triggerPid -ne $owners[$hot.generation] -or
 			$reused[0].directoriesVisited -ne $values['directories-visited'] -or
 			($hot.journal -and ($reused[0].trackedHits -ne $values['tracked/hits'] -or
@@ -557,7 +624,10 @@ try {
 	}
 	if ($errors) { throw "Normal differences logged as errors: $errors" }
 	Assert-Report
+	if ($hot.journal) { Assert-DirectoryWarning }
+	else { Write-Host 'Skipping directory warning. A journal-backed rebuild is required.' }
+	$finished = $true
 	Write-Host 'Portable activity log tests passed.'
 } finally {
-	try { Stop-Services } finally { Remove-TestSandbox @() }
+	try { if (!$finished) { Stop-Services } } finally { Remove-TestSandbox @() }
 }

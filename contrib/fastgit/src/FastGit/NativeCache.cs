@@ -94,7 +94,7 @@ internal static unsafe partial class NativeClient
 
     // Called once at Git's normal exit, only for sampled or slow commands.
     // No pipe, file, JSON serialization or quota lock on this path.
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_command_activity_v4")]
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_command_activity_v5")]
     public static void CommandFinished(byte* command, CommandActivity* data)
     {
         if (activityName == null || command == null || data == null || rebuildWorker) return;

@@ -14,6 +14,9 @@ internal struct CommandActivity
     internal FillTiming Directory;
     internal ulong PreloadNs;
     internal int PreloadRoutes, LimitedScans;
+    internal ulong MainThreadCpuNs, DirectoryWarningNs;
+    internal int DirectoryOpenWarnings, TrackedLateHits, DiffPathspecItems;
+    internal FillQuery DiffPathspecFlags;
 }
 
 // The front end can leave before the daemon has even opened its pipe.
@@ -96,7 +99,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     internal static ForegroundSamples? Open(string name, bool create = false, Action<ActivityEntry>? log = null)
     {
         const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
-        string key = @"Local\" + name + ".samples-v4";
+        string key = @"Local\" + name + ".samples-v5";
         int size = HeaderBytes + Capacity * sizeof(Row);
         MemoryMappedFile? map = null;
         MemoryMappedViewAccessor? view = null;
@@ -205,7 +208,16 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             RebuildId = tag.Id > 0 ? tag.Id : null, TriggerPid = Count(tag.Owner) is > 0 ? tag.Owner : null,
             Trigger = (uint)tag.Trigger < Triggers.Length ? Triggers[tag.Trigger] : null,
             IndexEntries = Count(row.Entries), CacheBeginMs = Ms(data.BeginNs), CachePublishMs = Ms(data.PublishNs),
+            // CPU is measured from thread creation. Warning calls can span
+            // more than one walk, only the longest of which is retained.
+            MainThreadCpuMs = data.ElapsedNs >= ActivityEntry.SlowMs * 1_000_000UL &&
+                data.MainThreadCpuNs != ulong.MaxValue ? Ms(data.MainThreadCpuNs) : null,
+            DirectoryOpenWarnings = Count(data.DirectoryOpenWarnings),
+            DirectoryWarningMs = data.DirectoryOpenWarnings > 0 && data.DirectoryWarningNs != ulong.MaxValue &&
+                data.DirectoryWarningNs <= data.ElapsedNs ? Ms(data.DirectoryWarningNs) : null,
             TrackedHits = Count(data.TrackedHits), TrackedChecked = Count(data.TrackedChecked),
+            TrackedLateHits = data.PreloadRoutes is 1 or 3 && data.TrackedLateHits <= data.TrackedHits ?
+                Count(data.TrackedLateHits) : null,
             PreloadLstat = Count(data.PreloadLstat), RefreshLstat = Count(data.RefreshLstat),
             PreloadMs = data.PreloadLstat >= 0 && data.PreloadNs <= data.ElapsedNs ? Ms(data.PreloadNs) : null,
             PreloadRoute = data.PreloadRoutes switch { 1 => "direct", 2 => "fscache", 3 => "mixed", _ => null },
@@ -214,6 +226,11 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             DirectoryHit = data.DirectoryHit is 0 or 1 ? data.DirectoryHit == 1 : null
         };
         entry.DirectoryWork(data.Directory, data.ElapsedNs);
+        const FillQuery pathFlags = FillQuery.Exotic | FillQuery.Exclude | FillQuery.ICase |
+            FillQuery.Glob | FillQuery.Literal;
+        if (entry.Command == "diff-files" && data.Directory.Query == default &&
+            (data.DiffPathspecFlags & ~pathFlags) == 0)
+            entry.DescribePathspec(data.DiffPathspecItems, data.DiffPathspecFlags);
         return entry;
 
         static int? Count(int value) => value < 0 ? null : value;

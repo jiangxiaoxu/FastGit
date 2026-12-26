@@ -2042,6 +2042,23 @@ static int can_use_untracked_leaves(struct index_state *istate)
 	return 1;
 }
 
+unsigned int fastgit_pathspec_flags(const struct pathspec *ps)
+{
+	unsigned int query = 0;
+
+	if (ps->nr && !simple_pathspec(ps))
+		query |= FASTGIT_QUERY_EXOTIC;
+	if (ps->magic & PATHSPEC_EXCLUDE)
+		query |= FASTGIT_QUERY_EXCLUDE;
+	if (ps->magic & PATHSPEC_ICASE)
+		query |= FASTGIT_QUERY_ICASE;
+	if (ps->magic & PATHSPEC_GLOB || ps->has_wildcard)
+		query |= FASTGIT_QUERY_GLOB;
+	if (ps->magic & PATHSPEC_LITERAL)
+		query |= FASTGIT_QUERY_LITERAL;
+	return query;
+}
+
 static unsigned int describe_query(const struct dir_struct *dir, int len,
 				   const struct pathspec *ps)
 {
@@ -2061,17 +2078,7 @@ static unsigned int describe_query(const struct dir_struct *dir, int len,
 		query |= FASTGIT_QUERY_KILLED;
 	if (len)
 		query |= FASTGIT_QUERY_PREFIX;
-	if (ps->nr && !simple_pathspec(ps))
-		query |= FASTGIT_QUERY_EXOTIC;
-	if (ps->magic & PATHSPEC_EXCLUDE)
-		query |= FASTGIT_QUERY_EXCLUDE;
-	if (ps->magic & PATHSPEC_ICASE)
-		query |= FASTGIT_QUERY_ICASE;
-	if (ps->magic & PATHSPEC_GLOB || ps->has_wildcard)
-		query |= FASTGIT_QUERY_GLOB;
-	if (ps->magic & PATHSPEC_LITERAL)
-		query |= FASTGIT_QUERY_LITERAL;
-	return query;
+	return query | fastgit_pathspec_flags(ps);
 }
 
 static void finish_prepare(struct fastgit_directory *cache, uint64_t now)
