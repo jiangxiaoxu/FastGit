@@ -22,6 +22,7 @@
 #ifdef WITH_FASTGIT
 #include "compat/win32/fastgit.h"
 #include "compat/win32/fastgit-preload.h"
+#include "ewah/ewok.h"
 #include "trace.h"
 #endif
 
@@ -50,6 +51,7 @@ struct thread_data {
 	int t2_nr_lstat;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan, *borrowed;
+	struct bitmap *matches;
 	unsigned int borrowed_hits, workers;
 	struct fastgit_lookup lookup;
 	uint64_t verify_ns, finished;
@@ -133,6 +135,12 @@ static void *preload_thread(void *_data)
 			pthread_mutex_unlock(&pd->mutex);
 			last_nr = nr;
 		}
+#ifdef WITH_FASTGIT
+		if (p->matches) {
+			if (!bitmap_get(p->matches, cep - index->cache - 1))
+				continue;
+		} else
+#endif
 		if (!ce_path_match(index, ce, &p->pathspec, NULL))
 			continue;
 #ifdef WITH_FASTGIT
@@ -212,6 +220,7 @@ void preload_index(struct index_state *index,
 	unsigned int entries = index->cache_nr;
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan, *borrowed = NULL;
+	struct bitmap *matches = NULL;
 	struct fastgit_scan_budget budget = { 0 };
 	HANDLE reader = NULL;
 	unsigned int by_parent = 0;
@@ -231,7 +240,7 @@ void preload_index(struct index_state *index,
 	/* Even a serial foreground command can request a stat-only rebuild.
 	 * Never fall through to a second, unpublishable walk in the worker. */
 	scan = fastgit_begin_preload(index, pathspec, threads >= 2 || fastgit_rebuild_key,
-				     2 * THREAD_COST, &entries, &borrowed);
+				     2 * THREAD_COST, &entries, &borrowed, &matches);
 	if (fastgit_rebuild_key) {
 		if (!scan)
 			return;
@@ -278,6 +287,13 @@ void preload_index(struct index_state *index,
 						 MAX_PARALLEL, &budget, &threads);
 	if (scan)
 		trace2_data_intmax("fastgit", index->repo, "tracked/workers", threads);
+	if (matches) {
+		/* Keep the scope above for worker budgeting. The threads can
+		 * share this read-only bitmap until run_diff_files takes it. */
+		trace2_data_intmax("fastgit", index->repo, "pathspec/preload_literals",
+				   pathspec->nr);
+		pathspec = NULL;
+	}
 #endif
 	offset = 0;
 	if (threads > MAX_PARALLEL)
@@ -303,6 +319,7 @@ void preload_index(struct index_state *index,
 #ifdef WITH_FASTGIT
 		p->scan = scan;
 		p->borrowed = borrowed;
+		p->matches = matches;
 		p->workers = threads;
 #endif
 		if (pathspec)

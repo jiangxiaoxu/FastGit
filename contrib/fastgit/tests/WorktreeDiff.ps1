@@ -31,7 +31,7 @@ function Invoke-Native([string[]]$Command) {
 function Read-Checked([string[]]$Command, [int]$Exit = 0, $Output = $null,
 	[int]$Checked = -1, [int]$Matched = $count, $Before = $null,
 	[switch]$Optional, [switch]$Refresh, [switch]$LengthError, [switch]$Cached, [switch]$Hot,
-	[switch]$EmptyBaseline) {
+	[switch]$EmptyBaseline, [int]$LiteralCount = 0) {
 	$query = if ($Optional) { $Command } else { @('--no-optional-locks') + $Command }
 	$bytes = [File]::ReadAllBytes($index)
 	$time = [File]::GetLastWriteTimeUtc($index)
@@ -92,7 +92,7 @@ function Read-Checked([string[]]$Command, [int]$Exit = 0, $Output = $null,
 	}
 	if (!$after.running -or !$after.watching) { throw "No active worktree watch for $Command" }
 	if ($null -ne $bypass) {
-		Assert-RebuildTrace $trace
+		Assert-RebuildTrace $trace -LiteralCount $LiteralCount
 		# The first full scan belongs to the worker. Never accept a
 		# bypass for the second read or an expected incremental preload.
 		if ($Hot -or $EmptyBaseline -or ($Checked -ge 0 -and $Checked -lt $Matched) -or
@@ -127,9 +127,11 @@ function Read-Checked([string[]]$Command, [int]$Exit = 0, $Output = $null,
 }
 
 function Assert-Diff([string[]]$Command, [int]$Checked, [int]$Matched = $count,
-	[int]$Exit = 0, $Output = $null, [int]$FirstChecked = -1, [switch]$Cached, [switch]$EmptyBaseline) {
+	[int]$Exit = 0, $Output = $null, [int]$FirstChecked = -1, [switch]$Cached, [switch]$EmptyBaseline,
+	[int]$LiteralCount = 0) {
 	$before = if ($bundled) { Get-Stats }
-	$cold = Read-Checked $Command $Exit $Output $FirstChecked $Matched $before -Cached:$Cached -EmptyBaseline:$EmptyBaseline
+	$cold = Read-Checked $Command $Exit $Output $FirstChecked $Matched $before `
+		-Cached:$Cached -EmptyBaseline:$EmptyBaseline -LiteralCount $LiteralCount
 	if (!$bundled -or $Cached) { return }
 	$hot = Read-Checked $Command $Exit $Output $Checked $Matched $cold -Hot -EmptyBaseline:$EmptyBaseline
 	if ($cold.pid -ne $hot.pid -or $hot.overflows -ne $cold.overflows -or
@@ -240,7 +242,8 @@ function Test-WideDiff {
 			$expected = ($selected -join "`0") + "`0"
 			[Array]::Reverse($selected)
 			$literal = $selected | ForEach-Object { ':(literal)' + $_ }
-			Assert-Diff ($files + $literal) $selected.Count -Matched $selected.Count -Output $expected
+			Assert-Diff ($files + $literal) $selected.Count -Matched $selected.Count -Output $expected `
+				-LiteralCount $literal.Count
 			# A scoped request must not discard the other clean bits.
 			Assert-Diff $raw $paths.Count -FirstChecked $paths.Count
 		}

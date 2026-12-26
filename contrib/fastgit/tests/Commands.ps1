@@ -221,12 +221,13 @@ function Get-FastGitTraceValue([string]$Path, [string]$Key) {
 
 # The triggering preload may stage its own checks for the worker. It
 # cannot claim a hit, a publication or any work done by that process.
-function Assert-RebuildTrace([string]$Path) {
+function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
     $sid = $null
     $count = 0
     $unexpected = $null
     $tracked = @{}
     $recheck = @{}
+    $literals = @{}
     $budgetKeys = 'scan/requested_workers', 'scan/granted_workers', 'scan/contention'
     $budget = @()
     $candidates = $null
@@ -264,6 +265,14 @@ function Assert-RebuildTrace([string]$Path) {
               $event.key -cmatch '^directory/(reused_directory_lookups|inline_leaves)$' -or
               $event.key -cmatch '^directory/reopen_(root|walk|times|names|open_us|rules_us)$') -and
              [long]$event.value -ge 0)) { continue }
+        # A serial literal diff builds the bitmap and consumes it in diff-files.
+        if ($LiteralCount -gt 0 -and $event.key -cin 'pathspec/literals', 'pathspec/diff_literals') {
+            if ([string]$event.value -cne [string]$LiteralCount -or $literals.ContainsKey($event.key)) {
+                throw "Invalid literal pathspec count in $Path. Expected $LiteralCount once. $line"
+            }
+            $literals[$event.key] = $true
+            continue
+        }
         if ($event.key -cmatch '^tracked/recheck_(paths|lstat)$') {
             if ([long]$event.value -lt 0 -or $recheck.ContainsKey($Matches[1])) {
                 throw "Invalid gap recheck in $Path. $line"
@@ -287,6 +296,9 @@ function Assert-RebuildTrace([string]$Path) {
     if ($budget.Count) { throw "Incomplete scan budget in $Path. $budget" }
     if ($unexpected) { throw "Unexpected FastGit data during native fallback in $Path. $unexpected" }
     if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
+    if ($LiteralCount -gt 0 -and $literals.Count -ne 2) {
+        throw "Incomplete serial literal pathspec trace in $Path"
+    }
     if ($recheck.Count -and ($recheck.Count -ne 2 -or $recheck.paths -le 0)) {
         throw "Incomplete gap recheck in $Path"
     }

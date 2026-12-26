@@ -71,6 +71,8 @@ static struct cache_entry **direct_entries;
 static struct fastgit_listing *serial;
 static struct {
 	const struct rev_info *revs;
+	struct index_state *index;
+	struct cache_entry **entries;
 	struct bitmap *matches;
 	unsigned int nr;
 } literal;
@@ -211,10 +213,15 @@ struct bitmap *fastgit_take_diff_files_matches(const struct rev_info *revs)
 	if (revs != literal.revs)
 		return NULL;
 	matches = literal.matches;
-	if (!fastgit_direct_stat(istate) || literal.nr != istate->cache_nr) {
+	if (matches && (revs->full_diff || revs->ps_matched ||
+			literal.index != istate || literal.entries != istate->cache ||
+			literal.nr != istate->cache_nr || istate->sparse_index)) {
 		bitmap_free(matches);
 		matches = NULL;
 	}
+	if (matches)
+		trace2_data_intmax("fastgit", istate->repo, "pathspec/diff_literals",
+				   revs->diffopt.pathspec.nr);
 	memset(&literal, 0, sizeof(literal));
 	return matches;
 }
@@ -759,7 +766,8 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload, unsigned int minimum,
 					     unsigned int *pending,
-					     struct fastgit_listing **borrowed)
+					     struct fastgit_listing **borrowed,
+					     struct bitmap **native_matches)
 {
 	struct fastgit_listing *scan;
 	struct bitmap *matches = NULL;
@@ -789,6 +797,17 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 			direct = NULL;
 		return NULL;
 	}
+	/* A monitoring gap can disable the client during Begin. Membership
+	 * in this pathspec depends only on Git's in-memory index order. */
+	if (literal.revs && pathspec == &literal.revs->diffopt.pathspec &&
+	    pathspec->nr > 1 && fastgit_cache_enabled(istate) &&
+	    !repo_config_values(istate->repo)->apply_sparse_checkout &&
+	    !(istate->cache_changed & (CE_ENTRY_CHANGED | CE_ENTRY_ADDED | CE_ENTRY_REMOVED))) {
+		literal.index = istate;
+		literal.entries = istate->cache;
+		literal.nr = istate->cache_nr;
+		literal.matches = matches = fastgit_literal_matches(istate, pathspec);
+	}
 	if (!preload) {
 		/* Preserve Git's ordering and early exits when it would not
 		 * have started any preload workers. */
@@ -816,14 +835,11 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 		scan = NULL;
 	}
 	if (!scan) {
+		if (preload)
+			*native_matches = matches;
 		if (use_fscache && !fastgit_rebuild_key)
 			preloaded.native_entries = istate->cache;
 		return NULL;
-	}
-	if (literal.revs && pathspec == &literal.revs->diffopt.pathspec &&
-	    fastgit_direct_stat(istate)) {
-		literal.nr = istate->cache_nr;
-		literal.matches = matches = fastgit_literal_matches(istate, pathspec);
 	}
 	if (!preload)
 		return NULL;

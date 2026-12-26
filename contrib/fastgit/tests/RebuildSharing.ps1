@@ -26,13 +26,60 @@ function Assert-Index([string]$Step) {
 	}
 }
 
-function Read-Tree([string]$Step, [string[]]$Command) {
+function Assert-LiteralSubset([string]$Trace) {
+	# A path-limited preview cannot use a whole-tree worker budget, issue
+	# a handoff or supplement, or claim work for the other 1,022 entries.
+	$expected = @{
+		'rebuild_partial' = 1
+		'pathspec/literals' = 2
+		'pathspec/preload_literals' = 2
+		'pathspec/diff_literals' = 2
+		'preload/sum_lstat' = 2
+		'tracked/hits' = 0
+		'tracked/checked' = 2
+	}
+	$sid = $null
+	$begins = 0
+	$commands = 0
+	foreach ($line in [File]::ReadLines($Trace)) {
+		if (!$sid) { $sid = ($line | ConvertFrom-Json).sid }
+		if (!$line.Contains('"cmd_name"') -and !$line.Contains('"fastgit"') -and
+			!$line.Contains('preload/sum_lstat')) { continue }
+		$event = $line | ConvertFrom-Json
+		if ($event.sid -cne $sid) { continue }
+		if ($event.event -ceq 'cmd_name') {
+			if ($event.name -cne 'diff-files') { throw "Unexpected scoped builtin. $line" }
+			$commands++
+			continue
+		}
+		if ($event.event -ceq 'region_enter' -and $event.category -ceq 'fastgit') {
+			if ($event.label -cne 'tracked-begin') { throw "Unexpected scoped request. $line" }
+			$begins++
+		}
+		if ($event.event -cne 'data' -or ($event.category -cne 'fastgit' -and
+			!($event.category -ceq 'index' -and $event.key -ceq 'preload/sum_lstat'))) { continue }
+		if (!$expected.ContainsKey($event.key) -or [int]$event.value -ne $expected[$event.key]) {
+			throw "Unexpected scoped preview data. $line"
+		}
+		$expected.Remove($event.key)
+	}
+	if ($commands -ne 1) { throw "Expected one scoped diff-files, got $commands" }
+	if ($begins -ne 1 -or $expected.Count) {
+		throw "Expected one scoped Begin. Got $begins, missing $($expected.Keys)"
+	}
+}
+
+function Read-Tree([string]$Step, [string[]]$Command, [switch]$LiteralSubset) {
 	$trace = "$sandbox/$Step.jsonl".Replace('\', '/')
 	$actual = Invoke-Program $client $Command -Environment @{ GIT_TRACE2_EVENT = $trace } -ExpectedExit -1
 	Assert-Index "FastGit $Step"
 	$expected = Invoke-Program $Git $Command
 	Assert-Index "Git $Step"
 	Assert-ProgramEqual $actual $expected $Step
+	if ($LiteralSubset) {
+		Assert-LiteralSubset $trace
+		return
+	}
 	[pscustomobject]@{
 		Partial = Get-FastGitTraceValue $trace 'rebuild_partial'
 		Hits = Get-FastGitTraceValue $trace 'tracked/hits'
@@ -60,6 +107,8 @@ function Test-Readers {
 		$scoped.Hits + $scoped.Checked -ne $count -or $null -ne $scoped.Supplement -or $scoped.Output) {
 		throw "Unexpected scoped result. $scoped"
 	}
+	# Only the previously dirty file and the hard link. Neither has a proof.
+	Read-Tree subset (@('--literal-pathspecs') + $diff + @('tree/1', 'tree/2')) -LiteralSubset
 	$donor = Read-Tree donor $diff
 	if ($donor.Partial -ne 1 -or $donor.Hits -ne $scoped.Hits -or $donor.Supplement -lt 1 -or
 		$donor.Hits + $donor.Checked -ne $count -or $donor.Supplement -ne $donor.Checked - 1 -or $donor.Output) {

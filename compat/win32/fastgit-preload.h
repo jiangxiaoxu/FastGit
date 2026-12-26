@@ -6,6 +6,7 @@ struct pathspec;
 struct fastgit_listing;
 struct fastgit_scan_budget;
 struct cache_entry;
+struct bitmap;
 
 struct fastgit_lookup {
 	HANDLE parent;
@@ -33,7 +34,8 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 					     const struct pathspec *pathspec,
 					     int preload, unsigned int minimum,
 					     unsigned int *pending,
-					     struct fastgit_listing **borrowed);
+					     struct fastgit_listing **borrowed,
+					     struct bitmap **native_matches);
 int fastgit_borrow_clean(const struct fastgit_listing *scan, unsigned int pos,
 			 const struct cache_entry *ce, struct fastgit_lookup *lookup);
 int fastgit_first_in_parent(const struct cache_entry *ce, struct fastgit_lookup *lookup);
