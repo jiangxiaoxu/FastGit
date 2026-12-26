@@ -24,6 +24,12 @@ public sealed class TraceAudit
     public long TrackedHits { get; private set; }
     public long TrackedChecked { get; private set; }
     public long? TrackedLateHits { get; private set; }
+    public long? CheckpointEntries { get; private set; }
+    public long? CheckpointsReady { get; private set; }
+    public long? EarlyRefreshes { get; private set; }
+    public long? FinalRefreshes { get; private set; }
+    public int LiteralDiffFiles { get; private set; }
+    public int LiteralPreloads { get; private set; }
     public long? TrackedRecheckPaths { get; private set; }
     public long? TrackedRecheckLstat { get; private set; }
     public int SupplementBatches { get; private set; }
@@ -56,6 +62,7 @@ public sealed class TraceAudit
     public long StagedListingBytes { get; private set; }
     public long DirectoryHits { get; private set; }
     public long DirectoryReused { get; private set; }
+    public long? TrackedLookupsReused { get; private set; }
     public long ListingsAvailable { get; private set; }
     public long ListingsReused { get; private set; }
     public long ListingScopes { get; private set; }
@@ -91,7 +98,8 @@ public sealed class TraceAudit
     private sealed class Walk
     {
         public int Repo;
-        public bool Full, Scanned, Directories, Paths;
+        public bool Full, Scanned, Directories;
+        public long? Paths, TrackedLookups;
         public long? Opens, ScopedOpens, Available, Scopes;
         public PrefetchPass? Pass;
         public long Planned;
@@ -113,8 +121,13 @@ public sealed class TraceAudit
 
     private sealed record Route(int Repo, bool FsCache, long Pending)
     {
-        public bool Entered, Checked;
-        public long? Late;
+        public bool Entered, Checked, Early, Final, Refreshed;
+        public long? Late, Checkpoint;
+    }
+
+    private sealed record Literals(int Repo, int Depth, long? Count)
+    {
+        public bool Entered, Left, Preloaded, Used, Broken;
     }
 
     private sealed class Sample
@@ -128,6 +141,10 @@ public sealed class TraceAudit
         public bool Partial, RebuildBypass, RebuildTransition, RebuildPartial;
         public long Hits, Checked, Full, Reused;
         public long? LateHits, RecheckPaths, RecheckLstat;
+        public long? CheckpointEntries, CheckpointsReady, EarlyRefreshes, FinalRefreshes, TrackedLookupsReused;
+        public Literals? Literal;
+        public string? DiffThread;
+        public int Names;
         public int SupplementBatches;
         public long SupplementEntries;
         public int PreloadRoutes, FsCacheRoutes, StalledRoutes, ScanBudgets, LimitedScans, PrefetchPlans;
@@ -192,6 +209,7 @@ public sealed class TraceAudit
         {
             sample.Pairs.Clear();
             sample.Replies.Clear();
+            if (sample.Literal is { Used: false } literal) literal.Broken = true;
         }
     }
 
@@ -208,6 +226,10 @@ public sealed class TraceAudit
     private static int Number(JsonElement item, string key) =>
         item.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.Number
             && field.TryGetInt32(out int n) ? n : -1;
+
+    private static long? Count(JsonElement item) =>
+        item.TryGetProperty("value", out var value) &&
+        long.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) ? n : null;
 
     private void Accept(JsonElement item, HashSet<string> fields)
     {
@@ -258,8 +280,30 @@ public sealed class TraceAudit
         if (kind == "cmd_name")
         {
             string name = Text(item, "name");
+            sample.Names++;
+            if (name == "diff-files" && thread.Length != 0) sample.DiffThread = thread;
             sample.Command = name is "status" or "add" ? name : "";
             return;
+        }
+
+        // Older builds and ls-files also emit the producer alone. Only a
+        // matching diff-files consumer establishes use of this bitmap.
+        if (kind == "data" && category == "fastgit" && field == "pathspec/literals")
+        {
+            if (sample.DiffThread != null)
+            {
+                if (sample.Literal != null) sample.Literal.Broken = true;
+                else sample.Literal = new(repo, depth, Count(item)) { Broken = thread != sample.DiffThread };
+            }
+            return;
+        }
+        if (sample.Literal is { Used: false } literal && thread == sample.DiffThread &&
+            depth == literal.Depth && category == "index" && Text(item, "label") == "preload")
+        {
+            if (item.TryGetProperty("repo", out _)) literal.Broken = true;
+            if (kind == "region_enter" && !literal.Entered) literal.Entered = true;
+            else if (kind == "region_leave" && literal.Entered && !literal.Left) literal.Left = true;
+            else literal.Broken = true;
         }
 
         // A partial reply can lead to a serial check at the current depth
@@ -336,7 +380,7 @@ public sealed class TraceAudit
             {
                 if (!sample.Walks.Remove(scope, out var finished) || finished.Repo != repo ||
                     finished.Pass != null || (finished.Planned > 0 && (finished.MissingPlan || finished.Attempted == null)) ||
-                    (finished.Full && (!finished.Directories || !finished.Paths)))
+                    (finished.Full && (!finished.Directories || finished.Paths == null)))
                     sample.Partial = true;
                 else
                     FinishWalk(sample, finished);
@@ -359,6 +403,8 @@ public sealed class TraceAudit
             or "tracked/route_stalled" or "tracked/route_pending" or "tracked/route_parents" or "tracked/route_direct_us"
             or "tracked/route_fscache_us" or "tracked/route_fscache"
             or "tracked/hits" or "tracked/checked" or "tracked/supplement" or "tracked/late_hits"
+            or "tracked/checkpoint_entries" or "tracked/checkpoint_ready" or "tracked/early_refresh" or "tracked/final_refresh"
+            or "pathspec/preload_literals" or "pathspec/diff_literals" or "directory/tracked_lookups_reused"
             or "tracked/recheck_paths" or "tracked/recheck_lstat"
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
@@ -384,8 +430,7 @@ public sealed class TraceAudit
             sample.Partial = true;
             return;
         }
-        if (!item.TryGetProperty("value", out var value) ||
-            !long.TryParse(value.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long n))
+        if (Count(item) is not long n)
         {
             Invalid();
             return;
@@ -431,6 +476,12 @@ public sealed class TraceAudit
 
     private void FinishWalk(Sample sample, Walk walk)
     {
+        if (walk.TrackedLookups is long reused)
+        {
+            if (!walk.Directories || walk.Paths is not >= 0) sample.Partial = true;
+            else Check(!walk.Full && reused > 0 && reused <= walk.Paths, "Invalid reused tracked lookups");
+            sample.TrackedLookupsReused = SumOptional(sample.TrackedLookupsReused, reused);
+        }
         // Older walks omit the entire report. Count the new metrics only
         // when their corresponding totals are available in this walk.
         if (walk.Listings is { } listings)
@@ -543,6 +594,27 @@ public sealed class TraceAudit
         sample.Walks.TryGetValue((thread, depth), out var walk);
         switch (field)
         {
+            case "pathspec/preload_literals":
+            case "pathspec/diff_literals":
+                bool preload = field == "pathspec/preload_literals";
+                if (sample.Literal is not { Used: false, Broken: false } literal ||
+                    sample.DiffThread != thread || literal.Repo != repo || literal.Depth <= 0 ||
+                    depth != literal.Depth + (preload ? 1 : 0) ||
+                    (preload ? !literal.Entered || literal.Left || literal.Preloaded : literal.Entered != literal.Left))
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                if (literal.Count == null) { Invalid(); break; }
+                if (n is < 2 or > int.MaxValue || n != literal.Count)
+                {
+                    Check(false, "Invalid literal pathspec count");
+                    literal.Broken = true;
+                    break;
+                }
+                if (preload) literal.Preloaded = true;
+                else literal.Used = true;
+                break;
             case "scan/requested_workers":
                 sample.Pairs[thread] = new(repo, depth, "scan/granted_workers", n);
                 break;
@@ -608,15 +680,57 @@ public sealed class TraceAudit
                 if (sample.RecheckLstat != null) sample.Partial = true;
                 sample.RecheckLstat = n;
                 break;
+            case "tracked/checkpoint_entries":
+            case "tracked/checkpoint_ready":
+            case "tracked/early_refresh":
+            case "tracked/final_refresh":
             case "tracked/late_hits":
                 if (!sample.Routes.TryGetValue((thread, depth), out var activeRoute) ||
                     !activeRoute.Entered || activeRoute.Checked || activeRoute.Late != null ||
-                    activeRoute.Repo != repo)
+                    activeRoute.Repo != repo || (activeRoute.Final && field != "tracked/late_hits"))
                 {
                     sample.Partial = true;
                     break;
                 }
-                Check(!activeRoute.FsCache && n <= activeRoute.Pending, "Invalid late direct hits");
+                Check(!activeRoute.FsCache, "Direct probe on FSCache route");
+                if (field == "tracked/checkpoint_entries")
+                {
+                    if (activeRoute.Checkpoint != null) { sample.Partial = true; break; }
+                    Check(n is > 0 and <= 131072 && n <= activeRoute.Pending / 3, "Invalid direct checkpoint size");
+                    activeRoute.Checkpoint = n;
+                    sample.Pairs[thread] = new(repo, depth, "tracked/checkpoint_ready", n);
+                    break;
+                }
+                if (field == "tracked/checkpoint_ready")
+                {
+                    if (prior == null) { sample.Partial = true; break; }
+                    Check(n is 0 or 1, "Invalid direct checkpoint result");
+                    sample.CheckpointEntries = SumOptional(sample.CheckpointEntries, prior.Value);
+                    sample.CheckpointsReady = SumOptional(sample.CheckpointsReady, n);
+                    break;
+                }
+                if (field is "tracked/early_refresh" or "tracked/final_refresh")
+                {
+                    Check(n is 0 or 1, "Invalid direct refresh result");
+                    if (field == "tracked/early_refresh")
+                    {
+                        if (activeRoute.Early) { sample.Partial = true; break; }
+                        activeRoute.Early = true;
+                        sample.EarlyRefreshes = SumOptional(sample.EarlyRefreshes, n);
+                    }
+                    else
+                    {
+                        activeRoute.Final = true;
+                        sample.FinalRefreshes = SumOptional(sample.FinalRefreshes, n);
+                    }
+                    activeRoute.Refreshed |= n == 1;
+                    break;
+                }
+                // A legacy final probe has no explicit refresh counter.
+                if (activeRoute.Early || activeRoute.Final)
+                    Check(activeRoute.Refreshed || n == 0, "Late hits without a successful refresh");
+                else if (activeRoute.Checkpoint != null) sample.Partial = true;
+                Check(n <= activeRoute.Pending, "Invalid late direct hits");
                 activeRoute.Late = n;
                 sample.Pairs[thread] = new(repo, depth, "tracked/by_name", n);
                 break;
@@ -641,6 +755,8 @@ public sealed class TraceAudit
                     {
                         Check(route.FsCache == (prior.Source == "tracked/fscache"),
                             "Tracked checks disagree with preload route");
+                        if ((route.Early || route.Final) && route.Late == null) sample.Partial = true;
+                        Check(route.Checkpoint == null || route.Checkpoint <= n, "Direct checkpoint exceeds checks");
                         long late = route.Late ?? 0;
                         Check(prior.Value > late, "Preload route without initial tracked hits");
                         Check(route.FsCache || n == route.Pending - late,
@@ -857,7 +973,7 @@ public sealed class TraceAudit
                 sample.Pairs[thread] = new(repo, depth, "directory/checks", n);
                 break;
             case "directory/checks":
-                if (prior == null || walk == null || walk.Directories || walk.Paths)
+                if (prior == null || walk == null || walk.Directories || walk.Paths != null)
                 {
                     sample.Partial = true;
                     break;
@@ -870,7 +986,7 @@ public sealed class TraceAudit
                 break;
             case "directory/hit":
                 if (walk == null || walk.Repo != repo) { sample.Partial = true; break; }
-                if (walk.Directories || walk.Paths) { sample.Partial = true; break; }
+                if (walk.Directories || walk.Paths != null) { sample.Partial = true; break; }
                 Check(n == 1 && !walk.Full && !walk.Scanned, "Invalid full directory hit");
                 walk.Full = true;
                 sample.Full++;
@@ -881,7 +997,16 @@ public sealed class TraceAudit
                 if (walk == null || walk.Repo != repo) { sample.Partial = true; break; }
                 if (walk.Full) Check(n == 0, "Full directory hit traversed the worktree");
                 if (field == "directories-visited") walk.Directories = true;
-                else walk.Paths = true;
+                // A later duplicate cannot increase the bound for a reused lookup.
+                else walk.Paths = walk.Paths == null ? n : -1;
+                break;
+            case "directory/tracked_lookups_reused":
+                if (walk == null || walk.Repo != repo || walk.Paths == null || walk.TrackedLookups != null)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                walk.TrackedLookups = n;
                 break;
             default:
                 // A later member of a group arrived without its predecessor.
@@ -897,6 +1022,8 @@ public sealed class TraceAudit
         if (sample.RecheckPaths != null &&
             (sample.RecheckLstat == null || !(sample.RebuildBypass || sample.RebuildTransition)))
             sample.Partial = true;
+        if (sample.Literal is { } literal && (literal.Used || literal.Preloaded) &&
+            (!literal.Used || literal.Broken || sample.Names != 1)) sample.Partial = true;
         if (code < 0 || sample.Partial || sample.Pairs.Count != 0 || sample.Walks.Count != 0 ||
             sample.Routes.Count != 0 || sample.MaxDepth > sample.ShallowLimit)
         {
@@ -910,7 +1037,17 @@ public sealed class TraceAudit
         if (sample.RebuildTransition) RebuildTransitions++;
         if (sample.RebuildPartial) RebuildPartials++;
         if (sample.Copies != 0 || sample.RebuildBypass || sample.RebuildTransition || sample.RebuildPartial ||
-            sample.TrackedBatches != 0 || sample.DirectoryBatches != 0) Covered++;
+            sample.TrackedBatches != 0 || sample.DirectoryBatches != 0 || sample.Literal?.Used == true) Covered++;
+        if (sample.Literal?.Used == true)
+        {
+            LiteralDiffFiles++;
+            if (sample.Literal.Preloaded) LiteralPreloads++;
+        }
+        CheckpointEntries = SumOptional(CheckpointEntries, sample.CheckpointEntries);
+        CheckpointsReady = SumOptional(CheckpointsReady, sample.CheckpointsReady);
+        EarlyRefreshes = SumOptional(EarlyRefreshes, sample.EarlyRefreshes);
+        FinalRefreshes = SumOptional(FinalRefreshes, sample.FinalRefreshes);
+        TrackedLookupsReused = SumOptional(TrackedLookupsReused, sample.TrackedLookupsReused);
         FileCopies += sample.Copies;
         CopyBytes += sample.CopyBytes;
         ClonedBytes += sample.ClonedBytes;
