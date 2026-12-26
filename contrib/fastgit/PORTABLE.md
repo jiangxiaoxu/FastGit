@@ -38,6 +38,10 @@ you deselected Git LFS during setup.
 The first command reports `git version 2.56.1.windows.2 (FastGit <version>)`.
 Use `git version --build-options` for build details.
 
+The worktree cache uses your existing permissions by default. An
+administrator can install an [optional ReFS USN helper](#optional-refs-usn-helper)
+for all users. Each user chooses whether to allow requests for elevation.
+
 ## Ordinary file copies on ReFS
 
 When Git needs a separate file, FastGit can share data blocks between
@@ -242,6 +246,13 @@ updates. Writers receive no cache hints and Git LFS skips cached clean
 results. The daemon checks monitoring and the index again before
 normal cache service resumes.
 
+If the index file changes identity, the daemon can stop an obsolete
+scan even before its first batch arrives. After the helper exits, the
+daemon can carry verified entries over to the new index if their stored
+fields still match and monitoring remained continuous. If an automatic
+scan times out instead, the daemon can keep [verified progress](#follow-a-rebuild)
+only after stopping the helper and rechecking the original index.
+
 - **Tracked files.** `status`, worktree comparisons in `diff`,
   `diff-files` and `diff-index`, and `ls-files -m` or `-d` can skip
   repeated metadata checks for ordinary files that still match the
@@ -254,9 +265,18 @@ normal cache service resumes.
   entries. A directory listing alone cannot establish a clean match for
   another command. When repeated listings leave most entries unverified,
   a later query can check the remaining files by name.
-  During a large direct scan, Git can ask once for new matches that
-  another reader has already published. It continues checking files
-  while the daemon rechecks the original request.
+  On a partial hit with at least 16,384 entries and at least 15/16
+  of the index still to check by name, two whole-tree readers can
+  work in opposite directions.
+  Each can share one early batch of verified matches. Git can ask
+  once about that batch and once about the final publication, without
+  waiting for another reader. Other readers can still check for a
+  final publication. Only checks that have yet to start can be skipped.
+  For `git --literal-pathspecs diff-files -- Source/a.txt Source/b.txt`,
+  Git can select the matching index entries once for both preload and
+  comparison. All paths must be literal and the full index must remain
+  unchanged. This also works when the service supplies no file checks.
+  The selection only tells Git which paths to check.
 - **Directories.** Git can reuse records from its own directory walks
   for `status` and `ls-files --others --exclude-standard`. Changes to
   ignore rules, pathspecs or traversal options can require a new walk.
@@ -278,6 +298,11 @@ normal cache service resumes.
   It can also reuse valid nodes in Git's untracked cache (UNTR) when
   `core.untrackedCache` is enabled. The helper checks its own ignore
   rules and traversal options. Different settings may need a new walk.
+  On ReFS, when an automatic `status -uall` rebuild reuses most of
+  the eligible UNTR leaves, the helper can share complete listings
+  that FSCache actually read during preload. A different query can
+  borrow them after rechecking the watch and the index. UNTR alone
+  cannot supply the missing names.
   A read-only `git --no-optional-locks status` can also borrow a complete,
   up-to-date view from a writable `status`. Asking for `-uall` can still
   require opening directories that the default view collapsed.
@@ -308,9 +333,10 @@ normal cache service resumes.
   On ReFS, a deleted name can disappear while another process
   still holds the file open, before the directory watch reports it.
   FastGit can lend a listing of regular files whose names match the
-  current index exactly. On a confirmed ReFS volume the listing may
-  also have one subdirectory with a tracked file below it. FastGit
-  checks that the subdirectory still exists on the same volume, then
+  current index exactly. On a confirmed ReFS volume, Git can skip
+  a second index lookup for these files while walking that directory.
+  The listing may also have one subdirectory with a tracked file below
+  it. FastGit checks that it still exists on the same volume, then
   checks the watch again. If it cannot confirm the volume type, only
   the regular files qualify. Wide or mixed directories may require a
   second enumeration.
@@ -389,6 +415,16 @@ For groups of delayed deletions, each daemon can reuse its own verified
 history across batches or look farther back in the retained journal.
 The history must cover the whole group. Missing evidence or an
 intervening alias change can still force a scan.
+
+Notifications about `index` or `index.lock` can also prompt the daemon
+to open the actual index. It records the file and parent identities
+and the journal positions before and after the check. A linked worktree
+can also sample the main index on the same ReFS volume. The notification
+alone proves nothing about which file was removed. If a complete history
+still lacks the name of a single possible old index, FastGit can check a
+short span of journal records with names. Both checks require a verified
+replacement and continuous coverage of worktree changes. See the
+[optional ReFS USN helper](#optional-refs-usn-helper) for access options.
 
 An unrelated temporary file can be rewritten several times, lose its
 name and close after its parent directories disappear. For these
@@ -510,6 +546,7 @@ Use [Trace2](#trace-a-git-command) to see what Git actually reused.
 | `lastRebuildMs` | Time from queuing to completion or failure, including the wait for the triggering command to exit. |
 | `rebuildBypasses` | Bypasses handled by the daemon, including an initial request received at startup. Other clients can bypass it locally. |
 | `watching`, `journal` | Whether the directory watch and USN journal are active. |
+| `recoveredDeletes`, `recoveredDeletesFromMemory` | Delayed deletions verified from journal history, and the subset resolved from saved history. |
 | `matchedWriteParents` | Parent lookups avoided when an exact notification and the journal agree on a previously verified file ID. |
 | `overflows`, `lastGap`, `lastGapPhase`, `lastGapDetail` | Monitoring gaps and the most recent reason, operation and detail. |
 | `lastBoundaryDetail` | The directory boundary check that failed during the most recent gap, when recorded. |
@@ -661,6 +698,87 @@ leave `.fastgit-update` intact, resolve any reported file lock or
 permission error and retry the hot update. The installer restores the
 previous version before retrying an interrupted update.
 
+#### Optional ReFS USN helper
+
+By default, FastGit reads the ReFS change journal without file names
+or elevation prompts. To check the name of a deleted index, both the
+machine installation and the user setting below are required. FastGit
+first tries the current account's permissions. If access is denied,
+it can ask Windows to elevate a separate read-only helper. Git, hooks
+and the cache daemon keep their original permissions. This feature is
+independent of [Git LFS volume flushes](#batch-writes-and-volume-flushes).
+
+**Install for the machine.** Use a registered all-users FastGit
+installation. For a new installation, finish full setup first. In an
+administrator PowerShell window, select the original installer for the
+target release. Adjust the version and compare the checksum with the
+one on that release before continuing.
+
+```powershell
+$setup = (Resolve-Path '.\FastGit-0.5.39-Git-2.56.1.2-64-bit.exe').Path
+Get-FileHash -LiteralPath $setup -Algorithm SHA256
+```
+
+Replace the Git directory below with the registered installation path.
+This can upgrade Git or add the helper to an identical build.
+
+```powershell
+Start-Process -FilePath $setup -Wait -ArgumentList '/HOTUPDATE /FASTGITUSN /DIR="C:\Program Files\Git"'
+```
+
+The updater installs `fastgit-usn.exe` under `FastGit\USN\<SHA256>`
+in the system's 64-bit Program Files directory. The directory name is
+the helper's digest. Later hot updates of this installation also update
+the registered helper. An explicit request can fail after the Git
+update has committed. Check the installer message and run `git --version`
+in a normal terminal. Fix the reported problem and retry the same
+installer command.
+
+**Enable for your account.** In your normal desktop session, use the
+account that runs Git. Installing the helper leaves this setting alone.
+
+```powershell
+reg.exe add HKCU\Software\FastGit /v PrivilegedUsn /t REG_DWORD /d 1 /f
+```
+
+Only an ordinary tracked-file request from `status`, `ls-files`, `diff`,
+`diff-index` or `diff-files` can trigger a prompt. This requires an
+unlocked desktop and an account that can approve its own elevation
+through UAC. Credentials for another administrator will not work.
+Short probes, rebuilds and `update-index --refresh` cannot request
+elevation. For unattended scripts set `GIT_TERMINAL_PROMPT=0`. FastGit
+also skips the prompt when `CI`, `SSH_CONNECTION`, `SSH_CLIENT` or
+`SSH_TTY` is set.
+
+The triggering Git command continues its normal checks without waiting
+for UAC. Approval can help only with later requests. The helper serves
+one daemon and journal, returning just the result of each check. It
+exits after 75 minutes idle, four hours total or 64 requests, whichever
+comes first. A pending request expires after 60 seconds even if Windows
+still shows the prompt. FastGit suppresses further prompts for that
+user for 12 hours from the request, or five minutes from a successful
+connection. See [USN events](#inspect-cache-events) to check the outcome.
+
+**Disable and remove.** First turn off requests in each account that
+enabled them.
+
+```powershell
+reg.exe add HKCU\Software\FastGit /v PrivilegedUsn /t REG_DWORD /d 0 /f
+```
+
+Before uninstalling Git, use the verified installer again in the
+administrator window. Run this command separately, without `/HOTUPDATE`
+or `/DIR`. It removes the machine registration and cleans up verified
+helper files. Retry after any busy helper has exited.
+
+```powershell
+Start-Process -FilePath $setup -Wait -ArgumentList '/REMOVEFASTGITUSN'
+```
+
+Hot updates keep the original uninstaller, which may predate the helper.
+The removal command also works after Git is gone and leaves each user's
+setting untouched.
+
 #### Old files
 
 An old process can keep a `.old` backup mapped after a successful update.
@@ -745,9 +863,13 @@ if ($gap) {
   already have reused data. Compare `preloadLstat`, `refreshLstat`
   and `directoriesVisited` to see which checks Git performed.
   `preloadMs` measures elapsed time across the preload workers. It
-  excludes the initial lookup and final publication. A request for
-  new matches during preload counts toward both `preloadMs` and
-  `cacheBeginMs`. Do not add these times.
+  excludes the initial lookup and final publication. A lookup during
+  preload counts toward `cacheBeginMs` and sending an early batch
+  counts toward `cachePublishMs`. Both can overlap `preloadMs`.
+  Do not add these times.
+  When measured, `trackedLateHits` is the subset of `trackedHits`
+  that Git reused from lookups during direct preload. Zero means
+  a lookup saved no checks. A missing field gives no measurement.
   `preloadRoute` records direct checks (`direct`) or enumeration
   (`fscache`) for adaptive partial reads and readers contributing to
   a rebuild. `mixed` means the command used both. `limitedScans` counts
@@ -774,8 +896,10 @@ if ($gap) {
   them. Use `cleanEntries` for the final count.
   On the helper's `cache` row, `trackedHits` counts entries reused
   from the initial snapshot and `trackedChecked` counts actual checks.
-  After a foreground reader contributes new matches, the helper can
-  receive one update. For direct checks without a directory walk,
+  The helper can receive up to two updates with its progress replies.
+  Contributions before the first reply are combined. A second update
+  requires a substantial new batch of verified matches and reflects
+  any intervening invalidations. For direct checks without a directory walk,
   `trackedSkipped` counts lookups the helper omitted. With FSCache,
   `trackedVerifySkipped` counts only extra verifications saved. Git
   still warms the parent listing and its `lstat` calls still count
@@ -787,6 +911,14 @@ if ($gap) {
   matches survived the index change. This can include matches from
   the trigger when the index changed before the helper got its first
   ticket. The old ticket stays invalid.
+  `failed` with `worker timeout` means the helper reached its
+  180-second limit. For an automatic rebuild with verified progress,
+  `cleanEntries` can still be positive. The daemon must confirm the
+  helper stopped, revoke its ticket and recheck the worktree root,
+  journal and unchanged index. Directory views and late batches are
+  discarded. Even if the helper obtained its ticket later, the daemon
+  stops lending progress at the job deadline. Manual rebuilds do not
+  retain progress on timeout.
   `ticket invalidated` means that
   the original observation was lost before the tracked fill completed.
   Even a completed rebuild can leave `index only`, `directory only`
@@ -835,6 +967,29 @@ preload stat calls reached at least half the index size. Calls can
 repeat. Check `preloadMs` before attributing time to those calls.
 `longBoth` counts the overlap, already included in both totals.
 
+To investigate a slow command, check the individual `foreground` row
+in `logs --jsonl`. Samples arrive only as Git exits.
+
+- At 500 ms or more, `mainThreadCpuMs` can show how much CPU time
+  the main thread used since it started. It excludes worker threads.
+  Low CPU time alone cannot identify what the thread was waiting for.
+- `directoryOpenWarnings` counts warnings about opening directories.
+  `directoryWarningMs` measures time spent issuing them, including
+  synchronous writes to stderr. If it is high, check that the caller
+  drains both output streams. The warning time sums these calls within
+  the command and can overlap the directory walk. It is absent for
+  zero warnings.
+- For `diff-files`, `pathspecItems` and `pathspecKind` describe Git's
+  parsed selection without storing the arguments. They do not imply
+  that Git walked directories.
+
+In `report --json`, each `foreground` group counts samples with a
+recorded mid-scan lookup in `trackedLateSamples` and sums their
+`trackedLateHits`. `directoryWarningSamples` counts samples with at least
+one warning and `directoryOpenWarnings` totals the warnings. Check
+`timed` under `mainThreadCpu` and `directoryWarning` for the number of
+recorded durations. Older samples can lack all these measurements.
+
 `rebuilds.outcomes` counts each task once in the selected window.
 `supplementTasks` counts tasks with the foreground contribution counters,
 including those with zero offers.
@@ -875,6 +1030,16 @@ Check `kind`, `command` and `reason` together.
 - `invalidate` summarizes the effect of a batch of worktree changes
   (`watch`), an index update (`index`) or a cache reset. A monitoring
   gap is recorded separately as `gap`.
+- `usn` with `command=watch` records [helper](#optional-refs-usn-helper)
+  activity. `requesting` marks a request for approval. `denied` or
+  `failed` means the helper was unavailable. `ready` means the daemon
+  connected to the approved helper. `proven` marks its first affirmative
+  reply. Only `invalidate` with `deleteStage=index named` confirms that
+  the daemon accepted the named history for a complete batch. The daemon
+  can also read that history with its own permissions. `index sampled`
+  identifies a successful check using the daemon's own index observation.
+  Match the worktree, version and daemon PID, then check for an increase
+  in `recoveredDeletes` and any `gap` in the same interval.
 - `reject` means the daemon declined a cache fill, for example because
   the data was stale. Git can still use its own result.
 - `bypass` identifies a reason Git may need to check data itself, such
@@ -1084,8 +1249,8 @@ for that lock when writing a lock diagnostic before exit.
 In `report --json`, `invalidationEvents`, `rejectedEvents` and
 `bypassEvents` count event rows. Foreground rebuild samples count toward
 `foregroundEvents` and are separate from `bypassEvents`. `rebuildEvents`
-counts stage rows. `eventReasons` groups cache, monitoring and lock
-events by kind, source and reason. Cold fills, gaps, invalidations,
+counts stage rows. `eventReasons` groups cache, monitoring, USN helper
+and lock events by kind, source and reason. Cold fills, gaps, invalidations,
 rejections, bypasses, lock timeouts, stale lock recovery and rebuild
 events can be logged below the 500 ms threshold. Ordinary fast hits
 are omitted. Use the [worktree counters](#read-the-counters) for cache
@@ -1156,12 +1321,25 @@ daemon accepted across all readers.
 when it encountered a rebuild. The helper never writes to the caller's trace.
 
 `tracked/hits` counts entries Git could skip, including any
-`tracked/late_hits` from a second lookup during direct preload.
+`tracked/late_hits` from lookups during direct preload. Matches already
+available at the first lookup count only toward `tracked/hits`.
+`tracked/checkpoint_entries` counts entries offered early.
+`tracked/checkpoint_ready=1` means the service accepted new matches
+and Git signaled the other reader. `tracked/early_refresh` and
+`tracked/final_refresh` report whether each lookup returned a usable
+bitmap. A bitmap can arrive too late to save any checks.
 `tracked/checked` counts entries checked. `tracked/by_name` counts checks
 that used a worktree-relative lookup. `tracked/workers` reports the
 number of preload threads, limited by the amount of work and the
 number of physical CPU cores. `tracked/fscache` counts `lstat` calls
 in Git's native FSCache preload.
+
+For `diff-files` with multiple literal paths, `pathspec/literals` counts
+arguments used to select index positions. `pathspec/preload_literals`
+records their use by Git's native preload threads when there is no
+tracked ticket. `pathspec/diff_literals` records their use in the diff,
+including after direct or serial checks. These are argument counts.
+They do not count matched files or cache hits.
 
 At publication, `tracked/git_us` and `directory/git_us` record Git
 work in microseconds. `tracked/fastgit_client_us` and
@@ -1181,6 +1359,9 @@ UNTR nodes Git reused directly. `directory/untracked_candidates` and
 
 `directory/hit` indicates a complete view was reused.
 `directory/borrowed` marks a view borrowed from a writable query.
+`directory/tracked_lookups_reused` counts repeat index lookups avoided
+for regular files in verified ReFS listings. It appears only when
+positive and does not reduce the directory visit count.
 For a partial walk, `directory/reused` counts subtrees Git could skip.
 The subset in `directory/checks` needed only a decision about a
 directory's contents.
