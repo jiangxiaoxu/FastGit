@@ -15,6 +15,8 @@ internal static partial class Program
 
     private const string Usage = """
         Usage: fastgit-update [--check|--apply|--recover|--cleanup] [--dir <installation>]
+               fastgit-update --apply --dir <installation> --machine --fastgit-usn
+               fastgit-update --remove-fastgit-usn
                fastgit-update --verify|--version|--help
 
         With no arguments, confirm an update to the registered installation.
@@ -23,16 +25,21 @@ internal static partial class Program
         --recover   Restore the previous version after an interrupted update.
         --cleanup   Retry removing backups released by old processes.
         --verify    Verify this package without opening an installation.
+        --fastgit-usn         Install the optional machine-wide USN helper.
+        --remove-fastgit-usn  Disable and remove the USN helper.
 
         Only registered FastGit installations with a matching Git base qualify.
         Use an elevated terminal for changes to an all-users installation.
         """;
 
     internal readonly record struct Options(string Action, string? Directory,
-        bool? Machine);
+        bool? Machine, bool ProvisionUsn = false);
 
     internal static Options Parse(string[] args)
     {
+        if (args is ["--remove-fastgit-usn"]) return new(args[0], null, true);
+        if (args is ["--apply", "--dir", var root, "--machine", "--fastgit-usn"] &&
+            !string.IsNullOrWhiteSpace(root)) return new(args[0], root, true, true);
         if (args is [] || args[0] is not ("--check" or "--apply" or
             "--recover" or "--cleanup")) throw new ArgumentException(Usage);
         if (args.Length == 1) return new(args[0], null, null);
@@ -72,6 +79,14 @@ internal static partial class Program
                 throw new InvalidDataException("The update package is missing.");
             using var package = new UpdatePackage(payload, digest, Version, Metadata("GitForWindowsVersion"));
             if (verify) return Print($"{Title}\nPayload SHA256: {digest}");
+            if (options.Action == "--remove-fastgit-usn")
+            {
+                if (IsUserAnAdmin() == 0)
+                    throw new UnauthorizedAccessException("Run setup as administrator to remove the USN helper.");
+                string? warning = UsnProvision.Remove();
+                Print("FastGit USN helper disabled." + warning);
+                return warning == null ? 0 : 1;
+            }
 
             var target = Installation.Locate(options.Directory);
             if (options.Machine != null && target.Machine != options.Machine)
@@ -89,7 +104,7 @@ internal static partial class Program
                 throw new UnauthorizedAccessException(
                     "Run the updater as administrator for this all-users installation.");
 
-            var result = Run(target, package, options.Action);
+            var result = Run(target, package, options);
             string message = options.Action switch
             {
                 "--check" => result.Changed ? $"Ready to update to FastGit {Version}."
@@ -105,9 +120,11 @@ internal static partial class Program
             if (result.PendingCleanup > 0)
                 message += $"\n{result.PendingCleanup} old files remain. " +
                     "Retry /HOTUPDATE after the old commands exit, or let the next update retry.";
+            if (result.UsnMessage != null) message += "\n" + result.UsnMessage;
             if (dialog) MessageBoxW(0, message, Title, 0x40);
             else Print(message);
-            return 0;
+            // Setup distinguishes a committed update from a failed transaction.
+            return result.UsnRequiredFailed ? 3 : 0;
         }
         catch (Exception e)
         {
@@ -161,8 +178,9 @@ internal static partial class Program
         }
     }
 
-    internal static UpdateResult Run(Installation target, UpdatePackage package, string action)
+    internal static UpdateResult Run(Installation target, UpdatePackage package, Options options)
     {
+        string action = options.Action;
         string root = target.Root;
         string state = Path.Combine(root, UpdateJournal.DirectoryName);
         string gate = Path.Combine(state, "lock");
@@ -190,8 +208,12 @@ internal static partial class Program
             if (action != "--apply") throw new ArgumentException(Usage);
             if (UpdateTransaction.HasPendingRecovery(root))
                 UpdateTransaction.Recover(root, target.SetVersion);
-            return UpdateTransaction.Apply(root, package.Plan(target),
-                package.Open, target.SetVersion);
+            var plan = package.Plan(target);
+            var committed = UpdateTransaction.Apply(root, plan, package.Open, target.SetVersion);
+            // Keep the installation lock during provisioning. A same-version
+            // retry must work even when Apply had no Git files to replace.
+            return UsnProvision.AfterCommit(committed, target.Machine, options.ProvisionUsn,
+                () => UsnProvision.Publish(target, plan.NewVersion, package, options.ProvisionUsn));
         }
         finally
         {

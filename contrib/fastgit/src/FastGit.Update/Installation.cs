@@ -8,6 +8,7 @@ namespace FastGit.Update;
 internal sealed partial class Installation
 {
     internal const string GitVersion = "2.56.1.windows.2";
+    internal const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1";
     private const string Brand = "FastGit ";
     private static readonly Version MinimumVersion = new(0, 5, 6);
 
@@ -159,8 +160,7 @@ internal sealed partial class Installation
             git = hive.OpenSubKey(@"SOFTWARE\GitForWindows");
             try
             {
-                app = hive.OpenSubKey(
-                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Git_is1", writable);
+                app = hive.OpenSubKey(UninstallKey, writable);
             }
             catch
             {

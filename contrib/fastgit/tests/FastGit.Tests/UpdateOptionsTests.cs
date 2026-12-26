@@ -32,6 +32,16 @@ public sealed class UpdateOptionsTests
     }
 
     [Fact]
+    public void UsnProvisioningRequiresExplicitMachineApplyAndRemovalHasNoTarget()
+    {
+        const string root = @"D:\Programs\Git Install";
+        Assert.Equal(new Updater.Options("--apply", root, true, true),
+            Updater.Parse(["--apply", "--dir", root, "--machine", "--fastgit-usn"]));
+        Assert.Equal(new Updater.Options("--remove-fastgit-usn", null, true),
+            Updater.Parse(["--remove-fastgit-usn"]));
+    }
+
+    [Fact]
     public void RejectsConflictingAndIncompleteArguments()
     {
         string[][] invalid =
@@ -39,7 +49,15 @@ public sealed class UpdateOptionsTests
             [], ["--force"], ["--apply", "--cleanup"], ["--apply", "--dir"],
             ["--apply", "--dir", ""], ["--check", "--machine"],
             ["--apply", "--dir", "root", "--portable"],
-            ["--apply", "--dir", "root", "--machine", "--user"]
+            ["--apply", "--dir", "root", "--machine", "--user"],
+            ["--fastgit-usn"], ["--apply", "--fastgit-usn"],
+            ["--apply", "--dir", "root", "--fastgit-usn"],
+            ["--apply", "--dir", "root", "--user", "--fastgit-usn"],
+            ["--apply", "--dir", " ", "--machine", "--fastgit-usn"],
+            ["--apply", "--dir", "root", "--machine", "--fastgit-usn", "--fastgit-usn"],
+            ["--check", "--dir", "root", "--machine", "--fastgit-usn"],
+            ["--remove-fastgit-usn", "--dir", "root"],
+            ["--remove-fastgit-usn", "--fastgit-usn"]
         ];
         foreach (var args in invalid)
             Assert.Throws<ArgumentException>(() => Updater.Parse(args));

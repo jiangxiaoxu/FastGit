@@ -9,8 +9,10 @@
     <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../VERSION').Trim())</Version>
     <IsAotCompatible>true</IsAotCompatible>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <DefineConstants>$(DefineConstants);FASTGIT_UPDATE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../FastGit/UsnImage.cs" Link="UsnImage.cs" />
     <InternalsVisibleTo Include="FastGit.Tests" />
     <LinkerArg Include="/PDBALTPATH:$(AssemblyName).pdb" Condition="'$(PublishAot)' == 'true'" />
   </ItemGroup>

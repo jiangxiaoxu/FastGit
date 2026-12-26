@@ -8,4 +8,5 @@ internal sealed record UpdateFile(string Path, string Entry, string OldHash,
 internal sealed record UpdatePlan(string PreviousVersion, string NewVersion,
     UpdateFile[] Files);
 
-internal sealed record UpdateResult(bool Changed, int PendingCleanup, string? DaemonWarning = null);
+internal sealed record UpdateResult(bool Changed, int PendingCleanup, string? DaemonWarning = null,
+    string? UsnMessage = null, bool UsnRequiredFailed = false);

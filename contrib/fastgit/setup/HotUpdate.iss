@@ -6,11 +6,11 @@ type
         Machine, Pending: Boolean;
     end;
 
-function HotUpdateOptions(var Requested, MachineOnly: Boolean;
+function HotUpdateOptions(var Requested, MachineOnly, InstallUsn, RemoveUsn: Boolean;
     var Directory: String): Boolean;
 var
     I: Integer;
-    Arg: String;
+    Arg, Seen: String;
 begin
     Result := True;
     for I := 1 to ParamCount do begin
@@ -19,18 +19,35 @@ begin
             Requested := True
         else if Arg = '/HOTUPDATEMACHINE' then
             MachineOnly := True
-        else if Pos('/HOTUPDATE', Arg) = 1 then begin
-            Requested := True;
-            Result := False;
-        end else if Pos('/DIR=', Arg) = 1 then begin
-            if (Directory <> '') or (Length(Arg) = 5) then Result := False;
+        else if Arg = '/FASTGITUSN' then
+            InstallUsn := True
+        else if Arg = '/REMOVEFASTGITUSN' then
+            RemoveUsn := True
+        else if Pos('/DIR=', Arg) = 1 then begin
             Directory := RemoveBackslashUnlessRoot(Copy(ParamStr(I), 6, MaxInt));
-        end else if (Arg <> '/SILENT') and (Arg <> '/VERYSILENT') and
+            if Directory = '' then Result := False;
+            Arg := '/DIR';
+        end else if Pos('/LOG=', Arg) = 1 then
+            Arg := '/LOG'
+        else if (Arg <> '/SILENT') and (Arg <> '/VERYSILENT') and
             (Arg <> '/SUPPRESSMSGBOXES') and (Arg <> '/SP-') and
-            (Arg <> '/NORESTART') and (Arg <> '/LOG') and
-            (Pos('/LOG=', Arg) <> 1) then
+            (Arg <> '/NORESTART') and (Arg <> '/LOG') then begin
             Result := False;
+            // Misspelled switches (including updater syntax) must not run full setup.
+            StringChangeEx(Arg, '-', '', True);
+            StringChangeEx(Arg, '/', '', True);
+            Arg := Trim(Arg);
+            if (Pos('HOTUPDATE', Arg) = 1) or (Pos('FASTGIT', Arg) = 1) or
+                (Pos('REMOVEFASTGIT', Arg) = 1) then Requested := True;
+            Continue;
+        end;
+        // Only exact switch names reach this point, without their values.
+        if Pos(Arg + '|', Seen) <> 0 then Result := False
+        else Seen := Seen + Arg + '|';
     end;
+    if InstallUsn and not Requested then Result := False;
+    if RemoveUsn and (Requested or InstallUsn or MachineOnly or (Directory <> '')) then
+        Result := False;
     // A runas child must never switch scopes or try to elevate again.
     if MachineOnly and (not Requested or (Directory = '') or not IsAdmin) then begin
         Requested := True;
@@ -138,11 +155,40 @@ begin
     if not WizardSilent() then MsgBox(Text, Kind, MB_OK);
 end;
 
-procedure ApplyHotUpdate(Info: FastGitInstall);
+procedure RunFastGitUpdater(Params, SuccessMessage: String);
 var
-    Params, Details: String;
+    Details: String;
     Code: Integer;
     Output: TExecOutput;
+begin
+    ExtractTemporaryFile('fastgit-update.exe');
+    if not ExecAndCaptureOutput(ExpandConstant('{tmp}\fastgit-update.exe'),
+        Params, '', SW_HIDE, ewWaitUntilTerminated, Code, Output) then begin
+        UpdateMessage('Could not start FastGit updater. ' + SysErrorMessage(Code), mbError);
+        Exit;
+    end;
+    Details := Trim(StringJoin(#13#10, Output.StdOut) + #13#10 +
+        StringJoin(#13#10, Output.StdErr));
+    if Code <> 0 then begin
+        // Exit 3 means Git committed and only the requested helper failed.
+        if Code = 3 then begin
+            if Details = '' then
+                Details := 'Git was updated but the FastGit USN helper is unavailable.';
+            UpdateMessage(Details, mbError);
+        end else
+            UpdateMessage('FastGit updater failed (' + IntToStr(Code) + ').'#13#10 +
+                Details, mbError);
+        Exit;
+    end;
+    if Details = '' then Details := SuccessMessage;
+    UpdateMessage(Details, mbInformation);
+    ExitEarlyWithSuccess();
+end;
+
+procedure ApplyHotUpdate(Info: FastGitInstall; InstallUsn: Boolean);
+var
+    Params: String;
+    Code: Integer;
 begin
     if Info.Machine and not IsAdmin then begin
         if WizardSilent() then begin
@@ -151,6 +197,7 @@ begin
         end;
         // Elevate the original setup, never a helper in a user temp folder.
         Params := '/HOTUPDATE /HOTUPDATEMACHINE /DIR="' + Info.Root + '"';
+        if InstallUsn then Params := Params + ' /FASTGITUSN';
         if not ShellExec('runas', ExpandConstant('{srcexe}'), Params, '',
             SW_SHOWNORMAL, ewWaitUntilTerminated, Code) then begin
             if Code <> 1223 then
@@ -164,22 +211,8 @@ begin
     Params := '--apply --dir "' + Info.Root + '"';
     if Info.Machine then Params := Params + ' --machine'
     else Params := Params + ' --user';
-    ExtractTemporaryFile('fastgit-update.exe');
-    if not ExecAndCaptureOutput(ExpandConstant('{tmp}\fastgit-update.exe'),
-        Params, '', SW_HIDE, ewWaitUntilTerminated, Code, Output) then begin
-        UpdateMessage('Could not start FastGit update. ' + SysErrorMessage(Code), mbError);
-        Exit;
-    end;
-    Details := Trim(StringJoin(#13#10, Output.StdOut) + #13#10 +
-        StringJoin(#13#10, Output.StdErr));
-    if Code <> 0 then begin
-        UpdateMessage('FastGit update failed (' + IntToStr(Code) + ').'#13#10 +
-            Details, mbError);
-        Exit;
-    end;
-    if Details = '' then Details := 'FastGit {#FASTGIT_VERSION} is up to date.';
-    UpdateMessage(Details, mbInformation);
-    ExitEarlyWithSuccess();
+    if InstallUsn then Params := Params + ' --fastgit-usn';
+    RunFastGitUpdater(Params, 'FastGit {#FASTGIT_VERSION} is up to date.');
 end;
 
 function ChooseUpdate(Info: FastGitInstall): Integer;
@@ -208,17 +241,31 @@ end;
 
 function ContinueFullSetup(): Boolean;
 var
-    Requested, MachineOnly, MachineFound, UserFound: Boolean;
+    Requested, MachineOnly, InstallUsn, RemoveUsn, MachineFound, UserFound: Boolean;
     Directory: String;
     Info, UserInfo: FastGitInstall;
     Choice: Integer;
 begin
     Result := False;
-    if not HotUpdateOptions(Requested, MachineOnly, Directory) then begin
-        if Requested then
-            UpdateMessage('Cannot combine /HOTUPDATE with other setup options.', mbError)
+    if not HotUpdateOptions(Requested, MachineOnly, InstallUsn, RemoveUsn, Directory) then begin
+        if Requested or InstallUsn or RemoveUsn then
+            UpdateMessage('Invalid options. Use /HOTUPDATE with optional /FASTGITUSN ' +
+                'or use /REMOVEFASTGITUSN alone.', mbError)
         else
             Result := True;
+        Exit;
+    end;
+    // Cleanup also works after Git has been uninstalled.
+    if RemoveUsn then begin
+        if not IsAdmin then begin
+            UpdateMessage('Run setup as administrator to remove the FastGit USN helper.', mbError);
+            Exit;
+        end;
+        try
+            RunFastGitUpdater('--remove-fastgit-usn', 'Removed the FastGit USN helper.');
+        except
+            UpdateMessage('FastGit USN removal failed. ' + GetExceptionMessage, mbError);
+        end;
         Exit;
     end;
     if not Requested and WizardSilent() then begin
@@ -227,6 +274,11 @@ begin
     end;
     MachineFound := HotUpdateCandidate(HKLM64, Directory, Info);
     UserFound := HotUpdateCandidate(HKCU64, Directory, UserInfo);
+    if InstallUsn and not MachineFound then begin
+        UpdateMessage('/FASTGITUSN requires an all-users FastGit installation. ' +
+            'Check the version and /DIR.', mbError);
+        Exit;
+    end;
     if (MachineFound = UserFound) or (MachineOnly and not MachineFound) then begin
         if Requested then
             UpdateMessage('Expected one registered FastGit installation for Git ' +
@@ -248,7 +300,7 @@ begin
         end;
     end;
     try
-        ApplyHotUpdate(Info);
+        ApplyHotUpdate(Info, InstallUsn);
     except
         UpdateMessage('FastGit update failed. ' + GetExceptionMessage, mbError);
     end;

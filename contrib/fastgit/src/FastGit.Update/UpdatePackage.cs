@@ -80,6 +80,8 @@ internal sealed class UpdatePackage : IDisposable
 
     public void Dispose() => archive.Dispose();
 
+    internal string DaemonHash => hashes[Daemon];
+
     internal Stream Open(string entry) =>
         archive.GetEntry(entry)?.Open() ?? throw new InvalidDataException("Missing FastGit update entry.");
 
