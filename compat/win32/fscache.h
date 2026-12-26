@@ -122,7 +122,8 @@ int fscache_listing_only(const struct fscache *cache);
 void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
 			      const struct fscache_path *paths, size_t nr,
 			      size_t attempted, uint64_t elapsed_ns);
-DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *reread);
+DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *reread,
+			     const struct index_state **tracked_files);
 int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
 				       size_t baselen, int borrowed_only);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,

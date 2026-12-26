@@ -150,7 +150,14 @@ function Test-Unlink([string]$Origin, [bool]$Peer, [switch]$Tree) {
 		$rechecked -lt 1 -or $probes -ne [int][ListingDirectoryReader]::CanProbe()) {
 		throw "$step local=$local shared=$raw used=$used rechecked=$rechecked child probes=$probes"
 	}
-	Write-Host "$step used $used/$pages and rechecked $rechecked listings with $probes child probes."
+	# Each borrowed leaf supplies exactly one tracked anchor. Only Target/2
+	# can lend a single directory without an anchor. A mixed or expired
+	# page must not certify the subsequent ordinary directory stream.
+	$reused = Get-FastGitTraceValue $trace 'directory/tracked_lookups_reused'
+	if ($reused -lt ($used - 1) -or $reused -gt $used) {
+		throw "$step reused $reused tracked lookups from $used borrowed listings"
+	}
+	Write-Host "$step used $used/$pages, reused $reused tracked lookups and rechecked $rechecked listings with $probes child probes."
 	$null = Invoke-CheckedListing $query "closed $step"
 }
 

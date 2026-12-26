@@ -943,13 +943,15 @@ static int can_borrow_page(struct directory_pages *pages, const struct directory
 	return 0;
 }
 
-DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len)
+DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len,
+			    const struct index_state **tracked_files)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	const struct directory_page *page = NULL;
 	DIR *stream = NULL;
 	int reread = 0;
 
+	*tracked_files = NULL;
 	if (cache && len && fastgit_check_others && cache->pages.ready &&
 	    (page = find_page(&cache->pages, path, len)) &&
 	    can_borrow_page(&cache->pages, page, &reread)) {
@@ -959,15 +961,19 @@ DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len
 		reader->base.pclosedir = close_page;
 		reader->next = page->entries;
 		stream = &reader->base;
+		if (cache->pages.watch.refs_volume)
+			*tracked_files = cache->pages.watch.listing_index;
 		cache->pages.reused++;
 		if (cache->pages.watch.tree.stopped)
 			cache->pages.scoped_used++;
 	} else {
 		if (!reread && page && cache->pages.retry)
-			stream = fscache_open_prefetched(cache->pages.retry, path, &reread);
+			stream = fscache_open_prefetched(cache->pages.retry, path, &reread,
+						 tracked_files);
 		page = NULL;
 		if (!reread && !stream && dir->internal.fastgit_listing_prefetch)
-			stream = fscache_open_prefetched(dir->internal.fastgit_listing_prefetch, path, &reread);
+			stream = fscache_open_prefetched(dir->internal.fastgit_listing_prefetch,
+						 path, &reread, tracked_files);
 		/* A requested reread must reach the directory, even if an
 		 * earlier stat populated Git's normal case-folded cache. */
 		if (!stream)
@@ -2364,6 +2370,38 @@ static void store_checks(struct fastgit_directory *cache, struct strbuf *data,
 	}
 }
 
+/* A helper can reuse most UNTR leaves without reopening them. Its own
+ * observed preload may have a much larger set of complete listings.
+ * Keep one front-coded stream intact and always leave room for the
+ * exact directory result, the RAW1 header and the page count. */
+static void prefer_preload_pages(struct dir_struct *dir, struct fastgit_directory *cache,
+				 size_t exact)
+{
+	struct directory_pages *pages = &cache->pages;
+	struct strbuf raw = STRBUF_INIT;
+	size_t limit;
+	unsigned int nr;
+
+	if (!fastgit_rebuild_key || !fastgit_rebuild_key[0] || !cache->view.refs ||
+	    !(cache->view.fill.flags & FASTGIT_FILL_PRELOADED) ||
+	    !pages->capture || pages->received || cache->listing || cache->writable ||
+	    dir->flags || !dir->internal.fastgit_native_untracked ||
+	    dir->internal.fastgit_leaf_hits < FSCACHE_PREFETCH_MIN ||
+	    dir->internal.fastgit_leaf_hits <= dir->internal.visited_directories / 2 ||
+	    exact >= DIRECTORY_LIMIT - 4 * sizeof(uint32_t))
+		return;
+	limit = min(128ULL * cache->index->cache_nr,
+		    DIRECTORY_LIMIT - exact - 3 * sizeof(uint32_t));
+	nr = fastgit_preload_pages(&raw, limit);
+	if (nr >= FSCACHE_PREFETCH_MIN && nr > 2ULL * pages->saved) {
+		/* store_pages writes the count itself. */
+		strbuf_remove(&raw, 0, sizeof(uint32_t));
+		strbuf_swap(&pages->out, &raw);
+		pages->saved = nr;
+	}
+	strbuf_release(&raw);
+}
+
 /* Keep the exact record intact. Only when the combined frame exceeds
  * the transfer budget, find the last complete page that fits. These are
  * our own freshly encoded records, not untrusted wire input. */
@@ -2536,6 +2574,7 @@ void fastgit_store_directory(struct dir_struct *dir)
 	}
 	store_checks(cache, &data, header);
 	memcpy(data.buf, header, sizeof(header));
+	prefer_preload_pages(dir, cache, data.len);
 	store_pages(&cache->pages, &data);
 	fill->flags |= FASTGIT_FILL_ENCODE;
 	fill->encode_ns = getnanotime() - encode;

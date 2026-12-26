@@ -60,6 +60,7 @@ struct cached_dir {
 	int d_type;
 #ifdef WITH_FASTGIT
 	int indexed_directory;
+	const struct index_state *tracked_files;
 #endif
 	const char *file;
 	struct untracked_cache_dir *ucd;
@@ -2573,6 +2574,17 @@ static enum path_treatment treat_path(struct dir_struct *dir,
 	 * check above. Its contents are outside the worktree watch. */
 	if (fastgit_check_others && !baselen && is_ntfs_dotgit(cdir->d_name))
 		fastgit_check_others = 0;
+	/* The ReFS listing check already found the exact stage-0 regular
+	 * file in this index. An exact hit also satisfies ignoreCase.
+	 * Retire the proof before a child can trigger a recursive walk. */
+	if (cdir->tracked_files) {
+		if (cdir->d_type == DT_REG && cdir->tracked_files == istate &&
+		    istate->name_hash_initialized && !istate->sparse_index) {
+			dir->internal.fastgit_reused_tracked_lookups++;
+			return path_none;
+		}
+		cdir->tracked_files = NULL;
+	}
 #endif
 
 	dtype = resolve_dtype(cdir->d_type, istate, path->buf, path->len);
@@ -3061,9 +3073,12 @@ static int open_cached_dir(struct cached_dir *cdir,
 	}
 	c_path = path->len ? path->buf : ".";
 #ifdef WITH_FASTGIT
-	if (dir->internal.fastgit || dir->internal.fastgit_listing_prefetch)
-		cdir->fdir = fastgit_open_directory(dir, c_path, path->len);
-	else
+	if (dir->internal.fastgit || dir->internal.fastgit_listing_prefetch) {
+		cdir->fdir = fastgit_open_directory(dir, c_path, path->len, &cdir->tracked_files);
+		if (!path->len || dir->untracked || untracked || cdir->reopened ||
+		    (dir->internal.fastgit_query & FASTGIT_QUERY_WRITABLE))
+			cdir->tracked_files = NULL;
+	} else
 #endif
 		cdir->fdir = opendir(c_path);
 	if (!cdir->fdir) {
@@ -3703,6 +3718,11 @@ static void emit_traversal_statistics(struct dir_struct *dir,
 	if (dir->internal.reused_untracked_dirs)
 		trace2_data_intmax("dir", repo, "untracked-lookups-reused",
 				   dir->internal.reused_untracked_dirs);
+#ifdef WITH_FASTGIT
+	if (dir->internal.fastgit_reused_tracked_lookups)
+		trace2_data_intmax("fastgit", repo, "directory/tracked_lookups_reused",
+				   dir->internal.fastgit_reused_tracked_lookups);
+#endif
 
 	if (!dir->untracked)
 		return;
@@ -3766,6 +3786,9 @@ int read_directory(struct dir_struct *dir, struct index_state *istate,
 	dir->internal.visited_directories = 0;
 	dir->internal.skipped_file_lookups = 0;
 	dir->internal.reused_untracked_dirs = 0;
+#ifdef WITH_FASTGIT
+	dir->internal.fastgit_reused_tracked_lookups = 0;
+#endif
 
 	if (has_symlink_leading_path(path, len)) {
 		trace2_region_leave("dir", "read_directory", istate->repo);

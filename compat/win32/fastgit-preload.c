@@ -924,7 +924,13 @@ int fastgit_preload_uses_fscache(const struct fastgit_listing *scan)
 
 void fastgit_collect_preload_ids(const struct fastgit_listing *scan)
 {
-	fscache_collect_file_ids(scan->collect_pages);
+	const unsigned char *key = fastgit_rebuild_key;
+
+	/* Only the automatic ReFS helper can lend observed pages to its
+	 * own following UNTR walk. */
+	fscache_collect_file_ids(scan->collect_pages ||
+				 (key && key[0] && key[4] && key[8] && key[10] &&
+				  !key[11] && scan->view.refs && scan->index->untracked));
 }
 
 /* Each worker thread reports only its own completed, contiguous range.

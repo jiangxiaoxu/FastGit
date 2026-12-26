@@ -2315,12 +2315,14 @@ int fscache_can_open(const char *dirname)
 				 are_long_paths_enabled()) >= 0;
 }
 
-DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *reread)
+DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *reread,
+			     const struct index_state **tracked_files)
 {
 	struct heap_fsentry key;
 	struct fsentry *list;
 	size_t len = strlen(dirname);
 
+	*tracked_files = NULL;
 	if (len && is_dir_sep(dirname[len - 1]))
 		len--;
 	if (!len || len >= MAX_LONG_PATH || !fscache_can_open(dirname))
@@ -2329,6 +2331,9 @@ DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *re
 	list = take_prefetched(cache, &key.u.ent, 1, reread);
 	if (!list)
 		return NULL;
+	/* On ReFS take_prefetched verified every regular name in this list. */
+	if (cache->watch.refs_volume)
+		*tracked_files = cache->watch.listing_index;
 	fsentry_addref(list);
 	return open_list(list);
 }
