@@ -48,7 +48,7 @@ void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 void fastgit_finish_preload_worker(struct fastgit_listing *scan, unsigned int offset,
 				   unsigned int count, unsigned int workers);
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
-			   unsigned int count);
+			   unsigned int count, unsigned int rank);
 void fastgit_wait_preload_worker(struct fastgit_listing *scan, HANDLE thread);
 void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 			 uint64_t verify_ns, uint64_t sample_ns);

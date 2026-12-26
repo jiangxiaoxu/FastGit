@@ -65,6 +65,8 @@ internal static partial class Service
         internal Guid TrackedToken { get; set; }
         internal bool Readable => progress != null;
         internal bool OwnerPreview => Readable && worker == null && handoffEntries > 0;
+        internal bool ScanningTracked => worker != null && TrackedToken != default &&
+            revoked == null && !IndexOnly && !Published;
         internal bool Expired => Active && Environment.TickCount64 >= deadline;
         internal long? ActiveId => Active ? Id : null;
         private long Id { get; set; }
@@ -232,7 +234,7 @@ internal static partial class Service
             foregroundOffers = foregroundBatches = foregroundRejected = 0;
             foregroundVerified = workerVerified = 0;
             foregroundRejectReason = null;
-            hintSent = false;
+            progressHintsSent = 0;
             ClearSample();
             moving = 0;
             workerAt = validationAt = 0;
@@ -356,6 +358,20 @@ internal static partial class Service
         internal void Advance(Repository repository)
         {
             if (root == null) return;
+            // An expired ticket can never publish again. A live helper may
+            // already have contributed verified ranges. Stop it once, while
+            // the root lease is still armed, before checking those ranges.
+            if (Expired && ScanningTracked && triggerKind == "tracked" &&
+                Readable && progressBatches > 0 && workerVerified > 0)
+            {
+                WithdrawProgress("rebuild ended");
+                bool stopped = StopWorker(worker!, HealthIntervalMs);
+                validationAt = Stopwatch.GetTimestamp();
+                bool retained = stopped && repository.RetainTimedOutProgress();
+                if (!retained) repository.RejectRebuild();
+                Release("worker timeout", retained ? repository : null, stopAttempted: true);
+                return;
+            }
             try
             {
                 // A declined Begin still waits for a normal worker exit
@@ -482,15 +498,16 @@ internal static partial class Service
             if (Active) Release(reason);
         }
 
-        private static void StopWorker(Process child, int waitMs)
+        private static bool StopWorker(Process child, int waitMs)
         {
             try
             {
-                if (child.HasExited) return;
+                if (child.HasExited) return false;
                 child.Kill();
-                child.WaitForExit(waitMs);
+                return child.WaitForExit(waitMs);
             }
-            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or
+                NotSupportedException) { return false; }
         }
 
         private double Elapsed(long timestamp) =>
@@ -533,7 +550,8 @@ internal static partial class Service
             { return null; }
         }
 
-        private void Release(string? failure, Repository? repository = null, bool stopping = false)
+        private void Release(string? failure, Repository? repository = null, bool stopping = false,
+            bool stopAttempted = false)
         {
             CloseHandoff();
             WithdrawProgress("rebuild ended");
@@ -542,7 +560,7 @@ internal static partial class Service
             Signal = null;
             rootLease?.Dispose();
             rootLease = null;
-            if (worker != null) StopWorker(worker, HealthIntervalMs);
+            if (worker != null && !stopAttempted) StopWorker(worker, HealthIntervalMs);
             LastMs = Elapsed(Stopwatch.GetTimestamp());
             if (Volatile.Read(ref moving) != 0)
             {

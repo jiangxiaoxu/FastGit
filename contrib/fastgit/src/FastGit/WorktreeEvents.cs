@@ -162,10 +162,11 @@ internal sealed partial class Repository
         if (watch == null) return;
         try
         {
-            FileIdentity? scanning = rebuild is { Readable: true, Published: false, Pid: not null }
-                ? version.Id : null;
+            // The helper can lose its index before the first readable batch.
+            FileIdentity? scanning = rebuild is { ScanningTracked: true } ? version.Id : null;
             coalescedEvents += watch.Collect(scanning, out bool replaced);
-            if (replaced) rebuild!.RevokeTracked(this, "index unavailable");
+            if (replaced && rebuild != null && !RevokeIfTicketLost(rebuild))
+                rebuild.RevokeTracked(this, "index unavailable");
             warmJournal = true;
             backgroundBatches++;
         }

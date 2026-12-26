@@ -32,6 +32,19 @@ struct tracked_entry {
 	unsigned char id[16];
 };
 
+/* Each worker exposes only the immutable part of its own range. The
+ * coordinator gathers ranges in index order, including on a reverse pass. */
+struct direct_range {
+	unsigned int offset, nr;
+};
+
+struct direct_checkpoint {
+	HANDLE paired, ready, offer, peer;
+	struct direct_range *ranges;
+	unsigned int workers, completed, joined;
+	int reverse, prepared, offered, observed;
+};
+
 struct fastgit_listing {
 	struct index_state *index;
 	struct fastgit_view view;
@@ -51,9 +64,10 @@ struct fastgit_listing {
 	int filtered, use_fscache, warm_fscache, collect_pages;
 	struct {
 		HANDLE published;
+		struct direct_checkpoint *checkpoint;
 		const unsigned char *latest;
-		unsigned int pending, parents, bucket;
-		int deferred, probed;
+		unsigned int pending, parents, bucket, late_hits;
+		int deferred, probed, final_probed;
 	} route;
 	struct cache_def leading;
 };
@@ -643,6 +657,12 @@ HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minim
 	if (scan && scan->route.deferred && scan->route.parents < (unsigned int)*workers)
 		*workers = scan->route.parents;
 	*workers = fastgit_scan_workers(budget, volume, *workers, 0);
+	if (scan && scan->route.checkpoint && *workers > 1) {
+		struct direct_checkpoint *checkpoint = scan->route.checkpoint;
+
+		checkpoint->workers = *workers;
+		CALLOC_ARRAY(checkpoint->ranges, checkpoint->workers);
+	}
 	if (fastgit_rebuild_key) {
 		reader_name(scan->reader_name, sizeof(scan->reader_name), volume);
 		return NULL;
@@ -663,6 +683,48 @@ void fastgit_end_foreground_scan(HANDLE reader)
 #define MIN_PROGRESS (16u * 1024)
 #define MAX_PROGRESS (128u * 1024)
 
+static void close_checkpoint(struct direct_checkpoint *checkpoint)
+{
+	if (!checkpoint)
+		return;
+	if (checkpoint->ready)
+		CloseHandle(checkpoint->ready);
+	if (checkpoint->peer)
+		CloseHandle(checkpoint->peer);
+	if (checkpoint->offer)
+		CloseHandle(checkpoint->offer);
+	if (checkpoint->paired)
+		CloseHandle(checkpoint->paired);
+	free(checkpoint->ranges);
+	free(checkpoint);
+}
+
+static HANDLE checkpoint_event(const char *name, char suffix)
+{
+	char key[132];
+
+	xsnprintf(key, sizeof(key), "%s.%c", name, suffix);
+	SetLastError(ERROR_SUCCESS);
+	return CreateEventA(NULL, TRUE, FALSE, key);
+}
+
+/* Only one follower may take the reverse ranges. The named handle
+ * excludes concurrent claimants. The latched event then excludes later
+ * arrivals, even if the follower has already exited. */
+static int claim_checkpoint_peer(const char *name, HANDLE paired)
+{
+	HANDLE claim = checkpoint_event(name, 'r');
+	int accepted;
+
+	if (!claim)
+		return 0;
+	accepted = GetLastError() != ERROR_ALREADY_EXISTS &&
+		WaitForSingleObject(paired, 0) == WAIT_TIMEOUT &&
+		SetEvent(paired);
+	CloseHandle(claim);
+	return accepted;
+}
+
 /* A large, nearly cold direct scan may overlap another such reader.
  * Group by the open worktree and index hints. Even a collision can
  * only prompt a probe on this reader's own original ticket. */
@@ -671,8 +733,11 @@ static HANDLE publication_event(struct fastgit_listing *scan)
 	FILE_ID_INFO id;
 	uint64_t halves[2];
 	char name[128];
+	HANDLE published;
+	struct direct_checkpoint *checkpoint;
+	int reverse;
 
-	/* CacheProtocol.HintBitmapSize caps the optional second bitmap. */
+	/* CacheProtocol.HintBitmapSize caps each optional bitmap. */
 	if (scan->nr < MIN_PROGRESS || scan->nr < scan->full_nr - scan->full_nr / 16 ||
 	    scan->view.len > 4u * 1024 * 1024 || !repo_ignore_case(scan->index->repo) ||
 	    !GetFileInformationByHandleEx(scan->root, FileIdInfo, &id, sizeof(id)) ||
@@ -684,7 +749,61 @@ static HANDLE publication_event(struct fastgit_listing *scan)
 		  scan->view.volume, halves[1], halves[0], scan->full_nr,
 		  oidhash(&scan->index->oid),
 		  memhash(&scan->index->timestamp, sizeof(scan->index->timestamp)));
-	return CreateEventA(NULL, TRUE, FALSE, name);
+	SetLastError(ERROR_SUCCESS);
+	published = CreateEventA(NULL, TRUE, FALSE, name);
+	if (!published)
+		return NULL;
+	reverse = GetLastError() == ERROR_ALREADY_EXISTS;
+	/* Keep the original final notification independent. A reader never
+	 * consumes its own early signal, or a signal already set at attach. */
+	CALLOC_ARRAY(checkpoint, 1);
+	checkpoint->reverse = reverse;
+	checkpoint->paired = checkpoint_event(name, 'p');
+	checkpoint->offer = checkpoint_event(name, reverse ? 'b' : 'a');
+	checkpoint->peer = checkpoint_event(name, reverse ? 'a' : 'b');
+	checkpoint->ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+	if (!checkpoint->paired || !checkpoint->offer || !checkpoint->peer ||
+	    !checkpoint->ready || WaitForSingleObject(published, 0) != WAIT_TIMEOUT ||
+	    WaitForSingleObject(checkpoint->peer, 0) != WAIT_TIMEOUT ||
+	    WaitForSingleObject(checkpoint->offer, 0) != WAIT_TIMEOUT ||
+	    (reverse && !claim_checkpoint_peer(name, checkpoint->paired)))
+		close_checkpoint(checkpoint);
+	else
+		scan->route.checkpoint = checkpoint;
+	return published;
+}
+
+static void offer_checkpoint(struct fastgit_listing *scan)
+{
+	struct direct_checkpoint *checkpoint = scan->route.checkpoint;
+	struct tracked_entry *records;
+	unsigned int nr = 0, capacity = min(MAX_PROGRESS, scan->nr / 3);
+	int ready = 0;
+
+	checkpoint->offered = 1;
+	records = malloc(sizeof(*records) * capacity);
+	if (!records)
+		return;
+	for (unsigned int i = 0; i < checkpoint->workers; i++) {
+		const struct direct_range *range = checkpoint->ranges + i;
+		unsigned int count = __atomic_load_n(&range->nr, __ATOMIC_ACQUIRE);
+
+		/* Unfinished workers still own their entire range. The completed
+		 * slices are stable until fastgit_end_preload, after all joins. */
+		for (unsigned int j = 0; j < count; j++) {
+			const struct tracked_entry *entry = scan->entries + range->offset + j;
+
+			if (entry->pos != UINT_MAX && !bit_set(scan, entry->pos) && has_id(entry))
+				records[nr++] = *entry;
+		}
+	}
+	if (nr && WaitForSingleObject(scan->route.published, 0) == WAIT_TIMEOUT) {
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/checkpoint_entries", nr);
+		ready = fastgit_cache_checkpoint(&scan->view, records, nr * sizeof(*records)) &&
+			SetEvent(checkpoint->offer);
+		trace2_data_intmax("fastgit", scan->index->repo, "tracked/checkpoint_ready", ready);
+	}
+	free(records);
 }
 
 /* Only the coordinator probes. Wait no longer than the pending join:
@@ -692,17 +811,53 @@ static HANDLE publication_event(struct fastgit_listing *scan)
  * their own checks during the probe. The view lives through all joins. */
 void fastgit_wait_preload_worker(struct fastgit_listing *scan, HANDLE thread)
 {
-	HANDLE handles[] = { thread, scan->route.published };
-	const unsigned char *bits;
+	struct direct_checkpoint *checkpoint = scan->route.checkpoint;
 
-	if (!scan->route.published || scan->route.probed)
-		return;
-	if (WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
-		return;
-	scan->route.probed = 1;
-	bits = fastgit_refresh_tracked(&scan->view);
-	if (bits)
+	/* The coordinator calls us once per join. Do not delay a nearly
+	 * finished reader's final publication to feed a late arrival. */
+	if (checkpoint && checkpoint->joined++ >= DIV_ROUND_UP(checkpoint->workers, 2))
+		checkpoint->offered = 1;
+	while (scan->route.published && !scan->route.final_probed) {
+		HANDLE handles[4] = { thread, scan->route.published };
+		DWORD count = 2, which;
+		const unsigned char *bits;
+		int early;
+
+		/* Join first, final publication second. An early probe never
+		 * consumes the opportunity to see the final publication. */
+		if (checkpoint && checkpoint->ranges) {
+			if (!checkpoint->observed)
+				handles[count++] = checkpoint->peer;
+			if (!checkpoint->offered)
+				handles[count++] = checkpoint->prepared ?
+					checkpoint->paired : checkpoint->ready;
+		}
+		which = WaitForMultipleObjects(count, handles, FALSE, INFINITE);
+		if (which == WAIT_OBJECT_0 || which >= WAIT_OBJECT_0 + count)
+			return;
+		early = which != WAIT_OBJECT_0 + 1;
+		if (early && handles[which - WAIT_OBJECT_0] == checkpoint->ready) {
+			/* Keep the slices available if nobody else has attached
+			 * yet. Never wait beyond our own worker's lifetime. */
+			checkpoint->prepared = 1;
+			continue;
+		}
+		if (early && handles[which - WAIT_OBJECT_0] == checkpoint->paired) {
+			offer_checkpoint(scan);
+			continue;
+		}
+		if (early)
+			checkpoint->observed = 1;
+		else
+			scan->route.final_probed = 1;
+		scan->route.probed = 1;
+		bits = fastgit_refresh_tracked(&scan->view, early);
+		/* A failed final probe also retires the early view. Leave both
+		 * allocations alive for workers already using their pointers. */
 		__atomic_store_n(&scan->route.latest, bits, __ATOMIC_RELEASE);
+		trace2_data_intmax("fastgit", scan->index->repo,
+				   early ? "tracked/early_refresh" : "tracked/final_refresh", !!bits);
+	}
 }
 
 /* Estimate only the work left after the ordinary hit/racy/path checks.
@@ -1233,13 +1388,15 @@ void fastgit_end_serial(struct index_state *istate)
 
 /* Incremental and direct lookups have no directory listings to merge. */
 int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
-			   unsigned int count)
+			   unsigned int count, unsigned int rank)
 {
 	struct fastgit_rebuild_batch batch = { 0 };
+	struct direct_checkpoint *checkpoint = scan->route.checkpoint;
 	unsigned int next = fastgit_rebuild_key ? offset : UINT_MAX;
+	unsigned int quota = UINT_MAX;
 	struct cache_def cache = CACHE_DEF_INIT;
 	struct fastgit_lookup lookup = { 0 };
-	int checked = 0, local_fscache = 0;
+	int checked = 0, local_fscache = 0, reverse = 0;
 	int capture = !scan->view.handoff;
 	int tracked_only = fastgit_rebuild_key &&
 		!fastgit_rebuild_key[8] && !fastgit_rebuild_key[10];
@@ -1248,7 +1405,24 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 		return 0;
 	if (count > scan->nr - offset)
 		count = scan->nr - offset;
-	for (unsigned int i = offset; i < offset + count; i++) {
+	if (checkpoint && checkpoint->ranges) {
+		reverse = checkpoint->reverse;
+		quota = min(count / 3, MAX_PROGRESS / checkpoint->workers);
+	}
+	for (unsigned int step = 0; step < count; step++) {
+		unsigned int i = offset + (reverse ? count - 1 - step : step);
+
+		if (step == quota) {
+			struct direct_range *range = checkpoint->ranges + rank;
+
+			/* All positions up to this boundary have either been
+			 * checked or skipped. No worker waits for a peer. */
+			range->offset = reverse ? offset + count - quota : offset;
+			__atomic_store_n(&range->nr, quota, __ATOMIC_RELEASE);
+			if (__atomic_add_fetch(&checkpoint->completed, 1, __ATOMIC_RELAXED) ==
+			    DIV_ROUND_UP(checkpoint->workers, 2))
+				SetEvent(checkpoint->ready);
+		}
 		if (i == next)
 			next += fastgit_rebuild_batch(scan, &batch, i);
 		if (tracked_only && skip_pending_check(scan, scan->entries[i].pos)) {
@@ -1354,6 +1528,7 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 	}
 	if (scan->route.probed) {
 		scan->hits += late_hits;
+		scan->route.late_hits = late_hits;
 		trace2_data_intmax("fastgit", scan->index->repo, "tracked/late_hits", late_hits);
 	}
 	if (scan->relative_stat && !scan->use_fscache)
@@ -1527,6 +1702,8 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 		int supplement = scan->view.supplement;
 
 		fastgit_note_tracked(scan->hits, scan->checked);
+		if (scan->route.probed)
+			fastgit_note_late_hits(scan->route.late_hits);
 		trace2_data_intmax("fastgit", scan->index->repo, "tracked/hits", scan->hits);
 		trace2_data_intmax("fastgit", scan->index->repo, "tracked/checked", scan->checked);
 		scan->view.fill.reused = scan->hits;
@@ -1578,6 +1755,7 @@ void fastgit_end_listing(struct fastgit_listing *scan)
 	}
 	if (scan->route.published)
 		CloseHandle(scan->route.published);
+	close_checkpoint(scan->route.checkpoint);
 	fastgit_cache_release(&scan->view);
 	cache_def_clear(&scan->leading);
 	free(scan->entries);

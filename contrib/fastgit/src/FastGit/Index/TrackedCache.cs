@@ -102,7 +102,8 @@ internal sealed class TrackedCache
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
-        if (data.Length % RecordSize != 0 || progress && (data.IsEmpty || !revoked.IsEmpty) ||
+        if (data.Length % RecordSize != 0 ||
+            progress && (data.IsEmpty || !revoked.IsEmpty || !rebuilding && paths == null) ||
             !borrowed.IsEmpty && (!progress || borrowed.Length != clean.Length))
             return false;
         if (!revoked.IsEmpty)
@@ -165,9 +166,10 @@ internal sealed class TrackedCache
             Clear(position);
         }
 
-        // A full worker scan is already in flight. Grow the reverse map
-        // once, instead of reallocating it after every small preview.
-        verified.EnsureCapacity(progress ? ids.Length : Math.Min(ids.Length, Count + data.Length / RecordSize));
+        // Only the worker's repeated previews justify growing the reverse
+        // map to the full index. A foreground checkpoint is a single batch.
+        verified.EnsureCapacity(progress && rebuilding
+            ? ids.Length : Math.Min(ids.Length, Count + data.Length / RecordSize));
         HashSet<UInt128>? collisions = null;
         for (int i = 0; i < data.Length; i += RecordSize)
         {

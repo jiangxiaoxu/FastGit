@@ -52,7 +52,7 @@ struct thread_data {
 #ifdef WITH_FASTGIT
 	struct fastgit_listing *scan, *borrowed;
 	struct bitmap *matches;
-	unsigned int borrowed_hits, workers;
+	unsigned int borrowed_hits, workers, rank;
 	struct fastgit_lookup lookup;
 	uint64_t verify_ns, finished;
 #endif
@@ -75,7 +75,7 @@ static void *preload_thread(void *_data)
 	int capture;
 
 	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
-		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr);
+		p->t2_nr_lstat = fastgit_verify_preload(p->scan, p->offset, p->nr, p->rank);
 		return NULL;
 	}
 	capture = p->scan && fastgit_preload_ready(p->scan);
@@ -252,7 +252,7 @@ void preload_index(struct index_state *index,
 		threads = entries / THREAD_COST;
 		if (threads < 2) {
 			started = getnanotime();
-			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries);
+			t2_sum_lstat = fastgit_verify_preload(scan, 0, entries, 0);
 			elapsed_ns = getnanotime() - started;
 			fastgit_end_preload(scan, t2_sum_lstat, 0, elapsed_ns);
 			fastgit_note_preload(t2_sum_lstat, elapsed_ns);
@@ -321,6 +321,7 @@ void preload_index(struct index_state *index,
 		p->borrowed = borrowed;
 		p->matches = matches;
 		p->workers = threads;
+		p->rank = i;
 #endif
 		if (pathspec)
 			copy_pathspec(&p->pathspec, pathspec);

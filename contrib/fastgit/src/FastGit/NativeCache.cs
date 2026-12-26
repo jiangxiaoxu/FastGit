@@ -224,10 +224,26 @@ internal static unsafe partial class NativeClient
         }
     }
 
+    // The foreground reader keeps its original publication ticket.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_checkpoint_v1")]
+    public static int CacheCheckpoint(byte* worktree, byte* token, byte* data, int length)
+    {
+        try
+        {
+            if (rebuildWorker || !receivedTicket || handoff != null || worktree == null || token == null ||
+                data == null || length is <= 0 or > CacheProtocol.CheckpointLimit || length % 20 != 0) return 0;
+            Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
+            if (ticket == default) return 0;
+            using var body = new BorrowedBuffer(data, length);
+            return Service.Checkpoint(CacheRoot(worktree), ticket, body.Memory) ? 1 : 0;
+        }
+        catch (Exception) { return 0; }
+    }
+
     // A concurrent publication can benefit the unfinished part of a
     // foreground scan. No new ticket, fill or handoff is issued here.
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_refresh_v1")]
-    public static int CacheRefresh(byte* worktree, byte* token, int entries, byte** bitmap)
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_refresh_v2")]
+    public static int CacheRefresh(byte* worktree, byte* token, int entries, int early, byte** bitmap)
     {
         if (bitmap == null) return 0;
         *bitmap = null;
@@ -235,10 +251,10 @@ internal static unsafe partial class NativeClient
         try
         {
             if (rebuildWorker || !receivedTicket || handoff != null || worktree == null || token == null ||
-                CacheProtocol.HintBitmapSize(entries) == 0) return 0;
+                (uint)early > 1 || CacheProtocol.HintBitmapSize(entries) == 0) return 0;
             Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
             if (ticket == default) return 0;
-            var reply = Service.RefreshTracked(CacheRoot(worktree), ticket, entries);
+            var reply = Service.RefreshTracked(CacheRoot(worktree), ticket, entries, early == 1);
             if (reply == null || reply.Length == 0 || !CacheProtocol.ValidHintBitmap(reply, entries)) return 0;
             block = (byte*)NativeMemory.Alloc((nuint)reply.Length);
             reply.CopyTo(new Span<byte>(block, reply.Length));

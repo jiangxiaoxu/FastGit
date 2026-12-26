@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.IndexFixture;
 using static FastGit.RepositoryFixture;
@@ -7,7 +8,7 @@ using static FastGit.RepositoryFixture;
 namespace FastGit;
 
 [Collection("Volume journal")]
-public sealed class RebuildProgressTests
+public sealed partial class RebuildProgressTests
 {
     [Fact]
     public void ProgressAcknowledgementsOnlyCarryAnExactBoundedBitmap()
@@ -185,7 +186,7 @@ public sealed class RebuildProgressTests
             }
         }, twoEntries: true);
 
-    private static void StartPreview(Repository repo, Service.Rebuild job, CacheRequest owner, byte[] records)
+    internal static void StartPreview(Repository repo, Service.Rebuild job, CacheRequest owner, byte[] records)
     {
         Assert.Same(CacheReply.Rebuilding, repo.Begin(Environment.ProcessId, owner));
         using var trigger = TrackedHandoff.Open(owner, job.Job)!;
@@ -313,20 +314,26 @@ public sealed class RebuildProgressTests
         CacheRequest WithEntries(int count) => request with { Version = request.Version with { Entries = count } };
     }
 
+    internal static CacheRequest NearCold(CacheRequest view, out byte[] records)
+    {
+        // At the 16K-miss boundary only two real files are needed.
+        var bytes = Create(2, [Entry("a"), Entry("b"),
+            .. Enumerable.Range(0, 16383).Select(i => Entry($"x{i:D5}"))], skipHash: true);
+        File.WriteAllBytes(view.IndexPath, bytes);
+        view = view with { Version = Metadata(view.IndexPath).WithData(GitIndex.Parse(bytes)) };
+        var owner = Offer(view, out records);
+        owner.Key[4] = owner.Key[8] = 1;
+        owner.Key[10] = 2;
+        return owner;
+    }
+
     [Fact]
     public void LateReadPreservesTheOriginalObservationWindowAndCannotCrossAnIndexChange() =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
             if (journal == null) return;
-            // At the 16K-miss boundary only two real files are needed.
-            var bytes = Create(2, [Entry("a"), Entry("b"),
-                .. Enumerable.Range(0, 16383).Select(i => Entry($"x{i:D5}"))], skipHash: true);
-            File.WriteAllBytes(view.IndexPath, bytes);
-            view = view with { Version = Metadata(view.IndexPath).WithData(GitIndex.Parse(bytes)) };
-            var owner = Offer(view, out var records);
-            owner.Key[4] = owner.Key[8] = 1;
-            owner.Key[10] = 2;
+            var owner = NearCold(view, out var records);
             using var job = new Service.Rebuild(Guid.NewGuid().ToString("N"));
             using var repo = new Repository(view.Root, rebuild: job);
             StartPreview(repo, job, owner, records);
@@ -337,40 +344,65 @@ public sealed class RebuildProgressTests
             var peer = repo.Begin(pid + 1, owner with { Handoff = Guid.NewGuid() })!;
             var stale = repo.Begin(pid + 2, owner with { Handoff = Guid.NewGuid() })!;
             var scoped = repo.Begin(pid + 3, owner with { Handoff = default })!;
-            Assert.Null(repo.RefreshTracked(pid + 3, scoped.Token));
-            Assert.Null(repo.RefreshTracked(pid + 1, reader.Token));
-            Assert.Null(repo.RefreshTracked(pid, Guid.NewGuid()));
+            Assert.Null(repo.RefreshTracked(pid + 3, scoped.Token, early: false));
+            Assert.Null(repo.RefreshTracked(pid + 1, reader.Token, early: false));
+            Assert.Null(repo.RefreshTracked(pid, Guid.NewGuid(), early: false));
 
             // Only the peer has published b. An earlier write to a still
             // has to block its reintroduction by the original reader.
             repo.ApplyChanges(new(false, false, [new("a", ChangeKind.Modified)]));
             Assert.True(repo.Publish(pid + 1, peer.Token, records[20..], []));
-            Assert.Null(repo.RefreshTracked(pid + 1, peer.Token));
-            var refreshed = repo.RefreshTracked(pid, reader.Token)!;
+            Assert.Null(repo.RefreshTracked(pid + 1, peer.Token, early: false));
+            var refreshed = repo.RefreshTracked(pid, reader.Token, early: false)!;
             Assert.Equal(1, reader.Data[0]);
             Assert.Equal(2, refreshed[0]);
-            Assert.Null(repo.RefreshTracked(pid, reader.Token));
+            Assert.Null(repo.RefreshTracked(pid, reader.Token, early: false));
             Assert.True(repo.Publish(pid, reader.Token, records[..20], []));
             Assert.Equal(1, repo.RebuildState.Clean);
 
             File.Copy(view.IndexPath, view.IndexPath + ".lock");
             File.Move(view.IndexPath + ".lock", view.IndexPath, true);
-            Assert.Null(repo.RefreshTracked(pid + 2, stale.Token));
+            Assert.Null(repo.RefreshTracked(pid + 2, stale.Token, early: false));
             Assert.False(repo.Publish(pid + 2, stale.Token, records, []));
             Assert.Equal(2, refreshed[0]);
         });
 
+    [Fact]
+    public void AdditionalWorkerHintMustFitBothTheBatchAndTheOriginalBitmapBudget()
+    {
+        const int entries = 520069;
+        const int largestPair = CacheProtocol.ExtraLimit * 4;
+        Assert.False(Service.Rebuild.CanSendProgressHint(0, entries, 0));
+        Assert.True(Service.Rebuild.CanSendProgressHint(0, CacheProtocol.ExtraLimit * 8, 1));
+        Assert.False(Service.Rebuild.CanSendProgressHint(0, CacheProtocol.ExtraLimit * 8 + 1, 1));
+        Assert.False(Service.Rebuild.CanSendProgressHint(1, entries, 3250));
+        Assert.True(Service.Rebuild.CanSendProgressHint(1, entries, 3251));
+        Assert.True(Service.Rebuild.CanSendProgressHint(1, largestPair, 104858));
+        Assert.False(Service.Rebuild.CanSendProgressHint(1, largestPair + 1, 104858));
+        Assert.False(Service.Rebuild.CanSendProgressHint(2, entries, entries));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void AWorkerCanSkipOnlyOnceWithoutCertifyingAnEmptyBaseline(bool fsCache) =>
+    public void TwoWorkerHintsReflectRevocationsWithoutCertifyingAnEmptyBaseline(bool fsCache) =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
             if (journal == null) return;
             int pid = Environment.ProcessId;
             string name = Guid.NewGuid().ToString("N");
+            var bytes = Create(2, [Entry("a"), Entry("b"), Entry("c")], skipHash: true);
+            File.WriteAllBytes(view.IndexPath, bytes);
+            view = view with { Version = Metadata(view.IndexPath).WithData(GitIndex.Parse(bytes)) };
             var owner = Offer(view, out var records);
+            var a = records[..20];
+            var b = records[20..];
+            var c = new byte[20];
+            string path = Path.Combine(view.Root, "c");
+            File.WriteAllText(path, "file");
+            WriteInt32LittleEndian(c, 2);
+            WriteUInt128LittleEndian(c.AsSpan(4), FileIdentity.At(path)!.Value.Id);
             if (fsCache)
             {
                 owner.Key[4] = 1;
@@ -394,27 +426,43 @@ public sealed class RebuildProgressTests
             Assert.False(scan.Hit);
             var token = scan.Token;
             Assert.NotEqual(default, token);
-            Contribute();
+            Assert.True(repo.Publish(worker, token, a, [], progress: true));
+            Assert.Null(repo.TakeProgressHints(worker, token));
+            // Both contributions arrive before the next checkpoint.
+            Contribute(1, b);
+            Contribute(3, c);
             Assert.Null(repo.TakeProgressHints(pid, token));
             Assert.Null(repo.TakeProgressHints(worker, Guid.NewGuid()));
             Assert.False(job.TakeProgressHint(worker, token, owner.Version.Metadata));
             Assert.False(repo.Publish(worker, token, new byte[20], [], progress: true));
-            Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
-            var hints = repo.TakeProgressHints(worker, token);
-            Assert.Equal(new byte[] { 3 }, hints);
+            Assert.True(repo.Publish(worker, token, a, [], progress: true));
+            var first = repo.TakeProgressHints(worker, token);
+            Assert.Equal(new byte[] { 7 }, first);
             Assert.Null(repo.TakeProgressHints(worker, token));
 
             // A later record for slot 0 collides with the ID accepted
-            // for slot 1. Neither slot may survive, even without a path
-            // event. No later contribution gets a second scheduling map.
-            var collision = records[20..];
+            // for slot 1. Only the new check of b can restore its bit.
+            var collision = b.ToArray();
             WriteInt32LittleEndian(collision, 0);
             Assert.True(repo.Publish(worker, token, collision, [], progress: true));
-            Assert.Equal(0, repo.RebuildState.Clean);
-            Assert.Equal(new byte[] { 3 }, hints);
-            Contribute();
-            Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
             Assert.Null(repo.TakeProgressHints(worker, token));
+            Contribute(4, b);
+            Assert.True(repo.Publish(worker, token, c, [], progress: true));
+            var second = repo.TakeProgressHints(worker, token);
+            Assert.Equal(new byte[] { 6 }, second);
+            Assert.Equal(new byte[] { 7 }, first);
+
+            // Withdrawing a preview cannot replenish this worker's budget.
+            // A final collision can remove all proof without a path event.
+            var otherCollision = c.ToArray();
+            WriteInt32LittleEndian(otherCollision, 0);
+            Assert.True(repo.Publish(worker, token, otherCollision, [], progress: true));
+            job.WithdrawProgress();
+            Assert.True(repo.Publish(worker, token, b, [], progress: true));
+            Contribute(2, a);
+            Assert.True(repo.Publish(worker, token, b, [], progress: true));
+            Assert.Null(repo.TakeProgressHints(worker, token));
+            Assert.Equal(new byte[] { 6 }, second);
             Assert.True(repo.Publish(worker, token, collision, [],
                 new FillTiming(1, 0, fsCache ? FillMode.FsCache : FillMode.Direct, Checked: 1, ReusedChecks: 1)));
             job.Advance(repo);
@@ -422,20 +470,20 @@ public sealed class RebuildProgressTests
             Assert.Equal(0, repo.RebuildState.Clean);
             Assert.Same(CacheReply.Rebuilding, repo.Begin(pid, owner));
 
-            void Contribute()
+            void Contribute(byte expected, byte[] record)
             {
-                Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
-                Assert.Null(repo.TakeProgressHints(worker, token));
                 var reader = owner with { Handoff = Guid.NewGuid(), Key = owner.Key.ToArray() };
                 reader.Key[8] = reader.Key[10] = 0;
                 if (fsCache) reader.Key[11] = 1;
-                Assert.Equal(new byte[] { 1 }, repo.BorrowProgress(pid, reader)!.Data);
-                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
-                Assert.True(frame.Stage(records.AsSpan(20)));
+                Assert.Equal(new byte[] { expected }, repo.BorrowProgress(pid, reader)!.Data);
+                int before = repo.RebuildState.Clean;
+                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid,
+                    owner.Version.Entries - before, client: true)!;
+                Assert.True(frame.Stage(record));
                 job.Advance(repo);
-                Assert.Equal(2, repo.RebuildState.Clean);
+                Assert.Equal(before + 1, repo.RebuildState.Clean);
             }
-        }, twoEntries: true);
+        });
 
     [Theory]
     [InlineData("normal")]
@@ -626,5 +674,237 @@ public sealed class RebuildProgressTests
             var hit = repo.Begin(pid + 2, request with { Version = current });
             Assert.Equal(new byte[] { 4 }, hit!.Data);
             Assert.Equal("0\0a\0", repo.WriterHints(view.IndexPath, pid)?.Utf8);
+        }, twoEntries: true);
+
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int CreateHardLinkW(string link, string existing, nint security);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "fills")]
+    private static extern ref CacheFills Fills(Repository repo);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "moving")]
+    private static extern ref int Moving(Service.Rebuild job);
+
+    // No Git installation or timer. The job owns a disposable child blocked
+    // on its input pipe. Drive Begin and checkpoints here using its real PID.
+    private static (int Pid, Guid Token) StartBlockedWorker(Repository repo, Service.Rebuild job,
+        CacheRequest owner)
+    {
+        Assert.False(job.ScanningTracked);
+        var child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            "/d /q /c set /p held=") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true })!;
+        Worker(job) = child;
+        Assert.False(job.ScanningTracked);
+        var scan = repo.Begin(child.Id, owner with { Handoff = default }, worker: true)!;
+        Assert.False(scan.Hit);
+        Assert.False(job.Readable);
+        Assert.True(job.ScanningTracked);
+        return (child.Id, scan.Token);
+    }
+
+    [Theory]
+    [InlineData("late", 1)]
+    [InlineData("alias", 1)]
+    [InlineData("write", 2)]
+    [InlineData("exit", 0)]
+    [InlineData("published", 0)]
+    [InlineData("evicted", 0)]
+    [InlineData("lost", 0)]
+    [InlineData("move", 0)]
+    [InlineData("index", 0)]
+    [InlineData("redirect", 0)]
+    public void ADeadlineRetainsOnlyPreviouslyAcceptedLiveMatches(string change, int surviving) =>
+        WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            string marker = view.GitDir;
+            if (change == "redirect")
+            {
+                string admin = Path.Combine(view.Root, "admin");
+                Directory.Move(marker, admin);
+                File.WriteAllText(marker, "gitdir: admin");
+                string index = Path.Combine(admin, "index");
+                view = view with { GitDir = admin, CommonDir = admin, IndexPath = index,
+                    Version = Metadata(index).WithData(GitIndex.Read(index)) };
+            }
+            var owner = Offer(view, out var records);
+            owner.Key[8] = 1;
+            owner.Key[10] = 2;
+            string name = Guid.NewGuid().ToString("N");
+            int pid = Environment.ProcessId;
+            var events = new List<ActivityEntry>();
+            using var job = new Service.Rebuild(name, log: events.Add);
+            using var repo = new Repository(view.Root, rebuild: job);
+            var directory = repo.Begin(pid, view)!;
+            Assert.True(repo.Publish(pid, directory.Token, [1], []));
+            StartPreview(repo, job, owner, records);
+            job.WithdrawProgress();
+            repo.ApplyChanges(new(false, false, [new("a", ChangeKind.Modified)]));
+            var (worker, token) = StartBlockedWorker(repo, job, owner);
+            Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+            Assert.True(job.Readable);
+            Assert.Null(repo.WriterHints(view.IndexPath, pid));
+            var old = repo.BeginHandoff(pid + 1, owner, FileIdentity.At(view.Root)!.Value);
+            Assert.NotEqual(default, old);
+            if (change is "late" or "alias" or "write")
+            {
+                var reader = owner with { Handoff = Guid.NewGuid() };
+                Assert.Equal(new byte[] { 1 }, repo.BorrowProgress(pid, reader)!.Data);
+                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+                if (change == "late")
+                {
+                    // The job has expired but the younger ticket is live.
+                    Deadline(job) = 0;
+                    Assert.True(Fills(repo).Owns(worker, token));
+                    Assert.Null(repo.BorrowProgress(pid, reader with { Handoff = default }));
+                    Assert.False(repo.Publish(worker, token, records[20..], [], progress: true));
+                    Assert.True(frame.Stage(records.AsSpan(20)));
+                }
+                else
+                {
+                    Assert.True(frame.Stage(records.AsSpan(20)));
+                    job.Advance(repo);
+                    Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+                    Assert.Equal(new byte[] { 3 }, repo.TakeProgressHints(worker, token));
+                    // A hint already sent to the worker cannot restore a
+                    // match invalidated through a different name.
+                    if (change == "alias")
+                    {
+                        string alias = view.Root + ".alias";
+                        Assert.NotEqual(0, CreateHardLinkW(alias, Path.Combine(view.Root, "b"), 0));
+                        try { File.AppendAllText(alias, "edited"); }
+                        finally { File.Delete(alias); }
+                    }
+                    else File.AppendAllText(Path.Combine(view.Root, "a"), "edited");
+                }
+            }
+            if (change == "index")
+            {
+                File.Copy(view.IndexPath, view.IndexPath + ".lock");
+                File.Move(view.IndexPath + ".lock", view.IndexPath, true);
+            }
+            if (change == "redirect") File.WriteAllText(marker, "gitdir: other");
+            if (change == "lost") Lost(Worktree(Watch(repo)!)) = true;
+            if (change == "move") Moving(job) = 1;
+            if (change == "evicted") Assert.True(Fills(repo).Cancel(worker, token));
+            if (change == "published")
+            {
+                Assert.True(repo.Publish(worker, token, records, []));
+                Assert.False(job.ScanningTracked);
+            }
+            if (change == "exit")
+            {
+                Worker(job)!.StandardInput.Close();
+                Assert.True(Worker(job)!.WaitForExit(3000));
+            }
+            Deadline(job) = 0;
+            job.Advance(repo);
+            Assert.False(job.Active);
+            Assert.False(Service.Rebuild.HasProgress(name));
+            var done = events[^1];
+            Assert.Equal(change == "move" ? "cancelled" : "failed", done.Reason);
+            Assert.Equal(change == "move" ? "root changed" : "worker timeout", done.RebuildDetail);
+            Assert.Equal(0, job.Completed);
+            Assert.Equal(0, repo.RebuildState.Views);
+            Assert.Equal(surviving == 0 ? 0 : 1, repo.RebuildState.Clean);
+            Assert.False(repo.Publish(worker, token, records, []));
+            Assert.False(repo.Publish(pid + 1, old, records, []));
+            if (surviving == 0)
+            {
+                Assert.Null(done.CleanEntries);
+                Assert.Null(repo.WriterHints(view.IndexPath, pid));
+                return;
+            }
+            Assert.Equal(1, done.CleanEntries);
+            Assert.Equal(0, done.DirectoryViews);
+            Assert.Equal(change == "late" ? 0 : 1, done.ForegroundVerified);
+            Assert.Equal(change == "late" ? 1 : 0, done.ForegroundRejected);
+            Assert.Null(repo.Begin(worker, view with { Key = [.. view.Key, .. token.ToByteArray()] }));
+            var next = repo.Begin(pid, owner)!;
+            Assert.Equal(ForegroundSamples.Phase.Recovery, next.Job.Phase);
+            Assert.Equal(new byte[] { (byte)surviving }, next.Data);
+            Assert.Equal(surviving == 1 ? "b\0" : "a\0", repo.WriterHints(view.IndexPath, pid)?.Utf8);
+        }, twoEntries: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReplacementBeforeTheFirstCheckpointStopsOnlyTheOriginalScan(bool evicted) =>
+        WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            var owner = Offer(view, out var records);
+            var events = new List<ActivityEntry>();
+            using var job = new Service.Rebuild(Guid.NewGuid().ToString("N"), log: events.Add);
+            using var repo = new Repository(view.Root, rebuild: job);
+            // The trigger passed no frame, so this job has never had a
+            // readable owner or worker preview.
+            owner = owner with { Handoff = default };
+            Assert.Same(CacheReply.Rebuilding, repo.Begin(Environment.ProcessId, owner));
+            var (worker, token) = StartBlockedWorker(repo, job, owner);
+            File.Copy(view.IndexPath, view.IndexPath + ".lock");
+            Assert.True(repo.WatchSignals![0].WaitOne(TimeSpan.FromSeconds(3)));
+            repo.CollectNotifications();
+            Assert.True(job.ScanningTracked);
+            if (evicted) Assert.True(Fills(repo).Cancel(worker, token));
+            File.Move(view.IndexPath + ".lock", view.IndexPath, true);
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                repo.CollectNotifications();
+                return !job.ScanningTracked;
+            }, TimeSpan.FromSeconds(3)));
+            Assert.True(Worker(job)!.WaitForExit(3000));
+            job.Advance(repo);
+            Assert.Equal("cancelled", events[^1].Reason);
+            Assert.Equal(evicted ? "ticket invalidated" : "index unavailable", events[^1].RebuildDetail);
+            Assert.Null(events[^1].FirstVerifiedMs);
+            Assert.False(repo.Publish(worker, token, records, []));
+        }, twoEntries: true);
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AReplacementDuringAPreviewRequiresTheOriginalWorkerTicket(bool supplement, bool evicted) =>
+        WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            int pid = Environment.ProcessId;
+            string name = Guid.NewGuid().ToString("N");
+            var events = new List<ActivityEntry>();
+            var owner = Offer(view, out var records);
+            using var job = new Service.Rebuild(name, log: events.Add);
+            using var repo = new Repository(view.Root, rebuild: job);
+            StartPreview(repo, job, owner, records);
+            job.WithdrawProgress();
+            repo.ApplyChanges(new(false, false, [new("a", ChangeKind.Modified)]));
+            var (worker, token) = StartBlockedWorker(repo, job, owner);
+            Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+            var reader = owner with { Handoff = Guid.NewGuid() };
+            if (supplement)
+            {
+                Assert.Equal(new byte[] { 1 }, repo.BorrowProgress(pid, reader)!.Data);
+                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+                Assert.True(frame.Stage(records.AsSpan(20)));
+            }
+            // Losing the ticket before the index check is different from
+            // RejectIndex retiring a live ticket during that check.
+            if (evicted) Assert.True(Fills(repo).Cancel(worker, token));
+            File.Copy(view.IndexPath, view.IndexPath + ".lock");
+            File.Move(view.IndexPath + ".lock", view.IndexPath, true);
+            var current = Metadata(view.IndexPath).WithData(GitIndex.Read(view.IndexPath));
+            if (supplement) job.Advance(repo);
+            else Assert.Null(repo.BorrowProgress(pid, reader with { Version = current }));
+            Assert.True(Worker(job)!.WaitForExit(3000));
+            job.Advance(repo);
+            Assert.Equal(evicted ? "ticket invalidated" : "index unavailable", events[^1].RebuildDetail);
+            Assert.Equal(evicted ? 0 : 1, repo.RebuildState.Clean);
+            Assert.False(repo.Publish(worker, token, records, []));
+            if (!evicted)
+                Assert.Equal(new byte[] { 1 }, repo.Begin(pid, reader with { Version = current })!.Data);
         }, twoEntries: true);
 }

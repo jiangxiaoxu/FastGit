@@ -52,10 +52,10 @@ internal static partial class Service
         var version = typeof(Program).Assembly.GetName().Version;
         // A same-version client can still expect a different Publish
         // prefix, checkpoint acknowledgement or rebuilding reply.
-        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1+recheck-v1+refresh-v1+usn-v1");
+        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1+recheck-v1+refresh-v2+checkpoint-v1+usn-v1");
     }
 
-    private sealed record Packet(CacheHeader Header, byte[] Data, byte[] Extra, ForegroundSamples.Tag Job = default)
+    internal sealed record Packet(CacheHeader Header, byte[] Data, byte[] Extra, ForegroundSamples.Tag Job = default)
     {
         internal static Packet Empty(int code) => new(new(code), [], []);
         internal static Packet Bypass(ForegroundSamples.Tag job) =>
@@ -151,16 +151,28 @@ internal static partial class Service
         return reply != null && CacheProtocol.ValidHintBitmap(reply.Data, entries) ? reply.Data : null;
     }
 
-    // A late foreground read may only take an idle pipe. Its failure
-    // does not cancel or change the original publication.
-    internal static byte[]? RefreshTracked(string root, Guid ticket, int entries)
+    private static bool IsTrackedProbe(ServiceCommand command) => command is
+        ServiceCommand.TrackedCheckpoint or ServiceCommand.TrackedEarlyRead or ServiceCommand.TrackedRefresh;
+
+    internal static bool Checkpoint(string root, Guid ticket, ReadOnlyMemory<byte> data) =>
+        ProbeTracked(root, ticket, ServiceCommand.TrackedCheckpoint, data, 0) != null;
+
+    internal static byte[]? RefreshTracked(string root, Guid ticket, int entries, bool early)
     {
         if (CacheProtocol.HintBitmapSize(entries) == 0) return null;
+        var command = early ? ServiceCommand.TrackedEarlyRead : ServiceCommand.TrackedRefresh;
+        var reply = ProbeTracked(root, ticket, command, default, entries);
+        return reply != null && CacheProtocol.ValidHintBitmap(reply.Data, entries) ? reply.Data : null;
+    }
+
+    // Each foreground probe may only take an idle pipe. Its failure
+    // does not cancel or change the original publication.
+    private static Packet? ProbeTracked(string root, Guid ticket, ServiceCommand command,
+        ReadOnlyMemory<byte> data, int entries)
+    {
         try
         {
-            var reply = Exchange(root, ServiceCommand.TrackedRefresh, default, default, out _, ticket,
-                bitmapEntries: entries);
-            return reply != null && CacheProtocol.ValidHintBitmap(reply.Data, entries) ? reply.Data : null;
+            return Exchange(root, command, data, default, out _, ticket, bitmapEntries: entries);
         }
         catch (Exception e) when (e is TimeoutException or IOException or OperationCanceledException or
             InvalidDataException or UnauthorizedAccessException) { return null; }
@@ -256,13 +268,13 @@ internal static partial class Service
         string name = Id(root, rootId);
         endpoint = (name, rootId.Volume);
         bool clean = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
-        bool refresh = command == ServiceCommand.TrackedRefresh;
+        bool trackedProbe = IsTrackedProbe(command);
         if ((command == ServiceCommand.Begin || command == ServiceCommand.Publish && !worker) &&
             Rebuild.Busy(name)) return Packet.Busy(name);
-        if ((clean || refresh || command == ServiceCommand.Writer) && Rebuild.Busy(name)) return null;
+        if ((clean || trackedProbe || command == ServiceCommand.Writer) && Rebuild.Busy(name)) return null;
         if (command == ServiceCommand.Stop) StopPreviousService(name, wait: true);
         bool seed = query?.Kind == CacheKind.Seed;
-        bool probe = clean || refresh || command is ServiceCommand.Writer or ServiceCommand.RebuildRead ||
+        bool probe = clean || trackedProbe || command is ServiceCommand.Writer or ServiceCommand.RebuildRead ||
             query?.Kind == CacheKind.Lookup;
         bool canStart = command == ServiceCommand.LfsClean ? ticket == default : !probe && command is not
             (ServiceCommand.Publish or ServiceCommand.Stop or ServiceCommand.Stats or ServiceCommand.RebuildBegin or
@@ -291,7 +303,7 @@ internal static partial class Service
             using var deadline = new CancellationTokenSource(timeout);
             try
             {
-                if (canStart || refresh || command == ServiceCommand.RebuildRead) pipe.Connect(0);
+                if (canStart || trackedProbe || command == ServiceCommand.RebuildRead) pipe.Connect(0);
                 else if (probe || joiningStartup) pipe.Connect(timeout);
                 else if (!ConnectExisting(pipe, name, command)) return null;
             }
@@ -412,7 +424,11 @@ internal static partial class Service
             {
                 if (!response.ValidProgressReply(bitmapEntries)) return null;
             }
-            else if (refresh)
+            else if (command == ServiceCommand.TrackedCheckpoint)
+            {
+                if (response != default) return null;
+            }
+            else if (trackedProbe)
             {
                 if (!response.ValidTrackedRefresh(bitmapEntries)) return null;
             }
@@ -840,6 +856,8 @@ internal static partial class Service
                 var header = CacheHeader.Read(request);
                 if (!header.ValidRequest()) continue;
                 command = (ServiceCommand)header.Code;
+                bool trackedProbe = IsTrackedProbe(command);
+                if (trackedProbe) deadline.CancelAfter(ProbeTimeoutMs);
                 bool sameBuild = request.AsSpan(CacheHeader.Size).SequenceEqual(build);
                 bool prompt = false;
                 CacheRequest? query = null;
@@ -852,9 +870,8 @@ internal static partial class Service
                 bool lfs = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
                 // A helper from an older installation cannot start or
                 // retire another daemon after an update.
-                bool probe = lfs || command is ServiceCommand.Writer or ServiceCommand.Publish or
-                    ServiceCommand.RebuildBegin or ServiceCommand.RebuildProgress or ServiceCommand.RebuildRead or
-                    ServiceCommand.TrackedRefresh ||
+                bool probe = lfs || trackedProbe || command is ServiceCommand.Writer or ServiceCommand.Publish or
+                    ServiceCommand.RebuildBegin or ServiceCommand.RebuildProgress or ServiceCommand.RebuildRead ||
                     query?.Kind == CacheKind.Lookup;
                 if (command == ServiceCommand.Stop || !Attached() ||
                     !sameBuild && !probe && command != ServiceCommand.Stats)
@@ -864,7 +881,7 @@ internal static partial class Service
                     Task.WaitAll(transfers.ToArray(), TimeSpan.FromSeconds(2));
                     var farewell = command == ServiceCommand.Stop
                         ? Packet.From(Result.Text("FastGit stopped.")) : Packet.Empty(Retire);
-                    Send(pipe, farewell).GetAwaiter().GetResult();
+                    Send(pipe, farewell, trackedProbe ? ProbeTimeoutMs : ExchangeTimeoutMs).GetAwaiter().GetResult();
                     return 0;
                 }
 
@@ -878,8 +895,8 @@ internal static partial class Service
                 }
                 if (probe && !sameBuild)
                     reply = Packet.Empty(Declined);
-                else if (query != null || lfs || command is ServiceCommand.Publish or
-                    ServiceCommand.RebuildProgress or ServiceCommand.TrackedRefresh)
+                else if (query != null || lfs || trackedProbe ||
+                    command is ServiceCommand.Publish or ServiceCommand.RebuildProgress)
                 {
                     // A client cannot claim another process's outstanding
                     // token. Both connections obtain their PID from Windows.
@@ -894,9 +911,8 @@ internal static partial class Service
                             ? clean.Exchange(root, rootId.Volume, pid, header.Token, data, allowFill) : null;
                         reply = result == null ? Packet.Empty(Declined) : Packet.From(Result.Ok(result));
                     }
-                    else if (command == ServiceCommand.TrackedRefresh)
-                        reply = repository.RefreshTracked(pid, header.Token) is { } bitmap
-                            ? new(new(0, bitmap.Length, Hit: true), bitmap, []) : Packet.Empty(Declined);
+                    else if (trackedProbe)
+                        reply = ReceiveTrackedProbe(repository, pid, pipe, header, deadline.Token);
                     else if (command == ServiceCommand.RebuildRead && query != null)
                         reply = Packet.From(query, repository.BorrowProgress(pid, query), progress: true);
                     else if (query != null)
@@ -950,12 +966,9 @@ internal static partial class Service
                     reply = Packet.From(repository.Execute(new Route(root, args)));
                 }
 
-                var send = Send(pipe, reply);
+                bool sent = SendReply(pipe, command, reply, transfers);
                 pipe = null;
-                if (reply.Data.Length + reply.Extra.Length > 128 * 1024)
-                    transfers.Add(send);
-                else if (!send.GetAwaiter().GetResult() && query != null &&
-                    reply.Header is { Code: 0, Hit: false })
+                if (!sent && query != null && reply.Header is { Code: 0, Hit: false })
                     repository.CancelFill(pid, reply.Header.Token);
             }
             catch (Exception e) when (e is IOException or OperationCanceledException or
@@ -988,6 +1001,19 @@ internal static partial class Service
         return $@"Global\FastGit.stop.{id}.{pid}";
     }
 
+    // Only a complete checkpoint can affect the snapshot. A short read
+    // leaves both the original observation and its final publish intact.
+    internal static Packet ReceiveTrackedProbe(Repository repository, int pid, Stream pipe,
+        CacheHeader header, CancellationToken token)
+    {
+        var command = (ServiceCommand)header.Code;
+        if (command == ServiceCommand.TrackedCheckpoint)
+            return Packet.Empty(repository.TryCheckpoint(pid, header.Token, Read(pipe, header.Length, token))
+                ? 0 : Declined);
+        return repository.RefreshTracked(pid, header.Token, command == ServiceCommand.TrackedEarlyRead) is { } bitmap
+            ? new(new(0, bitmap.Length, Hit: true), bitmap, []) : Packet.Empty(Declined);
+    }
+
     // A disconnected final publisher must not leave an unfinished ticket.
     // A truncated preview has applied nothing and needs no new observation.
     internal static bool ReceivePublish(Repository repository, int pid, Stream pipe,
@@ -1010,10 +1036,25 @@ internal static partial class Service
         return repository.Publish(pid, header.Token, data, extra, timing, progress);
     }
 
-    private static async Task<bool> Send(NamedPipeServerStream pipe, Packet reply)
+    internal static bool SendReply(Stream pipe, ServiceCommand command, Packet reply, List<Task> transfers)
+    {
+        bool probe = IsTrackedProbe(command);
+        var send = Send(pipe, reply, probe ? ProbeTimeoutMs : ExchangeTimeoutMs);
+        // A 128 KiB bitmap and its header already exceed the pipe buffer.
+        // Neither a probe nor a worker hint needs the repository to finish.
+        bool hint = command == ServiceCommand.RebuildProgress && reply.Data.Length != 0;
+        if (!send.IsCompleted && (probe || hint || reply.Data.Length + reply.Extra.Length > 128 * 1024))
+        {
+            transfers.Add(send);
+            return true;
+        }
+        return send.GetAwaiter().GetResult();
+    }
+
+    private static async Task<bool> Send(Stream pipe, Packet reply, int timeoutMs)
     {
         using (pipe)
-        using (var deadline = new CancellationTokenSource(ExchangeTimeoutMs))
+        using (var deadline = new CancellationTokenSource(timeoutMs))
         {
             byte[] header = new byte[CacheHeader.Size + (reply.Header.Tagged ? ForegroundSamples.Tag.Size : 0)];
             reply.Header.Write(header);

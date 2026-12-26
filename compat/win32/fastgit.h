@@ -125,9 +125,9 @@ struct fastgit_fill {
 struct fastgit_view {
 	const unsigned char *data;
 	/* Worker scheduling only. Never merge this with the Begin bitmap. */
-	const unsigned char *progress_hints;
-	/* A foreground reader's second look at already published matches. */
-	const unsigned char *refreshed;
+	const unsigned char *progress_hints, *previous_progress_hints;
+	/* Keep both foreground probes live until every reader has joined. */
+	const unsigned char *early_refreshed, *refreshed;
 	size_t len;
 	const char *dirty;
 	size_t dirty_len;
@@ -161,7 +161,8 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len);
 int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t len);
-const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view);
+int fastgit_cache_checkpoint(struct fastgit_view *view, const void *data, size_t len);
+const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view, int early);
 void fastgit_cache_release(struct fastgit_view *view);
 void fastgit_seed_index(struct index_state *istate);
 int fastgit_lookup_index(struct repository *repo, const char *name,

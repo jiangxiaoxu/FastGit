@@ -170,7 +170,8 @@ internal readonly record struct FillTiming(ulong ClientNs, ulong GitNs,
 internal enum ServiceCommand
 {
     Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
-    LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead, TrackedRefresh
+    LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead, TrackedRefresh,
+    TrackedCheckpoint, TrackedEarlyRead
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
@@ -207,7 +208,10 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length is > 0 and <= CacheProtocol.RequestLimit,
         ServiceCommand.RebuildProgress => Token != default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.ProgressLimit && Length % 20 == 0,
-        ServiceCommand.TrackedRefresh => Token != default && Length == 0 && Extra == 0,
+        ServiceCommand.TrackedCheckpoint => Token != default && Extra == 0 &&
+            Length is > 0 and <= CacheProtocol.CheckpointLimit && Length % 20 == 0,
+        ServiceCommand.TrackedEarlyRead or ServiceCommand.TrackedRefresh =>
+            Token != default && Length == 0 && Extra == 0,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
         ServiceCommand.LfsClean => Extra == 0 &&
@@ -266,6 +270,7 @@ internal static class CacheProtocol
     internal const int RequestLimit = 256 * 1024;
     internal const int DataLimit = 64 * 1024 * 1024;
     internal const int ProgressLimit = 4 * 1024 * 1024;
+    internal const int CheckpointLimit = 128 * 1024 * 20;
     internal const int ExtraLimit = 4 * 1024 * 1024;
     internal const int DirtyLimit = 16 * 1024 * 1024;
     internal const int KeySize = SHA256.HashSizeInBytes;

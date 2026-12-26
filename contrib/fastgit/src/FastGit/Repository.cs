@@ -40,6 +40,15 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     private bool IndexReplaced() => layout != null && FileIdentity.At(layout.IndexPath) is { } current &&
         current != version.Id;
 
+    // Resolve ownership before checking the index. RejectIndex itself can
+    // clear a live ticket when it discovers a genuine replacement.
+    private bool RevokeIfTicketLost(Service.Rebuild job)
+    {
+        if (job.Pid is not int worker || job.Published || fills.Owns(worker, job.TrackedToken)) return false;
+        job.RevokeTracked(this, "ticket invalidated");
+        return true;
+    }
+
     private bool PreviewIndex(Service.Rebuild job, RepositoryLayout target, bool publishing = false)
     {
         // A recovered directory boundary also marks the index for a
@@ -58,7 +67,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     internal CacheReply? BorrowProgress(int pid, CacheRequest request)
     {
         if (pid <= 0 || request.Kind != CacheKind.Tracked || request.Root != root ||
-            rebuild is not { Active: true, Readable: true } job ||
+            rebuild is not { Active: true, Readable: true, Expired: false } job ||
             watch is not { HasJournal: true } ||
             layout == null || request.GitDir != layout.GitDir || request.CommonDir != layout.CommonDir ||
             request.IndexPath != layout.IndexPath || version.Id.Volume != watch.RootIdentity.Volume ||
@@ -74,24 +83,22 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             {
                 if (!job.Published && IndexReplaced())
                 {
-                    if (worker != null) job.RevokeTracked(this, "index unavailable");
-                    else job.WithdrawProgress("index unavailable");
+                    if (worker == null) job.WithdrawProgress("index unavailable");
+                    else if (!RevokeIfTicketLost(job)) job.RevokeTracked(this, "index unavailable");
                 }
                 return null;
             }
             // A short read must defer to the worker if a complete drain
             // would be expensive. Never trust the event or an old snapshot.
             bool drained = Drain(WatchRead.Lookup, pid);
-            if (worker != null && !job.Published && !fills.Owns(worker.Value, job.TrackedToken))
-            {
-                job.RevokeTracked(this, "ticket invalidated");
-                return null;
-            }
-            if (!drained || !PreviewIndex(job, layout) || !job.StableRoot()) return null;
+            if (RevokeIfTicketLost(job) || !drained || !PreviewIndex(job, layout) || !job.StableRoot()) return null;
             if (request.Key[11] != 1) tracked.RequireGitSpelling();
-            if (tracked.Count == 0) return null;
+            if (tracked.Count == 0 || job.Expired) return null;
             var bitmap = tracked.Bitmap();
             job.OfferSupplement(fills, pid, request, key, bitmap, version.Entries - tracked.Count);
+            // A slow copy or mapping can cross the job deadline even while
+            // the younger fill ticket is live. Advance retires any offer.
+            if (job.Expired) return null;
             trackedHits++;
             return new(default, true, watch.VolumeFormat == "ReFS", bitmap, [], Job: job.Job);
         }
@@ -121,27 +128,57 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             request.Key[4] == 1 && request.Key[9] == 0 && request.Key[11] == 0;
     }
 
-    // A peer's completion is only a wakeup. Revalidate the original
-    // reader's live ticket and return only committed, current proofs.
     // Layout, index and stat-key transitions all retire this ticket.
-    internal byte[]? RefreshTracked(int pid, Guid token)
+    private CacheFills.Ticket? RefreshTicket(int pid, Guid token)
     {
-        if (rebuild is not { Active: false } || checkIndex || tracked == null ||
-            watch is not { HasJournal: true } || version.Id.Volume != watch.RootIdentity.Volume ||
+        if (rebuild is not { Active: false } ||
             fills.Pending(pid, token) is not { Kind: CacheKind.Tracked, Hit: true, Preload: false,
                 Win32Names: false, Refreshable: true } ticket || ticket.Key != statKey) return null;
-        ticket.Refreshable = false;
+        return ticket;
+    }
+
+    private TrackedCache? ProbeTracked(int pid) =>
+        !checkIndex && tracked != null && watch is { HasJournal: true } &&
+        version.Id.Volume == watch.RootIdentity.Volume &&
+        Drain(WatchRead.Lookup, pid) && CurrentTrackedIndex() ? tracked : null;
+
+    // A peer's completion is only a wakeup. Neither probe advances the
+    // observation window. The final probe also retires any unused early work.
+    internal byte[]? RefreshTracked(int pid, Guid token, bool early)
+    {
+        if (RefreshTicket(pid, token)?.TakeRefresh(early) != true) return null;
         try
         {
-            if (!Drain(WatchRead.Lookup, pid) || !CurrentTrackedIndex() || !fills.Owns(pid, token))
-                return null;
-            tracked.RequireGitSpelling();
-            return tracked.Count > 0 ? tracked.Bitmap() : null;
+            if (ProbeTracked(pid) is not { } cache || !fills.Owns(pid, token)) return null;
+            cache.RequireGitSpelling();
+            return cache.Count > 0 ? cache.Bitmap() : null;
         }
         catch (Exception e) when (Unavailable(e))
         {
             Reset("cache read unavailable");
             return null;
+        }
+    }
+
+    // Only an independently checked, positive batch can wake a peer.
+    // Leave the original ticket intact for the complete final publication.
+    internal bool TryCheckpoint(int pid, Guid token, byte[] data)
+    {
+        if (data.Length is 0 or > CacheProtocol.CheckpointLimit || data.Length % 20 != 0 ||
+            RefreshTicket(pid, token) is not { Initial: { } initial } ticket) return false;
+        ticket.Initial = null;
+        try
+        {
+            if (ProbeTracked(pid) is not { } cache ||
+                fills.CheckpointChanges(pid, token) is not { } changed) return false;
+            int before = cache.Count;
+            return fills.Owns(pid, token) &&
+                cache.Apply(data, changed, progress: true, borrowed: initial) && cache.Count > before;
+        }
+        catch (Exception e) when (Unavailable(e))
+        {
+            Reset("cache fill unavailable");
+            return false;
         }
     }
 
@@ -162,19 +199,22 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 job.RevokeTracked(this, "ticket invalidated");
                 return "watch unavailable";
             }
+            if (RevokeIfTicketLost(job)) return "stale ticket";
             if (version != original || !PreviewIndex(job, layout, publishing: true)) return "index unavailable";
-            if (job.Pid is int worker && !fills.Owns(worker, job.TrackedToken))
-            {
-                job.RevokeTracked(this, "ticket invalidated");
-                return "stale ticket";
-            }
+            if (RevokeIfTicketLost(job)) return "stale ticket";
             if (!job.StableRoot()) return "root changed";
             if (fills.Take(pid, token, out var changed, out var delta) is not
                 { Kind: CacheKind.Tracked, Hit: true, Preload: false } ticket || ticket.Key != statKey)
                 return "stale ticket";
             int before = tracked.Count;
+            if (job.Expired) return "stale ticket";
             if (!tracked.Apply(data, changed, delta, win32Names: ticket.Win32Names, progress: true,
                 rebuilding: true, borrowed: borrowed)) return "invalid records";
+            if (job.Expired)
+            {
+                job.WithdrawProgress();
+                return "stale ticket";
+            }
             added = Math.Max(0, tracked.Count - before);
             return null;
         }
@@ -359,7 +399,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             bool preload = batch && (worker || data == null);
             bool refreshable = foreground && version.Id.Volume == watch.RootIdentity.Volume &&
                 CanRefreshTracked(request, tracked!.Count);
-            var token = fills.Begin(pid, request.Kind, key, data != null, preload, issued, win32Names, refreshable);
+            var token = fills.Begin(pid, request.Kind, key, data != null, preload, issued, win32Names,
+                refreshable ? data : null);
             if (worker && request.Kind == CacheKind.Tracked)
             {
                 rebuild!.TrackedToken = token;
@@ -481,6 +522,10 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         catch (Exception e) when (Unavailable(e)) { return false; }
     }
 
+    private bool CanRetainProgress() => watch is { HasJournal: true } &&
+        version.Id.Volume == watch.RootIdentity.Volume && tracked is { Count: > 0 } &&
+        rebuild?.StableRoot() == true;
+
     // The obsolete helper has stopped. Only its already accepted positive
     // stats can survive, never the rejected batch, preload or directory
     // pages. The normal live-index transition retires every old ticket
@@ -488,13 +533,30 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     internal bool RetainRebuildProgress(bool requireNewFile)
     {
         var previous = version;
-        if (rebuild?.StableRoot() != true || watch is not { HasJournal: true } ||
-            version.Id.Volume != watch.RootIdentity.Volume || tracked is not { Count: > 0 } ||
-            !ValidateRebuild() || version == previous || requireNewFile && version.Id == previous.Id ||
-            tracked.Count == 0 ||
-            version.Id.Volume != watch.RootIdentity.Volume || !rebuild.StableRoot()) return false;
+        if (!CanRetainProgress() || !ValidateRebuild() || version == previous ||
+            requireNewFile && version.Id == previous.Id || !CanRetainProgress()) return false;
         DropDirectories();
         return true;
+    }
+
+    internal bool RetainTimedOutProgress()
+    {
+        try
+        {
+            // Cancel only checks ownership and removes the original ticket.
+            // Never read its expired history or accept another frame. There
+            // is no index transition here to retire other tickets for us.
+            if (rebuild?.Pid is not int worker || !fills.Cancel(worker, rebuild.TrackedToken)) return false;
+            fills.Clear();
+            RevokePreloads("reset");
+            var previous = version;
+            if (!CanRetainProgress() || !ValidateRebuild() || version != previous ||
+                !CurrentTrackedIndex() || !CanRetainProgress()) return false;
+            DropDirectories();
+            emptyBaseline = false;
+            return true;
+        }
+        catch (Exception e) when (Unavailable(e)) { return false; }
     }
 
     internal void RejectRebuild() => Reset("background rebuild failed");
@@ -552,6 +614,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             }
             if (ticket.Kind == CacheKind.Tracked)
             {
+                if (progress && rebuild!.Expired) return false;
                 reason = "tracked data rejected";
                 int before = tracked?.Count ?? 0;
                 // Dense revocations refer to the bitmap returned by Begin.
@@ -560,6 +623,14 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     !tracked.Apply(data, changed, delta, extra, singleLink: !ticket.Preload,
                         win32Names: ticket.Win32Names, progress: progress, rebuilding: worker, blocked: blocked))
                     return false;
+                // The worker deadline starts before its fill ticket. A
+                // checkpoint crossing it disqualifies the whole preview.
+                if (progress && rebuild!.Expired)
+                {
+                    rebuild.WithdrawProgress();
+                    reason = "stale fill";
+                    return false;
+                }
                 if (worker) rebuild!.WorkerApplied(before, tracked.Count, final: !progress,
                     preview: version.Id.Volume == watch!.RootIdentity.Volume);
                 if (progress)

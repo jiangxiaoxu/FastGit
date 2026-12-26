@@ -9,8 +9,24 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     internal sealed record Ticket(int Pid, CacheKind Kind, string Key, bool Hit, long Start,
         bool Preload, int ColdInFlight, bool Win32Names)
     {
-        // One late read never renews the ticket or advances its history.
+        // Keep the slot until retirement, even after dropping the reference
+        // to the original, immutable Begin reply. Neither probe renews Start.
         internal bool Refreshable { get; set; }
+        internal bool EarlySlot { get; init; }
+        internal byte[]? Initial { get; set; }
+        private bool readEarly;
+
+        internal bool TakeRefresh(bool early)
+        {
+            if (!Refreshable || early && (!EarlySlot || readEarly)) return false;
+            if (early) readEarly = true;
+            else
+            {
+                Refreshable = false;
+                Initial = null;
+            }
+            return true;
+        }
     }
 
     // Each reader holds the first batch it needs. Once a reader goes away,
@@ -31,7 +47,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         internal bool HasPaths => Blocked != null || Paths.Count != 0;
     }
 
-    // Only the worker reports multiple times on the same ticket. Its threads
+    // Only the worker needs an incremental preview on a ticket. Its threads
     // finish out of order, so each batch and the final report need the union
     // of every change since Begin, even if a previous report was rejected.
     private sealed class Preview(Batch first)
@@ -67,25 +83,35 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     private long oldest, end;
 
     internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false,
-        long? started = null, bool win32Names = false, bool refreshable = false)
+        long? started = null, bool win32Names = false, byte[]? refresh = null)
     {
         long now = started ?? Stopwatch.GetTimestamp();
-        int cold = 0;
+        int cold = 0, early = 0;
         // Complete hits never need to return their ticket. A stream of
         // them should not evict a cold fill still walking a large tree.
         foreach (var (token, item) in pending)
             if (Stopwatch.GetElapsedTime(item.Ticket.Start, now).TotalMilliseconds > LifetimeMs)
                 pending.Remove(token);
-            else if (!item.Ticket.Hit && item.Ticket.Kind == kind && item.Ticket.Key == key)
-                cold++;
+            else
+            {
+                if (item.Ticket.EarlySlot) early++;
+                if (!item.Ticket.Hit && item.Ticket.Kind == kind && item.Ticket.Key == key) cold++;
+            }
         if (pending.Count == Capacity)
-            pending.Remove(pending.MinBy(pair => (!pair.Value.Ticket.Hit, pair.Value.Ticket.Start)).Key);
+        {
+            var victim = pending.MinBy(pair => (!pair.Value.Ticket.Hit, pair.Value.Ticket.Start));
+            if (victim.Value.Ticket.EarlySlot) early--;
+            pending.Remove(victim.Key);
+        }
         if (pending.Count == 0) Clear();
         if (tail == null) tail = new(end);
         else if (tail.Offset != end) tail = tail.Next = new(end);
         var id = Guid.NewGuid();
+        // Two slots of at most 4 MiB each. All other eligible readers
+        // retain their independent final probe, with no bitmap attached.
+        bool slot = early < 2 && refresh is { Length: > 0 and <= CacheProtocol.ExtraLimit };
         pending.Add(id, (new Ticket(pid, kind, key, hit, now, preload, cold, win32Names)
-            { Refreshable = refreshable }, tail, null));
+            { Refreshable = refresh != null, EarlySlot = slot, Initial = slot ? refresh : null }, tail, null));
         return id;
     }
 
@@ -107,6 +133,24 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     }
 
     internal bool Owns(int pid, Guid token) => Pending(pid, token) != null;
+
+    // An ordinary reader gets one small, temporary ID set. Refuse path
+    // changes before allocating anything, and leave From for final Publish.
+    internal HashSet<UInt128>? CheckpointChanges(int pid, Guid token)
+    {
+        if (!pending.TryGetValue(token, out var item) || item.Ticket.Pid != pid ||
+            !item.Ticket.EarlySlot || end - item.From.Offset > 2 * 1024 * 1024) return null;
+        int files = 0;
+        for (var batch = item.From; batch != null; batch = batch.Next)
+        {
+            if (batch.Paths.Count != 0) return null;
+            files += batch.Files.Count;
+        }
+        var changed = new HashSet<UInt128>(files);
+        for (var batch = item.From; batch != null; batch = batch.Next)
+            foreach (var id in batch.Files) changed.Add(id);
+        return changed;
+    }
 
     // Allow for list growth (32 bytes per slot) and Collect's pre-sized
     // hash set (48) or path list and string overhead (16 + 32). Only the

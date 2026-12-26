@@ -413,7 +413,7 @@ public sealed class RebuildTests
                 Assert.Equal(FileIdentity.At(view.Root)!.Value.Volume, endpoint.Volume);
                 Assert.False(Service.Publish(view.Root, Guid.NewGuid(), new byte[1], default, default,
                     worker: false, out var tag));
-                Assert.Null(Service.RefreshTracked(view.Root, Guid.NewGuid(), query.Version.Entries));
+                Assert.Null(Service.RefreshTracked(view.Root, Guid.NewGuid(), query.Version.Entries, early: false));
                 Assert.Equal(job.Job, tag);
                 byte[] hints = new byte[2];
                 Assert.Null(Service.WriterHints(view.Root, view.IndexPath, hints));

@@ -62,7 +62,8 @@ typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
 				  const struct fastgit_fill *);
 typedef int (__cdecl *progress_fn)(const char *, const unsigned char *,
 				   const void *, int, int, unsigned char **);
-typedef int (__cdecl *refresh_fn)(const char *, const unsigned char *, int, unsigned char **);
+typedef int (__cdecl *checkpoint_fn)(const char *, const unsigned char *, const void *, int);
+typedef int (__cdecl *refresh_fn)(const char *, const unsigned char *, int, int, unsigned char **);
 typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
@@ -928,6 +929,8 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	}
 	view->handoff = NULL;
 	view->progress_hints = NULL;
+	view->previous_progress_hints = NULL;
+	view->early_refreshed = NULL;
 	view->refreshed = NULL;
 	view->supplement = result == 4;
 	if (result == 3) {
@@ -1003,39 +1006,69 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	return 1;
 }
 
-/* Only the coordinator may probe, and only while its own direct workers
+/* Only the coordinator may exchange proofs while its direct workers
  * are running. The service revalidates the original foreground ticket.
  * Keep the Begin bitmap intact for revocation and final publication. */
-const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view)
+static int direct_ticket(const struct fastgit_view *view)
+{
+	static const unsigned char no_ticket[16];
+
+	return command_reader && command_client && !fastgit_rebuild_bypass &&
+		!fastgit_rebuild_key && view->kind == FASTGIT_TRACKED && view->hit &&
+		view->fill.mode == FASTGIT_TRACKED_DIRECT && !view->handoff &&
+		!view->supplement && memcmp(view->token, no_ticket, sizeof(no_ticket)) &&
+		version.entries > 0 && view->len == DIV_ROUND_UP((size_t)version.entries, 8);
+}
+
+int fastgit_cache_checkpoint(struct fastgit_view *view, const void *data, size_t len)
+{
+	int saved_errno = errno, accepted = 0;
+	checkpoint_fn checkpoint;
+
+	if (!direct_ticket(view) || !data || !len || len % 20 || len > 128 * 1024 * 20)
+		return 0;
+	checkpoint = (checkpoint_fn)(FARVOIDPROC)
+		GetProcAddress(command_client, "fastgit_cache_checkpoint_v1");
+	if (checkpoint) {
+		uint64_t start = getnanotime();
+
+		accepted = checkpoint(view->root, view->token, data, len) == 1;
+		activity.publish_ns += getnanotime() - start;
+	}
+	errno = saved_errno;
+	return accepted;
+}
+
+const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view, int early)
 {
 	int saved_errno = errno;
 	unsigned char *bits = NULL;
+	const unsigned char **target;
 	refresh_fn refresh;
 
-	if (!command_reader || !command_client || fastgit_rebuild_bypass ||
-	    fastgit_rebuild_key || view->kind != FASTGIT_TRACKED || !view->hit ||
-	    view->handoff || view->supplement || view->refreshed ||
-	    version.entries <= 0 || view->len != DIV_ROUND_UP((size_t)version.entries, 8))
+	if (!direct_ticket(view) || (unsigned int)early > 1 || view->refreshed ||
+	    (early && view->early_refreshed))
 		return NULL;
+	target = early ? &view->early_refreshed : &view->refreshed;
 	refresh = (refresh_fn)(FARVOIDPROC)
-		GetProcAddress(command_client, "fastgit_cache_refresh_v1");
+		GetProcAddress(command_client, "fastgit_cache_refresh_v2");
 	if (refresh) {
 		uint64_t start = getnanotime();
-		int ok = refresh(view->root, view->token, version.entries, &bits);
+		int ok = refresh(view->root, view->token, version.entries, early, &bits);
 
 		activity.begin_ns += getnanotime() - start;
 		if (ok == 1)
-			view->refreshed = bits;
+			*target = bits;
 		else if (bits)
 			cache_free(bits);
 	}
 	errno = saved_errno;
-	return view->refreshed;
+	return *target;
 }
 
-/* Checkpoints serialize on the progress lock. Publish at most one
- * immutable scheduling bitmap and retain it until every worker joins.
- * A later revocation still leaves the slot missing in the service. */
+/* Checkpoints serialize on the progress lock. A worker can still be
+ * reading the first scheduling bitmap after the second is published.
+ * Retain both until all joins, within the original 4 MiB total budget. */
 int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t len)
 {
 	int saved_errno = errno;
@@ -1045,8 +1078,11 @@ int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t
 
 	if (hints) {
 		if (ok && (fastgit_rebuild_key[8] || !fastgit_rebuild_key[10]) &&
-		    !__atomic_load_n(&view->progress_hints, __ATOMIC_RELAXED))
-			__atomic_store_n(&view->progress_hints, hints, __ATOMIC_RELEASE);
+		    !view->previous_progress_hints &&
+		    (!__atomic_load_n(&view->progress_hints, __ATOMIC_RELAXED) ||
+		     version.entries <= 16 * 1024 * 1024))
+			view->previous_progress_hints =
+				__atomic_exchange_n(&view->progress_hints, hints, __ATOMIC_RELEASE);
 		else
 			cache_free(hints);
 	}
@@ -1102,6 +1138,10 @@ void fastgit_cache_release(struct fastgit_view *view)
 	cache_free(view->data);
 	if (view->progress_hints)
 		cache_free(view->progress_hints);
+	if (view->previous_progress_hints)
+		cache_free(view->previous_progress_hints);
+	if (view->early_refreshed)
+		cache_free(view->early_refreshed);
 	if (view->refreshed)
 		cache_free(view->refreshed);
 	memset(view, 0, sizeof(*view));

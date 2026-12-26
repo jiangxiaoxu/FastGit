@@ -14,7 +14,7 @@ internal static partial class Service
         private long foregroundVerified, workerVerified;
         private string? foregroundRejectReason;
         private (Guid Ticket, IndexVersion Version) progressHint;
-        private bool hintSent;
+        private int progressHintsSent;
         private EventWaitHandle? SupplementSignal => supplements.Count == 0 ? null : supplements[0].Frame.Staged;
 
         private sealed record Supplement(ProcessExit Client, TrackedHandoff Frame, int Pid,
@@ -100,16 +100,26 @@ internal static partial class Service
                     foregroundVerified += added;
                     // The owner can contribute before the helper reads its
                     // index. Those bits already travel in Begin. Later,
-                    // coalesce accepted contributions until one checkpoint.
+                    // coalesce accepted contributions until the next checkpoint.
                     // FSCache still runs Git's lstat for the walk. It can
                     // omit the extra file ID and link-count verification.
-                    if (added > 0 && !hintSent && TrackedToken != default &&
+                    if (TrackedToken != default &&
                         request is { Kind: CacheKind.Tracked } &&
                         (request.Key[8] == 1 || request.Key[8] == 0 && request.Key[10] == 0) &&
-                        CacheProtocol.HintBitmapSize(item.Version.Entries) != 0)
+                        CanSendProgressHint(progressHintsSent, item.Version.Entries, added))
                         progressHint = (TrackedToken, item.Version);
                 }
             }
+        }
+
+        // The worker retains both maps until its threads join. Keep their
+        // combined size within the original budget and send a second only
+        // when this batch added at least a bitmap's worth of 20-byte records.
+        internal static bool CanSendProgressHint(int sent, int entries, int added)
+        {
+            int size = CacheProtocol.HintBitmapSize(entries);
+            return added > 0 && size > 0 && (sent == 0 ||
+                sent == 1 && size <= CacheProtocol.ExtraLimit / 2 && 20L * added >= size);
         }
 
         internal bool TakeProgressHint(int pid, Guid ticket, in IndexVersion version)
@@ -118,7 +128,7 @@ internal static partial class Service
                 progressHint.Version != version || !Active || !Readable || Published || Expired || Pid != pid)
                 return false;
             progressHint = default;
-            hintSent = true;
+            progressHintsSent++;
             return true;
         }
 
