@@ -5,6 +5,124 @@ namespace FastGit;
 
 public sealed class LogCommandTests
 {
+	private static string[] CheckProjection(string[] lines, string[] expected)
+	{
+		Assert.Equal($"[{string.Join(',', expected)}]\n", LogCommand.Format(lines, LogFormat.Json).Utf8);
+		Assert.Equal(string.Join('\n', expected) + "\n", LogCommand.Format(lines, LogFormat.JsonLines).Utf8);
+		string text = LogCommand.Format(lines, LogFormat.Text).Utf8;
+		Assert.Equal(LogCommand.Format(expected, LogFormat.Text).Utf8, text);
+		return text.TrimEnd().Split('\n');
+	}
+
+	[Fact]
+	public void ForegroundMeasurementsKeepObservedZeroesAndUseTheirOwnTimeWindows()
+	{
+		string[] lines =
+		[
+			"""{"kind":"foreground","command":"status","elapsedMs":600,"trackedHits":8}""",
+			"""{"kind":"foreground","command":"status","elapsedMs":500,"mainThreadCpuMs":502.125,"directoryWalkMs":3,"directoryOpenWarnings":2,"directoryWarningMs":500,"preloadRoute":"mixed","trackedHits":8,"trackedLateHits":8}""",
+			"""{"kind":"foreground","command":"diff-files","elapsedMs":600,"mainThreadCpuMs":0,"pathspecItems":2,"pathspecKind":"literal","preloadRoute":"direct","trackedHits":0,"trackedLateHits":0}""",
+			"""{"kind":"foreground","elapsedMs":11,"directoryOpenWarnings":0}""",
+			"""{"kind":"foreground","elapsedMs":18446744073710,"mainThreadCpuMs":18446744073709.552,"directoryOpenWarnings":2147483647,"directoryWarningMs":0}"""
+		];
+		var rows = CheckProjection(lines, lines);
+		Assert.EndsWith("trackedHits=8", rows[0]);
+		Assert.Contains("mainThreadCpuMs=502.125  directoryWalkMs=3  directoryOpenWarnings=2  directoryWarningMs=500", rows[1]);
+		Assert.Contains("trackedHits=8  trackedLateHits=8", rows[1]);
+		Assert.Contains("mainThreadCpuMs=0  pathspecItems=2  pathspecKind=literal", rows[2]);
+		Assert.EndsWith("trackedLateHits=0", rows[2]);
+		Assert.EndsWith("directoryOpenWarnings=0", rows[3]);
+		Assert.EndsWith("directoryWarningMs=0", rows[4]);
+	}
+
+	[Fact]
+	public void ForegroundMeasurementsRequireValidEvidenceOnTheSameRow()
+	{
+		string[] lines =
+		[
+			"""{"kind":"foreground","elapsedMs":499.999,"mainThreadCpuMs":0,"directoryOpenWarnings":0,"directoryWarningMs":0,"trackedLateHits":0,"preloadRoute":"direct"}""",
+			"""{"kind":"foreground","elapsedMs":500,"mainThreadCpuMs":-1,"directoryOpenWarnings":2,"directoryWarningMs":500.001,"trackedHits":2,"trackedLateHits":3,"preloadRoute":"mixed"}""",
+			"""{"kind":"foreground","elapsedMs":600,"mainThreadCpuMs":"private","directoryOpenWarnings":2147483648,"directoryWarningMs":1,"trackedHits":2,"trackedLateHits":1,"preloadRoute":"fscache"}""",
+			"""{"kind":"foreground","elapsedMs":18446744073710,"mainThreadCpuMs":18446744073709.553,"directoryOpenWarnings":1,"directoryWarningMs":18446744073709.553,"trackedHits":2,"trackedLateHits":0}""",
+			"""{"kind":"foreground","mainThreadCpuMs":1,"directoryOpenWarnings":1,"directoryWarningMs":0,"preloadRoute":"direct","trackedHits":1,"trackedLateHits":-1,"pathspecKind":"private/path","warning":"private"}""",
+			"""{"kind":"foreground","elapsedMs":500,"directoryOpenWarnings":1.5,"directoryWarningMs":"private","trackedLateHits":{},"mainThreadCpuMs":false}""",
+			"""{"kind":"cache","reason":"partial fill","elapsedMs":501,"mainThreadCpuMs":1,"directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":1}"""
+		];
+		CheckProjection(lines,
+		[
+			"""{"kind":"foreground","elapsedMs":499.999,"directoryOpenWarnings":0,"preloadRoute":"direct"}""",
+			"""{"kind":"foreground","elapsedMs":500,"directoryOpenWarnings":2,"trackedHits":2,"preloadRoute":"mixed"}""",
+			"""{"kind":"foreground","elapsedMs":600,"trackedHits":2,"preloadRoute":"fscache"}""",
+			"""{"kind":"foreground","elapsedMs":18446744073710,"directoryOpenWarnings":1,"trackedHits":2}""",
+			"""{"kind":"foreground","directoryOpenWarnings":1,"preloadRoute":"direct","trackedHits":1}""",
+			"""{"kind":"foreground","elapsedMs":500}""",
+			"""{"kind":"cache","reason":"partial fill","elapsedMs":501,"trackedHits":2}"""
+		]);
+	}
+
+	[Fact]
+	public void UsnWatchEventsExposeOnlyFixedReasonsAndQueueDrops()
+	{
+		string[] reasons = ["requesting", "ready", "denied", "failed", "proven"];
+		var valid = reasons.Select(reason => JsonSerializer.Serialize(
+			new ActivityEntry("usn", "watch", 0, reason), ActivityJson.Default.ActivityEntry)).ToArray();
+		string[] lines =
+		[
+			.. valid,
+			"""{"kind":"usn","command":"watch","reason":"ready","queueDrops":4294967296,"generation":1,"sampleDrops":22,"clientPid":5,"serviceId":4,"deleteStage":"index named","path":"private/file","error":"private"}""",
+			"""{"kind":"usn","command":"status","reason":"proven","context":"original","treeMs":5,"recoveredDeletes":4}""",
+			"""{"kind":"usn","command":"watch","reason":"private","timeUtc":"private","version":"private","pid":0,"elapsedMs":-1,"queueDrops":-1}"""
+		];
+		var rows = CheckProjection(lines,
+		[
+			.. valid,
+			"""{"kind":"usn","command":"watch","reason":"ready","queueDrops":4294967296}""",
+			"""{"kind":"usn"}""", """{"kind":"usn","command":"watch"}"""
+		]);
+		for (int i = 0; i < reasons.Length; i++)
+			Assert.Contains($"usn watch  {reasons[i]}", rows[i]);
+		Assert.EndsWith("queueDrops=4294967296", rows[^3]);
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		var report = doc.RootElement;
+		var events = report.GetProperty("eventReasons").EnumerateArray().ToArray();
+		Assert.Equal(reasons.Length, events.Length);
+		foreach (string reason in reasons)
+		{
+			var e = Assert.Single(events, row => row.GetProperty("reason").GetString() == reason);
+			Assert.Equal("usn", e.GetProperty("kind").GetString());
+			Assert.Equal("watch", e.GetProperty("command").GetString());
+			Assert.Equal(reason == "ready" ? 2 : 1, e.GetProperty("events").GetInt32());
+		}
+		Assert.Equal(4294967296L, report.GetProperty("queueDrops").GetInt64());
+		foreach (string name in new[] { "sampleDrops", "statusScans", "loggedRecoveredDeletes", "lockEvents", "cacheEvents" })
+			Assert.Equal(0, report.GetProperty(name).GetInt32());
+		Assert.Empty(report.GetProperty("service").EnumerateArray());
+		Assert.Empty(report.GetProperty("monitoring").EnumerateArray());
+		Assert.DoesNotContain("private", report.GetRawText());
+	}
+
+	[Fact]
+	public void IndexStagesKeepInvalidationsSeparateFromGaps()
+	{
+		string[] lines =
+		[
+			"""{"kind":"invalidate","command":"watch","deleteStage":"index sampled"}""",
+			"""{"kind":"invalidate","command":"watch","deleteStage":"index named"}""",
+			"""{"kind":"gap","command":"watch","deleteStage":"index named"}""",
+			"""{"kind":"invalidate","command":"watch","deleteStage":"index named private"}"""
+		];
+		var rows = CheckProjection(lines, [.. lines[..3], """{"kind":"invalidate","command":"watch"}"""]);
+		Assert.EndsWith("deleteStage=index sampled", rows[0]);
+		Assert.EndsWith("deleteStage=index named", rows[1]);
+		using var doc = JsonDocument.Parse(ActivityReport.Format(lines, 100, true).Output);
+		var groups = doc.RootElement.GetProperty("monitoring").EnumerateArray()
+			.Select(g => (g.GetProperty("kind").GetString(), g.GetProperty("deleteStage").GetString())).ToArray();
+		Assert.Equal(3, groups.Length);
+		Assert.Contains(("invalidate", "index sampled"), groups);
+		Assert.Contains(("invalidate", "index named"), groups);
+		Assert.Contains(("gap", "index named"), groups);
+	}
+
 	[Fact]
 	public void MonitoringSeparatesSecondaryFailuresFromSuccessfulHistoryAndPreservesWideTotals()
 	{

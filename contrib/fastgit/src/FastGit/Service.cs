@@ -52,7 +52,7 @@ internal static partial class Service
         var version = typeof(Program).Assembly.GetName().Version;
         // A same-version client can still expect a different Publish
         // prefix, checkpoint acknowledgement or rebuilding reply.
-        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1+recheck-v1+refresh-v1");
+        return Digest($"{version}\0{file.FullName}\0{file.Length}\0{file.LastWriteTimeUtc.Ticks}\0{release}\0{FillTiming.Size}\0progress-v1+recheck-v1+refresh-v1+usn-v1");
     }
 
     private sealed record Packet(CacheHeader Header, byte[] Data, byte[] Extra, ForegroundSamples.Tag Job = default)
@@ -381,7 +381,10 @@ internal static partial class Service
             using var server = command is ServiceCommand.Stats or ServiceCommand.Stop
                 ? ServerProcess(serverPid) : null;
             var token = deadline.Token;
+            bool prompt = CacheProtocol.CanPrompt(command, query, Environment.GetEnvironmentVariable);
+            if (prompt) request[^2] = 1;
             pipe.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
+            if (prompt) request[^2] = 0; // A Retire retry can still take the cold-start route.
             if (!inline && data.Length != 0)
                 pipe.WriteAsync(data, token).AsTask().GetAwaiter().GetResult();
             if (extra.Length != 0)
@@ -694,6 +697,7 @@ internal static partial class Service
             if (!entry.Save(root, rootId)) throw new IOException("Activity log unavailable.");
         });
         using var lifetime = new Lifetime(activity.Enqueue, owner);
+        using var usn = new NamedUsn(install, () => ReleaseHashes.Value[2], activity.Enqueue);
         using var hints = KeepScanHints(rootId.Volume);
         using var samples = ForegroundSamples.Open(name, create: true, log: activity.Enqueue);
         using var rebuild = new Rebuild(name, owner.IssuedAt, activity.Enqueue, samples);
@@ -837,8 +841,14 @@ internal static partial class Service
                 if (!header.ValidRequest()) continue;
                 command = (ServiceCommand)header.Code;
                 bool sameBuild = request.AsSpan(CacheHeader.Size).SequenceEqual(build);
-                var query = command is ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.RebuildRead
-                    ? CacheProtocol.Decode(Read(pipe, header.Length, deadline.Token)) : null;
+                bool prompt = false;
+                CacheRequest? query = null;
+                if (command is ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.RebuildRead)
+                {
+                    byte[] data = Read(pipe, header.Length, deadline.Token);
+                    prompt = CacheProtocol.TakePrompt(command, data);
+                    query = CacheProtocol.Decode(data);
+                }
                 bool lfs = command is ServiceCommand.LfsClean or ServiceCommand.LfsLookup;
                 // A helper from an older installation cannot start or
                 // retire another daemon after an update.
@@ -893,6 +903,7 @@ internal static partial class Service
                     {
                         bool worker = command == ServiceCommand.RebuildBegin;
                         bool busy = rebuild.Active;
+                        using var caller = usn.Reader(prompt ? pid : 0);
                         var data = query.Root == root ? repository.Begin(pid, query, worker) : null;
                         if (data?.Code == CacheHeader.Rebuilding)
                         {

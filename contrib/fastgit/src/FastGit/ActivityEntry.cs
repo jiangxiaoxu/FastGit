@@ -9,10 +9,10 @@ internal sealed class ActivityEntry(string kind, string command,
     double elapsedMs, string reason)
 {
     internal const int SlowMs = 500;
-    public string Kind { get; } = kind is "cache" or "gap" or "lock" or
+    public string Kind { get; } = kind is "cache" or "gap" or "lock" or "usn" or
         "invalidate" or "reject" or "bypass" or "rebuild" or "foreground" or "service" ? kind : "other";
     public string Command { get; } = kind is "lock" or "foreground" ? SafeCommand(command) :
-        IsDataCommand(command) ? command : "other";
+        IsDataCommand(command) && (kind != "usn" || command == "watch") ? command : "other";
     public double ElapsedMs { get; } = elapsedMs;
     public double? GitMs { get; private set; }
     public double? FastGitMs { get; private set; }
@@ -72,7 +72,7 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? UntrackedCandidates { get; private set; }
     public int? UntrackedHits { get; private set; }
     public int? UntrackedNodes { get; private set; }
-    public string Reason { get; } = SafeReason(reason) ?? "other";
+    public string Reason { get; } = (kind == "usn" ? SafeUsnReason(reason) : SafeReason(reason)) ?? "other";
     public DateTime TimeUtc { get; init; } = DateTime.UtcNow;
     public int Pid { get; } = Environment.ProcessId;
     public string Version =>
@@ -110,6 +110,10 @@ internal sealed class ActivityEntry(string kind, string command,
     public int? DirectoryViews { get; init; }
     public double? CacheBeginMs { get; init; }
     public double? CachePublishMs { get; init; }
+    public double? MainThreadCpuMs { get; init; }
+    public int? TrackedLateHits { get; init; }
+    public int? DirectoryOpenWarnings { get; init; }
+    public double? DirectoryWarningMs { get; init; }
     public int? PreloadLstat { get; init; }
     public double? PreloadMs { get; init; }
     public string? PreloadRoute { get; init => field = SafePreloadRoute(value); }
@@ -212,6 +216,18 @@ internal sealed class ActivityEntry(string kind, string command,
         if (work.PathspecItems >= 0) PathspecItems = work.PathspecItems;
     }
 
+    internal void DescribePathspec(int items, FillQuery query)
+    {
+        if (items < 0) return;
+        PathspecItems = items;
+        PathspecKind = items == 0 ? "none" :
+            query.HasFlag(FillQuery.Exotic) ? "other" :
+            query.HasFlag(FillQuery.Exclude) ? "exclude" :
+            query.HasFlag(FillQuery.ICase) ? "icase" :
+            query.HasFlag(FillQuery.Glob) ? "glob" :
+            query.HasFlag(FillQuery.Literal) ? "literal" : "plain";
+    }
+
     // A foreground row retains the counters from the entire command. Its
     // directory query may have bypassed the cache before any timed work.
     internal void DirectoryWork(in FillTiming work, ulong? limitNs)
@@ -230,16 +246,7 @@ internal sealed class ActivityEntry(string kind, string command,
             DirectoryUntracked = query.HasFlag(FillQuery.HasUntracked);
             if ((uint)work.Fallback - 1 < FallbackNames.Length)
                 DirectoryFallback = FallbackNames[(int)work.Fallback - 1];
-            if (work.PathspecItems >= 0)
-            {
-                PathspecItems = work.PathspecItems;
-                PathspecKind = work.PathspecItems == 0 ? "none" :
-                    query.HasFlag(FillQuery.Exotic) ? "other" :
-                    query.HasFlag(FillQuery.Exclude) ? "exclude" :
-                    query.HasFlag(FillQuery.ICase) ? "icase" :
-                    query.HasFlag(FillQuery.Glob) ? "glob" :
-                    query.HasFlag(FillQuery.Literal) ? "literal" : "plain";
-            }
+            DescribePathspec(work.PathspecItems, query);
             DirectoryStages(work, limitNs);
             // A native walk during a rebuild can prefetch without a cache ticket.
             if (Kind == "foreground") PrefetchWork(work);
@@ -467,7 +474,10 @@ internal sealed class ActivityEntry(string kind, string command,
         "capture" or "memory" or "replay" or "missing" or "window" or "read" or
         "mismatch" or "parent" or "suffix" or "timeout" or "verified" or "link replay" or
         "link missing" or "link window" or "link mismatch" or "link read" or
-        "link timeout" or "link identity" or "link verified" ? value : null;
+        "link timeout" or "link identity" or "link verified" or "index sampled" or "index named" ? value : null;
+
+    internal static string? SafeUsnReason(string? value) => value is
+        "requesting" or "ready" or "denied" or "failed" or "proven" ? value : null;
 
     internal static string? SafeForegroundRejectReason(string? value) => value is
         "capacity" or "transfer unavailable" or "no records" or "stale ticket" or

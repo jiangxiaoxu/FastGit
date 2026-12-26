@@ -122,6 +122,13 @@ internal sealed partial class ActivityReport(int limit)
 		entry.TryGetProperty(name, out var value) &&
 		value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
+	private void CountEvent(string kind, string command, string reason, string? detail = null)
+	{
+		var key = (kind, command, reason, detail);
+		events.TryGetValue(key, out var prior);
+		events[key] = new(kind, command, reason, detail, (prior?.Events ?? 0) + 1);
+	}
+
 	private void Add(JsonElement entry)
 	{
 		string? kind = Text(entry, "kind");
@@ -130,6 +137,11 @@ internal sealed partial class ActivityReport(int limit)
 			parsed.ToString() == text ? text : "unknown";
 		if (kind is "foreground" or "rebuild")
 			AddRebuildActivity(entry, kind, command, version);
+		else if (kind == "usn")
+		{
+			if (command == "watch" && ActivityEntry.SafeUsnReason(Text(entry, "reason")) is { } reason)
+				CountEvent(kind, command, reason);
+		}
 		else if (kind == "service")
 		{
 			string? reason = Text(entry, "reason");
@@ -173,9 +185,7 @@ internal sealed partial class ActivityReport(int limit)
 						LogCommand.Counter(entry, "invalidatedEntries"), deletes,
 						LogCommand.MissingBytes(entry, detail), age, worktree, index));
 			}
-			var key = (kind, name, reason, detail);
-			events.TryGetValue(key, out var prior);
-			events[key] = new(kind, name, reason, detail, (prior?.Events ?? 0) + 1);
+			CountEvent(kind, name, reason, detail);
 			if (kind == "cache")
 			{
 				CacheEvents++;
@@ -218,7 +228,7 @@ internal sealed partial class ActivityReport(int limit)
 			LoggedRecoveredDeletes += LogCommand.RecoveredDeletes(entry);
 		}
 		QueueDrops += LogCommand.Counter(entry, "queueDrops") ?? 0;
-		SampleDrops += LogCommand.Counter(entry, "sampleDrops") ?? 0;
+		if (kind != "usn") SampleDrops += LogCommand.Counter(entry, "sampleDrops") ?? 0;
 		versions.Add(version);
 		LoggedEvents++;
 	}

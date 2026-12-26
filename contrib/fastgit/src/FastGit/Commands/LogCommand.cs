@@ -128,6 +128,9 @@ internal static class LogCommand
 			return null;
 		if (name is "rebuildId" or "serviceId") return count > 0 ? count : null;
 		if (name == "limitedScans" && count == 0) return null;
+		if (name == "trackedLateHits")
+			return count <= Counter(entry, "trackedHits") && entry.TryGetProperty("preloadRoute", out var route) &&
+				route.ValueKind == JsonValueKind.String && route.GetString() is "direct" or "mixed" ? count : null;
 		if (name is "trackedSkipped" or "trackedVerifySkipped")
 		{
 			if (count > int.MaxValue || !entry.TryGetProperty("kind", out var kind) ||
@@ -243,6 +246,11 @@ internal static class LogCommand
 	{
 		if (!entry.TryGetProperty(name, out var value)) return null;
 		decimal? time = Milliseconds(value);
+		// These measurements come from UInt64 nanoseconds rounded to three decimal places.
+		if (name is "mainThreadCpuMs" or "directoryWarningMs" && time > 18446744073709.552m) return null;
+		if (name == "mainThreadCpuMs" && !(Milliseconds(entry, "elapsedMs") >= ActivityEntry.SlowMs)) return null;
+		if (name == "directoryWarningMs" && !(Counter(entry, "directoryOpenWarnings") > 0 &&
+			time <= Milliseconds(entry, "elapsedMs"))) return null;
 		if (name == "preloadMs" && !(time <= Milliseconds(entry, "elapsedMs"))) return null;
 		return time;
 	}
@@ -314,17 +322,19 @@ internal static class LogCommand
 		_ => true
 	};
 
-	// Foreground, rebuild and service rows have a closed schema. Validate fields
+	// Foreground, rebuild, service and USN rows have a closed schema. Validate fields
 	// independently so a bad optional measurement cannot hide a good one.
 	private static bool ValidField(JsonElement entry, string? kind, JsonProperty field, Measurements measured)
 	{
 		bool rebuild = kind == "rebuild", foreground = kind == "foreground", service = kind == "service";
-		bool sample = rebuild || foreground;
+		bool sample = rebuild || foreground, usn = kind == "usn";
 		bool job = sample || service && entry.TryGetProperty("reason", out var reason) &&
 			reason.ValueKind == JsonValueKind.String && reason.ValueEquals("started");
 		string name = field.Name;
 		var value = field.Value;
 		string? Text() => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+		if (usn && name is not ("kind" or "command" or "reason" or "timeUtc" or "version" or "pid" or
+			"elapsedMs" or "queueDrops")) return false;
 		return name switch
 		{
 			"rebuildId" => (job || kind is "cache" or "reject" or "gap" or "bypass") && Counter(entry, name) != null,
@@ -354,19 +364,24 @@ internal static class LogCommand
 			"startupMs" or "workerMs" or "validationMs" or "firstVerifiedMs" => rebuild && Milliseconds(value) != null,
 			"cleanEntries" or "directoryViews" or "progressBatches" or "handoffEntries" =>
 				rebuild && Counter(entry, name) != null,
-			"cacheBeginMs" or "cachePublishMs" or "preloadMs" => foreground && Milliseconds(entry, name) != null,
+			"cacheBeginMs" or "cachePublishMs" or "preloadMs" or "mainThreadCpuMs" or "directoryWarningMs" =>
+				foreground && Milliseconds(entry, name) != null,
 			"preloadRoute" => foreground && ActivityEntry.SafePreloadRoute(Text()) != null,
-			"preloadLstat" or "refreshLstat" or "limitedScans" => foreground && Counter(entry, name) != null,
+			"preloadLstat" or "refreshLstat" or "limitedScans" or "trackedLateHits" or "directoryOpenWarnings" =>
+				foreground && Counter(entry, name) != null,
 			"directoryHit" => foreground && value.ValueKind is JsonValueKind.True or JsonValueKind.False,
-			_ when !sample && !service => ActivityEntry.IsSafeRenewalField(entry, field) &&
+			_ when !sample && !service && !usn => ActivityEntry.IsSafeRenewalField(entry, field) &&
 				ValidWatchField(entry, field) && ValidFillField(entry, field, measured) != false &&
 				(!Counters.Contains(name) || Counter(entry, name) != null),
 			"kind" => true,
 			"timeUtc" => value.ValueKind == JsonValueKind.String && value.TryGetDateTime(out _),
 			"version" => Text() is { } version && Version.TryParse(version, out var parsed) &&
 				parsed.ToString() == version,
-			"command" => rebuild || service ? Text() == "watch" :
+			"command" => rebuild || service || usn ? Text() == "watch" :
 				Text() is { } command && ActivityEntry.SafeCommand(command) == command,
+			"reason" when usn => entry.TryGetProperty("command", out var source) &&
+				source.ValueKind == JsonValueKind.String && source.ValueEquals("watch") &&
+				ActivityEntry.SafeUsnReason(Text()) != null,
 			"reason" => service ? Text() is "started" or "stopped" :
 				rebuild ? Text() is "queued" or "started" or "completed" or "failed" or "cancelled" :
 				Text() is "rebuild trigger" or "rebuild in progress" or "rebuild during command" or
@@ -453,7 +468,7 @@ internal static class LogCommand
 		}
 
 		string kind = Field("kind");
-		if (kind is "rebuild" or "foreground" or "service") return SampleSummary(entry, kind);
+		if (kind is "rebuild" or "foreground" or "service" or "usn") return SampleSummary(entry, kind);
 		string reason = Field("reason", "");
 		string? detail = ActivityEntry.SafeGapDetail(Field("gapDetail"));
 		string? renewal = ActivityEntry.SafeRenewalDetail(

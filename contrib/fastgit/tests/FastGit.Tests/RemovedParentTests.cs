@@ -223,7 +223,8 @@ public sealed class RemovedParentTests
             Assert.False(closes.TryScope(@"E:\Repo", @"E:\Repo\Code", 1));
             var directory = new FileIdentity(10, Parent);
             var indexes = new IndexUnlinks(directory);
-            indexes.Remember(new(10, Leaf), end with { Next = 4 * Size });
+            var stamp = end with { Next = 4 * Size };
+            indexes.Remember(new(10, Leaf), stamp, stamp);
             Assert.False(closes.KnownMetadata(directory, null, end, indexes, new(10, Leaf + 1)));
         }
     }

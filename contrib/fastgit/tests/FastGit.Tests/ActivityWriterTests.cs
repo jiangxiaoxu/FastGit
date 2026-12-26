@@ -47,6 +47,28 @@ public sealed class ActivityWriterTests
     }
 
     [Fact]
+    public async Task AuthorizationEventsLeaveLostSamplesForTheNextOrdinaryRecord()
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new ActivityEntry("foreground", "status", 10, "other") { SampleDrops = 3 };
+        var ready = new ActivityEntry("usn", "watch", 0, "ready");
+        var next = new ActivityEntry("service", "watch", 0, "stopped");
+        using var writer = new ActivityWriter(entry =>
+        {
+            if (entry == failed) throw new IOException();
+            if (entry == next) done.SetResult();
+        });
+        writer.Enqueue(failed);
+        writer.Enqueue(ready);
+        writer.Enqueue(next);
+        await done.Task.WaitAsync(Timeout);
+        Assert.Equal(1, ready.QueueDrops);
+        Assert.Null(ready.SampleDrops);
+        Assert.Null(next.QueueDrops);
+        Assert.Equal(3, next.SampleDrops);
+    }
+
+    [Fact]
     public async Task FailedSavesAndOverflowsAreReportedOnceOnTheNextSuccessfulRecord()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

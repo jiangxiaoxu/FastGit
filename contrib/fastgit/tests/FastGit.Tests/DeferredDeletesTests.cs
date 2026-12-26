@@ -389,21 +389,21 @@ public sealed class DeferredDeletesTests
         long position = Usn(0);
         Assert.True(closed.Replay(Page(0, History), ref position, end.Next));
         Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
-        observed.Remember(index with { Volume = 1 }, Mark(6));
+        observed.Remember(index with { Volume = 1 }, Mark(6), Mark(6));
         Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
         // A check before the final rename cannot prove which name was lost.
-        observed.Remember(index, Mark(5));
+        observed.Remember(index, Mark(5), Mark(5));
         Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
-        observed.Remember(index, Mark(7));
+        observed.Remember(index, Mark(7), Mark(7));
         Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement));
-        observed.Remember(index, Mark(6));
+        observed.Remember(index, Mark(6), Mark(6));
         Assert.True(closed.KnownMetadata(GitDir, null, end, observed, replacement));
         Assert.False(closed.KnownMetadata(GitDir, null, end, observed, index));
         Assert.False(closed.KnownMetadata(GitDir, null, end, observed, replacement with { Volume = 1 }));
         Assert.False(closed.KnownMetadata(GitDir, null, end with { Journal = 2 }, observed, replacement));
         Assert.False(closed.KnownMetadata(GitDir, null, end with { First = Usn(6) }, observed, replacement));
         var other = new IndexUnlinks(CommonDir);
-        other.Remember(index, Mark(6));
+        other.Remember(index, Mark(6), Mark(6));
         Assert.False(closed.KnownMetadata(CommonDir, null, end, other, replacement));
 
         var pending = Assert.IsType<DeferredDeletes>(Remember(History[..^1]).CopyExcept());
@@ -415,10 +415,68 @@ public sealed class DeferredDeletesTests
         for (int i = 1; i < 17; i++)
         {
             observed.Remember(index with { Id = Child + 2 + (uint)i },
-                Mark(i + 7));
+                Mark(i + 7), Mark(i + 7));
             Assert.True(closed.KnownMetadata(GitDir, null, Mark(i + 8),
                 observed, replacement));
         }
+    }
+
+    [Fact]
+    public void CommonIndexMustBeObservedAfterPlacementAndBeforeTheLoss()
+    {
+        var old = new FileIdentity(CommonDir.Volume, Child);
+        var next = old with { Id = Child + ((UInt128)1 << 64) };
+        var former = Child + 3;
+        var first = History.Select(r => r with { Parent = r.Parent == 0 ? 0 : CommonDir.Id }).ToArray();
+        var second = first.Select(r => r with { Child = next.Id }).ToArray();
+        // One drain contains both replacements. The previous generation
+        // lost its last name synchronously while the first lock was open.
+        Entry[] records = [.. first[..3], new(former, CommonDir.Id, 0x80000200),
+            .. first[3..6], .. second[..3], first[6], .. second[3..6], first[7]];
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(14)));
+        long position = Usn(0);
+        Assert.True(close.Replay(Page(0, records[..9]), ref position, Usn(15), collectRemoved: true));
+        Assert.True(close.Replay(Page(9, records[9..]), ref position, Usn(15), collectRemoved: true));
+        Assert.Equal(new DeferredDeletes.Replacement(Child, Usn(0), Usn(6), Usn(10), Usn(14)),
+            close.IndexReplacement(CommonDir.Id));
+        Assert.Null(close.IndexReplacement(GitDir.Id));
+
+        bool Proves(JournalFence.Watermark before, JournalFence.Watermark after)
+        {
+            var sample = new IndexUnlinks(CommonDir);
+            sample.Remember(old, before, after);
+            return close.KnownMetadata(CommonDir, null, Mark(15), sample, next);
+        }
+        Assert.True(Proves(Mark(7), Mark(10)));
+        Assert.False(Proves(Mark(6), Mark(7)));
+        Assert.False(Proves(Mark(7), Mark(11)));
+        Assert.False(Proves(Mark(9), Mark(8)));
+        Assert.False(Proves(Mark(7), Mark(9) with { Journal = 1 }));
+        Assert.False(Proves(Mark(7), Mark(9) with { First = Usn(8) }));
+        close.Rewind();
+        Assert.Null(close.IndexReplacement(CommonDir.Id));
+    }
+
+    [Fact]
+    public void NamedFallbackRequiresAnActualSingleSameParentRename()
+    {
+        foreach (var records in new[] { Direct, Reopened, Copied })
+        {
+            var close = new DeferredDeletes();
+            Assert.True(close.Add(Child, Usn(records.Length - 1)));
+            long position = Usn(0);
+            Assert.True(close.Replay(Page(0, records), ref position, Usn(records.Length)));
+            Assert.Null(close.IndexReplacement(Parent));
+        }
+
+        var moved = new DeferredDeletes();
+        Assert.True(moved.Add(Child, Usn(7)));
+        long from = Usn(0);
+        Assert.True(moved.Replay(Page(0, [.. History, new(98, 99, 0x1000, Attributes: 0x10)]),
+            ref from, Usn(9), collectRemoved: true));
+        Assert.True(moved.CheckMoves);
+        Assert.Null(moved.IndexReplacement(Parent));
     }
 
     [Fact]
@@ -434,9 +492,10 @@ public sealed class DeferredDeletesTests
         long position = Usn(0);
         Assert.True(close.Replay(Page(0, [.. History, .. History.Select(item =>
             item with { Child = other })]), ref position, end.Next));
-        observed.Remember(new(GitDir.Volume, Child), Mark(6));
+        Assert.Null(close.IndexReplacement(Parent));
+        observed.Remember(new(GitDir.Volume, Child), Mark(6), Mark(6));
         Assert.False(close.KnownMetadata(GitDir, null, end, observed, replacement));
-        observed.Remember(new(GitDir.Volume, other), Mark(14));
+        observed.Remember(new(GitDir.Volume, other), Mark(14), Mark(14));
         Assert.True(close.KnownMetadata(GitDir, null, end, observed, replacement));
     }
 
@@ -639,7 +698,7 @@ public sealed class DeferredDeletesTests
             (id, _, _) => id == Child, CommonDir));
         var initial = Assert.IsType<InitialUnlinks>(Capture(History[..^1]));
         var indexes = new IndexUnlinks(GitDir);
-        indexes.Remember(new(GitDir.Volume, other), Mark(13));
+        indexes.Remember(new(GitDir.Volume, other), Mark(13), Mark(13));
         var replacement = new FileIdentity(GitDir.Volume, Child + 10);
         var end = Mark(16);
         var close = new DeferredDeletes();
@@ -705,11 +764,11 @@ public sealed class DeferredDeletesTests
         const int far = 1 << 18; // 20 MiB of logical journal progress.
         var observed = new IndexUnlinks(GitDir);
         var current = new FileIdentity(GitDir.Volume, Child + 2);
-        observed.Remember(new(GitDir.Volume, Child), Mark(start - 1));
+        observed.Remember(new(GitDir.Volume, Child), Mark(start - 1), Mark(start - 1));
         var filler = Page(start, new Entry(7, 8, 1));
         WriteInt64LittleEndian(filler, Usn(far));
         Assert.True(pending.Continue(filler, Usn(start), Usn(far), null));
-        observed.Remember(current, Mark(far));
+        observed.Remember(current, Mark(far), Mark(far));
 
         // A scan probe must not consume the real reader's evidence.
         var probe = Assert.IsType<DeferredDeletes>(pending.CopyExcept());
@@ -1208,7 +1267,7 @@ public sealed class DeferredDeletesTests
         Assert.True(close.Confirm(id => id == Parent));
 
         var observed = new IndexUnlinks(GitDir);
-        observed.Remember(new(GitDir.Volume, Child), Mark(6));
+        observed.Remember(new(GitDir.Volume, Child), Mark(6), Mark(6));
         var replacement = new FileIdentity(GitDir.Volume, Child + 2);
         Assert.False(close.KnownMetadata(GitDir, null, end, observed, replacement));
         var initial = Assert.IsType<InitialUnlinks>(Capture(History[..^1]));
@@ -1320,7 +1379,7 @@ public sealed class DeferredDeletesTests
             Assert.False(proof.Confirm(_ => false));
             Assert.False(proof.TryScope(@"E:\Repo", @"E:\Repo\Work", 1));
             var observed = new IndexUnlinks(GitDir);
-            observed.Remember(new(GitDir.Volume, Child), Mark(unlink));
+            observed.Remember(new(GitDir.Volume, Child), Mark(unlink), Mark(unlink));
             Assert.False(proof.KnownMetadata(GitDir, null, end, observed,
                 new(GitDir.Volume, Child + 2)));
         }

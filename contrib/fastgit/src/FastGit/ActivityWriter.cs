@@ -2,8 +2,9 @@ using System.Threading.Channels;
 
 namespace FastGit;
 
-// One producer per worktree. Only the consumer serializes events, takes the
-// quota mutex or touches the log directory. No file handles survive a write.
+// The service and its optional USN authorization thread share a worktree.
+// Only the consumer serializes events, takes the quota mutex or touches the
+// log directory. No file handles survive a write.
 internal sealed class ActivityWriter : IDisposable
 {
     private readonly Channel<ActivityEntry> queue;
@@ -15,7 +16,7 @@ internal sealed class ActivityWriter : IDisposable
         queue = Channel.CreateBounded<ActivityEntry>(new BoundedChannelOptions(capacity)
         {
             SingleReader = true,
-            SingleWriter = true,
+            SingleWriter = false,
             AllowSynchronousContinuations = false
         });
         worker = Drain(save);
@@ -39,7 +40,8 @@ internal sealed class ActivityWriter : IDisposable
         {
             long skipped = Interlocked.Exchange(ref drops, 0);
             entry.QueueDrops = skipped == 0 ? null : skipped;
-            long samples = Interlocked.Exchange(ref sampleDrops, 0);
+            // USN authorization events cannot carry foreground sample fields.
+            long samples = entry.Kind == "usn" ? 0 : Interlocked.Exchange(ref sampleDrops, 0);
             if (samples > 0) entry.SampleDrops = (entry.SampleDrops ?? 0) + samples;
             try { save(entry); }
             catch (Exception)

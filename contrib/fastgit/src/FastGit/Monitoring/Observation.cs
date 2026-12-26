@@ -30,6 +30,9 @@ internal sealed class Observation : IDisposable
     private readonly DirectoryWatch worktree;
     private readonly DirectoryWatch? externalIndex;
     private readonly JournalFence? journal;
+    private readonly FileIdentity? sampleDirectory;
+    private DirectoryWatch? commonHints;
+    private bool sampleIndex, sampleCommon;
     private long verifiedAt;
     private readonly FileIdentity? gitDirectory;
     private FileIdentity? expectedIndex;
@@ -53,9 +56,8 @@ internal sealed class Observation : IDisposable
     public int PeakBatchBytes => worktree.PeakBatchBytes;
     public int PeakQueueBytes => worktree.PeakQueueBytes;
 
-    // The recursive watch already includes a normal .git/index.
-    // Linked worktrees need only the directory of Git's actual index.
-    public WaitHandle[] Signals { get; }
+    // The common-directory hint never participates in coverage.
+    public WaitHandle[] Signals { get; private set; }
     public bool CanCollect => worktree.CanCollect && externalIndex?.CanCollect != false;
     public int QueuedPaths => worktree.CollectedPaths.Length;
 
@@ -84,6 +86,16 @@ internal sealed class Observation : IDisposable
             if (layout.GitDir.Equals(Path.Combine(layout.Root, ".git"),
                 StringComparison.OrdinalIgnoreCase))
                 gitDirectory = FileIdentity.At(layout.GitDir);
+            if (journal != null && VolumeFormat == "ReFS" &&
+                expectedIndex?.Volume == RootIdentity.Volume &&
+                Path.GetFileName(layout.IndexPath) == "index" &&
+                layout.RelativeIndex is null or ".git/index" &&
+                (externalIndex?.Identity ?? gitDirectory) is { } parent &&
+                parent.Volume == RootIdentity.Volume && FileIdentity.At(layout.GitDir) == parent)
+            {
+                sampleDirectory = parent;
+                WatchCommonIndex(parent);
+            }
             if (journal != null && VolumeFormat == "NTFS")
             {
                 string store = Path.Combine(layout.CommonDir, "lfs");
@@ -97,6 +109,57 @@ internal sealed class Observation : IDisposable
             }
         }
         catch { Dispose(); throw; }
+    }
+
+    // A linked tree can miss the entire lifetime of an intermediate
+    // common index between two requests. Only wake to sample its name.
+    private void WatchCommonIndex(FileIdentity owner)
+    {
+        if (layout.CommonDir == layout.GitDir) return;
+        try
+        {
+            if (FileIdentity.At(layout.CommonDir) is not { } common ||
+                common.Volume != owner.Volume || common == owner) return;
+            var hints = new DirectoryWatch(layout.CommonDir, false,
+                NotifyFilters.FileName | NotifyFilters.LastWrite);
+            if (hints.Identity != common) { hints.Dispose(); return; }
+            commonHints = hints;
+            Signals = [.. Signals, hints.Signal];
+        }
+        catch (Exception e) when (HintUnavailable(e)) { }
+    }
+
+    private static bool HintUnavailable(Exception e) => e is System.ComponentModel.Win32Exception or
+        IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException;
+
+    private static bool IndexHint(PathChange item, bool inTree) =>
+        item.Path == (inTree ? ".git/index" : "index")
+            ? item.Kind is ChangeKind.Modified or ChangeKind.RenamedTo or ChangeKind.Added
+            : item.Path == (inTree ? ".git/index.lock" : "index.lock") &&
+                item.Kind is ChangeKind.Added or ChangeKind.RenamedFrom or ChangeKind.Removed;
+
+    private void CollectCommonHint(DirectoryWatch hints)
+    {
+        try
+        {
+            if (!hints.Signal.WaitOne(0)) return;
+            List<PathChange> events = [];
+            if (hints.Drain(events))
+            {
+                if (!events.Exists(static item => IndexHint(item, false))) return;
+                if (FileIdentity.At(layout.CommonDir) == hints.Identity)
+                {
+                    sampleCommon = true;
+                    return;
+                }
+            }
+        }
+        catch (Exception e) when (HintUnavailable(e)) { }
+        // The service rebuilds WaitAny's array when the reference changes.
+        Signals = Signals[..^1];
+        commonHints = null;
+        sampleCommon = false;
+        hints.Dispose();
     }
 
     public void SetIndex(FileIdentity id)
@@ -119,6 +182,14 @@ internal sealed class Observation : IDisposable
         int duplicates = worktree.CollectWorktree();
         externalIndex?.Collect();
         var queued = indexWatch.CollectedPaths;
+        if (commonHints != null) CollectCommonHint(commonHints);
+        if (sampleDirectory != null && !sampleIndex && queued.Length > start)
+            foreach (var change in queued[start..])
+                if (IndexHint(change, externalIndex == null))
+                {
+                    sampleIndex = true;
+                    break;
+                }
         if (scanning is { } previous && queued.Length > start)
         {
             string name = layout.RelativeIndex ?? Path.GetFileName(layout.IndexPath);
@@ -132,8 +203,20 @@ internal sealed class Observation : IDisposable
         return duplicates;
     }
 
-    internal bool WarmJournal() => CanCollect && !worktree.CollectedPaths.IsEmpty &&
-        journal?.WarmJournal() == true;
+    internal bool WarmJournal()
+    {
+        if (!CanCollect || journal == null) return false;
+        if (sampleIndex || sampleCommon)
+        {
+            var budget = new JournalFence.ReadBudget(TimeProvider.System);
+            if (sampleIndex && sampleDirectory is { } own)
+                journal.SampleIndex(own, false, budget);
+            if (sampleCommon && commonHints != null)
+                journal.SampleIndex(commonHints.Identity, true, budget);
+            sampleIndex = sampleCommon = false;
+        }
+        return !worktree.CollectedPaths.IsEmpty && journal.WarmJournal();
+    }
 
     public bool StillWatchingOriginalPaths() =>
         FileIdentity.At(layout.Root) == worktree.Identity &&
@@ -402,7 +485,7 @@ internal sealed class Observation : IDisposable
             return new(true, rules, paths)
             {
                 ScopedParents = boundary.Scopes.Count + (boundary.RootChanged ? 1 : 0) + additional,
-                Deletes = journal!.LastDeletes
+                Deletes = journal!.CompletedDeletes
             };
         }
         if (gap == null) verifiedAt = Environment.TickCount64;
@@ -410,7 +493,7 @@ internal sealed class Observation : IDisposable
             ? DrainResult.Lost(reason, detail) : DrainResult.Complete)
         {
             ListingWrite = listingWrite, GapContext = gap == null ? null : Context(),
-            Deletes = gap == null ? journal?.LastDeletes : null
+            Deletes = gap == null ? journal?.CompletedDeletes : null
         };
 
         Changes DeclineProbe()
@@ -785,6 +868,7 @@ internal sealed class Observation : IDisposable
 
     public void Dispose()
     {
+        commonHints?.Dispose();
         journal?.Dispose();
         externalIndex?.Dispose();
         worktree.Dispose();

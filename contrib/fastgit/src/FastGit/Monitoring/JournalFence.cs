@@ -627,6 +627,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         MixedParents = null;
         GapDetail = null;
         LastDeletes = null;
+        confirmedIndex = null;
         imports?.Begin();
         ambiguous = false;
         deleted = null;
@@ -765,7 +766,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
                             (!files.UnsafeDirectory ||
                                 capture != null && (!LinksChanged || files.LinkParents != null));
                         if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
-                            allowScoped, allowScoped && files.UnsafeDirectory && LinksChanged, out bool probeRetry))
+                            allowScoped, allowScoped && files.UnsafeDirectory && LinksChanged,
+                            largeRead, out bool probeRetry))
                             return probeRetry && !largeRead ? DrainResult.Deferred : Lost(GapReason.MissingParent);
                         // A terminal from a previous unlink can only be
                         // discounted by the independent late-write check.

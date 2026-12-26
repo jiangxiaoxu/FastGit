@@ -340,6 +340,26 @@ internal static class CacheProtocol
         return bytes;
     }
 
+    // Reserved tracked byte 30 is meaningful only on a live reader's
+    // Begin frame. Keep it out of initial reads, stat keys and rebuilds.
+    internal static bool CanPrompt(ServiceCommand command, CacheRequest? request,
+        Func<string, string?> environment) =>
+        command == ServiceCommand.Begin &&
+        request is { Kind: CacheKind.Tracked, Command: >= 1 and <= 5 } &&
+        environment("CI") == null && environment("SSH_CONNECTION") == null &&
+        environment("SSH_CLIENT") == null && environment("SSH_TTY") == null &&
+        environment("GIT_TERMINAL_PROMPT")?.ToLowerInvariant() is null or "1" or "true" or "yes" or "on";
+
+    internal static bool TakePrompt(ServiceCommand command, Span<byte> bytes)
+    {
+        if (bytes.Length < Prefix + KeySize || ReadInt32LittleEndian(bytes) != (int)CacheKind.Tracked ||
+            bytes[^2] == 0) return false;
+        if (command != ServiceCommand.Begin || bytes[^2] != 1 || bytes[^1] is < 1 or > 5)
+            throw new InvalidDataException("invalid reader prompt flag.");
+        bytes[^2] = 0;
+        return true;
+    }
+
     internal static CacheRequest Decode(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length is < Prefix or > RequestLimit)
@@ -379,7 +399,7 @@ internal static class CacheProtocol
             version.HashLength is not (20 or 32) || version.Length < 0 ||
             version.Entries < -1 || (request.Kind switch
             {
-                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize || key[^1] != 0 ||
+                CacheKind.Tracked => version.Entries < 0 || key.Length != KeySize || key[^1] != 0 || key[^2] != 0 ||
                     key.AsSpan(HandoffOffset, 16).ContainsAnyExcept((byte)0),
                 CacheKind.Directory => version.Entries < 0 ||
                     key.Length is not (KeySize or DirectoryPairSize) && request.PreloadToken == default,

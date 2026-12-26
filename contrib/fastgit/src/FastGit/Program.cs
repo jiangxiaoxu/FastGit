@@ -8,9 +8,17 @@ internal static class Program
 
     public static int Main(string[] args)
     {
-        if (args is ["--flush-volume", ..] &&
-            typeof(Program).Assembly.GetName().Name == "fastgit-daemon")
-            return VolumeFlush.Run(args);
+        if (typeof(Program).Assembly.GetName().Name == "fastgit-daemon")
+        {
+            // The protected copy must never reach Git, the normal server,
+            // or even the existing volume flush entry point.
+            var image = Path.GetFileName(Environment.ProcessPath);
+            if (string.Equals(image, NamedUsn.Image, StringComparison.OrdinalIgnoreCase))
+                return NamedUsn.Run(args);
+            if (!string.Equals(image, "fastgit-daemon.exe", StringComparison.OrdinalIgnoreCase) ||
+                args is [NamedUsn.Mode, ..]) return 1;
+            if (args is ["--flush-volume", ..]) return VolumeFlush.Run(args);
+        }
 
         try
         {

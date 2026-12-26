@@ -151,6 +151,7 @@ internal sealed partial class DeferredDeletes
         internal bool Complete => Observed || stage == Stage.Deleted;
         internal bool AwaitingClose => stage == Stage.Unlinked;
         internal bool Renamed => stage == Stage.Renamed;
+        internal bool RenamedBeforeUnlink { get; private set; }
         internal bool Empty => writes.IsClosed && !writes.HasData;
         internal bool CanBeIndex => writes.CanBeIndex;
         internal bool Direct => writes.Direct;
@@ -161,7 +162,7 @@ internal sealed partial class DeferredDeletes
         {
             writes = default;
             stage = Stage.Writing;
-            Observed = VerifiedUnlink = false;
+            Observed = VerifiedUnlink = RenamedBeforeUnlink = false;
             Born = Placed = Unlink = 0;
             Parent = 0;
         }
@@ -200,6 +201,7 @@ internal sealed partial class DeferredDeletes
                 if (stage is not (Stage.Writing or Stage.Renamed) ||
                     !writes.IsClosed || !writes.HasData || attributes != writes.Attributes)
                     return false;
+                RenamedBeforeUnlink = Renamed;
                 stage = Stage.Unlinked;
                 Unlink = usn;
                 return true;
@@ -647,6 +649,17 @@ internal sealed partial class DeferredDeletes
         current.Volume == volume && current.Id != 0 && !files.ContainsKey(current.Id) &&
         !parents.Contains(current.Id);
 
+    internal readonly record struct Replacement(UInt128 Id, long Born, long Placed,
+        long Unlink, long Terminal);
+
+    internal Replacement? IndexReplacement(UInt128 parent)
+    {
+        if (Count != 1 || CheckMoves || CheckRemoved) return null;
+        var (id, file) = files.First();
+        return file.Parent == parent && file.Complete && file.Direct && file.RenamedBeforeUnlink
+            ? new(id, file.Born, file.Placed, file.Unlink, file.Terminal) : null;
+    }
+
     internal void ForgetIndexes(IndexObservations observed)
     {
         foreach (var id in files.Keys) observed.Forget(id);
@@ -679,19 +692,21 @@ internal sealed unsafe partial class JournalFence
     // history if available, otherwise widen a bounded journal read.
     private bool ConfirmDeletes(DeferredDeletes deletes, long start,
         Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
-        bool allowScoped, bool requireMoveHistory, out bool probeRetry)
+        bool allowScoped, bool requireMoveHistory, bool largeRead, out bool probeRetry)
     {
         var read = new DeleteRead(deletes.Count, pending?.Count ?? 0, start, end);
         bool verified = VerifyDeletes(deletes, start, end, buffer, budget,
-            pending, allowScoped, requireMoveHistory, read, out probeRetry);
+            pending, allowScoped, requireMoveHistory, largeRead, read, out probeRetry);
         if (GapDetail == GapDetailCode.DeleteHistoryTimeLimit) read.Stage = "timeout";
         LastDeletes = read.Result;
+        if (verified && read.IndexStage != null)
+            confirmedIndex = read.Result with { Stage = read.IndexStage };
         return verified;
     }
 
     private bool VerifyDeletes(DeferredDeletes deletes, long start,
         Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
-        bool allowScoped, bool requireMoveHistory, DeleteRead read, out bool probeRetry)
+        bool allowScoped, bool requireMoveHistory, bool largeRead, DeleteRead read, out bool probeRetry)
     {
         probeRetry = false;
         GapDetail = GapDetailCode.DeleteHistoryIncomplete;
@@ -700,6 +715,8 @@ internal sealed unsafe partial class JournalFence
         var local = allowScoped ? deletes : null;
         List<(string Location, FileIdentity Id)>? batch = deletes.Count > 1 ? [] : null;
         bool witnessed = false;
+        long previous = -1;
+        var proof = IndexProof.None;
         if (indexObservations is { } observations &&
             deletes.RestoreIndexes(observations, end, out long unlink))
         {
@@ -716,7 +733,6 @@ internal sealed unsafe partial class JournalFence
         }
         var began = budget.Elapsed;
         Span<int> distances = [DeferredDeletes.Recent, DeferredDeletes.Earlier, maxHistory, 0];
-        long previous = -1;
         for (int i = 0; i < distances.Length; i++)
         {
             if (i == distances.Length - 1)
@@ -739,7 +755,12 @@ internal sealed unsafe partial class JournalFence
                 if (deletes.MissingStart) read.Stage = "missing";
                 return false;
             }
-            if (!deletes.CheckRemoved) return Confirm(first);
+            if (!deletes.CheckRemoved)
+            {
+                bool confirmed = Confirm(first);
+                probeRetry = proof == IndexProof.Defer;
+                return confirmed;
+            }
             read.Stage = "parent";
             GapDetail = GapDetailCode.DeleteHistoryParentChanged;
             if (!InBudget() || _layout == null || FileIdentity.At(_root) is not { } root ||
@@ -808,10 +829,12 @@ internal sealed unsafe partial class JournalFence
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
             // appended during resolution without advancing the real cursor.
+            // A newly sampled successor needs a quiet suffix: the normal
+            // replay follows the old file, not that successor.
             read.Stage = "suffix";
             if (Query(_volume) is not { } mark || !mark.Covers(end) ||
                 mark.First > first || mark.Next != end.Next &&
-                (!Replay(end.Next, mark.Next) ||
+                (proof != IndexProof.None || !Replay(end.Next, mark.Next) ||
                  Query(_volume) is not { } latest || !latest.Covers(mark) ||
                  latest.First > first))
             {
@@ -823,6 +846,12 @@ internal sealed unsafe partial class JournalFence
             if (!InBudget()) return false;
             GapDetail = null;
             read.Stage = "verified";
+            read.IndexStage = proof switch
+            {
+                IndexProof.Sampled => "index sampled",
+                IndexProof.Named => "index named",
+                _ => null
+            };
             return true;
         }
 
@@ -834,7 +863,7 @@ internal sealed unsafe partial class JournalFence
             if (witnessed)
             {
                 var directory = new FileIdentity(indexObservations!.Volume, id);
-                if (IndexIn(directory) is not { } next ||
+                if (IndexIn(directory, metadataOnly: false) is not { } next ||
                     !deletes.IsSuccessor(next, directory.Volume)) return false;
                 if (FileIdentity.At(_layout!.GitDir) == directory ||
                     _layout.CommonDir != _layout.GitDir &&
@@ -850,8 +879,6 @@ internal sealed unsafe partial class JournalFence
                 return true;
             if (initialUnlinks is { } initial && initial.IsParent(id) && _layout != null)
             {
-                // The common directory of a linked worktree can only
-                // use the pre-layout proof.
                 var parent = new FileIdentity(initial.Volume, id);
                 if (deletes.KnownMetadata(parent, initial, end) &&
                     (FileIdentity.At(_layout.GitDir) == parent ||
@@ -859,7 +886,10 @@ internal sealed unsafe partial class JournalFence
                      FileIdentity.At(_layout.CommonDir) == parent))
                     return true;
             }
-            return ResolveDeleteParent(id, batch, local);
+            if (ResolveDeleteParent(id, batch, local)) return true;
+            if (batch != null || GapDetail != GapDetailCode.DeleteInGitMetadata) return false;
+            proof = VerifyIndexClose(deletes, id, previous, end, budget, largeRead);
+            return proof is IndexProof.Sampled or IndexProof.Named;
         }
 
         bool InBudget()

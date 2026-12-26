@@ -8,6 +8,10 @@ internal sealed partial class JournalFence
         long RetainedBytes, long LookbackBytes, long ReadBytes, string Stage);
 
     internal DeleteMetrics? LastDeletes { get; private set; }
+    // Only a successful drain of both notification queues can claim an
+    // index recovery. Keep the original stage for a later gap in this batch.
+    private DeleteMetrics? confirmedIndex;
+    internal DeleteMetrics? CompletedDeletes => confirmedIndex ?? LastDeletes;
 
     // A mixed deletion or an unresolvable parent can stop a drain before
     // ConfirmDeletes. Distinguish this from a failed or exhausted replay.
@@ -25,6 +29,7 @@ internal sealed partial class JournalFence
         internal int Reused;
         internal long Bytes;
         internal string Stage = "capture";
+        internal string? IndexStage;
 
         internal void Begin(long first)
         {
