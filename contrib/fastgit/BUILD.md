@@ -498,17 +498,32 @@ before serving data again. Split and sparse indexes bypass this cache.
 
 Keep the x64 layouts in `compat/win32/fastgit.c`, `NativeCache.cs` and
 `CacheProtocol.cs` in sync. The index version occupies 88 bytes and the
-DLL reply occupies 56 bytes. Pipe requests start with a 32-byte header
-and a 32-byte build digest.
+DLL reply occupies 64 bytes. Pipe requests start with a 32-byte header
+and a 32-byte build digest. `RebuildRead` adds the expected 64-bit job
+ID after the digest. Reject a mismatched build before reading this
+prefix. Tracked probes bind it to the original rebuild. A listing
+probe sends zero and requests its own ticket.
 
-1. `fastgit_cache_begin_v6` requests data by repository layout, index
+The service sets up the trigger's observation before listening for
+the next request. For `RebuildRead`, `TrackedRefresh`, `TrackedCheckpoint`
+and `ListingCheckpoint`, `OpenIdlePipe` makes one `CreateFileW` call.
+It checks the pipe owner's SID against the caller's token owner.
+A busy pipe ends the attempt. Once connected, use the 50 ms probe
+budget. A valid listing reply larger than 128 KiB gets the ordinary
+transfer timeout for the payload.
+
+1. `fastgit_cache_begin_v7` requests data by repository layout, index
    version, kind and key. The high 16 bits of `kind` carry a command ID
    for diagnostics, progress transfers and prompt eligibility. Bit `0x100`
    identifies the helper at the DLL boundary.
    Bit `0x200` permits a parallel preload to try a read-only progress
    query. Bit `0x400` offers observations from an unscoped parallel
-   preload. On the pipe, tracked requests carry the transfer nonce
-   in reserved bytes 12 through 27 and the command ID in byte 31.
+   preload. With this offer, bit `0x800` (`FASTGIT_LOCAL_FSCACHE`)
+   tells the DLL that this reader uses FSCache. The DLL strips the
+   flag before encoding the request. The helper plan and shared stat
+   key remain unchanged. On the pipe, tracked requests carry the
+   transfer nonce in reserved bytes 12 through 27 and the command ID
+   in byte 31.
    Byte 30 can be 1 only on a live foreground tracked Begin for command
    IDs 1 through 5. It allows the service to check whether this caller
    can request [USN access](#refs-index-replacements). Initial frames
@@ -518,12 +533,13 @@ and a 32-byte build digest.
    IDs against that volume. A hit can include dirty paths. Even a miss
    can return a ticket for publishing new evidence. The DLL returns
    1 for a usable reply, 2 for a hit requesting a foreground sample,
-   3 for a rebuild trigger with a borrowed observation gate, 4 for a
-   sampled progress hit with a separate transfer for new stat matches,
-   0 for an unavailable cache, -1 for a rebuild bypass, -2 for a
-   helper's index-only reply and -3 for a rebuild encountered after
-   an earlier ticket. Only tracked and directory hits can set the
-   reply's `Sample` flag (mask 4).
+   3 for a rebuild trigger, 4 for a reader joining the rebuild, 0 for an
+   unavailable cache, -1 for a rebuild bypass, -2 for a helper's
+   index-only reply and -3 for a rebuild encountered after an earlier
+   ticket. Results 3 and 4 provide an observation gate. Of these two,
+   only 4 can also carry an initial bitmap. A gate alone grants no hit.
+   Only tracked and directory hits can set the reply's `Sample`
+   flag (mask 4).
 2. Git does the remaining work locally. `fastgit_cache_publish_v5`
    borrows Git's buffers for one synchronous call. A final pipe
    publication sends a 192-byte little-endian record after the header
@@ -541,7 +557,7 @@ and a 32-byte build digest.
    of prefetched and shared pages respectively. Send `UINT32_MAX` for
    a reread count above `INT_MAX` to omit it from the activity log.
    All durations use nanoseconds. `Service.BuildDigest` includes the
-   record size and `progress-v1+recheck-v1+refresh-v2+checkpoint-v1+usn-v1`.
+   record size and `progress-v2+recheck-v1+refresh-v3+checkpoint-v1+listings-v1+usn-v1`.
    The service reads the record only after matching the build.
    Tracked workers use `ReusedChecks` at offset 36 for omitted direct
    checks or extra FSCache verifications, depending on the mode.
@@ -553,13 +569,16 @@ and a 32-byte build digest.
    `Repository.cs` checks the watch and index again before accepting
    data. A rejected fill leaves the builtin's result intact. A return
    of -1 from Publish also marks a rebuild during the command.
-   The trigger and contributing readers use this DLL entry point with
-   their own nonces to stage data locally without a pipe round trip.
-3. Release every successful begin with `fastgit_cache_release`, which
-   calls `fastgit_cache_free_v1` for an allocated reply. The pointer at
-   offset 48 can refer to a separate recheck bitmap. Git frees it with
-   the same export even on a bypass. The borrowed gate at offset 16
-   belongs to the DLL.
+   The trigger and contributing readers can stage their final stat
+   records locally with their own nonces. Intermediate batches use
+   `TrackedCheckpoint`. Only a separate `Listings` ticket (kind 5, empty
+   key) can submit `ListingCheckpoint` during a rebuild.
+3. Release every successful Begin with `fastgit_cache_release`, which
+   calls `fastgit_cache_free_v1` for the block at offset 16. The pointer
+   at offset 48 can refer to a separate recheck bitmap. Git frees it
+   with the same export even on a bypass. The gate pointer at offset
+   56 belongs to the DLL. Its first three 32-bit words hold the state,
+   progress counter and peer indicator.
 
 If a tracked Begin discovers a monitoring gap, `WorktreeEvents.cs` can
 return the positions it revoked by verified file ID during that journal
@@ -663,9 +682,10 @@ even if Git exits before the pipe opens.
 
 The `.ready` event stays unsignaled during startup and the single
 pending or active rebuild for this worktree. Clients can skip the pipe.
-Only a tracked reader can probe for verified progress. The service
-rejects unrelated publications, writer hints and LFS clean and lookup
-requests. Index lock coordination stays in effect.
+Parallel preload can ask for tracked matches. Eligible directory walks
+can request raw listings. Neither request grants a normal publication
+ticket. The service rejects unrelated publications, writer hints and
+LFS clean and lookup requests. Index lock coordination stays in effect.
 
 For an automatic rebuild the service waits for the triggering process
 to exit before starting the helper. At startup it checks the process
@@ -681,36 +701,39 @@ helper runs at background priority with at most four preload threads.
 It skips command dispatch, optional locks, lazy fetches and index
 writes. The trigger and helper each have three minutes to exit.
 
-`TrackedHandoff.cs` shares one pagefile-backed mapping between the
-trigger and service, keyed by a fresh nonce, rebuild ID and owner PID.
-The service arms it only after establishing the worktree watch, live
-journal, same-volume index version, root identity and fill ticket.
-Git does not wait for the gate. Direct workers discard earlier path
-checks before recording new matches. FSCache workers only collect IDs
-from new listings after observing the gate. After merging their caches,
-early finishers can verify those candidates from the observed root
-until the last worker finishes. Each positive record requires the same
-file ID, a single link and an independent Git stat comparison.
+The service owns the verified data. For each producer it tracks
+changes since issuing that producer's ticket. It checks the root,
+watches, journal, layout, index and stat key, and filters affected
+paths and file IDs. A later frame cannot replace unrelated matches or
+revive a revoked ticket. The service remembers the union of positions
+lent to each producer only to exclude them from its positive records.
+A zero ID can still revoke a match.
 
-After joining its threads, Git can stage 20-byte tracked records and
-optional complete directory listings. Tracked-only plans with eligible
-FSCache listings have a budget of 128 bytes per index entry, capped at
-64 MiB. Tracked records take priority. Other plans allow only the
-20 bytes per entry up to the same total cap. A single release store
-marks the transfer complete. For a stats-only transfer Git then signals
-the mapping's `.staged` event. The service can claim this frame before
-the owner exits, including while Git is walking directories. Owner
-exit covers a missing notification and all transfers eligible for
-directory listings. A compare-and-exchange limits consumption to one
-reader. The service checks the original ticket and removes all
-affected paths and IDs before allowing read-only access. An index
-replacement retains only matching persisted entries. Listings require
-the original index and cannot survive a directory reset. They confer
-no tracked hit or write permission. The helper still reads the actual
-index and completes an independent ticket before normal service resumes.
+`TrackedHandoff.cs` provides one pagefile-backed mapping per foreground
+producer. The trigger uses `FastGit.preload-v3` with a fresh nonce,
+rebuild ID and owner PID. A contributing reader uses `supplement-v2`
+with the endpoint, rebuild ID, client PID and request nonce. Only the
+service can arm a gate, after establishing monitoring and issuing a
+ticket for the same-volume index. Git starts work without waiting.
+A worker must observe the armed state before collecting matches.
+Discard prior path checks. FSCache listings supply candidate IDs only.
+Before sharing a match, verify the same file ID, a single link and
+Git's stat comparison from the observed root.
+
+After joining its workers, Git can stage one final frame. Allow 20
+bytes per index entry for stat matches, capped at 64 MiB. A trigger
+that checks only tracked files can include complete FSCache listings
+for the original index. In that case allow 128 bytes per index entry
+under the same cap, giving stat matches priority. The service can
+claim a stat frame on notification. It waits for trigger exit to
+import a frame eligible for listings. [Directory prefetch](#native-cache-users)
+uses a separate ticket.
+
 Trace2 `tracked/handoff`, `tracked/handoff_listings` and
-`tracked/handoff_listing_bytes` describe what the owner staged.
-The rebuild's `handoffEntries` counts retained tracked matches.
+`tracked/handoff_listing_bytes` describe what the trigger staged.
+`tracked/supplement` describes another reader's final transfer.
+Compare with [rebuild events](PORTABLE.md#follow-a-rebuild) for
+service-side validation.
 
 Foreground parallel preload and directory prefetch use a session-local
 event named by the worktree volume. When the helper detects a reader,
@@ -724,11 +747,13 @@ shared interval. Several concurrent readers can see one acknowledgment.
 For overlapping foreground scans or overlapping helpers,
 `compat/win32/fastgit-volume.c` shares a 16 KiB page-file mapping per
 session, account and worktree volume. Each scan claims extra worker
-slots without waiting. Foreground file checks and full directory
-passes always keep their requested parallelism. If two other scans
-of the same kind are active, the budget can reduce the worker count
-for a helper or for an already reduced speculative prefetch. Retain
-at least two workers and half the requested parallelism for a parallel
+slots without waiting. When two other foreground scans are active,
+the budget can reduce the worker count for a direct reader joining a
+tracked rebuild or for an already reduced speculative prefetch.
+FSCache preload retains Git's usual worker count. Other foreground
+file checks and full directory passes keep their requested parallelism.
+The same rule applies to helpers competing with other helpers. Keep at
+least two workers and half the requested parallelism for a parallel
 scan. The budget is advisory and set at the start of each scan.
 Foreground and helper slots are separate so a yielding helper does not also
 reduce that reader's budget. A scan's event disappears on exit, even
@@ -785,24 +810,22 @@ initial bitmap, threads can compete to send one additional nonempty
 frame after checking their first 1,024 positions. Regular checkpoints
 stay aligned. When another thread is sending a batch, the next
 attempt can include the previous range up to the same 128K limit.
-The service withdraws the owner's early preview when launching the
-helper. Verified entries become readable again when the helper acquires
-its own ticket. It continues to send new matches.
-`fastgit_rebuild_progress` uses the worker-only `fastgit_cache_progress_v1` export.
-The DLL sends `RebuildProgress` with positive matches only, up to 4 MiB.
-The service rechecks the worker PID, tracked ticket, monitoring and
-index. The original ticket and all intervening changes remain live
-for the full publication. Batches neither authorize a directory handoff
-nor increment `trackedPublishes`.
+Starting the helper leaves verified entries available to readers.
+The helper uses its own ticket and sends positive matches to
+`fastgit_cache_progress_v1` in `RebuildProgress` frames of up to 4 MiB.
+The service rechecks the helper PID, ticket, monitoring and index.
+Batches neither authorize a directory handoff nor increment
+`trackedPublishes`.
 
-The first worker checkpoint starts a cursor over that ticket's change
-history. It accumulates file IDs and a bitmap of revoked index positions.
+A ticket's first checkpoint starts a cursor over the change history.
+It accumulates file IDs and a bitmap of revoked index positions.
 Two offsets cover independent additions to the last file and path lists.
-Each subsequent checkpoint and the final publication include the full
-union, even when a previous frame failed validation. The original first
-batch still determines retention and eviction. An index change retires
-the ticket. Single publications and foreground contributions keep their
-own observation windows.
+Later batches and the final publication remain subject to the full
+observation window. No probe extends it. `CacheFills.cs` budgets
+256 MiB across borrowed masks and per-ticket change summaries.
+It can discard a summary and reconstruct the changes from the
+shared history at publication. Losing required history or changing
+the index retires the ticket.
 
 After a foreground reader adds verified entries, an FSCache worker or
 a direct worker without a directory walk can receive the current bitmap
@@ -825,70 +848,26 @@ entry they can omit only the extra by-name verification of the file ID,
 link count and stat data. The hint itself publishes no record and sets
 no Git or FSMonitor bit. Later changes can withdraw the reader's proof.
 
-When `.tracked` is signaled, the reader tries one immediate `RebuildRead`
-connection with a 50 ms probe timeout. `Repository.BorrowProgress`
-rechecks the live owner preview or worker ticket, root version, journal
-coverage, repository layout, same-volume index version and stat key.
-After copying the bitmap and preparing any transfer, check the job
-deadline again. A newer fill ticket cannot extend the preview.
-A sampled hit with an all-zero token gives Git a read-only bitmap.
-The native preload skips only eligible positions after its pathspec,
-timestamp and FSMonitor checks. When a status walk needs the native
-FSCache, keep the first metadata lookup per parent to warm its listing.
-Git handles the rest locally without a directory request or a normal
-publication ticket.
+A parallel reader can try `RebuildRead` on an idle pipe. An unscoped
+`status`, `diff`, `diff-index` or `diff-files` can offer to contribute
+before the first verified match. The service accepts up to eight
+concurrent transfers in addition to the trigger. A reader can retry
+a missed offer at a preload batch boundary for the same endpoint, job
+and nonce. The trigger keeps its own gate. A scoped reader can
+borrow a bitmap without an offer. A borrowed bitmap has no ordinary
+publication ticket. Keep Git's pathspec, timestamp and FSMonitor checks
+and the first metadata lookup per parent when a status walk needs
+FSCache. Git performs all unverified work locally.
 
-During a live preview, an unscoped parallel preload for `status`,
-`diff`, `diff-index` or `diff-files` can contribute independent checks
-of missing positions. `Service.Supplements.cs` arms at most two
-concurrent transfers per job. Each mapping is bound to the endpoint,
-job, client PID and request nonce. The DLL replaces the zero token with
-this nonce only if it can open the armed mapping. Other readers can
-still use the bitmap. A transfer holds up to 20 bytes per missing
-position, capped at 64 MiB. It cannot carry revocations or listings.
-
-Discard older path lookups before collecting new single-link matches.
-Never return a borrowed bit, even if Git looked it up to warm FSCache.
-Keep Git's FSCache route and worker limit even for `diff-files`, where
-the workers may be the only FSCache users. Spare workers can verify
-new candidates until the last worker finishes.
-The reader stages its frame and signals the service without waiting
-for validation. The service checks the root, journal, index and live
-tickets again, filtering changes since the offer. A recovered boundary
-can require a fresh index read during import, outside the reader's
-probe. The helper retains its own ticket and change history.
-Withdrawing a preview or completing the tracked publication revokes
-outstanding offers.
-
-Once the helper has a tracked ticket, the background collector checks
-new notifications for the actual index name. A different file ID can
-cancel the scan and revoke any preview even before the first checkpoint.
-The queued changes still go through the full drain. Whether the
-collector, a preview reader or a foreground contribution detects
-the replacement first, require the original worker ticket before
-retaining progress. A lost ticket discards it all. A failed preview
-transfer alone does not cancel the full publication. If the index
-changed and the helper exited, the daemon can keep verified matches
-whose persisted fields survived the transition. It drains the original
-watch, checks the root and journal, rereads the replacement index and
-discards directory views. If the index changed between the helper's
-read and its first tracked Begin, there is no ticket to cancel. Keep
-only revalidated owner matches after a declined Begin, a normal exit
-with code 1 before the deadline and a confirmed new index file ID.
-Loss of coverage or a failed validation still discards the cache.
-
-An automatic tracked rebuild that reaches its 180-second worker
-deadline still reports `failed` with `worker timeout`. If the worker
-has contributed verified matches and the preview is still readable
-before final publication, the service withdraws the preview, stops
-the worker and confirms its exit. It must cancel the original ticket,
-drain the watch and recheck the root, journal coverage and unchanged
-default index on the worktree volume. Only surviving verified matches
-can remain in `cleanEntries`. Discard directory data, preloads and
-outstanding tickets. Failed checks, an unconfirmed stop, owner timeouts
-and manual rebuilds cannot retain progress this way. A checkpoint or
-foreground contribution that crosses the deadline during import
-disqualifies the preview.
+The helper's ticket is independent of foreground tickets. An index
+replacement can cancel an obsolete helper even before its first
+checkpoint. Retire old tickets and migrate only entries with identical
+persisted fields. At job completion, retire the helper's tickets and
+the job's mappings. After failure or cancellation validate surviving
+data against the current worktree and index.
+A monitoring gap, root change or explicit invalidation revokes the
+observation, including outstanding transfers. A failed probe alone
+does not cancel the full publication.
 
 ### Native cache users
 
@@ -917,27 +896,47 @@ disqualifies the preview.
   comparable enumerations leave more than half the candidates awaiting
   verification and the next queue differs from their estimate by at
   most 1/16 of its size, try one direct pass to complete the checks.
-- On a direct pass with a partial hit, at least 16,384 pending checks
-  and at least 15/16 of the index still to check, two overlapping
-  foreground readers can scan their respective ranges from opposite
-  ends. Only one reader can claim the reverse direction. After pairing
-  and before half the workers have joined, each coordinator can offer
-  one batch of up to 131,072 independent matches from completed parts
-  of those ranges. `fastgit_cache_checkpoint_v1` sends `TrackedCheckpoint`
-  on the original ticket. Signal the peer only after a confirmed net
-  gain. At most two tickets per service qualify for early exchange.
-- `fastgit_cache_refresh_v2` allows one `TrackedEarlyRead` after a
-  peer's checkpoint and one `TrackedRefresh` after final publication.
-  Other eligible readers retain the final probe. Only a coordinator
-  joining its own workers can probe an idle pipe, with a 50 ms timeout.
-  Workers continue checking files. Recheck the original ticket, PID,
-  stat key, journal and same-volume index. The DLL returns 1 with a
-  bitmap or 0 to continue checking. The final probe supersedes
-  the early bitmap even on failure. Keep the bitmaps separate, up to
-  4 MiB each, until all threads join. Use only verified matches missing
-  at Begin and still unchecked. Never republish a borrowed match or
-  extend the observation window. `cacheBeginMs` includes refresh probes
-  and `cachePublishMs` includes the checkpoint. Both can overlap preload.
+- Whole-tree readers can exchange verified data during parallel
+  preload with `core.ignoreCase=true`. Outside a rebuild this requires
+  FSCache, worktree-relative lookups and at least 16,384 pending checks.
+  A shared counter signals progress. On a direct scan, the second
+  reader can traverse each worker's range in reverse. During a rebuild
+  each participating reader uses its own gate. The trigger scans forward
+  and later direct readers start from the other end of their ranges.
+  FSCache follows Git's index order.
+- A later FSCache reader joining a rebuild with no usable initial
+  hits can still borrow matches during preload. It collects no file IDs
+  for the service and does no extra by-name verification. If the service
+  arms its gate, an empty final frame releases the slot. The trigger
+  and readers with initial hits can use spare workers to verify candidates.
+- Each preload coordinator can try up to eight refreshes while joining
+  workers. Space attempts by one eighth of the scan, rounded up to
+  at least 64 positions. Count the direct queue or the full index for
+  FSCache. An FSCache reader joining without initial hits can first
+  retry after this interval or 4,096 positions, whichever comes first.
+  If its gate is still pending, later attempts check `.tracked` before
+  trying the pipe. These attempts can count even if no pipe opens.
+- With a peer present, offer the first batch after a quarter of the
+  refresh interval, capped at 1,024 positions. Count only positions
+  whose results the worker can no longer change. For subsequent offers
+  cap the interval at 131,072 positions. Measure both intervals from
+  the work completed when the previous call returned. For spare FSCache
+  verification, defer batches with fewer than
+  `min(256, stride / 4)` matches to the final transfer, where `stride`
+  is the refresh interval.
+  `fastgit_cache_checkpoint_v1` sends at most 131,072 independent
+  matches per `TrackedCheckpoint`. A large scan can send more than
+  eight batches. Check each against changes since ticket issue.
+- A notification alone grants no hit.
+  `fastgit_cache_refresh_v3` requests a current bitmap through
+  `TrackedRefresh` or retries `RebuildRead` for a pending gate.
+  Retire the previous bitmap on a newer notification or gate revocation.
+  Each reply replaces the last, even when all bits are zero. Keep the
+  initial snapshot separate for revocations and keep all buffers alive
+  until the workers join. A worker can skip only an eligible check it
+  has yet to start. A missed probe leaves the work with Git.
+  `cacheBeginMs` includes refresh probes and `cachePublishMs` includes
+  checkpoints. Both can overlap preload.
 - An unscoped `status` that shows untracked files and omits ignored
   files can request a directory walk after the tracked rebuild. With
   FSCache and threaded preload enabled and Git FSMonitor disabled,
@@ -970,7 +969,7 @@ disqualifies the preview.
 - `diff-files` builds this read-only bitmap before Begin on a bound,
   unchanged full index. The direct queue uses it to select entries.
   Git's native preload workers can also use it when a monitoring gap
-  prevents tracked reuse or the reader borrows a rebuild preview.
+  prevents tracked reuse or the reader borrows verified entries.
   `run_diff_files` can reuse it for the same query, index, entry array
   and count. The bitmap selects names only. Every selected entry still
   needs Git's usual checks or an independent clean match. Sparse
@@ -1058,10 +1057,14 @@ disqualifies the preview.
   scheduling follows the root rule check.
 - Broad walks opt in to raw listings with the high bit of the directory
   key. Exact views and compatible clean alternates take precedence.
-  A `RAW1` envelope carries the exact record length, raw payload length
-  and optional sections. A listing-only reply is a miss for the exact
-  walk. Prefix-compressed directory names identify complete arrays of
-  child names and types. A page never supplies stat data or UNTR validity.
+  In a publication a `RAW1` envelope carries the exact record length
+  and the raw payload length. A listing-only reply is a miss for the
+  exact walk. A single stream can use the separate dirty field. For
+  multiple streams the middle header word gives the length of the
+  invalidations following that stream. Limit these to 16 MiB in total.
+  Each stream starts with a full directory path. Prefix-compressed
+  paths identify complete arrays of child names and types. A page
+  never supplies stat data or UNTR validity.
   Git excludes local ignore files and metadata, validates every page,
   removes dirty ancestors and descendants, and checks a worktree watch
   armed before Begin. Sample every 32nd index entry to plan watches.
@@ -1078,12 +1081,11 @@ disqualifies the preview.
   by verified listings. If those listings expire during prefetch,
   at least 512 affected predictions can trigger one additional pass
   with fresh watches. Later invalidations fall back to ordinary reads.
-  The worktree keeps one listing snapshot with its own invalidations,
-  within the directory byte budget. A late publisher cannot cross a
-  newer publication or reset. The 64 MiB frame always preserves exact
-  records and retains only whole pages. The encoder and decoder also
-  budget 256 MiB for the expanded page keys and descriptors, so deep
-  shared prefixes cannot invalidate an otherwise usable snapshot.
+  `DirectoryCache.cs` combines batches on the same ticket into one
+  stream with a single change history. It can evict batches separately.
+  Retain up to 512 batches, with 64 MiB for encoded listings and
+  256 MiB for expanded page keys and descriptors. Return only whole
+  streams that fit the reply.
   The `Listings` flag designates
   the otherwise unused subtree counters as available pages and opens
   served on a listing-only reply. See [directory diagnostics](PORTABLE.md#inspect-directory-queries).
@@ -1097,12 +1099,24 @@ disqualifies the preview.
   uses Git's own early pruning. Full status, ReFS and rebuild bypasses
   use at most four workers. Other eligible walks use at most 16 workers,
   limited by CPU and candidate count. During a rebuild, a matching glob
-  or listing can prefetch even without a ticket. These private pages
-  omit stat data and the `.` and `..` entries that Git would discard.
-  After borrowing one for `opendir`, the same walk can recheck its watch
-  to establish that `.gitignore` is absent on disk. Preserve path
+  or listing can prefetch even without a ticket. The pages omit stat
+  data and the `.` and `..` entries that Git would discard. After
+  borrowing one for `opendir`, the same walk can recheck its watch to
+  establish that `.gitignore` is absent on disk. Preserve path
   conversion and length errors and Git's check for a `skip-worktree`
-  rule in the index. No daemon view is restored or published.
+  rule in the index.
+- For a read-only rebuild walk without UNTR, arm the page watches
+  before sending `RebuildRead` for `Listings`. The service can lend
+  complete `RAW1` pages and issue a ticket for additional listings.
+  `fastgit_listing_checkpoint_v1` submits batches of up to 4 MiB.
+  Use only complete, independently prefetched directories observed
+  after ticket issue. Exclude borrowed pages and earlier FSCache
+  results. `Repository.Listings.cs` drains the watch before retrieving
+  changes since ticket issue. The ticket can outlive a helper, but
+  dropping directory data revokes it. Filter dirty paths and repeat
+  the usual spelling, watch and ReFS name checks before use. A listing
+  ticket cannot restore or publish an exact view, establish a clean
+  file or authorize a write.
 - For `git --no-optional-locks status --ignored=matching` at the root,
   one or two plain top-level names can qualify for shared listings and
   prefetch. Require at least 1,000 index entries and a single directory
@@ -1278,50 +1292,30 @@ and a notification for a direct child. Git revisits affected subtrees.
 If a dirty path list outgrows its frame, the service can send parent
 paths that cover the original changes.
 
-`Monitoring/DirectoryRotation.cs` handles a narrower case where a
-publisher stages a replacement, moves the old directory aside and
-removes the temporary tree. The service matches the journal's ordered
-file IDs against the watch, checks the surviving files and verifies
-that the exchange stayed below a single, stable, non-root directory.
-It invalidates that entire subtree, including pending fills. This can
-also cover an ignore file removed with the original directory.
-`Monitoring/SiblingRotation.cs` checks a same-parent swap with a short-lived
-lock directory. It verifies both renames, the retired files, the surviving
-file IDs and the lock's removal before invalidating the common parent.
-The lock may predate the batch if the entire exchange and release are
-present. A cleanup followed by a file replacement in a lower directory
-also needs the ordered file IDs and a verified destination. When a
-rename or repeated replacement occurs in a separate branch during a
-deletion, the service checks those names and the remaining deletion
-independently. Both must pass before Git can reuse unrelated subtrees.
-The surviving parent may contain both a removed subtree and a live
-branch where the editor explicitly deletes the destination before a
-rename. The removed names and the replacement need separate evidence.
-Unrelated delayed closes cannot supply missing deletion notifications.
-`Monitoring/FileRotation.cs` verifies concurrent renames and the
-recreation of the vacated names, including multiple rotations in one
-batch. Two files can rotate without deleting any older archives.
-It checks each live identity, each explicit deletion and the
-order of the new writes and closes. The participating branches must
-be disjoint and pass a common final journal check.
-`Monitoring/MixedDirectory.cs` also recognizes a temporary directory
-whose ordinary files are created concurrently or renamed in place
-before cleanup. It matches the full sequence of names against the
-ordered journal IDs, verifies the stable parent and invalidates its
-subtree, including pending fills.
+For mixed ReFS directory moves and deletions,
+`Monitoring/DirectoryBoundaries.cs` builds one `BoundaryPlan`. Keep
+the notification paths and group journal records by physical ID.
+Check each rename pair, both endpoints and every intermediate parent.
+A newly created parent at either end needs a verified stable parent
+of its own below the worktree root. Require creation and close before
+any use. If it disappears, require a deletion after the last use.
+Verify surviving names, single-link files, explicit deletions and the
+absence of retired IDs. Unrelated branches can change in any order.
 
-When ReFS notifications and USN records are complete but fail to match,
-`Monitoring/DirectoryBoundaries.cs` can bound the changes by parent.
-It checks each ID's ordered history independently, including deleted
-trees and separate rename branches. A move needs a complete rename
-sequence and verified physical parents at both ends. A departure from
-the worktree root also needs a previously observed name, a matching
-removal notification and an independent check that the old name is
-gone. Keep the watch paths and invalidate the enclosing subtrees,
-including in-flight fills. Recheck rules and the index. Verify live
-names, single-link files, explicit deletions and the journal suffix.
-Unresolved moves, missing records and conflicting IDs invalidate the
-whole observation.
+Take the union of the enclosing stable, non-root subtrees. Recheck
+the journal suffix before applying the plan to cached data and
+pending fills together. Recheck the rules and index. Root changes,
+moves involving ancestors or metadata, and hard links need separate
+evidence. For a single top-level directory rename, bind the previous
+name to its physical ID, confirm its absence and reopen the destination.
+Require exact old and new notifications in order, even if both names
+are at the root. Invalidate both names. Unresolved moves, missing
+records and conflicting identities invalidate the whole observation.
+
+`Monitoring/FileRotation.cs` separately checks file renames and
+recreation of vacated names against live identities, explicit
+deletions and ordered writes and closes. Delayed closes cannot
+supply missing removal notifications.
 
 During a deletion under stable parents an independent file write can
 still be open. Require an uninterrupted sequence of create or data
@@ -1361,12 +1355,10 @@ link. The service never follows the link and keeps the notifications for
 in-flight scans. Incomplete or conflicting evidence still requires a new
 baseline.
 
-One ReFS read can span a lock around a nested staged replacement, a
-root link probe and a second lock around a same-parent swap. Check
-each operation by directory ID and match its notifications separately.
-Keep independent file edits in the invalidation batch. A missing lock
-release, conflicting identity or incomplete rename invalidates the
-whole baseline.
+When a root link probe overlaps a directory move, verify its
+notifications independently and retain all other changes in the
+invalidation batch. Neither proof can supply missing evidence for
+the other.
 
 For a file rewritten and removed with its top-level directory, a
 matching notification sequence and journal history can preserve other
@@ -1759,10 +1751,14 @@ image protection and failures after the Git update. `NamedUsnTests`
 and `UsnRegistrationTests` cover request scope, machine registration
 and prompt eligibility.
 
-Use `RebuildProgressTests` for overlapping offers, successive hints,
-revocation and timeout retention. Check what the next reader can
-reuse after a timeout. `TemporaryServiceTests` covers the idle deadline
-and accept race.
+Use `TrackedProbeTests` for idle and occupied pipes,
+`ReaderBatchTests` for late joins and protocol checks,
+`RebuildMergeTests` for the first match from another reader and
+`TrackedCheckpointTests` for repeated batches on one ticket.
+`RebuildProgressTests` covers revocation and what the next reader
+can reuse after a timeout. Use `ListingCheckpointTests` for overlapping
+directory fills, invalid frames and eviction. `TemporaryServiceTests`
+covers the idle deadline and accept race.
 
 For diagnostic changes, `FillTimingTests` and `ForegroundSamplesTests`
 check binary layouts. Use `LogCommandTests`, `DirectoryReportTests`
@@ -1896,10 +1892,12 @@ Under `rebuilds.outcomes`, compare `startup`, `queue`, `worker` and
 `validation`. `firstVerified` starts at queuing and can overlap the
 worker. Each distribution uses only recorded durations.
 Use `foregroundOffers`, `foregroundBatches` and `foregroundRejected`
-to distinguish offered, merged and rejected transfers. Check the last
-`foregroundRejectReason` for an empty frame, a stale ticket or another
-failure. `foregroundVerified` and `workerVerified` accumulate increases
-in clean positions at each merge. Later changes can revoke them.
+to distinguish offered, merged and rejected transfers. These include
+the trigger's intermediate batches. `handoffEntries` reports its final
+transfer separately. Check `foregroundRejectReason` for an empty frame,
+a stale ticket or another failure. `foregroundVerified` and
+`workerVerified` accumulate increases in clean positions at each merge.
+Later changes can revoke them.
 Compare `service` stops for `temporary idle` with their index counts.
 
 In `foreground`, `trackedLateSamples` counts commands with measured
@@ -1984,11 +1982,15 @@ matching `pathspec/literals` and `pathspec/diff_literals` on the same
 thread and repository.
 `LiteralPreloads` counts the subset that also used it during preload.
 
-`CheckpointEntries` totals matches offered early. `CheckpointsReady`,
-`EarlyRefreshes` and `FinalRefreshes` count successful notifications
-and probes. `TrackedLookupsReused` totals second index lookups avoided
-within recorded walks. These five totals stay null without observations.
-A measured zero stays zero. None adds coverage on its own.
+`CheckpointEntries` totals tracked matches offered early.
+`CheckpointsReady` counts confirmed gains. `TrackedRefreshAttempts`
+counts probes including failures. `TrackedRefreshes` counts successful
+bitmap replies. `TrackedArmed` counts preloads with an armed gate at
+the end. `ListingTickets` counts walks with a listing
+ticket and `CheckpointListings` totals accepted pages across batches.
+`TrackedLookupsReused` totals second index lookups avoided within
+recorded walks. A missing measurement stays null. A measured zero
+stays zero. None adds coverage on its own.
 
 `FileCopies` counts reported pairs of `cow/bytes` and `cow/cloned`.
 `CopyBytes` sums source sizes and `ClonedBytes` sums logical bytes
@@ -1999,8 +2001,9 @@ once, even when it skipped the pipe.
 A bypass alone contributes no tracked or directory batch.
 `RebuildTransitions` counts commands that switched after a ticket.
 Earlier batches still count toward the work observed in that command.
-`RebuildPartials` counts commands that received a read-only bitmap.
-Use `TrackedHits` to check how many entries Git actually skipped.
+`RebuildPartials` counts readers that tried to borrow tracked progress,
+including readers without an initial bitmap. Use `TrackedHits` to
+check how many entries Git actually skipped.
 `TrackedLateHits` is the subset reused after a foreground refresh.
 `TrackedRecheckPaths` counts names selected for extra checks after a
 gap and `TrackedRecheckLstat` counts successful lookups of those names.
@@ -2064,19 +2067,19 @@ include paths and arguments.
   `overflows` and `lastGap` when investigating repeated misses.
 - In Trace2 category `fastgit`, `rebuild_bypass=1` identifies a native
   fallback. `rebuild_transition=1` marks a later switch after Git
-  received a ticket. `rebuild_partial=1` marks receipt of a read-only
-  tracked bitmap during a rebuild. The helper disables Trace2. Use its
-  PID in the activity log to separate background fills from foreground checks.
+  received a ticket. `rebuild_partial=1` marks a reader joining
+  a tracked rebuild, even if no checks were available at entry.
+  The helper disables Trace2. Use its PID in the activity log to
+  separate background fills from foreground checks.
   Compare `tracked/hits` with `tracked/checked` to see how many
   positions Git reused or checked.
-  On a direct pass, `tracked/checkpoint_entries` counts matches offered
-  early. `tracked/checkpoint_ready=1` means the service confirmed a gain
-  and the reader signaled its peer. `tracked/early_refresh` and
-  `tracked/final_refresh` report whether each probe returned a bitmap.
-  `tracked/late_hits` counts checks skipped after either probe, already
-  included in `tracked/hits`. A zero means Git probed but skipped
-  no checks. Add `tracked/late_hits` to `tracked/checked` to recover
-  `tracked/route_pending`.
+  `tracked/checkpoint_entries` counts matches offered in one batch.
+  `tracked/checkpoint_ready=1` indicates a confirmed gain.
+  `tracked/refresh=1` marks a successful bitmap probe. A preload
+  can report several of each. `tracked/armed=1` means the gate
+  remained armed at the end of preload. `tracked/late_hits` counts
+  checks skipped after a probe, already included in `tracked/hits`.
+  A zero means Git probed but skipped no checks.
   On a gap, `tracked/recheck_paths` counts distinct names marked for
   extra checks. Only a nonempty set produces `tracked/recheck_lstat`,
   which counts successful regular-file refreshes by name.
@@ -2120,6 +2123,10 @@ include paths and arguments.
   `directory/prefetch_excluded` counts predictions omitted when every
   root was excluded. `directory/prefetch_attempted` counts speculative
   enumerations.
+  `directory/listings_ticket=1` marks a dedicated listing ticket.
+  `directory/listings_checkpoint` reports the number of listings
+  acknowledged for each batch. The same directory can recur in
+  multiple batches. Use `directory/listings_reused` for actual opens.
   `directory/listings_clean_descendants` counts decoded page records
   that used a clean prefix before deduplication.
   `directory/listings_watch_us` measures watch setup before lookup,
