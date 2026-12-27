@@ -85,19 +85,12 @@ public sealed partial class JournalFenceTests
         new(Root + "/new", Added), new(Root + "/new", Removed), new(Target, Modified)
     ]);
 
-    private static DirectoryRotation? ReplaceAfterRemoval(IEnumerable<Row> rows,
-        string? parent = Destination, string? target = Target,
-        Func<IReadOnlySet<UInt128>, bool>? confirm = null)
-    {
-        var batch = RotationBatch(rows);
-        batch.Locate(new(Id(1), true) { DeletedSubtree = true }, Root);
-        batch.Locate(new(Id(8), true), parent);
-        var budget = new ReadBudget(new TestClock(), largeRead: true);
-        budget.Extend(busy: true);
-        return batch.TryCombinedRotation(null, [(Root, Id(1))], false, budget,
-            (file, directory) => !directory && file == new FileWrite(Destination, Id(7), Id(8), true)
-                ? target : null, confirm ?? (_ => true));
-    }
+    private static RotationTree ReplacementTree(string? parent = Destination, string? target = Target) =>
+        new([(1, Root, true), (8, parent, false)], [3, 4, 5, 6, 9])
+        {
+            Resolve = (file, directory) =>
+                !directory && file == new FileWrite(Destination, Id(7), Id(8), true) ? target : null
+        };
 
     [Fact]
     public void RetiredReplacementChecksTheEntireTreeAndBothParents()
@@ -107,53 +100,41 @@ public sealed partial class JournalFenceTests
         rows.Insert(1, new(90, 91, 2));
         var change = new PathChange(Root + "/logs/log", Modified);
         paths.Insert(3, change);
-        var rotation = Assert.IsType<DirectoryRotation>(ReplaceAfterRemoval(rows, confirm: expected.SetEquals));
-        bool rules = false;
-        Assert.True(rotation.Match(paths, [], ref rules, new() { StructuralParents = [Destination] }));
-        Assert.Contains(new PathChange(Root, Removed), paths);
-        Assert.Contains(new PathChange(Target, Modified), paths);
-        Assert.Contains(change, paths);
-        Assert.Contains(new PathChange(Destination, Modified), paths);
+        var tree = ReplacementTree();
+        var changes = tree.Revoke(rows, paths, confirm: expected.SetEquals);
+        Assert.False(Observation.RelistParents(changes, [Destination]));
+        Assert.Contains(new PathChange(Target, Modified), changes);
+        Assert.Contains(change, changes);
+        Assert.Contains(new PathChange(Destination, Modified), changes);
+        foreach (var id in expected)
+            Assert.Null(tree.Check(rows, paths, denied: id));
     }
 
     [Fact]
     public void RetiredReplacementRejectsMissingEvidenceAliasesAndForeignParents()
     {
         var (rows, paths) = RetiredEvents();
-        var rotation = Assert.IsType<DirectoryRotation>(ReplaceAfterRemoval(rows));
-        bool rules = false;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            var incomplete = rows.ToList();
-            incomplete.RemoveAt(i);
-            var candidate = ReplaceAfterRemoval(incomplete);
-            Assert.False(candidate != null && candidate.Match([.. paths], [], ref rules, default),
-                rows[i].ToString());
-        }
-        for (int i = 0; i < paths.Count; i++)
-        {
-            var incomplete = paths.ToList();
-            incomplete.RemoveAt(i);
-            Assert.False(rotation.Match(incomplete, [], ref rules, default), paths[i].ToString());
-        }
+        var tree = ReplacementTree();
+        tree.CheckOmissions(rows, paths);
         foreach (var bad in new Row[]
         {
             new(90, 4, 2), new(90, 7, 2), new(90, 9, Deleted), new(90, 8, 0x1000, Dir),
             new(4, 90, 2), new(1, 90, 2), new(8, 90, 2), new(90, 91, 2, Source: 1)
-        }) Assert.Null(ReplaceAfterRemoval([bad, .. rows]));
-        Assert.Null(ReplaceAfterRemoval(rows, parent: null));
-        Assert.Null(ReplaceAfterRemoval(rows, target: null));
-        Assert.Null(ReplaceAfterRemoval(rows, target: Destination + "/.gitignore"));
-        Assert.Null(ReplaceAfterRemoval(rows, confirm: _ => false));
-        Assert.Null(ReplaceAfterRemoval(rows.Select(r => r.Child == 9 ? r with { Child = 6 } : r)));
-        Assert.Null(ReplaceAfterRemoval(rows.Select(r => r.Child == 7 ? r with { Reason = 0x10000 } : r)));
-        Assert.False(rotation.Match([.. paths], [Destination], ref rules, default));
-        Assert.False(rotation.Match([.. paths, new(Root, Removed)], [], ref rules, default));
-        Assert.False(rotation.Match([paths[^1], .. paths.SkipLast(1)], [], ref rules, default));
-        Assert.False(rotation.Match([.. paths, new(Target, Added)], [], ref rules, default));
-        foreach (var bad in new[] { Current, Root + "/Settings", Root + "/.git", Root + "/New" })
-            Assert.False(rotation.Match(paths.ConvertAll(p => p.Path == Root + "/scratch"
-                ? p with { Path = bad } : p), [], ref rules, default));
+        }) Assert.Null(tree.Check([bad, .. rows]));
+        Assert.Null(ReplacementTree(parent: null).Check(rows));
+        Assert.Null(ReplacementTree(target: null).Check(rows));
+        Assert.Null(ReplacementTree(target: Destination + "/.gitignore").Check(rows));
+        Assert.Null(tree.Check(rows, confirm: _ => false));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 9 ? r with { Child = 6 } : r)));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 7 ? r with { Reason = 0x10000 } : r)));
+        Assert.Null(tree.Check(rows, paths, [Root + "/Settings"]));
+        tree.Revoke(rows, paths, [Destination]);
+        tree.Revoke(rows, [.. paths, new(Root, Removed)]);
+        tree.Revoke(rows, [paths[^1], .. paths.SkipLast(1)]);
+        tree.Revoke(rows, [.. paths, new(Target, Added)]);
+        foreach (var name in new[] { Current, Root + "/Settings", Root + "/.git", Root + "/New" })
+            tree.Revoke(rows, paths.ConvertAll(p => p.Path == Root + "/scratch"
+                ? p with { Path = name } : p));
     }
 
     [Fact]
@@ -162,35 +143,19 @@ public sealed partial class JournalFenceTests
         var (rows, paths) = SiblingEvents();
         rows.RemoveRange(0, 8);
         paths.RemoveRange(0, 4);
-        var rotation = Assert.IsType<DirectoryRotation>(RotateSiblings(rows));
+        var tree = SiblingTree();
         var extra = new PathChange(Root + "/another/branch/file", Added);
-        List<PathChange> batch = [extra, .. paths];
-        bool rules = false;
-        Assert.True(rotation.Match(batch, [Current], ref rules,
-            new() { StructuralParents = [Root + "/another/branch"] }));
-        Assert.Contains(extra, batch);
-        Assert.Contains(new PathChange(Root, Removed), batch);
-        for (int i = 0; i < rows.Count; i++)
-        {
-            if (rows[i].Reason == 0x102) continue;
-            var incomplete = rows.ToList();
-            incomplete.RemoveAt(i);
-            var candidate = RotateSiblings(incomplete);
-            Assert.False(candidate != null && candidate.Match([.. paths], [Current], ref rules, default),
-                rows[i].ToString());
-        }
-        for (int i = 0; i < paths.Count; i++)
-        {
-            var incomplete = paths.ToList();
-            incomplete.RemoveAt(i);
-            Assert.False(rotation.Match(incomplete, [Current], ref rules, default), paths[i].ToString());
-        }
-        Assert.Null(RotateSiblings([new(1, 10, 0x100, Dir), .. rows]));
-        Assert.Null(RotateSiblings([new(90, 11, 1), .. rows]));
-        Assert.Null(RotateSiblings(rows.Select(r => r.Child == 11 ? r with { Child = 14 } : r)));
-        Assert.Null(RotateSiblings(rows, confirm: _ => false));
-        Assert.False(rotation.Match([.. paths, new(Guard, Added)], [Current], ref rules, default));
-        Assert.False(rotation.Match(paths.ConvertAll(p => p.Path == Guard
-            ? p with { Path = Backup } : p), [Current], ref rules, default));
+        var changes = tree.Revoke(rows, [extra, .. paths], [Current]);
+        Assert.False(Observation.RelistParents(changes, [Root + "/another/branch"]));
+        Assert.Contains(extra, changes);
+        Assert.Contains(new PathChange(Root + "/another/branch", Modified), changes);
+        tree.CheckOmissions(rows, paths, [Current]);
+        Assert.Null(tree.Check([new(1, 10, 0x100, Dir), .. rows]));
+        Assert.Null(tree.Check([new(90, 11, 1), .. rows]));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 11 ? r with { Child = 14 } : r)));
+        Assert.Null(tree.Check(rows, confirm: _ => false));
+        tree.Revoke(rows, [.. paths, new(Guard, Added)], [Current]);
+        tree.Revoke(rows, paths.ConvertAll(p => p.Path == Guard
+            ? p with { Path = Backup } : p), [Current]);
     }
 }

@@ -38,20 +38,24 @@ public sealed partial class JournalFenceTests
         return (rows, paths);
     }
 
-    private static DirectoryRotation? Combined(List<Row> rows, bool nested, bool probe,
-        Func<IReadOnlySet<UInt128>, bool>? confirm = null)
+    private static RotationTree CombinedTree(bool nested, bool publish, bool probe)
     {
-        var batch = RotationBatch(rows);
-        if (probe)
-            foreach (var e in TransientRootProbeTests.Journal)
-                batch.Record(e.Parent, e.Child, e.Reason, e.Attributes);
-
-        var budget = new ReadBudget(new TestClock(), largeRead: true);
-        budget.Extend(busy: true);
-        List<(string, UInt128)> areas = [(Outer, Id(101))];
-        if (nested) areas.Add((Staging, Id(2)));
-        return batch.TryCombinedRotation(nested ? (Root, Id(1)) : null, areas, probe, budget,
-            (file, dir) =>
+        List<(uint, string?, bool)> parents = [(101, Outer, true)];
+        List<uint> gone = [];
+        if (nested)
+        {
+            var stage = StagedTree();
+            parents.AddRange(stage.Parents);
+            gone.AddRange([.. stage.Gone, 210, 211]);
+        }
+        if (publish)
+        {
+            parents.Add((113, Outer + "/current", false));
+            gone.AddRange([103, 104, 110, 111]);
+        }
+        return new([.. parents], [.. gone], probe)
+        {
+            Resolve = (file, dir) =>
             {
                 if (dir && file == new FileWrite(Outer, Id(113), Id(101), true)) return Outer + "/current";
                 if (!dir && file.Parent == Outer + "/current" && file.ParentId == Id(113))
@@ -60,49 +64,58 @@ public sealed partial class JournalFenceTests
                     if (file.Child == Id(115)) return file.Parent + "/data";
                 }
                 return ResolveRotation(file, dir);
-            }, confirm ?? (_ => true));
+            }
+        };
     }
 
     [Theory]
     [InlineData(true, false, false)]
     [InlineData(false, true, true)]
     [InlineData(true, true, true)]
-    public void CombinedRotationRequiresAllWatchGroups(bool nested, bool publish, bool probe)
+    public void CombinedRotationRevokesTheCommonParentAndRequiresTheEntireRootProbe(
+        bool nested, bool publish, bool probe)
     {
         var (rows, paths) = CombinedEvents(nested, publish, probe);
-        var rotation = Assert.IsType<DirectoryRotation>(Combined(rows, nested, probe));
-        bool rules = false;
+        var tree = CombinedTree(nested, publish, probe);
         var original = paths.ToArray();
+        var ids = rows.SelectMany(r => new[] { Id(r.Parent), Id(r.Child) }).ToHashSet();
+        if (probe)
+            foreach (var e in TransientRootProbeTests.Journal)
+            {
+                ids.Add(e.Parent.Value);
+                ids.Add(e.Child);
+            }
         HashSet<string> unmatched = [];
         if (nested) unmatched.Add(Current);
         if (publish) unmatched.Add(Outer + "/current");
         paths.Add(new(Outer + "/scripts/update", Added));
-        Assert.True(rotation.Match(paths, unmatched, ref rules,
-            new() { StructuralParents = [Outer + "/scripts"] }));
-        Assert.Contains(new PathChange(Outer + "/scripts/update", Added), paths);
-        Assert.Contains(new PathChange(Outer + "/scripts", Modified), paths);
-        Assert.Empty(unmatched);
-        Assert.Equal(original, paths.Take(original.Length));
-        Assert.Contains(new PathChange(Outer, Removed), paths);
-        Assert.False(rules);
+        var changes = tree.Revoke(rows, paths, unmatched, Outer, ids.SetEquals);
+        Assert.False(Observation.RelistParents(changes, [Outer + "/scripts"]));
+        Assert.Contains(new PathChange(Outer + "/scripts/update", Added), changes);
+        Assert.Contains(new PathChange(Outer + "/scripts", Modified), changes);
+        foreach (var id in ids)
+            Assert.Null(tree.Check(rows, paths, denied: id));
 
         foreach (var item in original.Where(p => p.Kind != Modified).Distinct())
         {
             var incomplete = original.ToList();
             incomplete.Remove(item);
-            Assert.False(rotation.Match(incomplete, [], ref rules, default));
+            if (TransientRootProbeTests.Events().Contains(item))
+                Assert.Null(tree.Check(rows, incomplete));
+            else
+                tree.Revoke(rows, incomplete, scope: Outer);
         }
     }
 
     [Fact]
     public void CombinedRotationRejectsCrossGroupIdentitiesIncompleteLocksAndSuffixChanges()
     {
-        var (rows, _) = CombinedEvents(true, true, true);
-        Assert.Null(Combined(rows, true, true, _ => false));
-        Assert.Null(Combined(rows.Select(r => r.Child == 211 ? r with { Child = 14 } : r).ToList(),
-            true, true));
+        var (rows, paths) = CombinedEvents(true, true, true);
+        var tree = CombinedTree(true, true, true);
+        Assert.Null(tree.Check(rows, paths, confirm: _ => false));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 211 ? r with { Child = 14 } : r), paths));
         // Intermediate data writes can coalesce. The owner's rename cannot.
         Assert.Equal(1, rows.RemoveAll(r => r.Child == 211 && r.Reason == 0x2000));
-        Assert.Null(Combined(rows, true, true));
+        Assert.Null(tree.Check(rows, paths));
     }
 }

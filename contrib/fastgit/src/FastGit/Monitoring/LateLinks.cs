@@ -148,7 +148,7 @@ internal sealed partial class ImportedDirectories
             }
             else if (resolveChild(file, false) is { } path)
             {
-                if (!DirectoryRotation.Direct(file.Parent, path) || !names.Add(path)) return false;
+                if (!DirectoryAncestry.Direct(file.Parent, path) || !names.Add(path)) return false;
             }
             else
             {
@@ -158,7 +158,7 @@ internal sealed partial class ImportedDirectories
                 // and have its own creation event in the original drain.
                 // A recovered name cannot supply this evidence.
                 foreach (string name in links)
-                    if (budget.Expired || !DirectoryRotation.Direct(file.Parent, name) ||
+                    if (budget.Expired || !DirectoryAncestry.Direct(file.Parent, name) ||
                         !names.Add(name)) return false;
                 added ??= AddedLinks(watch.Paths, parents, budget);
                 if (added == null || !added.IsSupersetOf(links))

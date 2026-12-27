@@ -12,7 +12,6 @@ public sealed partial class JournalFenceTests
     private const FileAttributes Copying = Archive | FileAttributes.SparseFile;
     private const uint Deleted = 0x80000200;
     private static UInt128 Id(uint n) => (UInt128)n << 80;
-    private static readonly FileWrite Stage = new(Root, Id(2), Id(1), true);
     private readonly record struct Row(uint Parent, uint Child, uint Reason,
         FileAttributes Attributes = Archive, uint Source = 0, bool Extended = true);
 
@@ -67,7 +66,6 @@ public sealed partial class JournalFenceTests
 
     private static string? ResolveRotation(FileWrite file, bool directory)
     {
-        if (directory && file == Stage) return Staging;
         foreach (uint n in new uint[] { 13, 23 })
         {
             if (directory && file == new FileWrite(Root, Id(n), Id(1), true)) return Current;
@@ -89,15 +87,94 @@ public sealed partial class JournalFenceTests
         return batch;
     }
 
-    private static DirectoryRotation? Rotate(IEnumerable<Row> rows,
-        Func<FileWrite, bool, string?>? resolve = null, TestClock? clock = null,
-        Func<IReadOnlySet<UInt128>, bool>? confirm = null)
+    // Supply the physical facts independently of the journal. Removing or
+    // corrupting a record must not alter which parents and files survived.
+    private sealed record RotationTree((uint Number, string? Path, bool Folded)[] Parents,
+        uint[] Gone, bool Probe = false)
     {
-        var budget = new ReadBudget(clock ?? new TestClock(), largeRead: true);
-        budget.Extend(busy: true);
-        return RotationBatch(rows).TryRotation(Stage, budget, resolve ?? ResolveRotation,
-            confirm ?? (_ => true));
+        internal Func<FileWrite, bool, string?> Resolve { get; init; } = ResolveRotation;
+
+        internal ImportedDirectories.BoundaryPlan? Check(IEnumerable<Row> rows,
+            IReadOnlyList<PathChange>? paths = null, HashSet<string>? unmatched = null,
+            Func<IReadOnlySet<UInt128>, bool>? confirm = null, TestClock? clock = null,
+            UInt128 denied = default, bool gap = false)
+        {
+            var records = rows.ToList();
+            var batch = RotationBatch(records);
+            var removed = Gone.Select(Id).ToHashSet();
+            var live = new Dictionary<UInt128, string?>();
+            if (Probe)
+            {
+                foreach (var e in TransientRootProbeTests.Journal)
+                {
+                    batch.Record(e.Parent, e.Child, e.Reason, e.Attributes);
+                    if (e.Reason == Deleted) removed.Add(e.Child);
+                }
+                batch.Locate(new(1, true) { DeletedSubtree = true }, "");
+                live.Add(1, "");
+            }
+            foreach (var (number, path, folded) in Parents)
+            {
+                batch.Locate(new(Id(number), true) { DeletedSubtree = folded }, path);
+                live.Add(Id(number), path);
+            }
+            foreach (uint id in records.Select(r => r.Parent).Where(p => p is 90 or 99).Distinct())
+                batch.Locate(new(Id(id), true), null);
+            if (gap) batch.RejectIncompleteJournal();
+
+            var budget = new ReadBudget(clock ?? new TestClock(), largeRead: true);
+            budget.Extend(busy: true);
+            return batch.CheckBoundaries(unmatched ?? [], true,
+                (file, dir) => file.Child == denied ? null : Resolve(file, dir),
+                new(id => id != denied && removed.Contains(id),
+                    file => file.ParentId != denied && live.GetValueOrDefault(file.ParentId) == file.Parent,
+                    _ => false, (ids, _) => confirm?.Invoke(ids) ?? true),
+                budget, new(paths ?? [], name => name == "Probe"));
+        }
+
+        internal void CheckOmissions(List<Row> rows, List<PathChange> paths,
+            HashSet<string>? unmatched = null)
+        {
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                var missing = rows.ToList();
+                missing.RemoveAt(i);
+                // A cumulative close still contains CREATE and DATA. An
+                // untouched pre-existing leaf may have no journal record
+                // in this read. Neither can repair an incomplete rename.
+                if (row.Reason is 0x100 or 0x102 or 0x103 ||
+                    row.Reason == Deleted && row.Attributes == Archive &&
+                    missing.All(r => r.Child != row.Child))
+                    Revoke(missing, paths, unmatched);
+                else
+                    Assert.True(Check(missing, paths, unmatched) == null, row.ToString());
+            }
+            for (int i = 0; i < paths.Count; i++)
+            {
+                var missing = paths.ToList();
+                missing.RemoveAt(i);
+                Revoke(rows, missing, unmatched);
+            }
+        }
+
+        internal List<PathChange> Revoke(IEnumerable<Row> rows, IReadOnlyList<PathChange> paths,
+            HashSet<string>? unmatched = null, string scope = Root,
+            Func<IReadOnlySet<UInt128>, bool>? confirm = null)
+        {
+            var plan = Assert.NotNull(Check(rows, paths, unmatched, confirm));
+            Assert.Equal(Probe, plan.RootChanged);
+            Assert.Equal(new PathChange(scope, Removed), Assert.Single(plan.Scopes));
+            var changes = paths.ToList();
+            plan.Apply(changes, _ => Assert.Fail("Unexpected unobserved file"));
+            Assert.Equal(paths.Append(new(scope, Removed)), changes);
+            return changes;
+        }
     }
+
+    private static RotationTree StagedTree(int rounds = 1) => new(
+        [(1, Root, false), (2, Staging, true), ((uint)(10 * rounds + 3), Current, false)],
+        rounds == 1 ? [3, 4, 5, 10, 11, 12] : [3, 4, 5, 10, 11, 12, 13, 14, 15, 20, 21, 22]);
 
     [Theory]
     [InlineData(1)]
@@ -105,45 +182,49 @@ public sealed partial class JournalFenceTests
     public void DirectoryRotationVerifiesTheSurvivingTreeAndEveryFormerIdentity(int rounds)
     {
         var rows = RotationRecords(rounds);
+        var members = rows.SelectMany(r => new[] { Id(r.Parent), Id(r.Child) }).ToHashSet();
         HashSet<UInt128> resolved = [];
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(rows, (file, dir) =>
+        var tree = StagedTree(rounds) with
         {
-            resolved.Add(file.Child);
-            return ResolveRotation(file, dir);
-        }, confirm: members => rows.All(r => members.Contains(Id(r.Child)) &&
-            members.Contains(Id(r.Parent)))));
-        Assert.Equal((Root, Staging, Current, rounds),
-            (rotation.Root, rotation.Staging, rotation.Current, rotation.Rounds));
+            Resolve = (file, dir) =>
+            {
+                resolved.Add(file.Child);
+                return ResolveRotation(file, dir);
+            }
+        };
+        tree.Revoke(rows, RotationPaths(rounds), [Current], confirm: members.SetEquals);
         uint current = (uint)rounds * 10 + 3;
-        Assert.True(resolved.SetEquals([Id(2), Id(current), Id(current + 1), Id(current + 2)]));
-        foreach (var missing in resolved)
-            Assert.Null(Rotate(rows, (file, dir) =>
-                file.Child == missing ? null : ResolveRotation(file, dir)));
-        Assert.Null(Rotate(rows, confirm: _ => false));
+        Assert.True(resolved.SetEquals([Id(current), Id(current + 1), Id(current + 2)]));
+        // Independent failures of a parent lookup, a live child reopen, or
+        // physical absence must each veto the entire plan.
+        foreach (var missing in members)
+            Assert.Null(tree.Check(rows, denied: missing));
+        Assert.Null(tree.Check(rows, confirm: _ => false));
     }
 
     [Fact]
     public void DirectoryRotationNeedsEveryRenameStepAndTheSameParents()
     {
+        var tree = StagedTree(2);
         var rows = RotationRecords(2);
         for (int i = 0; i < rows.Count; i++)
         {
             if ((rows[i].Reason & 0x3000) == 0) continue;
             var missing = rows.ToList();
             missing.RemoveAt(i);
-            Assert.Null(Rotate(missing));
+            Assert.Null(tree.Check(missing));
             var outside = rows.ToList();
             outside[i] = outside[i] with { Parent = 99 };
-            Assert.Null(Rotate(outside));
+            Assert.Null(tree.Check(outside));
         }
         // Even a complete rename must stay under the same tree in both directions.
         foreach (uint child in new uint[] { 3, 13 })
-            Assert.Null(Rotate(rows.Select(r => r.Parent == 10 && r.Child == child
+            Assert.Null(tree.Check(rows.Select(r => r.Parent == 10 && r.Child == child
                 ? r with { Parent = 99 } : r)));
         int split = rows.FindIndex(r => r.Child == 20);
         for (int i = split; i < rows.Count; i++)
             if (rows[i].Child == 13) rows[i] = rows[i] with { Child = 99 };
-        Assert.Null(Rotate(rows)); // The second round must retire the first publication.
+        Assert.Null(tree.Check(rows));
     }
 
     [Theory]
@@ -160,56 +241,83 @@ public sealed partial class JournalFenceTests
         var rows = RotationRecords();
         rows.Insert(rows.FindIndex(r => r.Child == 15 && r.Reason == 0x102),
             new(13, 15, reason, attributes, source, extended));
-        Assert.Null(Rotate(rows));
+        Assert.Null(StagedTree().Check(rows));
     }
 
     [Fact]
     public void DirectoryRotationCannotBorrowAnOutsideIdentityOrReuseADeletedOne()
     {
         var rows = RotationRecords();
-        Assert.Null(Rotate([new(99, 14, 1), .. rows]));
-        Assert.Null(Rotate([new(0, 91, Deleted), .. rows]));
-        Assert.Null(Rotate([.. rows, new(99, 1, 0x1000, Dir)]));
-        Assert.Null(Rotate([.. rows, new(99, 4, 0x100)]));
-        Assert.Null(Rotate(RotationRecords(2).Select(r =>
+        var tree = StagedTree();
+        Assert.Null(tree.Check([new(99, 14, 1), .. rows]));
+        Assert.Null(tree.Check([new(0, 91, Deleted), .. rows]));
+        Assert.Null(tree.Check([.. rows, new(99, 1, 0x1000, Dir)]));
+        Assert.Null(tree.Check([.. rows, new(99, 4, 0x100)]));
+        Assert.Null(StagedTree(2).Check(RotationRecords(2).Select(r =>
             r.Child == 22 ? r with { Child = 12 } : r)));
-        Assert.Null(Rotate(rows.Where(r => r.Child != 12 || r.Reason != Deleted)));
-        Assert.Null(Rotate(rows.Where(r => r.Child != 14 || r.Reason != 0x80008103)));
-        Assert.Null(Rotate(rows, (file, dir) =>
-            file.Child == Id(15) ? Current + "/APP" : ResolveRotation(file, dir)));
-        Assert.Null(Rotate(rows, (file, dir) =>
-            file.Child == Id(14) ? Current + "/.gitignore" : ResolveRotation(file, dir)));
-        Assert.Null(Rotate(rows, (file, dir) =>
-            file.Child == Id(13) ? Root + "/BUILD" : ResolveRotation(file, dir)));
-        Assert.Null(Rotate([.. rows, new(2, 30, 0x100, Dir), new(2, 30, 0x80000100, Dir),
-            new(2, 30, Deleted, Dir)]));
+        Assert.Null(tree.Check(rows.Where(r => r.Child != 12 || r.Reason != Deleted)));
+        Assert.Null(tree.Check(rows.Where(r => r.Child != 14 || r.Reason != 0x80008103)));
+        foreach (var (id, name) in new[]
+        {
+            (15u, Current + "/APP"), (14u, Current + "/.gitignore"), (13u, Root + "/BUILD")
+        })
+        {
+            var alias = tree with
+            {
+                Resolve = (file, dir) => file.Child == Id(id) ? name : ResolveRotation(file, dir)
+            };
+            Assert.Null(alias.Check(rows));
+        }
+        Row[] extra = [.. rows, new(2, 30, 0x100, Dir), new(2, 30, 0x80000100, Dir),
+            new(2, 30, Deleted, Dir)];
+        Assert.Null(tree.Check(extra));
+        (tree with { Gone = [.. tree.Gone, 30] }).Revoke(extra, RotationPaths());
     }
 
     [Fact]
     public void DirectoryRotationCannotRecoverFromAGapOrRestartTheClock()
     {
         var rows = RotationRecords();
-        var batch = RotationBatch(rows);
+        var tree = StagedTree();
         var clock = new TestClock();
-        var budget = new ReadBudget(clock, largeRead: true);
-        Assert.Null(batch.TryRotation(Stage with { Parent = "" }, budget,
-            (_, _) => throw new InvalidOperationException(), _ => true));
-        batch.RejectIncompleteJournal();
-        Assert.Null(batch.TryRotation(Stage, budget, ResolveRotation, _ => true));
-        Assert.Null(Rotate(rows, (file, dir) =>
+        var unanchored = tree with
         {
-            if (!dir) clock.Milliseconds = 40;
-            return ResolveRotation(file, dir);
-        }, clock));
-        Assert.Null(Rotate(rows, clock: clock, confirm: _ =>
+            Parents = [(1, "", false), (2, Staging, true), (13, Current, false)],
+            Resolve = (_, _) => throw new InvalidOperationException()
+        };
+        Assert.Null(unanchored.Check(rows));
+        Assert.Null(tree.Check(rows, gap: true));
+        var slow = tree with
         {
-            clock.Milliseconds += 40;
+            Resolve = (file, dir) =>
+            {
+                if (!dir) clock.Milliseconds = 1001;
+                return ResolveRotation(file, dir);
+            }
+        };
+        Assert.Null(slow.Check(rows, clock: clock));
+        Assert.Null(tree.Check(rows, clock: clock, confirm: _ =>
+        {
+            clock.Milliseconds += 1001;
             return true;
         }));
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(rows, clock: clock));
-        clock.Milliseconds += 40;
-        bool rules = false;
-        Assert.False(rotation.Match(RotationPaths(), [Current], ref rules, default));
+        // Account for both the live reopen and the suffix on the same clock.
+        clock.Milliseconds = 0;
+        var delayed = tree with
+        {
+            Resolve = (file, dir) =>
+            {
+                if (!dir) clock.Milliseconds = 35;
+                return ResolveRotation(file, dir);
+            }
+        };
+        Assert.NotNull(delayed.Check(rows, clock: clock));
+        clock.Milliseconds = 0;
+        Assert.Null(delayed.Check(rows, clock: clock, confirm: _ =>
+        {
+            clock.Milliseconds += 35;
+            return true;
+        }));
     }
 
     private static List<PathChange> RotationPaths(int rounds = 1)
@@ -241,36 +349,31 @@ public sealed partial class JournalFenceTests
     [InlineData(2)]
     public void DirectoryRotationPreservesUnrelatedChangesAndRelistsStructuralParents(int rounds)
     {
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords(rounds)));
+        var rows = RotationRecords(rounds);
+        var tree = StagedTree(rounds);
         var paths = RotationPaths(rounds);
-        var original = paths.ToArray();
-        HashSet<string> unmatched = [Current];
-        bool rules = false;
-        // The next round's removals or the live file IDs must corroborate the new names.
+        // A notification that disagrees with the surviving file name
+        // still invalidates both names underneath the proven parent.
         var mismatch = paths.ToList();
         mismatch[mismatch.IndexOf(new(Staging + "/run1/new/data", Added))] =
             new(Staging + "/run1/new/draft", Added);
-        Assert.False(rotation.Match(mismatch, [Current], ref rules, default));
-        Assert.True(rotation.Match(paths, unmatched, ref rules, new() { StructuralParents = ["Code"] }));
-        Assert.Empty(unmatched);
-        Assert.False(rules);
-        Assert.Equal(original, paths.Take(original.Length));
-        Assert.Contains(new PathChange(Root, Removed), paths);
-        Assert.Contains(new PathChange("Code", Modified), paths);
-        Assert.True(rotation.Match([.. original], [Current], ref rules, new() { StructuralParents = [""] }));
-        Assert.True(rules);
+        tree.Revoke(rows, mismatch, [Current]);
+        var changes = tree.Revoke(rows, paths, [Current]);
+        Assert.False(Observation.RelistParents(changes, ["Code"]));
+        Assert.Contains(new PathChange("Code", Modified), changes);
+        Assert.True(Observation.RelistParents(changes, [""]));
     }
 
     [Fact]
-    public void DirectoryRotationNeedsEachWatchEventWithinItsOwnRound()
+    public void DirectoryRotationCoversCoalescedAndReorderedNotificationsWithinTheParent()
     {
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords(2)));
+        var tree = StagedTree(2);
+        var rows = RotationRecords(2);
         var paths = RotationPaths(2);
-        bool rules = false;
-        bool Matches(List<PathChange> changes) => rotation.Match(changes, [Current], ref rules, default);
-        Assert.False(Matches([]));
-        Assert.False(rotation.Match([.. paths], [Current, "Code"], ref rules, default));
-        Assert.False(rotation.Match([.. paths], [Root + "/Current"], ref rules, default));
+        void Revoke(List<PathChange> changes) => tree.Revoke(rows, changes, [Current]);
+        Revoke([]);
+        Assert.Null(tree.Check(rows, paths, [Current, "Code"]));
+        Assert.Null(tree.Check(rows, paths, [Root + "/Current"]));
         for (int i = 0; i < paths.Count; i++)
         {
             var item = paths[i];
@@ -278,21 +381,21 @@ public sealed partial class JournalFenceTests
                 continue;
             var missing = paths.ToList();
             missing.RemoveAt(i);
-            Assert.False(Matches(missing), item.ToString());
+            Revoke(missing);
         }
         int end = paths.IndexOf(new(Staging + "/run1", Removed));
         int next = paths.IndexOf(new(Staging + "/run2", Added));
         (paths[end], paths[next]) = (paths[next], paths[end]);
-        Assert.False(Matches(paths));
+        Revoke(paths);
 
         paths = RotationPaths(2);
         int target = paths.FindIndex(p => p.Kind == RenamedTo);
         paths[target] = new(Root + "2/out", RenamedTo);
-        Assert.False(Matches(paths));
+        Revoke(paths);
         paths[target] = new(Staging + "/run1/new/out", RenamedTo);
-        Assert.False(Matches(paths));
-        Assert.False(Matches(RotationPaths(2).ConvertAll(p =>
-            p with { Path = p.Path.Replace("/run2", "/run1", StringComparison.Ordinal) })));
+        Revoke(paths);
+        Revoke(RotationPaths(2).ConvertAll(p =>
+            p with { Path = p.Path.Replace("/run2", "/run1", StringComparison.Ordinal) }));
     }
 
     [Theory]
@@ -301,68 +404,60 @@ public sealed partial class JournalFenceTests
     [InlineData("Assets/cache/current", (int)Modified)]
     [InlineData(Staging + "/run1/late", (int)Added)]
     [InlineData(Current + "/.gitignore", (int)Modified)]
-    public void DirectoryRotationRejectsAncestorChangesAliasesAndRuleEdits(string path, int kind)
+    public void DirectoryRotationKeepsAncestorChangesAliasesAndRuleEdits(string path, int kind)
     {
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords()));
-        bool rules = false;
-        Assert.False(rotation.Match([.. RotationPaths(), new(path, (ChangeKind)kind)],
-            [Current], ref rules, default));
+        StagedTree().Revoke(RotationRecords(), [.. RotationPaths(), new(path, (ChangeKind)kind)], [Current]);
     }
 
     [Fact]
-    public void DirectoryRotationOnlyAcceptsFinalRemovalOfTheOriginalRule()
+    public void DirectoryRotationRetainsEveryRuleNotificationAcrossBothRounds()
     {
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords(2)));
-        bool rules = false;
-        bool Matches(List<PathChange> changes) => rotation.Match(changes, [Current], ref rules, default);
+        var tree = StagedTree(2);
+        var rows = RotationRecords(2);
+        void Revoke(List<PathChange> changes) => tree.Revoke(rows, changes, [Current]);
         var paths = RotationPaths(2);
         int slot = paths.IndexOf(new(Original + "/app", Removed));
         var rule = new PathChange(Original + "/.gitignore", Removed);
         paths[slot] = rule;
-        Assert.True(Matches([.. paths]));
-        Assert.False(rules);
-        Assert.False(Matches([.. paths, new(rule.Path, Modified)]));
-        Assert.False(Matches(paths.ConvertAll(item => item.Path == Staging + "/run1/obj/tmp"
-            ? item with { Path = Staging + "/run1/obj/.gitignore" } : item)));
+        Revoke(paths);
+        Revoke([.. paths, new(rule.Path, Modified)]);
+        Revoke(paths.ConvertAll(item => item.Path == Staging + "/run1/obj/tmp"
+            ? item with { Path = Staging + "/run1/obj/.gitignore" } : item));
         foreach (string name in new[] { Original + "/.GITIGNORE", Original + "/.gitattributes",
             Original + "/sub/.gitignore", Staging + "/run1/Old/.gitignore",
             Staging + "/run1/new/.gitignore", Current + "/.gitignore" })
         {
             var other = paths.ToList();
             other[slot] = new(name, Removed);
-            Assert.False(Matches(other), name);
+            Revoke(other);
         }
 
-        // Keep the same number of removals, but claim the rule twice,
-        // borrow a staging deletion or retire it in the second round.
         var duplicate = paths.ToList();
         duplicate[slot + 1] = rule;
-        Assert.False(Matches(duplicate));
+        Revoke(duplicate);
         var swapped = paths.ToList();
         int temp = paths.IndexOf(new(Staging + "/run1/obj/out", Removed));
         (swapped[slot], swapped[temp]) = (swapped[temp], swapped[slot]);
-        Assert.False(Matches(swapped));
+        Revoke(swapped);
         paths[paths.IndexOf(new(Staging + "/run2/old/app", Removed))] =
             new(Staging + "/run2/old/.gitignore", Removed);
-        Assert.False(Matches(paths));
+        Revoke(paths);
     }
 
     [Fact]
-    public void DirectoryRotationRequiresInstallationBeforeRetiringAnIgnoreRule()
+    public void DirectoryRotationCoversIgnoreRuleRetiredBeforeInstallation()
     {
         var rows = RotationRecords();
         var leaf = new Row(3, 4, Deleted);
         rows.Remove(leaf);
         rows.Insert(rows.IndexOf(new(10, 13, 0x1000, Dir)), leaf);
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(rows));
         var paths = RotationPaths();
         paths.Remove(new(Original + "/app", Removed));
         int install = paths.IndexOf(new(Staging + "/run1/new", Removed));
         paths.Insert(install, new(Original + "/.gitignore", Removed));
-        bool rules = false;
-        Assert.False(rotation.Match(paths, [Current], ref rules, default));
+        StagedTree().Revoke(rows, paths, [Current]);
         paths[install] = new(Original + "/app", Removed);
-        Assert.True(rotation.Match(paths, [Current], ref rules, default));
+        StagedTree().Revoke(rows, paths, [Current]);
     }
 
     [Theory]
@@ -389,9 +484,7 @@ public sealed partial class JournalFenceTests
         var paths = RotationPaths();
         if (rule)
             paths[paths.IndexOf(new(Original + "/app", Removed))] = new(Original + "/.gitignore", Removed);
-        bool rules = false;
-        var rotation = Assert.IsType<DirectoryRotation>(Rotate(RotationRecords()));
-        Assert.True(rotation.Match(paths, [Current], ref rules, default));
+        paths = StagedTree().Revoke(RotationRecords(), paths, [Current]);
         cache.Invalidate(paths);
         fills.Observe(paths);
         Assert.Equal(new byte[] { 2 }, cache.Bitmap());
@@ -422,7 +515,7 @@ public sealed partial class JournalFenceTests
         var start = new Watermark(7, 0, 100);
         var end = start with { Next = 200 };
         var page = ChildPage(200, 3, Id(child), Id(parent), reason, directory);
-        Assert.Equal(accepted, Rotate(RotationRecords(), confirm: members =>
+        Assert.Equal(accepted, StagedTree().Check(RotationRecords(), confirm: members =>
             CheckRotationSuffix(start, end, new(new TestClock()), members,
                 _ => page, () => end with { Next = 300 })) != null);
     }

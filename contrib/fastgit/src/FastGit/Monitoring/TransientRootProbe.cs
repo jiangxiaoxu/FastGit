@@ -70,12 +70,39 @@ internal static class TransientRootProbe
     internal static bool Match(IReadOnlyList<DeletedTree> trees, List<PathChange> paths, FileEdits edits)
     {
         if (trees is not [var tree] || tree != Tree || edits.UnsafeDirectory ||
-            edits.StructuralParents != null || edits.LinkParents != null || edits.Rotation != null)
+            edits.StructuralParents != null || edits.LinkParents != null)
             return false;
         return MatchPaths(paths);
     }
 
-    internal static bool MatchPaths(List<PathChange> paths)
+    internal static bool MatchBranch(IReadOnlyList<PathChange> paths, ReadBudget budget)
+    {
+        string? folder = null;
+        foreach (var (path, kind) in paths)
+        {
+            if (budget.Expired) return false;
+            if (path.Contains('/') || kind == ChangeKind.Modified) continue;
+            if (folder == null) folder = path;
+            else if (folder != path) return false;
+        }
+        if (folder == null) return false;
+        List<PathChange> probe = [];
+        foreach (var item in paths)
+        {
+            if (budget.Expired) return false;
+            if (Branch(item.Path, 0).Equals(folder, StringComparison.OrdinalIgnoreCase))
+                probe.Add(item);
+        }
+        return TransientRootProbe.MatchPaths(probe);
+    }
+
+    private static ReadOnlySpan<char> Branch(string path, int start)
+    {
+        int end = path.IndexOf('/', start);
+        return end < 0 ? path : path.AsSpan(0, end);
+    }
+
+    private static bool MatchPaths(List<PathChange> paths)
     {
         int start = paths.FindIndex(item => item.Kind == ChangeKind.Added);
         if (start < 0) return false;
@@ -99,10 +126,10 @@ internal static class TransientRootProbe
             switch (step++)
             {
                 case 0 when path == folder: break;
-                case 1 when DirectoryRotation.Direct(folder, path):
+                case 1 when DirectoryAncestry.Direct(folder, path):
                     first = path;
                     break;
-                case 2 when DirectoryRotation.Direct(folder, path) &&
+                case 2 when DirectoryAncestry.Direct(folder, path) &&
                     !path.Equals(first, StringComparison.OrdinalIgnoreCase):
                     second = path;
                     break;

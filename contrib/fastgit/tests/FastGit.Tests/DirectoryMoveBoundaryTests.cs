@@ -132,10 +132,48 @@ public sealed partial class JournalFenceTests
         Assert.Null(Check(from: ""));
         Assert.Null(Check(to: ""));
         Assert.Null(Check(to: "other/2", ancestor: true));
-        Assert.Null(Check(deleted: true));
-        Assert.Null(Check(duplicate: true));
+        foreach (var plan in new[] { Check(deleted: true), Check(duplicate: true) })
+            Assert.Equal(["left", "right"], Assert.NotNull(plan).Scopes.Select(p => p.Path).Order().ToArray());
         foreach (uint reason in new uint[] { 0x2000, 0x80000000, 0x80002800, 0x80010000 })
             Assert.Null(Check(last: reason));
+    }
+
+    [Fact]
+    public void DirectoryBoundaryIncludesIntermediateParentsEvenWhenEveryMoverIsGone()
+    {
+        static BoundaryPlan? Check(string? middle = "transit", bool moved = false, bool verified = true)
+        {
+            var batch = new ImportedDirectories();
+            foreach (var (from, to) in new[] { (1u, 2u), (2u, 3u) })
+            {
+                batch.Record(new(from, true), 4, 0x1000, Dir);
+                batch.Record(new(to, true), 4, 0x2000, Dir);
+                batch.Record(new(to, true), 4, 0x80002000, Dir);
+            }
+            batch.Record(new(3, true), 4, DeleteClose, Dir);
+            if (moved)
+            {
+                foreach (uint reason in new uint[] { 0x1000, 0x2000, 0x80002000 })
+                    batch.Record(new(5, true), 2, reason, Dir);
+                batch.Locate(new(5, true), "outer");
+            }
+            batch.Locate(new(1, true), "source");
+            batch.Locate(new(2, true), middle);
+            batch.Locate(new(3, true), "target");
+            return batch.CheckBoundaries([], true, BoundaryName, BoundaryChecks with
+            {
+                Parent = file => verified || file.ParentId != 2,
+                Gone = id => id == 4,
+                Confirm = (ids, _) => ids.SetEquals(moved ? [1, 2, 3, 4, 5] : [1, 2, 3, 4])
+            }, watch: new([], _ => false));
+        }
+
+        Assert.Equal(["source", "target", "transit"],
+            Assert.NotNull(Check()).Scopes.Select(p => p.Path).Order().ToArray());
+        Assert.Null(Check(middle: null));
+        Assert.Null(Check(middle: ".git/logs"));
+        Assert.Null(Check(middle: "outer/2", moved: true));
+        Assert.Null(Check(verified: false));
     }
 
     [Fact]
@@ -216,6 +254,48 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void DirectoryBoundaryRechecksBothNamesOfASingleTopLevelRename()
+    {
+        var before = new PathChange("old", ChangeKind.RenamedFrom);
+        var after = new PathChange("new", ChangeKind.RenamedTo);
+        var prior = new DirectoryLocations.Departure(3, 1, 120, "old");
+        var watch = new RootWatch([before, after], p => p == "old", Move: prior);
+        BoundaryPlan? Check(RootWatch names, string? current = "new", bool repeat = false, bool suffix = true)
+        {
+            var batch = new ImportedDirectories();
+            batch.Locate(new(1, true), "");
+            for (int i = 0; i < (repeat ? 2 : 1); i++)
+                foreach (uint reason in new uint[] { 0x1000, 0x2000, 0x80002000 })
+                    batch.Record(new(1, true), 3, reason, Dir);
+            return batch.CheckBoundaries([], false,
+                (file, dir) => dir && file == new FileWrite("", 3, 1, true) ? current : null,
+                BoundaryChecks with { Confirm = (ids, _) => suffix && ids.SetEquals([1, 3]) }, watch: names);
+        }
+
+        var plan = Assert.NotNull(Check(watch));
+        Assert.True(plan.RootChanged);
+        Assert.Empty(plan.Scopes); // Both precise names remain in the original watch.
+        var index = GitIndex.Parse(IndexFixture.Create(2, [
+            IndexFixture.Entry("keep"), IndexFixture.Entry("new/file"), IndexFixture.Entry("old/file")
+        ]));
+        var cache = new ReplayCache(index, SeedReplay(11, 12, 13));
+        var changes = watch.Paths.ToList();
+        plan.Apply(changes, cache.Observe);
+        Assert.Equal(new ReplayResult("scoped", 7, 1, 1), cache.Finish("scoped", changes, cache.Bits));
+        Assert.Null(Check(watch, current: null));
+        Assert.Null(Check(watch, current: "other"));
+        Assert.Null(Check(watch, repeat: true));
+        Assert.Null(Check(watch, suffix: false));
+        Assert.Null(Check(watch with { Paths = [before, after with { Path = "Old" }] }, current: "Old"));
+        foreach (var bad in new[] {
+            watch with { Move = null }, watch with { Move = prior with { Child = 4 } },
+            watch with { Missing = _ => false }, watch with { Paths = [before] },
+            watch with { Paths = [after, before] }, watch with { Paths = [before, after, new("extra", ChangeKind.Added)] }
+        })
+            Assert.Null(Check(bad));
+    }
+
+    [Fact]
     public void DirectoryBoundaryAcceptsOnlyClosedFileMovesAcrossMixedParents()
     {
         uint[] secured = [0x8000, 0x8800, 0x9800, 0xa800, 0x8000a800, 0x80000000];
@@ -249,5 +329,55 @@ public sealed partial class JournalFenceTests
         Assert.Null(Check(secured[..4]));
         Assert.Null(Check(secured[1..]));
         Assert.Null(Check([.. secured[..3], 0x2000, 0x80002000]));
+    }
+
+    [Fact]
+    public void DirectoryBoundaryAnchorsNewMoveParentsAtTheirVerifiedStableParent()
+    {
+        static BoundaryPlan? Check(bool missingCreate = false, bool lateClose = false,
+            bool renamed = false, bool roundTrip = false, bool verified = true)
+        {
+            var batch = new ImportedDirectories();
+            void Record(uint parent, uint child, params uint[] reasons)
+            {
+                foreach (uint reason in reasons)
+                    batch.Record(new(parent, true), child, reason, FileAttributes.Directory);
+            }
+
+            batch.Locate(new(18, true), "branch");
+            foreach (var (parent, child) in new[] { (17u, 31u), (65u, 76u), (88u, 179u) })
+            {
+                batch.Locate(new(parent, true), $"branch/{parent}");
+                if (parent != 65 || !missingCreate) Record(18, parent, 0x100);
+                if (parent != 65 || !lateClose) Record(18, parent, 0x80000100);
+                Record(parent, child, 0x100, 0x80000100);
+                if (parent == 65 && lateClose) Record(18, parent, 0x80000100);
+                if (parent == 65 && renamed) Record(18, parent, 0x1000, 0x2000, 0x80002000);
+                if (parent == 65 && roundTrip)
+                {
+                    batch.Locate(new(19, true), null);
+                    Record(18, parent, 0x1000);
+                    Record(19, parent, 0x2000, 0x80002000, 0x1000);
+                    Record(18, parent, 0x2000, 0x80002000);
+                }
+                Record(parent, child + 1, 0x100, 0x80000100, DeleteClose);
+                Record(parent, child, 0x1000, 0x2000, 0x80002000);
+            }
+            return batch.CheckBoundaries([], false, BoundaryName, BoundaryChecks with
+            {
+                Parent = file => verified || file.ParentId != 18,
+                Gone = id => id == 32 || id == 77 || id == 180,
+                Confirm = (ids, _) => ids.SetEquals([18, 17, 65, 88, 31, 76, 179, 32, 77, 180])
+            }, watch: new([], _ => false));
+        }
+
+        var plan = Assert.NotNull(Check());
+        Assert.Equal(new PathChange("branch", ChangeKind.Removed), Assert.Single(plan.Scopes));
+        Assert.False(plan.RootChanged);
+        Assert.Null(Check(missingCreate: true));
+        Assert.Null(Check(lateClose: true));
+        Assert.Null(Check(renamed: true));
+        Assert.Null(Check(roundTrip: true));
+        Assert.Null(Check(verified: false));
     }
 }

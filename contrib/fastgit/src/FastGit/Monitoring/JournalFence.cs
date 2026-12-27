@@ -98,7 +98,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public HashSet<string>? ScopedDeletes;
         public List<string>? StructuralParents;
         public bool UnsafeDirectory;
-        public DirectoryRotation? Rotation;
+        public bool DirectoryMove;
         // Like DeletedTree, a folded graph still needs a decision from
         // Observation after BOTH directory watches have been drained.
         public GapDetailCode? UnmatchedTree;
@@ -110,6 +110,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (id.NameChanged)
                 (StructuralParents ??= []).Add(parent);
             UnsafeDirectory |= id.UnsafeDirectory;
+            DirectoryMove |= id.DirectoryMove;
         }
     }
 
@@ -372,6 +373,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         public bool LinkChanged { get; init; }
         public bool NameChanged { get; init; }
         public bool UnsafeDirectory { get; init; }
+        public bool DirectoryMove { get; init; }
         public bool TransientEnd { get; init; }
         public RewriteStage Rewrite { get; init; }
 
@@ -536,7 +538,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         _volume.Dispose();
     }
 
-    private string? VolumeFormat => _layout == null ? null :
+    internal string? VolumeFormat => _layout == null ? null :
         volumeFormat ??= GetVolumeFormat(_layout.Root);
 
     internal static string? GetVolumeFormat(string root)
@@ -762,7 +764,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                         // ConfirmDeletes receives a copy. Include its
                         // deadline in this read's metrics only.
                         if (VolumeFormat == "ReFS") budget.Extend(busy: true);
-                        bool allowScoped = candidate == null && files.Rotation == null && transient == 0 &&
+                        bool allowScoped = candidate == null && transient == 0 &&
                             (!files.UnsafeDirectory ||
                                 capture != null && (!LinksChanged || files.LinkParents != null));
                         if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
@@ -887,8 +889,6 @@ internal sealed unsafe partial class JournalFence : IDisposable
         ntfs = default;
         List<ParentId>? missing = null;
         UInt128 unlinkTarget = 0;
-        List<(string Path, UInt128 Id)>? mixed = null;
-        (string Path, UInt128 Id)? moving = null;
         MixedParents = null;
         int worktreeParents = 0;
         ambiguous = false;
@@ -988,13 +988,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     GapDetail = GapDetailCode.MixedDeletion;
                 else
                 {
-                    // The survivor can be the staging area or the common
-                    // parent of both names. Resolve other parents first.
-                    string area = path[(_root.Length + 1)..length]
-                        .TrimEnd('\\').ToString().Replace('\\', '/');
-                    (mixed ??= []).Add((area, id.Value));
-                    MixedParents = mixed.Count;
-                    changed.Add(area);
+                    // Folding loses the intermediate parents. Preserve the
+                    // surviving ID and force a full proof even if a sibling
+                    // notification subsequently accounts for this name.
+                    MixedParents = (MixedParents ?? 0) + 1;
+                    files.UnmatchedTree ??= GapDetailCode.MixedDeletion;
+                    changed.Add(path[(_root.Length + 1)..length]
+                        .TrimEnd('\\').ToString().Replace('\\', '/'));
                 }
                 if (GapDetail != null) return Lost(GapReason.DeletedDirectory);
             }
@@ -1011,8 +1011,6 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const StringComparison cmp = StringComparison.OrdinalIgnoreCase;
             if (parent.Equals(".git", cmp) || parent.StartsWith(".git/", cmp))
                 continue;
-            if (id.UnsafeDirectory)
-                moving = files.UnsafeDirectory || !id.Extended ? null : (parent, id.Value);
             files.ObserveParent(id, parent);
             if (++worktreeParents == 1)
             {
@@ -1044,7 +1042,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     return Lost(GapReason.ParentOpenFailed, 87);
                 }
                 // The complete capture has no other LINK or directory
-                // movement. Never let an ordinary watch match or rotation
+                // movement. Never let an ordinary watch match
                 // replace the mandatory physical proof of both parents.
                 LinksChanged = false;
                 files.LinkParents = null;
@@ -1052,40 +1050,18 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 files.UnmatchedTree = GapDetailCode.TransientMixedEdits;
             }
         }
-        if (mixed != null || files.UnmatchedTree != null)
+        if (files.UnmatchedTree != null)
         {
-            progress.Stage = ReadStage.History;
             budget.Extend(busy: true);
-            bool probe = candidate is [{ TransientProbe: true }];
-            if (files.UnmatchedTree != null) GapDetail = files.UnmatchedTree;
-            else if (candidate != null && !probe) GapDetail = GapDetailCode.MixedCandidate;
-            else if (moving == null && files.UnsafeDirectory) GapDetail = GapDetailCode.MixedOrigin;
-            else if (capture == null || deferred != null || moving == null && LinksChanged)
+            // A folded tree and independent exterior links can share
+            // one physical boundary proof after both watches drain.
+            // Never combine a partial capture or unverified local link.
+            if (capture == null || deferred != null ||
+                LinksChanged && (files.UnsafeDirectory || files.LinkParents != null))
+            {
                 GapDetail = GapDetailCode.MixedCapture;
-            else
-            {
-                files.Rotation = ConfirmRotation(capture, moving, mixed!, probe,
-                    start, end, buffer, budget);
-                if (files.Rotation == null) GapDetail = capture.RotationFailure;
+                return Lost(budget.Expired ? GapReason.TimeLimit : GapReason.DeletedDirectory);
             }
-            if (GapDetail != null)
-            {
-                // A folded tree and independent exterior links can share
-                // one physical boundary proof after the watch drains.
-                // A local move must prove both parents independently.
-                if (capture == null || deferred != null || probe ||
-                    files.UnsafeDirectory && LinksChanged ||
-                    LinksChanged && files.LinkParents != null ||
-                    GapDetail == GapDetailCode.MixedSuffix)
-                    return Lost(budget.Expired ? GapReason.TimeLimit : GapReason.DeletedDirectory);
-                // A probe may run out of time before the boundary proof.
-                // A link in the batch alone is not conflicting evidence.
-                if (budget.Expired && !(LinksChanged && GapDetail == GapDetailCode.MixedCapture))
-                    return Lost(GapReason.TimeLimit);
-                files.UnmatchedTree = GapDetail;
-                GapDetail = null;
-            }
-            else capture = null;
             candidate = null;
             files.DataWrite = files.RuleWrite = null;
             ambiguous = true;
@@ -1364,6 +1340,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 NameChanged = current.NameChanged || (reason & (create | delete | rename)) != 0,
                 UnsafeDirectory = current.UnsafeDirectory || directory &&
                     (reason & (rename | reparse | hardLink | security)) != 0,
+                DirectoryMove = current.DirectoryMove || directory && (reason & rename) != 0,
                 Rewrite = pureWrite && (reason & close) != 0
                     ? RewriteStage.Closed
                     : current.Rewrite == RewriteStage.Closed && removed &&

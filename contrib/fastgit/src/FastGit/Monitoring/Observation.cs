@@ -335,16 +335,14 @@ internal sealed class Observation : IDisposable
             gap = GapReason.DeletedDirectory;
             detail = pending;
         }
-        if (gap == null && edits.Rotation is { } rotation &&
-            !rotation.Match(paths, parents, ref rules, edits))
-        {
-            gap = GapReason.DeletedDirectory;
-            detail = GapDetailCode.UnmatchedDeletion;
-        }
+        // A notification for a sibling can consume the last unmatched
+        // parent without accounting for either end of a directory move.
+        // Require the import or boundary proof even for an empty set.
+        bool moving = edits.DirectoryMove && VolumeFormat == "ReFS";
         // A watch event can precede its USN record by one drain. Keep
         // the single data-write shortcut below for an unchanged listing.
         if (gap == null && parents.Count != 0 && VolumeFormat == "ReFS" &&
-            deleted == null && !edits.UnsafeDirectory && edits.Rotation == null &&
+            deleted == null && !edits.UnsafeDirectory &&
             (edits.DataWrite == null || paths.Count != 0 || index || rules) &&
             imports?.RecoverWrites(journal!, layout.Root, parents, paths) is { } plan)
         {
@@ -357,7 +355,7 @@ internal sealed class Observation : IDisposable
 
         // A missing parent can still be recovered below. In that case
         // assess touched rules only after adding the enclosing scopes.
-        bool deferRules = gap != null || parents.Count != 0 &&
+        bool deferRules = gap != null || moving || parents.Count != 0 &&
             edits.RuleWrite == null && edits.DataWrite == null;
         if (!deferRules)
             rules |= ignoreInputs.Changed(layout.Root, HasJournal ? RootIdentity.Volume : null, paths);
@@ -391,10 +389,13 @@ internal sealed class Observation : IDisposable
         }
         // Late closes in unrelated directories may share a batch with a
         // deletion. They cannot supply a missing name to either proof.
+        // Exterior links need the original watch and the common boundary
+        // check. Do not resolve the closes or compact the names first.
         var late = gap == null && parents.Count != 0 && deleted != null &&
-            VolumeFormat == "ReFS" && !edits.UnsafeDirectory && edits.Rotation == null
+            VolumeFormat == "ReFS" && !edits.UnsafeDirectory &&
+            (journal is { LinksChanged: false } || edits.LinkParents != null)
             ? imports?.RecoverIndependentCloses(journal!, layout.Root, parents) : null;
-        if (gap == null && parents.Count != 0 && late == null)
+        if (gap == null && (parents.Count != 0 || moving) && late == null)
         {
             if (imports?.CanRelist(journal!, layout.Root, paths, parents) != true)
             {
@@ -444,10 +445,10 @@ internal sealed class Observation : IDisposable
             rules = true;
         }
         // Only a mismatch between two complete sources can be scoped.
-        // Do not let a watch failure, a lost journal interval or a failed
-        // rotation suffix enter this path. Retain every watch name.
+        // Do not let a watch failure or a lost journal interval enter
+        // this path. Retain every watch name.
         if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
-            VolumeFormat == "ReFS" && edits.Rotation == null &&
+            VolumeFormat == "ReFS" &&
             (edits.LinkParents == null && (!edits.UnsafeDirectory || journal is { LinksChanged: false }) ||
                 imports?.HasScopedUnlinks == true) &&
             (edits.ScopedDeletes == null || edits.UnsafeDirectory) &&
@@ -835,7 +836,7 @@ internal sealed class Observation : IDisposable
         if (paths is not [{ Kind: ChangeKind.Modified } leaf,
             { Kind: ChangeKind.Removed } parent, ..] || parent.Path.Contains('/') ||
             known != null && parent.Path != known ||
-            !DirectoryRotation.Direct(parent.Path, leaf.Path)) return false;
+            !DirectoryAncestry.Direct(parent.Path, leaf.Path)) return false;
         for (int i = 2; i < paths.Count; i++)
         {
             var (path, kind) = paths[i];

@@ -47,15 +47,8 @@ public sealed partial class JournalFenceTests
         return (rows, paths);
     }
 
-    private static DirectoryRotation? RotateSiblings(IEnumerable<Row> rows,
-        Func<FileWrite, bool, string?>? resolve = null,
-        Func<IReadOnlySet<UInt128>, bool>? confirm = null, TestClock? clock = null)
-    {
-        var budget = new ReadBudget(clock ?? new TestClock(), largeRead: true);
-        budget.Extend(busy: true);
-        return RotationBatch(rows).TrySiblingRotation(Root, Id(1), budget,
-            resolve ?? ResolveRotation, confirm ?? (_ => true));
-    }
+    private static RotationTree SiblingTree(bool grow = true) => new(
+        [(1, Root, true), (13, Current, false)], grow ? [3, 4, 10, 11] : [3, 4, 5, 10, 11]);
 
     [Theory]
     [InlineData(true)]
@@ -74,59 +67,41 @@ public sealed partial class JournalFenceTests
         var members = rows.Select(r => Id(r.Child)).Append(Id(1)).ToHashSet();
         rows.Insert(2, new(90, 91, 1));
         paths.InsertRange(1, [new(Root, Modified), new("Code/edit", Modified)]);
-        var original = paths.ToArray();
         HashSet<UInt128> resolved = [];
-        var rotation = Assert.IsType<DirectoryRotation>(RotateSiblings(rows, (file, dir) =>
+        var tree = SiblingTree(grow) with
         {
-            resolved.Add(file.Child);
-            return ResolveRotation(file, dir);
-        }, ids => members.SetEquals(ids)));
+            Resolve = (file, dir) =>
+            {
+                resolved.Add(file.Child);
+                return ResolveRotation(file, dir);
+            }
+        };
+        var changes = tree.Revoke(rows, paths, grow ? [Current] : [], confirm: members.SetEquals);
         Assert.True(resolved.SetEquals(grow ? [Id(13), Id(14), Id(15)] : [Id(13), Id(14)]));
-        HashSet<string> unmatched = grow ? [Current] : [];
-        bool rules = false;
-        Assert.True(rotation.Match(paths, unmatched, ref rules, new() { StructuralParents = ["Code"] }));
-        Assert.Empty(unmatched);
-        Assert.False(rules);
-        Assert.Equal(original, paths.Take(original.Length));
-        Assert.Contains(new PathChange(Root, Removed), paths);
-        Assert.Contains(new PathChange("Code", Modified), paths);
+        Assert.False(Observation.RelistParents(changes, ["Code"]));
+        Assert.Contains(new PathChange("Code", Modified), changes);
+        foreach (var id in members)
+            Assert.Null(tree.Check(rows, paths, denied: id));
     }
 
     [Fact]
-    public void SiblingRotationNeedsEveryStructuralRecordAndNotification()
+    public void SiblingRotationRequiresCompleteRenamesButAllowsCoalescedNotifications()
     {
         var (rows, paths) = SiblingEvents();
-        var rotation = Assert.IsType<DirectoryRotation>(RotateSiblings(rows));
-        bool rules = false;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            if (rows[i].Reason == 0x102) continue;
-            var missing = rows.ToList();
-            missing.RemoveAt(i);
-            var candidate = RotateSiblings(missing);
-            Assert.False(candidate != null && candidate.Match([.. paths], [Current], ref rules, default),
-                rows[i].ToString());
-        }
-        for (int i = 0; i < paths.Count; i++)
-        {
-            var missing = paths.ToList();
-            missing.RemoveAt(i);
-            Assert.False(rotation.Match(missing, [Current], ref rules, default), paths[i].ToString());
-        }
+        SiblingTree().CheckOmissions(rows, paths, [Current]);
     }
 
     [Fact]
-    public void SiblingRotationRejectsUnrelatedNamesAliasesAndRulesWithinTheParent()
+    public void SiblingRotationKeepsUnrelatedNamesAliasesAndRulesWithinTheParent()
     {
         var (rows, paths) = SiblingEvents(grow: false);
-        var rotation = Assert.IsType<DirectoryRotation>(RotateSiblings(rows));
-        bool rules = false;
-        bool Matches(List<PathChange> changes) => rotation.Match(changes, [Current], ref rules, default);
-        Assert.False(rotation.Match([.. paths], [Current, "Code"], ref rules, default));
-        Assert.False(rotation.Match([.. paths], [Root + "/Current"], ref rules, default));
-        Assert.False(Matches([.. paths, new("Assets", Removed)]));
-        Assert.False(Matches([.. paths, new(Root + "/extra", Added)]));
-        Assert.False(Matches([.. paths, new(Current + "/.gitignore", Modified)]));
+        var tree = SiblingTree(grow: false);
+        void Revoke(List<PathChange> changes) => tree.Revoke(rows, changes, [Current]);
+        Assert.Null(tree.Check(rows, paths, [Current, "Code"]));
+        Assert.Null(tree.Check(rows, paths, [Root + "/Current"]));
+        Revoke([.. paths, new("Assets", Removed)]);
+        Revoke([.. paths, new(Root + "/extra", Added)]);
+        Revoke([.. paths, new(Current + "/.gitignore", Modified)]);
         foreach (var (from, to) in new[]
         {
             (Staging + "/app", Staging + "/other"), (Backup + "/other", Backup + "/OLD"),
@@ -135,21 +110,22 @@ public sealed partial class JournalFenceTests
             (Guard + "/owner", Root + "2/owner"), (Current, Root + "/Current"),
             (Backup, Root + "/GUARD"), (Release, Staging)
         })
-            Assert.False(Matches(paths.ConvertAll(p => p with
-                { Path = p.Path.Replace(from, to, StringComparison.Ordinal) })), to);
+            Revoke(paths.ConvertAll(p => p with
+                { Path = p.Path.Replace(from, to, StringComparison.Ordinal) }));
     }
 
     [Fact]
     public void SiblingRotationRejectsBorrowedIdentitiesAndUnverifiedFiles()
     {
         var (rows, _) = SiblingEvents();
-        Assert.Null(RotateSiblings([new(99, 14, 1), .. rows]));
-        Assert.Null(RotateSiblings([new(3, 98, 1), .. rows]));
-        Assert.Null(RotateSiblings([.. rows, new(99, 1, 0x1000, Dir)]));
-        Assert.Null(RotateSiblings([.. rows, new(10, 12, Deleted)]));
-        Assert.Null(RotateSiblings(rows.Select(r => r.Child == 4 ? r with { Child = 11 } : r)));
-        Assert.Null(RotateSiblings(rows.Select(r => r.Child == 15 ? r with { Child = 14 } : r)));
-        Assert.Null(RotateSiblings(rows.Select(r => r.Child == 11 && r.Reason == 0x2000
+        var tree = SiblingTree();
+        Assert.Null(tree.Check([new(99, 14, 1), .. rows]));
+        Assert.Null(tree.Check([new(3, 98, 1), .. rows]));
+        Assert.Null(tree.Check([.. rows, new(99, 1, 0x1000, Dir)]));
+        Assert.Null(tree.Check([.. rows, new(10, 12, Deleted)]));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 4 ? r with { Child = 11 } : r)));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 15 ? r with { Child = 14 } : r)));
+        Assert.Null(tree.Check(rows.Select(r => r.Child == 11 && r.Reason == 0x2000
             ? r with { Parent = 99 } : r)));
         var write = new Row(13, 14, 0x102);
         foreach (var bad in new[]
@@ -157,33 +133,34 @@ public sealed partial class JournalFenceTests
             write with { Source = 1 }, write with { Extended = false }, write with { Reason = 0x10102 },
             write with { Attributes = Dir }, write with { Attributes = FileAttributes.ReparsePoint }
         })
-            Assert.Null(RotateSiblings(rows.Select(r => r == write ? bad : r)));
-        foreach (var missing in new[] { Id(13), Id(14), Id(15) })
-            Assert.Null(RotateSiblings(rows, (file, dir) =>
-                file.Child == missing ? null : ResolveRotation(file, dir)));
+            Assert.Null(tree.Check(rows.Select(r => r == write ? bad : r)));
         foreach (string name in new[] { "/APP", "/sub/data", "/.gitignore" })
-            Assert.Null(RotateSiblings(rows, (file, dir) =>
-                file.Child == Id(15) ? Current + name : ResolveRotation(file, dir)));
+        {
+            var alias = tree with
+            {
+                Resolve = (file, dir) => file.Child == Id(15) ? Current + name : ResolveRotation(file, dir)
+            };
+            Assert.Null(alias.Check(rows));
+        }
     }
 
     [Fact]
     public void SiblingRotationHonorsGapsAnchorsAndTheJournalSuffix()
     {
         var (rows, _) = SiblingEvents();
-        var batch = RotationBatch(rows);
-        batch.RejectIncompleteJournal();
-        Assert.Null(batch.TrySiblingRotation(Root, Id(1), new(new TestClock()), ResolveRotation, _ => true));
-        Assert.Null(RotateSiblings(rows, confirm: ids => !ids.Overlaps([Id(11)])));
+        var tree = SiblingTree();
+        Assert.Null(tree.Check(rows, gap: true));
+        Assert.Null(tree.Check(rows, confirm: ids => !ids.Overlaps([Id(11)])));
         var start = new Watermark(7, 0, 100);
         var end = start with { Next = 200 };
         var page = ChildPage(200, 3, Id(90), Id(3), 1, false);
-        Assert.Null(RotateSiblings(rows, confirm: ids =>
+        Assert.Null(tree.Check(rows, confirm: ids =>
             CheckRotationSuffix(start, end, new(new TestClock()), ids,
                 _ => page, () => end with { Next = 300 })));
         var clock = new TestClock();
-        Assert.Null(RotateSiblings(rows, confirm: _ =>
+        Assert.Null(tree.Check(rows, confirm: _ =>
         {
-            clock.Milliseconds = 40;
+            clock.Milliseconds = 1001;
             return true;
         }, clock: clock));
     }

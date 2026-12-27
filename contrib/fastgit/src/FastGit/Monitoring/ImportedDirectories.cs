@@ -376,8 +376,12 @@ internal sealed partial class ImportedDirectories
         Func<FileWrite, bool, string?> resolveChild,
         ReadBudget budget = default)
     {
-        if (rejected || unmatched.Count == 0 || paths.Count == 0) return false;
-        string first = unmatched.First();
+        // A matched sibling is not proof of an import. Keep the legacy
+        // NTFS V2 path, but require a complete capture for ReFS moves.
+        if (rejected || paths.Count == 0 || incompleteJournal && source?.VolumeFormat != "NTFS")
+            return false;
+        string? first = unmatched.FirstOrDefault() ?? paths.Find(p => p.Kind == ChangeKind.Added).Path;
+        if (first == null) return false;
         int slash = first.IndexOf('/');
         if (slash < 1 || !RepositoryLayout.OrdinaryPath(first)) return false;
         string root = first[..slash];

@@ -2,6 +2,11 @@ namespace FastGit;
 
 internal static class DirectoryAncestry
 {
+    internal static bool Direct(string parent, string path) =>
+        parent.Length > 0 && path.LastIndexOf('/') == parent.Length &&
+        path.StartsWith(parent, StringComparison.Ordinal) &&
+        RepositoryLayout.OrdinaryPath(path);
+
     // The caller binds the leaf ID to its canonical path and checks for
     // racing moves in the journal suffix. Any earlier move of this path
     // must involve a directory still on its ancestor chain. Share exact

@@ -129,7 +129,7 @@ internal sealed partial class ImportedDirectories
         foreach (var (file, _, _, _) in children.Values)
         {
             if (budget.Expired || resolve(file) is not { } path ||
-                !DirectoryRotation.Direct(file.Parent, path) || !names.Add(path)) return null;
+                !DirectoryAncestry.Direct(file.Parent, path) || !names.Add(path)) return null;
             recovered.Add(new(path, ChangeKind.Modified));
         }
         return !budget.Expired && confirm(members, budget) && !budget.Expired

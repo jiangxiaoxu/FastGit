@@ -27,7 +27,7 @@ internal sealed partial class ImportedDirectories
             {
                 foreach (var item in paths)
                     if (budget.Expired || item.Kind is not (Added or Removed or Modified) ||
-                        !DirectoryRotation.Direct(parent, item.Path)) return false;
+                        !DirectoryAncestry.Direct(parent, item.Path)) return false;
                 continue;
             }
             if (!CheckReplacement(parent, paths, budget, source.ResolveWrite,
@@ -79,7 +79,7 @@ internal sealed partial class ImportedDirectories
         var modified = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in paths)
         {
-            if (budget.Expired || !DirectoryRotation.Direct(parent, item.Path)) return false;
+            if (budget.Expired || !DirectoryAncestry.Direct(parent, item.Path)) return false;
             if (item.Kind == Modified) modified.Add(item.Path);
             else changes.Add(item);
         }
@@ -154,5 +154,37 @@ internal sealed partial class ImportedDirectories
         }
         return modified.Count == 0 && rows.Complete && Isolated(members, budget, id) &&
             confirm(members, budget) && !budget.Expired;
+    }
+
+    private sealed class ReplacementRows(List<Entry> local, ReadBudget budget)
+    {
+        private int position;
+        public bool Complete => position == local.Count && !budget.Expired;
+        public Entry Next => position < local.Count ? local[position] : default;
+        public bool Take(UInt128 folder, UInt128 child, uint reason,
+            FileAttributes attributes = FileAttributes.Archive) =>
+            !budget.Expired && position < local.Count &&
+            local[position++] == new Entry(folder, child, true, reason, attributes);
+
+        public bool CreateFile(UInt128 parent, UInt128 child) =>
+            Take(parent, child, Create) && Take(parent, child, 0x102) &&
+            Take(parent, child, 0x80000102);
+
+        public bool Rename(UInt128 from, UInt128 to, UInt128 child) =>
+            Take(from, child, OldName) && Take(to, child, NewName) && Take(to, child, NewName | Close);
+    }
+
+    // Include uses before the deletion. Neither a file nor one of the
+    // parents may have had another location earlier in the read.
+    private bool Isolated(HashSet<UInt128> members, ReadBudget budget,
+        UInt128 root)
+    {
+        foreach (var entry in records)
+        {
+            if (budget.Expired) return false;
+            if (entry.Parent != root &&
+                (members.Contains(entry.Child) || members.Contains(entry.Parent))) return false;
+        }
+        return true;
     }
 }

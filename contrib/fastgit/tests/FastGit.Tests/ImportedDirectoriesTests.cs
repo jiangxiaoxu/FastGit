@@ -115,6 +115,70 @@ public sealed class ImportedDirectoriesTests
     }
 
     [Fact]
+    public void MatchedParentsStillRequireBothEndsAndTheExactAddedDirectory()
+    {
+        var old = new RootEvent(Outside, Folder.Value, 0x1000, Dir);
+        var next = new RootEvent(Target, Folder.Value, 0x2000, Dir);
+        var close = next with { Reason = 0x80002000 };
+        var sibling = new PathChange(Parent + "/sibling", ChangeKind.Modified);
+        var added = new PathChange(Moved, ChangeKind.Added);
+        bool Matches(RootEvent[] rows, PathChange arrival)
+        {
+            var batch = RootBatch(rows);
+            batch.Locate(Outside, null);
+            batch.Locate(Target, Parent);
+            return batch.Matches([sibling, arrival], [], SameDirectory, Resolve);
+        }
+
+        Assert.True(Matches([old, next, close], added));
+        Assert.False(Matches([next, close], added));
+        Assert.False(Matches([old], added));
+        Assert.False(Matches([old with { Child = Folder.Value + ((UInt128)1 << 96) }, next, close], added));
+        Assert.False(Matches([old, next, close], added with { Path = "Cache/other/moved" }));
+        Assert.False(Matches([old, next, close], added with { Kind = ChangeKind.Modified }));
+    }
+
+    [Fact]
+    public void AnImportWithEveryParentMatchedStillNeedsACompleteJournal()
+    {
+        List<PathChange> paths = [
+            new("Cache", ChangeKind.Modified), .. Events,
+            new(Nested, ChangeKind.Added), new(Nested + "/5", ChangeKind.Modified)
+        ];
+        bool Matches(ImportedDirectories batch) => batch.Matches(paths, [], SameDirectory, Resolve);
+        Assert.True(Matches(Import()));
+        var incomplete = Import();
+        incomplete.RejectIncompleteJournal();
+        Assert.False(Matches(incomplete));
+        var terminal = Import();
+        terminal.RecordTerminal();
+        Assert.False(Matches(terminal));
+        var sourced = Import();
+        sourced.Record(Leaf, 5, 0x80000002, 0, source: 1);
+        Assert.False(Matches(sourced));
+    }
+
+    [Fact]
+    public void ReturningToTheSameNameCannotPassAsAnImportAfterASiblingNotification()
+    {
+        var batch = RootBatch([
+            new(Target, Folder.Value, 0x1000, Dir),
+            new(Outside, Folder.Value, 0x2000, Dir),
+            new(Outside, Folder.Value, 0x80002000, Dir),
+            new(Outside, Folder.Value, 0x1000, Dir),
+            new(Target, Folder.Value, 0x2000, Dir),
+            new(Target, Folder.Value, 0x80002000, Dir)
+        ]);
+        batch.Locate(Outside, null);
+        batch.Locate(Target, Parent);
+        // The watch missed the departure. The return alone looks like a clean import.
+        List<PathChange> paths = [new(Parent + "/sibling", ChangeKind.Modified), new(Moved, ChangeKind.Added)];
+        Assert.False(batch.Matches(paths, [], SameDirectory, Resolve));
+        Assert.Null(batch.CheckBoundaries([], false, Resolve, new(_ => true, _ => true, _ => true,
+            (_, _) => true), watch: new(paths, _ => false)));
+    }
+
+    [Fact]
     public void RootLinkChangeNeedsTheDeletedChildAndCompleteJournal()
     {
         var batch = RootBatch(RootEvents);
@@ -564,5 +628,33 @@ public sealed class ImportedDirectoriesTests
             Assert.Equal(new[] { high + 4, high + 5, high + 6, high + 8, high + 9, high + 10 }, watched);
         }
         finally { root.Delete(recursive: true); }
+    }
+}
+
+public sealed partial class JournalFenceTests
+{
+    [Theory]
+    [InlineData(0x1000u)]
+    [InlineData(0x2000u)]
+    public void DirectoryRenameEvidenceSurvivesLaterSiblingAndParentRecords(uint reason)
+    {
+        var parents = new ParentId[2];
+        long position = 100;
+        int count = 0;
+        void Append(uint child, uint parent, uint change, bool directory = false) =>
+            Assert.True(ParsePage(ChildPage(position, 3, child, parent, change, directory),
+                ref position, parents, ref count, out _));
+
+        Append(3, 1, reason);
+        Append(4, 1, 0x800, true);
+        Assert.False(parents[0].DirectoryMove);
+        Append(5, 2, reason, true);
+        Append(6, 2, 0x80000002);
+        Assert.Equal(2, count);
+        Assert.True(parents[1].DirectoryMove);
+        var edits = new FileEdits();
+        edits.ObserveParent(parents[1], "incoming");
+        edits.ObserveParent(parents[0], "other");
+        Assert.True(edits.DirectoryMove);
     }
 }
