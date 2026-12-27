@@ -72,6 +72,7 @@ static void *preload_thread(void *_data)
 	int recheck = !p->scan && fastgit_direct_stat(index);
 	struct fastgit_rebuild_batch batch = { 0 };
 	int next = fastgit_rebuild_key ? p->nr : -1;
+	int next_share = p->scan && !fastgit_rebuild_key ? p->nr : -1;
 	int capture;
 
 	if (p->scan && !fastgit_preload_uses_fscache(p->scan)) {
@@ -95,6 +96,10 @@ static void *preload_thread(void *_data)
 		struct stat st;
 #ifdef WITH_FASTGIT
 		unsigned char id[16];
+
+		if (nr == next_share)
+			next_share -= (int)fastgit_preload_boundary(p->scan, p->rank, p->offset,
+								     p->nr, p->nr - nr, 0);
 
 		if (nr == next) {
 			uint64_t start = getnanotime();
@@ -151,6 +156,8 @@ static void *preload_thread(void *_data)
 			p->borrowed_hits++;
 			continue;
 		}
+		if (p->scan && fastgit_borrow_late(p->scan, cep - index->cache - 1, ce, &p->lookup))
+			continue;
 		if (p->scan && !capture && fastgit_preload_ready(p->scan)) {
 			/* Earlier listings have no IDs and stay local to Git.
 			 * Only new, exact-name listings can supply candidates. */
@@ -202,7 +209,7 @@ static void *preload_thread(void *_data)
 #ifdef WITH_FASTGIT
 	if (p->scan) {
 		p->finished = getnanotime();
-		fastgit_finish_preload_worker(p->scan, p->offset, p->nr, p->workers);
+		fastgit_finish_preload_worker(p->scan, p->offset, p->nr, p->workers, p->rank);
 	}
 #endif
 	return NULL;

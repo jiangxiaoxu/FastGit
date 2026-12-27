@@ -28,6 +28,8 @@ internal sealed class TrackedCache
     }
 
     public int Count => verified.Count;
+    internal int BitmapLength => clean.Length;
+    internal long Revocations { get; private set; }
     internal bool CanMatchWrites { get; private set; } = true;
 
     // A pipe response can outlive this generation.
@@ -97,14 +99,13 @@ internal sealed class TrackedCache
     public bool Apply(ReadOnlySpan<byte> data, HashSet<UInt128> changedIds,
         IReadOnlyList<PathChange>? concurrent = null,
         ReadOnlySpan<byte> revoked = default, bool singleLink = true, bool win32Names = false,
-        bool progress = false, bool rebuilding = false, ReadOnlySpan<byte> borrowed = default,
-        byte[]? blocked = null)
+        bool progress = false, byte[]? blocked = null, byte[]? excluded = null)
     {
         // Git publishes unique positions in increasing order. Validate the
         // entire message before withdrawing any previous evidence.
         if (data.Length % RecordSize != 0 ||
-            progress && (data.IsEmpty || !revoked.IsEmpty || !rebuilding && paths == null) ||
-            !borrowed.IsEmpty && (!progress || borrowed.Length != clean.Length))
+            progress && (data.IsEmpty || !revoked.IsEmpty) ||
+            excluded != null && excluded.Length != clean.Length)
             return false;
         if (!revoked.IsEmpty)
         {
@@ -118,8 +119,6 @@ internal sealed class TrackedCache
         {
             int position = ReadInt32LittleEndian(data[i..]);
             if (position <= previous || position >= ids.Length) return false;
-            if (!borrowed.IsEmpty && (borrowed[position >> 3] & (1 << (position & 7))) != 0)
-                return false;
             // Progress extends the preview with positive matches only.
             // A final revocation bitmap must be disjoint from the records.
             if (!revoked.IsEmpty && (revoked[position >> 3] & (1 << (position & 7))) != 0)
@@ -138,13 +137,6 @@ internal sealed class TrackedCache
         if (!revoked.IsEmpty) Revoke(revoked);
         if (data.IsEmpty) return true;
 
-        // A worker can probe a few repeated IDs hundreds of thousands of
-        // times. Keep those buckets sparse, requesting at most one slot
-        // per eight records in this batch. Supplements have a borrowed map.
-        if (progress && rebuilding && borrowed.IsEmpty &&
-            changedIds.Count > 0 && changedIds.Count <= data.Length / (64 * RecordSize))
-            changedIds.EnsureCapacity(8 * changedIds.Count);
-
         paths ??= IndexPaths(index.Entries);
         // Drain already invalidated the live bitmap. Apply the same
         // events only to incoming certifications. A faster reader can
@@ -156,19 +148,18 @@ internal sealed class TrackedCache
             int position = ReadInt32LittleEndian(data[i..]);
             UInt128 id = ReadUInt128LittleEndian(data[(i + 4)..]);
             if (id != 0 && Blocked(position)) continue;
-            // During a rebuild Drain revokes an ID before logging it in
+            // Drain revokes an ID before logging it in
             // every live ticket. A current match for that very slot and
             // ID is therefore newer than a conflicting ticket's change.
             // Also keep the stronger spelling proof on a duplicate. A
             // different slot for the same ID must still revoke both.
-            if (rebuilding && id != 0 && ids[position] == id &&
+            if (id != 0 && ids[position] == id &&
                 (win32Names || !Win32Only(position) || changedIds.Contains(id))) continue;
             Clear(position);
         }
 
-        // Only the worker's repeated previews justify growing the reverse
-        // map to the full index. A foreground checkpoint is a single batch.
-        verified.EnsureCapacity(progress && rebuilding
+        // Grow the shared reverse map once when streaming batches start.
+        verified.EnsureCapacity(progress
             ? ids.Length : Math.Min(ids.Length, Count + data.Length / RecordSize));
         HashSet<UInt128>? collisions = null;
         for (int i = 0; i < data.Length; i += RecordSize)
@@ -176,7 +167,7 @@ internal sealed class TrackedCache
             int position = ReadInt32LittleEndian(data[i..]);
             UInt128 id = ReadUInt128LittleEndian(data[(i + 4)..]);
             if (id == 0 || Blocked(position) || collisions?.Contains(id) == true ||
-                rebuilding && ids[position] == id) continue;
+                ids[position] == id) continue;
             // Moving a directory need not change any child ID. A short
             // index prefix cannot match a notification for the long name.
             var name = index.Entries[position].Path;
@@ -195,7 +186,12 @@ internal sealed class TrackedCache
         }
         return true;
 
-        bool Blocked(int pos) => blocked != null && (blocked[pos >> 3] & (1 << (pos & 7))) != 0;
+        // A late bitmap can overlap an independent check performed by
+        // another thread. Ignore that positive only. A notification or a
+        // negative check must still withdraw the corresponding evidence.
+        bool Blocked(int pos) =>
+            blocked != null && (blocked[pos >> 3] & (1 << (pos & 7))) != 0 ||
+            excluded != null && (excluded[pos >> 3] & (1 << (pos & 7))) != 0;
     }
 
     private void Revoke(ReadOnlySpan<byte> revoked)
@@ -226,6 +222,7 @@ internal sealed class TrackedCache
         }
         if (removed <= threshold) return false;
 
+        Revocations++;
         verified.Clear();
         int start = 0;
         for (int b = 0; b < revoked.Length; b++)
@@ -264,6 +261,7 @@ internal sealed class TrackedCache
     public int Invalidate(UInt128 id)
     {
         if (!verified.Remove(id, out int position)) return -1;
+        Revocations++;
         ids[position] = 0;
         clean[position >> 3] &= (byte)~(1 << (position & 7));
         if (win32Only != null) win32Only[position >> 3] &= clean[position >> 3];
@@ -274,6 +272,7 @@ internal sealed class TrackedCache
     {
         if (paths == null || Count == 0) return;
         if (VisitChanges(changes, Clear)) return;
+        Revocations++;
         verified.Clear();
         Array.Clear(ids);
         Array.Clear(clean);

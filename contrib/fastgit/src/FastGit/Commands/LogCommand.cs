@@ -130,7 +130,7 @@ internal static class LogCommand
 		if (name == "limitedScans" && count == 0) return null;
 		if (name == "trackedLateHits")
 			return count <= Counter(entry, "trackedHits") && entry.TryGetProperty("preloadRoute", out var route) &&
-				route.ValueKind == JsonValueKind.String && route.GetString() is "direct" or "mixed" ? count : null;
+				route.ValueKind == JsonValueKind.String && ActivityEntry.SafePreloadRoute(route.GetString()) != null ? count : null;
 		if (name is "trackedSkipped" or "trackedVerifySkipped")
 		{
 			if (count > int.MaxValue || !entry.TryGetProperty("kind", out var kind) ||

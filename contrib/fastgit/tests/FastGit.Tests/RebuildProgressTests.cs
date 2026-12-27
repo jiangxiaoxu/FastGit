@@ -36,7 +36,7 @@ public sealed partial class RebuildProgressTests
         Assert.False(CacheProtocol.ValidHintBitmap([255], 9));
     }
 
-    private static CacheRequest Offer(CacheRequest view, out byte[] records)
+    internal static CacheRequest Offer(CacheRequest view, out byte[] records)
     {
         records = new byte[40];
         for (int i = 0; i < 2; i++)
@@ -50,11 +50,15 @@ public sealed partial class RebuildProgressTests
         return view with { Kind = CacheKind.Tracked, Command = 1, Handoff = Guid.NewGuid() };
     }
 
+    private static TrackedHandoff? OpenSupplement(string name, CacheRequest request, long job, int pid) =>
+        TrackedHandoff.Supplement(name, request.Handoff, job, pid, request.Version.Entries, client: true);
+
     [Theory]
     [InlineData("clean", 2, null)]
     [InlineData("recheck", 2, null)]
     [InlineData("write", 1, null)]
-    [InlineData("borrowed", 1, "invalid records")]
+    [InlineData("borrowed", 1, null)]
+    [InlineData("overlap", 2, null)]
     [InlineData("zero ID", 1, "invalid records")]
     [InlineData("empty", 1, "no records")]
     [InlineData("index", 1, "index unavailable")]
@@ -76,11 +80,11 @@ public sealed partial class RebuildProgressTests
             var preview = repo.BorrowProgress(pid, reader)!;
             Assert.Equal(new byte[] { 1 }, preview.Data);
             Assert.Equal(default, preview.Token);
-            Assert.Null(TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid + 1, 1, client: true));
-            Assert.Null(TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id + 1, pid, 1, client: true));
-            using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+            Assert.Null(OpenSupplement(name, reader, job.Job.Id, pid + 1));
+            Assert.Null(OpenSupplement(name, reader, job.Job.Id + 1, pid));
+            using var frame = OpenSupplement(name, reader, job.Job.Id, pid)!;
             byte[] missing = records[20..];
-            Assert.False(frame.Stage(records)); // Only one position was missing.
+            Assert.False(frame.Stage(new byte[records.Length + 20]));
             Assert.False(frame.Stage(missing, [1, 0, 0, 0, 7]));
             Assert.False(repo.Publish(pid, frame.Id, missing, []));
             if (change == "cancel")
@@ -105,20 +109,23 @@ public sealed partial class RebuildProgressTests
                 }
                 if (change == "zero ID") missing.AsSpan(4).Clear();
                 if (change == "borrowed") missing = records[..20];
+                if (change == "overlap") missing = records;
                 if (change == "empty") missing = [];
                 Assert.True(frame.Stage(missing));
-                Assert.True(job.HandoffSignal!.WaitOne(0));
+                Assert.True(job.SupplementSignal!.WaitOne(0));
                 job.Advance(repo);
                 Assert.False(frame.Stage(missing));
-                Assert.Equal(change != "index", job.OwnerPreview);
+                if (change == "index")
+                    Assert.Null(repo.BorrowProgress(pid, reader with { Handoff = default }));
+                Assert.Equal(change != "index", job.Readable);
                 Assert.False(job.Published);
                 Assert.Null(job.Pid);
                 Assert.Null(repo.WriterHints(view.IndexPath, pid));
-                if (change is "clean" or "recheck")
+                if (clean == 2)
                     Assert.Equal(new byte[] { 3 }, repo.BorrowProgress(pid, reader with { Handoff = default })!.Data);
                 job.Cancel();
             }
-            Assert.Null(job.HandoffSignal);
+            Assert.Null(job.SupplementSignal);
             Assert.Equal(clean, repo.RebuildState.Clean);
             Assert.Equal(0, repo.RebuildState.Views);
             var done = events[^1];
@@ -146,32 +153,38 @@ public sealed partial class RebuildProgressTests
             using var repo = new Repository(view.Root, rebuild: job);
             StartPreview(repo, job, owner, records);
             Assert.Null(Borrow(command: 6)); // update-index is never a contributor.
+            const int capacity = 8;
             using var older = Borrow()!;
+            for (int i = 0; i < capacity - 2; i++)
+            {
+                using var pending = Borrow()!;
+                Assert.True(pending.Stage(records.AsSpan(20)));
+            }
             repo.ApplyChanges(new(false, false, [new("b", ChangeKind.Modified)]));
             using var newer = Borrow()!;
             Assert.True(newer.Stage(records.AsSpan(20)));
             // Model an exit after committing the frame but before Set.
-            // Even a read that finds both slots occupied can recover it.
+            // Even a read that finds every slot occupied can recover it.
             newer.Staged!.Reset();
-            Assert.False(job.HandoffSignal!.WaitOne(0));
+            Assert.False(job.SupplementSignal!.WaitOne(0));
             Assert.Null(Borrow());
-            Assert.True(job.HandoffSignal!.WaitOne(0));
+            Assert.True(job.SupplementSignal!.WaitOne(0));
             if (!together)
             {
                 job.Advance(repo);
                 Assert.Equal(2, repo.RebuildState.Clean);
-                Assert.False(job.HandoffSignal!.WaitOne(0));
+                Assert.False(job.SupplementSignal!.WaitOne(0));
             }
             Assert.True(older.Stage(records.AsSpan(20)));
             job.Advance(repo);
             Assert.Equal(2, repo.RebuildState.Clean);
-            Assert.Null(job.HandoffSignal);
-            Assert.True(job.OwnerPreview);
+            Assert.Null(job.SupplementSignal);
+            Assert.True(job.Readable);
             Assert.Null(repo.WriterHints(view.IndexPath, pid));
             job.Cancel();
             var done = events[^1];
-            Assert.Equal(3, done.ForegroundOffers);
-            Assert.Equal(2, done.ForegroundBatches);
+            Assert.Equal(capacity + 1, done.ForegroundOffers);
+            Assert.Equal(capacity, done.ForegroundBatches);
             Assert.Equal(1, done.ForegroundVerified);
             Assert.Equal(1, done.ForegroundRejected);
             Assert.Equal("capacity", done.ForegroundRejectReason);
@@ -182,7 +195,7 @@ public sealed partial class RebuildProgressTests
                 var result = repo.BorrowProgress(pid, reader)!;
                 Assert.Equal(default, result.Token);
                 Assert.Equal(new byte[] { 1 }, result.Data);
-                return TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true);
+                return OpenSupplement(name, reader, job.Job.Id, pid);
             }
         }, twoEntries: true);
 
@@ -193,7 +206,7 @@ public sealed partial class RebuildProgressTests
         job.WatchTrigger(repo, FileIdentity.At(owner.Root)!.Value);
         Assert.True(trigger.Stage(records.AsSpan(0, 20)));
         job.Advance(repo);
-        Assert.True(job.OwnerPreview);
+        Assert.True(job.Readable);
         Assert.Equal(1, repo.RebuildState.Clean);
     }
 
@@ -272,20 +285,21 @@ public sealed partial class RebuildProgressTests
         }, twoEntries: true);
 
     [Fact]
-    public void LateReadsRequireABoundedWholeTreePartialHit()
+    public void WholeTreeRefreshRequiresEnoughMissingEntriesAndABoundedBitmap()
     {
         const int entries = 32768;
         var request = new CacheRequest("root", "git", "git", "index",
             new(default, 0, 0, 0, entries, 20), CacheKind.Tracked, new byte[CacheProtocol.KeySize])
             { Command = 1, Handoff = Guid.NewGuid() };
         request.Key[4] = 1;
-        Assert.True(Repository.CanRefreshTracked(request, entries / 16));
-        Assert.False(Repository.CanRefreshTracked(request, entries / 16 + 1));
-        Assert.False(Repository.CanRefreshTracked(request, 0));
+        Assert.True(Repository.CanRefreshTracked(request, entries / 2));
+        Assert.False(Repository.CanRefreshTracked(request, entries / 2 + 1));
+        Assert.True(Repository.CanRefreshTracked(request, 0));
         Assert.False(Repository.CanRefreshTracked(request with { Handoff = default }, 1));
         Assert.False(Repository.CanRefreshTracked(request with { Command = 6 }, 1));
         Assert.False(Repository.CanRefreshTracked(request with { Kind = CacheKind.Directory }, 1));
         Assert.False(Repository.CanRefreshTracked(WithEntries(16384), 1));
+        Assert.True(Repository.CanRefreshTracked(WithEntries(16384), 0));
         Assert.True(Repository.CanRefreshTracked(WithEntries(16385), 1));
         Assert.False(Repository.CanRefreshTracked(WithEntries(int.MaxValue), 1));
         request.Key[11] = 1;
@@ -344,25 +358,26 @@ public sealed partial class RebuildProgressTests
             var peer = repo.Begin(pid + 1, owner with { Handoff = Guid.NewGuid() })!;
             var stale = repo.Begin(pid + 2, owner with { Handoff = Guid.NewGuid() })!;
             var scoped = repo.Begin(pid + 3, owner with { Handoff = default })!;
-            Assert.Null(repo.RefreshTracked(pid + 3, scoped.Token, early: false));
-            Assert.Null(repo.RefreshTracked(pid + 1, reader.Token, early: false));
-            Assert.Null(repo.RefreshTracked(pid, Guid.NewGuid(), early: false));
+            Assert.Null(repo.RefreshTracked(pid + 3, scoped.Token));
+            Assert.Null(repo.RefreshTracked(pid + 1, reader.Token));
+            Assert.Null(repo.RefreshTracked(pid, Guid.NewGuid()));
 
             // Only the peer has published b. An earlier write to a still
             // has to block its reintroduction by the original reader.
             repo.ApplyChanges(new(false, false, [new("a", ChangeKind.Modified)]));
             Assert.True(repo.Publish(pid + 1, peer.Token, records[20..], []));
-            Assert.Null(repo.RefreshTracked(pid + 1, peer.Token, early: false));
-            var refreshed = repo.RefreshTracked(pid, reader.Token, early: false)!;
+            Assert.Null(repo.RefreshTracked(pid + 1, peer.Token));
+            var refreshed = repo.RefreshTracked(pid, reader.Token)!;
             Assert.Equal(1, reader.Data[0]);
             Assert.Equal(2, refreshed[0]);
-            Assert.Null(repo.RefreshTracked(pid, reader.Token, early: false));
+            Assert.Equal(2, repo.RefreshTracked(pid, reader.Token)![0]);
             Assert.True(repo.Publish(pid, reader.Token, records[..20], []));
+            Assert.Null(repo.RefreshTracked(pid, reader.Token));
             Assert.Equal(1, repo.RebuildState.Clean);
 
             File.Copy(view.IndexPath, view.IndexPath + ".lock");
             File.Move(view.IndexPath + ".lock", view.IndexPath, true);
-            Assert.Null(repo.RefreshTracked(pid + 2, stale.Token, early: false));
+            Assert.Null(repo.RefreshTracked(pid + 2, stale.Token));
             Assert.False(repo.Publish(pid + 2, stale.Token, records, []));
             Assert.Equal(2, refreshed[0]);
         });
@@ -392,7 +407,7 @@ public sealed partial class RebuildProgressTests
             if (journal == null) return;
             int pid = Environment.ProcessId;
             string name = Guid.NewGuid().ToString("N");
-            var bytes = Create(2, [Entry("a"), Entry("b"), Entry("c")], skipHash: true);
+            var bytes = Create(2, [Entry("a"), Entry("b"), Entry("c"), Entry("d"), Entry("e")], skipHash: true);
             File.WriteAllBytes(view.IndexPath, bytes);
             view = view with { Version = Metadata(view.IndexPath).WithData(GitIndex.Parse(bytes)) };
             var owner = Offer(view, out var records);
@@ -440,10 +455,12 @@ public sealed partial class RebuildProgressTests
             Assert.Equal(new byte[] { 7 }, first);
             Assert.Null(repo.TakeProgressHints(worker, token));
 
-            // A later record for slot 0 collides with the ID accepted
-            // for slot 1. Only the new check of b can restore its bit.
-            var collision = b.ToArray();
-            WriteInt32LittleEndian(collision, 0);
+            // A worker repeating a borrowed slot cannot overwrite the
+            // proof. Independent slots d and e can still collide with a
+            // and b. Only a fresh reader can restore b after the collision.
+            var collision = records.ToArray();
+            WriteInt32LittleEndian(collision, 3);
+            WriteInt32LittleEndian(collision.AsSpan(20), 4);
             Assert.True(repo.Publish(worker, token, collision, [], progress: true));
             Assert.Null(repo.TakeProgressHints(worker, token));
             Contribute(4, b);
@@ -455,7 +472,7 @@ public sealed partial class RebuildProgressTests
             // Withdrawing a preview cannot replenish this worker's budget.
             // A final collision can remove all proof without a path event.
             var otherCollision = c.ToArray();
-            WriteInt32LittleEndian(otherCollision, 0);
+            WriteInt32LittleEndian(otherCollision, 3);
             Assert.True(repo.Publish(worker, token, otherCollision, [], progress: true));
             job.WithdrawProgress();
             Assert.True(repo.Publish(worker, token, b, [], progress: true));
@@ -464,7 +481,7 @@ public sealed partial class RebuildProgressTests
             Assert.Null(repo.TakeProgressHints(worker, token));
             Assert.Equal(new byte[] { 6 }, second);
             Assert.True(repo.Publish(worker, token, collision, [],
-                new FillTiming(1, 0, fsCache ? FillMode.FsCache : FillMode.Direct, Checked: 1, ReusedChecks: 1)));
+                new FillTiming(1, 0, fsCache ? FillMode.FsCache : FillMode.Direct, Checked: 2, ReusedChecks: 1)));
             job.Advance(repo);
             Assert.Equal(1, job.Completed);
             Assert.Equal(0, repo.RebuildState.Clean);
@@ -477,8 +494,7 @@ public sealed partial class RebuildProgressTests
                 if (fsCache) reader.Key[11] = 1;
                 Assert.Equal(new byte[] { expected }, repo.BorrowProgress(pid, reader)!.Data);
                 int before = repo.RebuildState.Clean;
-                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid,
-                    owner.Version.Entries - before, client: true)!;
+                using var frame = OpenSupplement(name, reader, job.Job.Id, pid)!;
                 Assert.True(frame.Stage(record));
                 job.Advance(repo);
                 Assert.Equal(before + 1, repo.RebuildState.Clean);
@@ -520,7 +536,7 @@ public sealed partial class RebuildProgressTests
             }
             if (change == "write") File.WriteAllText(Path.Combine(view.Root, "a"), "edited");
             job.Advance(repo);
-            Assert.True(job.OwnerPreview);
+            Assert.True(job.Readable);
             Assert.True(Service.Rebuild.HasProgress(name));
             Assert.True(Service.Rebuild.Busy(name));
             Assert.Null(job.HandoffSignal);
@@ -546,8 +562,8 @@ public sealed partial class RebuildProgressTests
                 Assert.True(job.Active);
                 Assert.Null(job.Pid);
             }
-            repo.RejectRebuild();
-            Assert.False(job.OwnerPreview);
+            repo.RevokeObservation();
+            Assert.False(job.Readable);
             Assert.Null(repo.BorrowProgress(pid + 1, reader));
         }, twoEntries: true);
 
@@ -573,7 +589,7 @@ public sealed partial class RebuildProgressTests
     [InlineData(1, false, "index unavailable")]
     [InlineData(2, false, "worker failed")]
     [InlineData(1, true, "worker timeout")]
-    public void ADeclinedHelperCanRetainOnlyAcceptedOwnerStatsAfterItsNormalExit(int exitCode, bool expired,
+    public void ADeclinedHelperCannotEraseVerifiedOwnerStatsOnFailureOrTimeout(int exitCode, bool expired,
         string detail) =>
         WithIndex((_, view) =>
         {
@@ -607,14 +623,12 @@ public sealed partial class RebuildProgressTests
             if (expired) Deadline(job) = 0;
             job.Advance(repo);
 
-            bool retain = detail == "index unavailable";
             Assert.False(job.Active);
-            Assert.Equal(retain ? "cancelled" : "failed", events[^1].Reason);
+            Assert.Equal(detail == "index unavailable" ? "cancelled" : "failed", events[^1].Reason);
             Assert.Equal(detail, events[^1].RebuildDetail);
-            Assert.Equal(retain ? 1 : 0, repo.RebuildState.Clean);
+            Assert.Equal(1, repo.RebuildState.Clean);
             Assert.Equal(0, repo.RebuildState.Views);
             Assert.False(repo.Publish(pid + 1, old, records, []));
-            if (!retain) return;
             var current = Metadata(path).WithData(GitIndex.Read(path));
             // Only a was handed off. It moved from slot zero to one.
             var next = repo.Begin(pid, owner with { Version = current });
@@ -623,14 +637,15 @@ public sealed partial class RebuildProgressTests
         }, twoEntries: true);
 
     [Theory]
-    [InlineData("insert", false, true)]
-    [InlineData("write", false, false)]
-    [InlineData("unchanged", false, false)]
-    [InlineData("same file", false, true)]
-    [InlineData("same file", true, false)]
-    [InlineData("unsupported", true, false)]
-    [InlineData("lost", true, false)]
-    public void OnlyVerifiedPositionsSurviveAnIndexReplacement(string change, bool requireNewFile, bool retain) =>
+    [InlineData("insert", 1)]
+    [InlineData("write", 0)]
+    [InlineData("in place", 0)]
+    [InlineData("unchanged", 2)]
+    [InlineData("same file", 1)]
+    [InlineData("unsupported", -1)]
+    [InlineData("lost", -1)]
+    [InlineData("move", -1)]
+    public void RevalidationKeepsOnlyVerifiedPositionsInTheCurrentIndex(string change, int surviving) =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
@@ -647,7 +662,7 @@ public sealed partial class RebuildProgressTests
             using var client = TrackedHandoff.Open(request, job.Job)!;
             Assert.True(client.Stage(records));
             job.Advance(repo);
-            Assert.True(job.OwnerPreview);
+            Assert.True(job.Readable);
             var old = repo.BeginHandoff(pid + 1, request, root);
             Assert.NotEqual(default, old);
             Assert.Equal(2, repo.RebuildState.Clean);
@@ -663,17 +678,50 @@ public sealed partial class RebuildProgressTests
                 }
             }
             if (change == "write") File.WriteAllText(Path.Combine(view.Root, "b"), "edited");
-            if (change == "lost") repo.RejectRebuild();
+            if (change == "in place")
+            {
+                using (var file = File.Open(Path.Combine(view.Root, "b"), FileMode.Open, FileAccess.Write))
+                    file.Write("edit"u8);
+                Assert.False(job.RootChanged);
+            }
+            if (change == "lost") repo.RevokeObservation();
+            if (change == "move") Moving(job) = 1;
             Assert.Null(repo.WriterHints(view.IndexPath, pid));
-            Assert.Equal(retain, repo.RetainRebuildProgress(requireNewFile));
-            if (!retain) return;
-            Assert.Equal(1, repo.RebuildState.Clean);
+            var observation = Watch(repo);
+            bool valid = repo.ValidateRebuild();
+            if (valid != (surviving >= 0))
+            {
+                var stats = RebuildTests.Stats(repo, view);
+                Assert.Fail($"Unexpected validation result {valid}, root changed={job.RootChanged}, " +
+                    $"original paths={observation?.StillWatchingOriginalPaths()}, watching={stats.Watching}, " +
+                    $"gap={stats.LastGap} {stats.LastGapDetail} {stats.LastBoundaryDetail}, " +
+                    $"invalidation={stats.LastInvalidation}, clean={stats.CleanEntries}");
+            }
             job.Cancel("index unavailable");
             Assert.False(repo.Publish(pid + 1, old, records, []));
+            Assert.False(repo.TryCheckpoint(pid + 1, old, records));
+            if (surviving < 0)
+            {
+                // A failed read may retain the previous table internally.
+                // Until revalidated it cannot narrow a writer's checks.
+                Assert.Equal(change == "unsupported" ? "/\0" : null, repo.WriterHints(view.IndexPath, pid)?.Utf8);
+                if (change != "unsupported")
+                {
+                    Assert.False(repo.RebuildState.Journal);
+                    Assert.Equal(0, repo.RebuildState.Clean);
+                }
+                return;
+            }
+            Assert.Equal(surviving, repo.RebuildState.Clean);
             var current = Metadata(view.IndexPath).WithData(GitIndex.Read(view.IndexPath));
             var hit = repo.Begin(pid + 2, request with { Version = current });
-            Assert.Equal(new byte[] { 4 }, hit!.Data);
-            Assert.Equal("0\0a\0", repo.WriterHints(view.IndexPath, pid)?.Utf8);
+            if (surviving == 0)
+                Assert.Same(CacheReply.Rebuilding, hit);
+            else
+            {
+                Assert.Equal(new byte[] { surviving == 2 ? (byte)3 : (byte)4 }, hit!.Data);
+                Assert.Equal(surviving == 2 ? "" : "0\0a\0", repo.WriterHints(view.IndexPath, pid)?.Utf8);
+            }
         }, twoEntries: true);
 
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
@@ -706,12 +754,12 @@ public sealed partial class RebuildProgressTests
     [InlineData("late", 1)]
     [InlineData("alias", 1)]
     [InlineData("write", 2)]
-    [InlineData("exit", 0)]
-    [InlineData("published", 0)]
-    [InlineData("evicted", 0)]
+    [InlineData("exit", 1)]
+    [InlineData("published", 3)]
+    [InlineData("evicted", 1)]
     [InlineData("lost", 0)]
     [InlineData("move", 0)]
-    [InlineData("index", 0)]
+    [InlineData("index", 1)]
     [InlineData("redirect", 0)]
     public void ADeadlineRetainsOnlyPreviouslyAcceptedLiveMatches(string change, int surviving) =>
         WithIndex((_, view) =>
@@ -751,7 +799,7 @@ public sealed partial class RebuildProgressTests
             {
                 var reader = owner with { Handoff = Guid.NewGuid() };
                 Assert.Equal(new byte[] { 1 }, repo.BorrowProgress(pid, reader)!.Data);
-                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+                using var frame = OpenSupplement(name, reader, job.Job.Id, pid)!;
                 if (change == "late")
                 {
                     // The job has expired but the younger ticket is live.
@@ -806,25 +854,30 @@ public sealed partial class RebuildProgressTests
             Assert.Equal(change == "move" ? "cancelled" : "failed", done.Reason);
             Assert.Equal(change == "move" ? "root changed" : "worker timeout", done.RebuildDetail);
             Assert.Equal(0, job.Completed);
-            Assert.Equal(0, repo.RebuildState.Views);
-            Assert.Equal(surviving == 0 ? 0 : 1, repo.RebuildState.Clean);
+            int known = System.Numerics.BitOperations.PopCount((uint)surviving);
+            Assert.Equal(surviving == 0 ? 0 : 1, repo.RebuildState.Views);
+            Assert.Equal(known, repo.RebuildState.Clean);
             Assert.False(repo.Publish(worker, token, records, []));
             Assert.False(repo.Publish(pid + 1, old, records, []));
+            Assert.False(repo.TryCheckpoint(pid + 1, old, records));
+            Assert.Equal(0, repo.ImportHandoff(pid + 1, old, owner, records));
             if (surviving == 0)
             {
                 Assert.Null(done.CleanEntries);
                 Assert.Null(repo.WriterHints(view.IndexPath, pid));
                 return;
             }
-            Assert.Equal(1, done.CleanEntries);
-            Assert.Equal(0, done.DirectoryViews);
-            Assert.Equal(change == "late" ? 0 : 1, done.ForegroundVerified);
+            Assert.Equal(known, done.CleanEntries);
+            Assert.Equal(1, done.DirectoryViews);
+            Assert.Equal(change is "write" or "alias" ? 1 : 0, done.ForegroundVerified);
             Assert.Equal(change == "late" ? 1 : 0, done.ForegroundRejected);
             Assert.Null(repo.Begin(worker, view with { Key = [.. view.Key, .. token.ToByteArray()] }));
-            var next = repo.Begin(pid, owner)!;
+            var current = Metadata(view.IndexPath).WithData(GitIndex.Read(view.IndexPath));
+            var next = repo.Begin(pid, owner with { Version = current })!;
             Assert.Equal(ForegroundSamples.Phase.Recovery, next.Job.Phase);
             Assert.Equal(new byte[] { (byte)surviving }, next.Data);
-            Assert.Equal(surviving == 1 ? "b\0" : "a\0", repo.WriterHints(view.IndexPath, pid)?.Utf8);
+            Assert.Equal(surviving switch { 1 => "b\0", 2 => "a\0", _ => "" },
+                repo.WriterHints(view.IndexPath, pid)?.Utf8);
         }, twoEntries: true);
 
     [Theory]
@@ -868,7 +921,7 @@ public sealed partial class RebuildProgressTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void AReplacementDuringAPreviewRequiresTheOriginalWorkerTicket(bool supplement, bool evicted) =>
+    public void AReplacementRetiresTheWorkerTicketWithoutLosingVerifiedMatches(bool supplement, bool evicted) =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
@@ -888,7 +941,7 @@ public sealed partial class RebuildProgressTests
             if (supplement)
             {
                 Assert.Equal(new byte[] { 1 }, repo.BorrowProgress(pid, reader)!.Data);
-                using var frame = TrackedHandoff.Supplement(name, reader.Handoff, job.Job.Id, pid, 1, client: true)!;
+                using var frame = OpenSupplement(name, reader, job.Job.Id, pid)!;
                 Assert.True(frame.Stage(records.AsSpan(20)));
             }
             // Losing the ticket before the index check is different from
@@ -902,9 +955,8 @@ public sealed partial class RebuildProgressTests
             Assert.True(Worker(job)!.WaitForExit(3000));
             job.Advance(repo);
             Assert.Equal(evicted ? "ticket invalidated" : "index unavailable", events[^1].RebuildDetail);
-            Assert.Equal(evicted ? 0 : 1, repo.RebuildState.Clean);
+            Assert.Equal(1, repo.RebuildState.Clean);
             Assert.False(repo.Publish(worker, token, records, []));
-            if (!evicted)
-                Assert.Equal(new byte[] { 1 }, repo.Begin(pid, reader with { Version = current })!.Data);
+            Assert.Equal(new byte[] { 1 }, repo.Begin(pid, reader with { Version = current })!.Data);
         }, twoEntries: true);
 }

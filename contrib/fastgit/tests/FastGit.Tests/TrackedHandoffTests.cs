@@ -147,7 +147,7 @@ public sealed class TrackedHandoffTests
             using var repo = new Repository(view.Root, rebuild: job);
             Assert.Same(CacheReply.Rebuilding, repo.Begin(pid, offer));
             using var client = TrackedHandoff.Open(offer, job.Job)!;
-            byte[] raw = [1, 0, 0, 0, 7];
+            byte[] raw = [1, 0, 0, 0, 0, 0, (byte)'x', (byte)'/', 0, 0];
             Assert.False(client.Stage(data, raw));
             job.WatchTrigger(repo, root);
             // Keep the live process as owner. Exercise the same import
@@ -168,9 +168,9 @@ public sealed class TrackedHandoffTests
                 File.WriteAllBytes(view.IndexPath + ".lock", next);
                 File.Move(view.IndexPath + ".lock", view.IndexPath, true);
             }
-            if (change == "cancel") repo.Execute(new(view.Root, ["cache", "invalidate"]));
             var records = client.Read(out var pages);
             Assert.NotNull(records);
+            if (change == "cancel") repo.Execute(new(view.Root, ["cache", "invalidate"]));
             Assert.Equal(expected, repo.ImportHandoff(pid, ticket, offer, records, pages));
             Assert.Equal(0, repo.ImportHandoff(pid, ticket, offer, data));
             Assert.Equal(expected, repo.RebuildState.Clean);
@@ -178,13 +178,29 @@ public sealed class TrackedHandoffTests
             Assert.Equal(change is "unchanged" or "write" or "pages only", DirectoryBytes() != 0);
             Assert.False(job.Published);
             Assert.False(job.Readable);
-            Assert.Null(repo.BorrowProgress(pid + 1, offer));
+            // Probe without offering another frame. Verified entries are
+            // available even while the owner is alive and has not signalled.
+            var reader = offer with { Handoff = default };
+            if (change == "replace index")
+            {
+                Assert.Null(repo.BorrowProgress(pid + 1, reader));
+                var current = RepositoryFixture.Metadata(view.IndexPath).WithData(GitIndex.Read(view.IndexPath));
+                reader = reader with { Version = current };
+            }
+            var preview = repo.BorrowProgress(pid + 1, reader);
+            if (expected == 0) Assert.Null(preview);
+            else
+            {
+                Assert.NotNull(preview);
+                Assert.Equal(new byte[] { expected == 2 ? (byte)3 : (byte)2 }, preview.Data);
+            }
             if (job.Active)
             {
                 view.Key[0] = 0x80;
                 Assert.Same(CacheReply.Rebuilding, repo.Begin(pid + 1, view));
-                repo.RejectRebuild();
+                repo.RevokeObservation();
                 Assert.Equal(0, DirectoryBytes());
+                Assert.Null(repo.BorrowProgress(pid + 1, reader));
             }
 
             long DirectoryBytes() => JsonSerializer.Deserialize(

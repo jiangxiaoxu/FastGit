@@ -26,6 +26,7 @@
 #define INPUT_LIMIT (4 * 1024 * 1024)
 #define DIRECTORY_FORMAT 5
 #define LISTING_FORMAT 0x31574152 /* RAW1 in DirectoryCache.cs */
+#define LISTING_CHECKPOINT_LIMIT (4 * 1024 * 1024)
 #define LISTING_KEY 0x80
 #define WALKED_EMPTY (path_untracked + 1)
 
@@ -650,16 +651,14 @@ static int clean_descendant(const char *path, size_t len, size_t shared, size_t 
 }
 
 static int unpack_pages(struct directory_pages *pages, struct fastgit_directory *dirty,
-			const char *cursor, const char *end, uint32_t nr)
+			const char *cursor, const char *end, uint32_t nr, size_t *expanded)
 {
 	char path[MAX_LONG_PATH];
-	size_t len = 0, expanded = 0, leaf = 0, clean = 0;
+	size_t len = 0, leaf = 0, clean = 0;
 	unsigned int scope = 0, descendants = 0;
 
 	if (!nr || nr > (size_t)(end - cursor) / 4)
 		return 0;
-	hashmap_init(&pages->by_name, compare_page, NULL, min(nr, 1024u * 1024));
-	mem_pool_init(&pages->pool, 0);
 	while (nr--) {
 		struct directory_page *page;
 		const char *nul, *entries;
@@ -673,8 +672,8 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 		if (!nul || shared > len || nul - cursor >= MAX_LONG_PATH - shared)
 			return 0;
 		len = shared + (nul - cursor);
-		expanded += expanded_page_bytes(len);
-		if (expanded > EXPANDED_LISTING_LIMIT)
+		*expanded += expanded_page_bytes(len);
+		if (*expanded > EXPANDED_LISTING_LIMIT)
 			return 0;
 		memcpy(path + shared, cursor, nul - cursor + 1);
 		if (!page_path(path, len))
@@ -730,16 +729,17 @@ static int unpack_pages(struct directory_pages *pages, struct fastgit_directory 
 	return 1;
 }
 
-/* The daemon returns either an exact view or a listing-only frame.
- * Separate the latter and its invalidations before any exact-view
- * logic. The original block remains owned by view until release. */
+/* Each batch starts with a complete path and carries its own original
+ * observation window. A single stream can use the ordinary dirty field.
+ * In a series, each RAW1 payload is followed by that frame's dirty bytes.
+ * Later, independently verified batches may refresh the same name. */
 static void load_pages(struct fastgit_directory *cache)
 {
 	struct fastgit_view *view = &cache->view;
 	struct directory_pages *pages = &cache->pages;
-	struct fastgit_directory dirty = { 0 };
 	uint32_t header[4];
 	const char *data = (const char *)view->data;
+	size_t remaining = view->len, expanded = 0, invalidations = 0;
 
 	if (!view->hit || view->len < sizeof(uint32_t))
 		return;
@@ -747,19 +747,44 @@ static void load_pages(struct fastgit_directory *cache)
 	if (header[0] != LISTING_FORMAT)
 		return;
 	view->hit = 0;
-	if (!cache->borrowed && pages->watch.tree.handle &&
-	    view->len >= sizeof(header)) {
+	if (cache->borrowed || !pages->watch.tree.handle || remaining < sizeof(header))
+		goto out;
+	memcpy(header, data, sizeof(header));
+	hashmap_init(&pages->by_name, compare_page, NULL, min(header[3], 1024u * 1024));
+	mem_pool_init(&pages->pool, 0);
+	while (remaining) {
+		struct fastgit_directory dirty = { 0 };
+		const char *end;
+		size_t bytes;
+		int ok;
+
+		if (remaining < sizeof(header))
+			goto out;
 		memcpy(header, data, sizeof(header));
-		if (!header[1] && header[2] == view->len - 3 * sizeof(uint32_t) &&
-		    (!view->dirty_len || prepare_dirty(&dirty, view->dirty, view->dirty_len, 0)) &&
-		    unpack_pages(pages, &dirty, data + sizeof(header), data + view->len, header[3])) {
-			pages->ready = 1;
-			pages->received = hashmap_get_size(&pages->by_name);
-			trace2_data_intmax("fastgit", NULL, "directory/listings_available", pages->received);
-			trace2_data_intmax("fastgit", NULL, "directory/listings_scopes", pages->watch.scope_nr);
-		}
+		if (header[0] != LISTING_FORMAT || header[2] < sizeof(uint32_t) ||
+		    header[2] > remaining - 3 * sizeof(uint32_t))
+			goto out;
+		bytes = 3 * sizeof(uint32_t) + header[2];
+		if (header[1] > remaining - bytes ||
+		    (view->dirty_len && (header[1] || bytes != remaining)) ||
+		    header[1] > 16 * 1024 * 1024 - invalidations)
+			goto out;
+		invalidations += header[1];
+		end = data + bytes;
+		ok = (!header[1] || prepare_dirty(&dirty, end, header[1], 0)) &&
+			(!view->dirty_len || prepare_dirty(&dirty, view->dirty, view->dirty_len, 0)) &&
+			unpack_pages(pages, &dirty, data + sizeof(header), end, header[3], &expanded);
 		clear_dirty(&dirty);
+		if (!ok)
+			goto out;
+		data = end + header[1];
+		remaining -= bytes + header[1];
 	}
+	pages->ready = 1;
+	pages->received = hashmap_get_size(&pages->by_name);
+	trace2_data_intmax("fastgit", NULL, "directory/listings_available", pages->received);
+	trace2_data_intmax("fastgit", NULL, "directory/listings_scopes", pages->watch.scope_nr);
+out:
 	view->dirty_len = 0;
 }
 
@@ -793,17 +818,17 @@ static int can_lend_page(struct directory_pages *pages, const struct directory_p
 					      child, opening);
 }
 
-/* A rebuild bypass has no observer or publication ticket. It can still
- * use the complete listing just borrowed by this same walk. Recheck its
- * watch here, since a rule can appear after opendir. Git still consults
- * the index for a skip-worktree rule on ENOENT. */
+/* During a rebuild no exact walk (including its rule evidence) is being
+ * recorded. The listing still has its own watch. Recheck here since a
+ * rule can appear after opendir. Git checks skip-worktree on ENOENT. */
 int fastgit_missing_exclude(struct dir_struct *dir, const char *path, int baselen)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	struct fscache *local = dir->internal.fastgit_listing_prefetch;
 
 	if ((!local && (!cache || !cache->pages.ready)) ||
-	    (cache && (cache != observing || !fastgit_check_others)) ||
+	    (cache && cache->view.kind != FASTGIT_LISTINGS &&
+	     (cache != observing || !fastgit_check_others)) ||
 	    baselen <= 0 || strcmp(path + baselen, ".gitignore"))
 		return 0;
 	/* A listing without Git's stat cache normally calls open_nofollow.
@@ -952,7 +977,8 @@ DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len
 	int reread = 0;
 
 	*tracked_files = NULL;
-	if (cache && len && fastgit_check_others && cache->pages.ready &&
+	if (cache && len && (fastgit_check_others || cache->view.kind == FASTGIT_LISTINGS) &&
+	    cache->pages.ready &&
 	    (page = find_page(&cache->pages, path, len)) &&
 	    can_borrow_page(&cache->pages, page, &reread)) {
 		struct page_reader *reader = xmalloc(sizeof(*reader));
@@ -1493,7 +1519,8 @@ invalid:
 
 int fastgit_directory_refreshing(struct dir_struct *dir)
 {
-	return dir->internal.fastgit && dir->internal.fastgit->begun;
+	return dir->internal.fastgit && dir->internal.fastgit->begun &&
+		dir->internal.fastgit->view.kind == FASTGIT_DIRECTORY;
 }
 
 static int can_reuse_subtrees(struct dir_struct *dir)
@@ -1553,18 +1580,74 @@ struct prefetch_worker {
 	const struct fscache_path *paths;
 	size_t nr;
 	struct fscache_batch *batch;
+	struct fscache_progress progress;
+	int share;
 };
 
 static void *prefetch_worker(void *arg)
 {
 	struct prefetch_worker *worker = arg;
 
-	worker->batch = fscache_prefetch(worker->cache, worker->paths, worker->nr);
+	worker->batch = fscache_prefetch(worker->cache, worker->paths, worker->nr,
+					 worker->share ? &worker->progress : NULL);
 	return NULL;
+}
+
+/* A checkpoint consists entirely of directories this standalone prefetch
+ * enumerated after its own ticket. Borrowed pages and the ordinary stat
+ * cache are never sources. Each complete stream resets its path prefix. */
+struct listing_batch {
+	struct fastgit_view *ticket;
+	struct directory_pages pages;
+};
+
+static void offer_listings(struct listing_batch *batch)
+{
+	struct directory_pages *pages = &batch->pages;
+	int accepted;
+
+	if (!pages->saved)
+		return;
+	memcpy(pages->out.buf, &pages->saved, sizeof(uint32_t));
+	accepted = fastgit_listing_checkpoint(batch->ticket, pages->out.buf, pages->out.len);
+	trace2_data_intmax("fastgit", NULL, "directory/listings_checkpoint",
+			   accepted ? pages->saved : 0);
+	strbuf_reset(&pages->out);
+	strbuf_reset(&pages->previous);
+	pages->saved = 0;
+	pages->expanded = 0;
+}
+
+static int checkpoint_page(DIR *stream, const char *path, size_t len, void *data)
+{
+	struct listing_batch *batch = data;
+	struct directory_pages *pages = &batch->pages;
+	unsigned int before = pages->saved;
+
+	if (!pages->out.len)
+		strbuf_add(&pages->out, &pages->saved, sizeof(uint32_t));
+	save_page(pages, path, len, NULL, stream);
+	/* A page crossing the byte limit belongs wholly to the next
+	 * stream. save_page only copies a cursor, never consumes it. */
+	if (before && before == pages->saved && page_path(path, len)) {
+		offer_listings(batch);
+		strbuf_add(&pages->out, &pages->saved, sizeof(uint32_t));
+		save_page(pages, path, len, NULL, stream);
+	}
+	return 1;
+}
+
+static void share_prefetch(struct listing_batch *batch, struct prefetch_worker *workers,
+			   size_t nr)
+{
+	for (size_t i = 0; i < nr; i++)
+		fscache_visit_prefetch(workers[i].cache, &workers[i].progress, checkpoint_page, batch);
+	offer_listings(batch);
 }
 
 struct prefetch_work {
 	struct pattern_list *exclude;
+	struct fastgit_view *ticket;
 	int require_clean, middle;
 	size_t candidates, planned, attempted, done;
 };
@@ -1647,9 +1730,13 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 {
 	struct prefetch_worker workers[16];
 	struct fastgit_scan_budget budget = { 0 };
+	struct listing_batch batch = {
+		.ticket = work->ticket,
+		.pages = { .out = STRBUF_INIT, .previous = STRBUF_INIT, .limit = LISTING_CHECKPOINT_LIMIT }
+	};
 	struct fscache_roots roots;
 	struct fscache *prefetch;
-	HANDLE reader;
+	HANDLE reader, ready = NULL;
 	size_t count, started = 0, attempted = 0, candidates = nr;
 	uint64_t volume, start, elapsed;
 	uint32_t bucket, history;
@@ -1716,6 +1803,8 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	work->planned += nr;
 	reader = fastgit_foreground_scan(volume);
 	count = fastgit_scan_workers(&budget, volume, count, nr < candidates);
+	if (work->ticket)
+		ready = CreateEventW(NULL, FALSE, FALSE, NULL);
 	start = getnanotime();
 	for (; started < count; started++) {
 		struct prefetch_worker *worker = workers + started;
@@ -1724,15 +1813,33 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 		worker->cache = prefetch;
 		worker->paths = paths + begin;
 		worker->nr = nr * (started + 1) / count - begin;
+		worker->share = !!work->ticket;
+		worker->progress = (struct fscache_progress){ .event = ready };
 		if (pthread_create(&worker->thread, NULL, prefetch_worker, worker))
 			break;
 	}
-	for (size_t i = 0; i < started; i++)
+	for (size_t i = 0; i < started; i++) {
+		/* The coordinator waits only for its own workers. It can
+		 * publish completed ranges while they continue enumerating. */
+		if (ready) {
+			HANDLE handles[] = { workers[i].thread.handle, ready };
+
+			while (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+				share_prefetch(&batch, workers, started);
+		}
 		if (pthread_join(workers[i].thread, NULL))
 			die("unable to join directory prefetch");
+	}
 	elapsed = getnanotime() - start;
 	fastgit_release_workers(&budget);
 	fastgit_end_foreground_scan(reader);
+	if (ready)
+		CloseHandle(ready);
+	if (work->ticket) {
+		share_prefetch(&batch, workers, started);
+		strbuf_release(&batch.pages.out);
+		strbuf_release(&batch.pages.previous);
+	}
 	for (size_t i = 0; i < started; i++)
 		work->done += fscache_accept_prefetch(prefetch, workers[i].batch, &attempted);
 	work->attempted += attempted;
@@ -1821,6 +1928,7 @@ static struct fscache *prefetch_directories(struct index_state *istate, const st
 	int preload = 1, saved_errno = errno;
 	int listing = !!(fill->query & FASTGIT_QUERY_LISTING);
 	struct prefetch_work work = {
+		.ticket = view && view->kind == FASTGIT_LISTINGS ? &cache->view : NULL,
 		.require_clean = !listing && !ps->nr,
 		.middle = dir->internal.fastgit_use_untracked
 	};
@@ -2089,6 +2197,52 @@ static void finish_prepare(struct fastgit_directory *cache, uint64_t now)
 	fill->prepare_ns = now - cache->view.client_start;
 }
 
+/* A rebuild can decline an exact view after ls-files already opened the
+ * watch. Keep that uninterrupted observation, or establish a new one
+ * before borrowing anything. No rule observer or stat cache is needed. */
+static int begin_listings(struct dir_struct *dir, struct index_state *istate,
+			  const struct pathspec *ps, struct fastgit_fill *fallback)
+{
+	struct fastgit_directory *cache = dir->internal.fastgit;
+	struct fastgit_fill *fill;
+
+	if ((fallback->query & FASTGIT_QUERY_WRITABLE) ||
+	    !broad_walk(istate, 0, ps, 0))
+		return 0;
+	if (!cache) {
+		CALLOC_ARRAY(cache, 1);
+		dir->internal.fastgit = cache;
+		cache->index = istate;
+		cache->listing = !!(fallback->query & FASTGIT_QUERY_LISTING);
+	}
+	fastgit_end_others(dir);
+	if (!cache->load_start)
+		cache->load_start = getnanotime();
+	if (!cache->pages.watch.tree.handle)
+		watch_pages(&cache->pages, istate);
+	if (!cache->pages.watch.tree.handle ||
+	    !fastgit_cache_begin(istate, FASTGIT_LISTINGS, NULL, 0, &cache->view, 0))
+		return 0;
+	cache->begun = 1;
+	trace2_data_intmax("fastgit", NULL, "directory/listings_ticket", 1);
+	load_pages(cache);
+	FREE_AND_NULL(cache->pages.branches);
+	if (!cache->pages.ready)
+		fscache_close_watch(&cache->pages.watch);
+	fill = &cache->view.fill;
+	fill->query = fallback->query;
+	fill->pathspec_items = ps->nr;
+	fill->mode = FASTGIT_DIR_COLD;
+	fill->fallback = FASTGIT_FALLBACK_REBUILD;
+	cache->prefetch = prefetch_directories(istate, ps, fill, dir);
+	dir->internal.fastgit_listing_prefetch = cache->prefetch;
+	cache->hook_ns = 0;
+	dir->internal.fastgit_untracked_ns = 0;
+	cache->walk_start = getnanotime();
+	finish_prepare(cache, cache->walk_start);
+	return 1;
+}
+
 int fastgit_load_directory(struct dir_struct *dir, struct index_state *istate,
 			   const char *path, int len, const struct pathspec *ps,
 			   struct fastgit_fill *fallback)
@@ -2293,22 +2447,22 @@ native:
 			}
 		}
 	} else if (fastgit_rebuild_bypass) {
-		/* ls-files can prepare the observer before the tracked request. */
-		fastgit_clear_directory(dir);
-		/* A listing or a matching glob can visit the entire tree with
-		 * no tracked preload. The daemon cannot lend a view or accept
-		 * one now. Keep this command's monitored opendir results out
-		 * of both the daemon and Git's general-purpose stat cache. */
+		/* Without a valid observation use the same standalone prefetch
+		 * locally. It cannot seed another command or Git's stat cache. */
 		if (ps && !len && !repo_config_values(istate->repo)->apply_sparse_checkout &&
 		    ((fallback->query & FASTGIT_QUERY_LISTING) ||
 		     ((fallback->query & FASTGIT_QUERY_MATCHING) && ps->has_wildcard))) {
+			if (begin_listings(dir, istate, ps, fallback))
+				return 0;
+			fastgit_clear_directory(dir);
 			dir->internal.fastgit_listing_prefetch =
 				prefetch_directories(istate, ps, fallback, dir);
 			if (fallback->prefetch_ns) {
 				fallback->flags |= FASTGIT_FILL_PREPARE;
 				fallback->prepare_ns = fallback->prefetch_ns;
 			}
-		}
+		} else
+			fastgit_clear_directory(dir);
 	}
 	if (fallback->query) {
 		if (fastgit_rebuild_bypass)
@@ -2514,8 +2668,10 @@ void fastgit_store_directory(struct dir_struct *dir)
 		if (error > 0)
 			trace2_data_intmax("fastgit", NULL, "directory/listings_watch_error", error);
 	}
-	if (cache->pages.capture)
+	if (cache->pages.capture || cache->view.kind == FASTGIT_LISTINGS)
 		trace2_data_intmax("fastgit", NULL, "directory/listings_reused", cache->pages.reused);
+	if (cache->view.kind == FASTGIT_LISTINGS)
+		return;
 	if (dir->internal.fastgit_use_untracked) {
 		fill->flags |= FASTGIT_FILL_UNTRACKED;
 		fill->untracked_candidates = dir->internal.fastgit_leaf_candidates;

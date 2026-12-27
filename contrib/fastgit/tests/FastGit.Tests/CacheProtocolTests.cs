@@ -17,7 +17,7 @@ public sealed class CacheProtocolTests
         Common, Path.Combine(GitDir, "index"), kind == CacheKind.Lookup ? Version.Metadata : Version,
         kind, kind switch
         {
-            CacheKind.Seed => [],
+            CacheKind.Seed or CacheKind.Listings => [],
             CacheKind.Lookup => [0, .. "dir/工作树"u8],
             _ => [0xff, 0, .. new byte[30]]
         });
@@ -70,6 +70,7 @@ public sealed class CacheProtocolTests
         Invalid(request with { Version = Version with { Entries = -1 } });
         Invalid(Request(CacheKind.Directory) with { Key = new byte[33] });
         Invalid(Request(CacheKind.Seed) with { Key = [1] });
+        Invalid(Request(CacheKind.Listings) with { Version = Version.Metadata });
         Invalid(Request(CacheKind.Lookup) with { Key = [0] });
         Invalid(Request(CacheKind.Lookup) with { Key = [4, 65] });
         Invalid(Request(CacheKind.Lookup) with { Key = [1, 65, 0, 66] });

@@ -34,6 +34,7 @@ struct cache_reply {
 	int32_t len, dirty_len, hit, refs;
 	uint64_t worktree_volume;
 	unsigned char *recheck;
+	const uint32_t *gate;
 };
 
 /* Same-build diagnostics only. A missing phase is distinct from zero work. */
@@ -63,7 +64,7 @@ typedef int (__cdecl *publish_fn)(const char *, const unsigned char *,
 typedef int (__cdecl *progress_fn)(const char *, const unsigned char *,
 				   const void *, int, int, unsigned char **);
 typedef int (__cdecl *checkpoint_fn)(const char *, const unsigned char *, const void *, int);
-typedef int (__cdecl *refresh_fn)(const char *, const unsigned char *, int, int, unsigned char **);
+typedef int (__cdecl *refresh_fn)(const char *, const unsigned char *, int, unsigned char **);
 typedef void (__cdecl *free_fn)(const void *);
 typedef int (__cdecl *try_index_fn)(void *);
 typedef int (__cdecl *lock_index_fn)(const char *, try_index_fn, void *);
@@ -572,7 +573,7 @@ static void bind_cache(HMODULE module)
 		GetProcAddress(module, "fastgit_cache_free_v1");
 	if (cache_publish && cache_free && index_digest)
 		cache_begin = (begin_fn)(FARVOIDPROC)
-			GetProcAddress(module, "fastgit_cache_begin_v6");
+			GetProcAddress(module, "fastgit_cache_begin_v7");
 }
 
 /* No command dispatch, refresh_index(), worktree diff, or optional lock.
@@ -861,10 +862,15 @@ int fastgit_verify_index(const struct index_state *istate, int fd)
 	return same;
 }
 
+static int bound_index(const struct index_state *istate)
+{
+	return istate && bound == istate && istate->initialized &&
+		!istate->split_index && !istate->sparse_index;
+}
+
 int fastgit_cache_enabled(struct index_state *istate)
 {
-	return !fastgit_rebuild_bypass && istate && bound == istate && istate->initialized &&
-		!istate->split_index && !istate->sparse_index;
+	return !fastgit_rebuild_bypass && bound_index(istate);
 }
 
 static void bypass_rebuild(struct repository *repo, int partial)
@@ -891,9 +897,9 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	int result, ok = 0;
 
 	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct index_version) == 88);
-	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 56);
-	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct cache_reply, recheck) == 48);
-	if (fastgit_rebuild_bypass || !root || key_len > INT_MAX)
+	(void)BUILD_ASSERT_OR_ZERO(sizeof(struct cache_reply) == 64);
+	(void)BUILD_ASSERT_OR_ZERO(offsetof(struct cache_reply, gate) == 56);
+	if ((fastgit_rebuild_bypass && kind != FASTGIT_LISTINGS) || !root || key_len > INT_MAX)
 		goto done;
 	if (fastgit_rebuild_key && fastgit_rebuild_key[0] && kind == FASTGIT_TRACKED &&
 	    (key_len != 32 || memcmp(key, fastgit_rebuild_key, key_len)))
@@ -927,35 +933,27 @@ static int read_view(struct repository *repo, const struct index_version *v,
 	} else if (result == -1 || result == -3) {
 		bypass_rebuild(repo, result == -3);
 	}
-	view->handoff = NULL;
+	view->gate = NULL;
 	view->progress_hints = NULL;
 	view->previous_progress_hints = NULL;
-	view->early_refreshed = NULL;
-	view->refreshed = NULL;
 	view->supplement = result == 4;
-	if (result == 3) {
-		/* Only the triggering reader needs a startup gate. The pointer
-		 * belongs to the client's mapping, never to cache_free(). */
-		if (kind != FASTGIT_TRACKED || !(flags & FASTGIT_ALLOW_HANDOFF) ||
-		    fastgit_rebuild_key)
-			goto done;
-		bypass_rebuild(repo, 0);
-		if (!reply.block || (uintptr_t)reply.block % sizeof(uint32_t) ||
-		    reply.hit || reply.refs || reply.len || reply.dirty_len ||
-		    !memcmp(reply.token, no_ticket, sizeof(no_ticket)))
-			goto done;
-		view->handoff = (const uint32_t *)reply.block;
-		reply.block = NULL;
-	} else if (view->supplement) {
-		/* This reader owns a bitmap, not the mapping. Only a whole-tree
-		 * reader may return its new proofs under the separate nonce. */
+	if (result == 3 || view->supplement) {
+		/* Both triggers and followers can start before the service has
+		 * armed their individual observation. Only the initial bitmap
+		 * belongs to cache_free(), never the mapping. */
 		if (kind != FASTGIT_TRACKED || fastgit_rebuild_key || !command_reader ||
 		    !(flags & FASTGIT_ALLOW_HANDOFF) || !(flags & FASTGIT_ALLOW_PROGRESS) ||
-		    reply.hit != 1 || reply.len <= 0 || reply.dirty_len ||
+		    !reply.gate || (uintptr_t)reply.gate % sizeof(*reply.gate) ||
+		    reply.dirty_len || (reply.hit ?
+			    (!view->supplement || reply.hit != 1 || reply.len <= 0) :
+			    (reply.block || reply.refs || reply.len)) ||
 		    !memcmp(reply.token, no_ticket, sizeof(no_ticket))) {
 			cache_free(reply.block);
 			goto done;
 		}
+		view->gate = reply.gate;
+		if (!view->supplement)
+			bypass_rebuild(repo, 0);
 	} else if (result != 1 && result != 2) {
 		goto done;
 	}
@@ -990,8 +988,9 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	const char *phase = kind == FASTGIT_TRACKED ? "tracked-begin" : "directory-begin";
 	int ok;
 
-	if (!fastgit_cache_enabled(istate) ||
-	    (kind == FASTGIT_TRACKED &&
+	if (!bound_index(istate) ||
+	    (kind == FASTGIT_LISTINGS ? (!command_reader || fastgit_rebuild_key) : fastgit_rebuild_bypass) ||
+	    ((kind == FASTGIT_TRACKED || kind == FASTGIT_LISTINGS) &&
 	     istate->cache_nr != (unsigned int)version.entries))
 		return 0;
 	trace2_region_enter("fastgit", phase, istate->repo);
@@ -1006,29 +1005,26 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 	return 1;
 }
 
-/* Only the coordinator may exchange proofs while its direct workers
- * are running. The service revalidates the original foreground ticket.
- * Keep the Begin bitmap intact for revocation and final publication. */
-static int direct_ticket(const struct fastgit_view *view)
+/* Only the coordinator exchanges proofs. A rebuild transfer is
+ * independent of the normal Begin ticket and cannot enable writes. */
+static int tracked_reader(const struct fastgit_view *view)
 {
 	static const unsigned char no_ticket[16];
 
-	return command_reader && command_client && !fastgit_rebuild_bypass &&
-		!fastgit_rebuild_key && view->kind == FASTGIT_TRACKED && view->hit &&
-		view->fill.mode == FASTGIT_TRACKED_DIRECT && !view->handoff &&
-		!view->supplement && memcmp(view->token, no_ticket, sizeof(no_ticket)) &&
-		version.entries > 0 && view->len == DIV_ROUND_UP((size_t)version.entries, 8);
+	return command_reader && command_client && !fastgit_rebuild_key &&
+		view->kind == FASTGIT_TRACKED && version.entries > 0 &&
+		(!fastgit_rebuild_bypass || view->gate) &&
+		memcmp(view->token, no_ticket, sizeof(no_ticket)) &&
+		(!view->hit || view->len == DIV_ROUND_UP((size_t)version.entries, 8));
 }
 
-int fastgit_cache_checkpoint(struct fastgit_view *view, const void *data, size_t len)
+static int send_checkpoint(const struct fastgit_view *view, const void *data,
+			   size_t len, const char *symbol)
 {
 	int saved_errno = errno, accepted = 0;
 	checkpoint_fn checkpoint;
 
-	if (!direct_ticket(view) || !data || !len || len % 20 || len > 128 * 1024 * 20)
-		return 0;
-	checkpoint = (checkpoint_fn)(FARVOIDPROC)
-		GetProcAddress(command_client, "fastgit_cache_checkpoint_v1");
+	checkpoint = (checkpoint_fn)(FARVOIDPROC)GetProcAddress(command_client, symbol);
 	if (checkpoint) {
 		uint64_t start = getnanotime();
 
@@ -1039,31 +1035,49 @@ int fastgit_cache_checkpoint(struct fastgit_view *view, const void *data, size_t
 	return accepted;
 }
 
-const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view, int early)
+int fastgit_listing_checkpoint(struct fastgit_view *view, const void *data, size_t len)
+{
+	if (!command_reader || !command_client || fastgit_rebuild_key ||
+	    view->kind != FASTGIT_LISTINGS || !data || !len || len > 4 * 1024 * 1024)
+		return 0;
+	return send_checkpoint(view, data, len, "fastgit_listing_checkpoint_v1");
+}
+
+int fastgit_cache_checkpoint(struct fastgit_view *view, const void *data, size_t len)
+{
+	if (!tracked_reader(view) || !data || !len || len % 20 || len > 128 * 1024 * 20 ||
+	    (view->gate && __atomic_load_n(view->gate, __ATOMIC_ACQUIRE) != 1))
+		return 0;
+	return send_checkpoint(view, data, len, "fastgit_cache_checkpoint_v1");
+}
+
+const unsigned char *fastgit_refresh_tracked(const struct fastgit_view *view)
 {
 	int saved_errno = errno;
 	unsigned char *bits = NULL;
-	const unsigned char **target;
 	refresh_fn refresh;
 
-	if (!direct_ticket(view) || (unsigned int)early > 1 || view->refreshed ||
-	    (early && view->early_refreshed))
+	if (!tracked_reader(view))
 		return NULL;
-	target = early ? &view->early_refreshed : &view->refreshed;
 	refresh = (refresh_fn)(FARVOIDPROC)
-		GetProcAddress(command_client, "fastgit_cache_refresh_v2");
+		GetProcAddress(command_client, "fastgit_cache_refresh_v3");
 	if (refresh) {
 		uint64_t start = getnanotime();
-		int ok = refresh(view->root, view->token, version.entries, early, &bits);
+		int ok = refresh(view->root, view->token, version.entries, &bits);
 
 		activity.begin_ns += getnanotime() - start;
-		if (ok == 1)
-			*target = bits;
-		else if (bits)
+		if (ok != 1 && bits) {
 			cache_free(bits);
+			bits = NULL;
+		}
 	}
 	errno = saved_errno;
-	return *target;
+	return bits;
+}
+
+void fastgit_free_refresh(const unsigned char *bits)
+{
+	cache_free(bits);
 }
 
 /* Checkpoints serialize on the progress lock. A worker can still be
@@ -1103,7 +1117,7 @@ int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 	fill->client_ns = getnanotime() - view->client_start;
 	trace2_region_enter("fastgit", phase, NULL);
 	accepted = 0;
-	if ((!fastgit_rebuild_bypass || view->handoff || view->supplement) &&
+	if (view->kind != FASTGIT_LISTINGS && (!fastgit_rebuild_bypass || view->gate) &&
 	    len <= INT_MAX && extra_len <= INT_MAX) {
 		uint64_t start = getnanotime();
 		int result = cache_publish(view->root, view->token, data, len,
@@ -1140,10 +1154,6 @@ void fastgit_cache_release(struct fastgit_view *view)
 		cache_free(view->progress_hints);
 	if (view->previous_progress_hints)
 		cache_free(view->previous_progress_hints);
-	if (view->early_refreshed)
-		cache_free(view->early_refreshed);
-	if (view->refreshed)
-		cache_free(view->refreshed);
 	memset(view, 0, sizeof(*view));
 	errno = saved_errno;
 }

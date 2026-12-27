@@ -230,11 +230,11 @@ public sealed class RebuildReportTests
 			""",
 			"""
 			{"version":"0.5.39","kind":"foreground","command":"diff-files","pathspecItems":3,"pathspecKind":"literal",
-			 "preloadRoute":"direct","trackedHits":0,"trackedLateHits":0}
+			 "preloadRoute":"fscache","trackedHits":0,"trackedLateHits":0}
 			""",
 			"""
 			{"version":"0.5.39","kind":"cache","command":"tracked","elapsedMs":700,"mainThreadCpuMs":8,
-			 "directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":1}
+			 "directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"fscache","trackedHits":2,"trackedLateHits":1}
 			"""
 		];
 		using var doc = Report(lines);
@@ -256,8 +256,8 @@ public sealed class RebuildReportTests
 		Assert.Equal(6, group.GetProperty("samples").GetInt32());
 		Assert.Equal(14, group.GetProperty("trackedHits").GetInt32());
 		Assert.Equal(3, group.GetProperty("trackedReused").GetInt32());
-		Assert.Equal(3, group.GetProperty("trackedLateHits").GetInt32());
-		Assert.Equal(2, group.GetProperty("trackedLateSamples").GetInt32());
+		Assert.Equal(8, group.GetProperty("trackedLateHits").GetInt32());
+		Assert.Equal(3, group.GetProperty("trackedLateSamples").GetInt32());
 		Assert.Equal(10, group.GetProperty("directoryOpenWarnings").GetInt32());
 		Assert.Equal(4, group.GetProperty("directoryWarningSamples").GetInt32());
 		var cpu = group.GetProperty("mainThreadCpu");
@@ -270,7 +270,7 @@ public sealed class RebuildReportTests
 		Assert.Equal(100.125m, warning.GetProperty("maxMs").GetDecimal());
 		var text = ActivityReport.Format(lines, lines.Length, false).Utf8;
 		Assert.DoesNotContain("private", text);
-		Assert.Contains("Late tracked hits 3 (n=2)", text);
+		Assert.Contains("Late tracked hits 8 (n=3)", text);
 		Assert.Contains("Main thread CPU P95", text);
 		Assert.Contains("Directory open warnings 10 in 4 samples", text);
 		Assert.DoesNotContain("Main thread CPU", ActivityReport.Format([lines[0]], 1, false).Utf8);

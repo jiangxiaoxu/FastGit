@@ -150,8 +150,13 @@ public sealed class ForegroundSamplesTests
         var none = Decode(measured with { PreloadRoutes = 2, DirectoryOpenWarnings = 0 }, "status");
         Assert.Equal(0, none.DirectoryOpenWarnings);
         Assert.Null(none.DirectoryWarningMs);
-        Assert.Null(none.TrackedLateHits);
+        Assert.Equal("fscache", none.PreloadRoute);
+        Assert.Equal(0, none.TrackedLateHits);
         Assert.Null(none.PathspecKind);
+        Assert.Equal(5, Decode(measured with { PreloadRoutes = 2, TrackedLateHits = 5 }).TrackedLateHits);
+        Assert.Null(Decode(measured with { PreloadRoutes = 2, TrackedLateHits = 6 }).TrackedLateHits);
+        Assert.Null(Decode(measured with { PreloadRoutes = 0 }).TrackedLateHits);
+        Assert.Null(Decode(measured with { PreloadRoutes = 4 }).TrackedLateHits);
         Assert.Null(Decode(measured with { TrackedHits = -1 }).TrackedLateHits);
         Assert.Null(Decode(measured with { TrackedLateHits = -1 }).TrackedLateHits);
         Assert.Null(Decode(measured with { DirectoryWarningNs = ulong.MaxValue }).DirectoryWarningMs);

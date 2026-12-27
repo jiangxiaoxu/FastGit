@@ -1322,8 +1322,20 @@ unsigned int fscache_invalidated_scopes(const struct fscache_watch *watch)
 	return invalidated;
 }
 
+#define PREFETCH_PUBLISH_SIZE 4096u
+
+static void publish_prefetch(struct fscache_progress *progress, size_t count)
+{
+	/* The batch pointer, list array and completed entries are immutable
+	 * below this watermark until the joining thread accepts the batch. */
+	__atomic_store_n(&progress->ready, count, __ATOMIC_RELEASE);
+	if (progress->event)
+		SetEvent(progress->event);
+}
+
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
-				      const struct fscache_path *paths, size_t nr)
+				      const struct fscache_path *paths, size_t nr,
+				      struct fscache_progress *progress)
 {
 	struct fscache_batch *batch;
 	struct heap_fsentry key;
@@ -1334,6 +1346,10 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 	batch->local.standalone = cache->standalone;
 	mem_pool_init(&batch->local.mem_pool, 0);
 	ALLOC_ARRAY(batch->lists, nr);
+	if (!cache->standalone)
+		progress = NULL;
+	if (progress)
+		progress->batch = batch;
 	for (size_t i = 0; i < nr; i++) {
 		struct fsentry *list;
 		int missing;
@@ -1366,9 +1382,35 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 			list->prefetch_scope = paths[i].scope;
 			list->prefetch_used = 0;
 			batch->lists[batch->count++] = list;
+			if (progress && !(batch->count % PREFETCH_PUBLISH_SIZE))
+				publish_prefetch(progress, batch->count);
 		}
 	}
+	if (progress && batch->count % PREFETCH_PUBLISH_SIZE)
+		publish_prefetch(progress, batch->count);
 	return batch;
+}
+
+/* Check a run of completed directories against the same watch snapshot.
+ * The foreground walk still rechecks its watch before borrowing a list. */
+struct prefetch_filter {
+	LONG stopped;
+	unsigned int scope;
+	enum fscache_validity state;
+};
+
+static int prefetch_current(struct fscache_watch *watch, struct prefetch_filter *filter,
+			    const struct fsentry *list)
+{
+	if (!filter->stopped)
+		return 1;
+	if (filter->scope != list->prefetch_scope) {
+		filter->scope = list->prefetch_scope;
+		filter->state = check_scope(watch, filter->scope, 0, NULL, 0);
+	}
+	return filter->state == FSCACHE_CURRENT ||
+		(filter->state == FSCACHE_BY_PATH &&
+		 fscache_page_disjoint(watch, filter->scope, list->dirent.d_name, list->len));
 }
 
 /* Only the joining thread changes the destination or owns the watch. */
@@ -1376,9 +1418,7 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 			      size_t *attempted)
 {
 	size_t count = batch->count, accepted = 0;
-	LONG stopped = watch_stopped(&cache->watch.tree);
-	enum fscache_validity state = stopped ? FSCACHE_STALE : FSCACHE_CURRENT;
-	unsigned int last = 0;
+	struct prefetch_filter filter = { .stopped = watch_stopped(&cache->watch.tree) };
 
 	*attempted += batch->attempted;
 	cache->prefetch_remaining += count;
@@ -1387,13 +1427,7 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 	for (size_t i = 0; i < count; i++) {
 		struct fsentry *list = batch->lists[i];
 
-		if (stopped && last != list->prefetch_scope) {
-			last = list->prefetch_scope;
-			state = check_scope(&cache->watch, last, 0, NULL, 0);
-		}
-		if (state == FSCACHE_STALE ||
-		    (state == FSCACHE_BY_PATH &&
-		     !fscache_page_disjoint(&cache->watch, last, list->dirent.d_name, list->len)))
+		if (!prefetch_current(&cache->watch, &filter, list))
 			continue;
 		hashmap_add(&cache->prefetched, &list->ent);
 		accepted++;
@@ -2254,8 +2288,46 @@ static DIR *open_list(struct fsentry *list)
 }
 
 #ifdef WITH_FASTGIT
-/* Joining the workers transferred both their pools and their lists.
- * Lend each unopened cursor only for the duration of this callback. */
+/* Lend each unopened cursor only for the duration of this callback. */
+static int visit_listing(struct fsentry *list, char *path,
+			 int (*visit)(DIR *, const char *, size_t, void *), void *data)
+{
+	fscache_DIR stream = { .base_dir.preaddir = fscache_readdir, .pfsentry = list };
+
+	if (list->len + 1u >= MAX_LONG_PATH)
+		return 1;
+	memcpy(path, list->dirent.d_name, list->len);
+	path[list->len] = '/';
+	path[list->len + 1] = 0;
+	return visit(&stream.base_dir, path, list->len + 1, data);
+}
+
+void fscache_visit_prefetch(struct fscache *cache, struct fscache_progress *progress,
+			    int (*visit)(DIR *, const char *, size_t, void *), void *data)
+{
+	char path[MAX_LONG_PATH];
+	size_t ready;
+
+	if (!progress || !fscache_listing_only(cache))
+		return;
+	/* Events may coalesce. Recheck the watch for each published block,
+	 * never reading the worker's mutable count, pool or unfinished lists. */
+	ready = __atomic_load_n(&progress->ready, __ATOMIC_ACQUIRE);
+	while (progress->consumed < ready) {
+		struct prefetch_filter filter = { .stopped = watch_stopped(&cache->watch.tree) };
+		size_t end = progress->consumed +
+			min(ready - progress->consumed, PREFETCH_PUBLISH_SIZE);
+
+		while (progress->consumed < end) {
+			struct fsentry *list = progress->batch->lists[progress->consumed++];
+
+			if (prefetch_current(&cache->watch, &filter, list) &&
+			    !visit_listing(list, path, visit, data))
+				return;
+		}
+	}
+}
+
 void fscache_visit_listings(int (*visit)(DIR *, const char *, size_t, void *), void *data)
 {
 	struct fscache *cache = fscache_getcache();
@@ -2266,17 +2338,9 @@ void fscache_visit_listings(int (*visit)(DIR *, const char *, size_t, void *), v
 		return;
 	list = cache->first_observed;
 	cache->first_observed = cache->last_observed = NULL;
-	for (; list; list = list->u.d.next_observed) {
-		fscache_DIR stream = { .base_dir.preaddir = fscache_readdir, .pfsentry = list };
-
-		if (list->len + 1u >= sizeof(path))
-			continue;
-		memcpy(path, list->dirent.d_name, list->len);
-		path[list->len] = '/';
-		path[list->len + 1] = 0;
-		if (!visit(&stream.base_dir, path, list->len + 1, data))
+	for (; list; list = list->u.d.next_observed)
+		if (!visit_listing(list, path, visit, data))
 			break;
-	}
 }
 
 /* Only an unopened cursor over a complete FSCache listing can describe

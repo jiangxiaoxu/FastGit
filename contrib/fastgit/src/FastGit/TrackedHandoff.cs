@@ -2,9 +2,9 @@ using System.IO.MemoryMappedFiles;
 
 namespace FastGit;
 
-// A one-shot transfer from Git to the service. Either side can arrive
-// first for the trigger. Later readers may only open an existing, armed
-// mapping. The observation ticket always stays in the service.
+// One gate per reader. Only the service can start observation. A progress
+// hint invites a fresh probe, never a hit. After the native workers join,
+// Git can deliver one final frame without waiting on the service.
 internal sealed unsafe class TrackedHandoff : IDisposable
 {
     private const int RecordSize = 20, BytesPerEntry = 128;
@@ -12,7 +12,9 @@ internal sealed unsafe class TrackedHandoff : IDisposable
 
     private struct Header
     {
-        internal int State, Length, Listings;
+        // The first three words are borrowed by native preload workers.
+        internal int State, Progress, Peers;
+        internal int Length, Listings;
     }
 
     private readonly MemoryMappedFile map;
@@ -25,6 +27,8 @@ internal sealed unsafe class TrackedHandoff : IDisposable
     internal nint Gate => (nint)header;
     internal EventWaitHandle? Staged => staged;
     internal bool Ready => Volatile.Read(ref header->State) == Complete;
+    internal bool Observing => Volatile.Read(ref header->State) == Armed;
+    internal bool Waiting => Volatile.Read(ref header->State) == 0;
     internal bool IsSupplement => supplement;
 
     private TrackedHandoff(Guid id, int entries, int capacity, MemoryMappedFile map,
@@ -58,28 +62,39 @@ internal sealed unsafe class TrackedHandoff : IDisposable
     {
         if (id == default || job.Id <= 0 || job.Owner <= 0 || entries <= 0) return null;
         int capacity = (int)Math.Min(CacheProtocol.DataLimit, (long)entries * (listings ? BytesPerEntry : RecordSize));
-        string name = $@"Local\FastGit.preload-v2.{id:N}.{job.Id:X16}.{job.Owner:X8}";
+        string name = $@"Local\FastGit.preload-v3.{id:N}.{job.Id:X16}.{job.Owner:X8}";
         // Directory pages stay behind the owner-exit barrier.
         return Open(id, entries, capacity, name, listings ? null : name + ".staged");
     }
 
     // All contributors wake the same service wait. Each has a private
     // frame bound to the pipe client, worktree, rebuild and request nonce.
-    // Never create the frame on the client, even on a late pipe reply.
+    // Size it by index, since a late join does not know how many entries
+    // are still missing. An immediate preview may only use an armed frame.
     internal static TrackedHandoff? Supplement(string endpoint, Guid id, long job, int pid,
-        int missing, bool client)
+        int entries, bool client)
     {
-        if (id == default || job <= 0 || pid <= 0 || missing <= 0) return null;
-        int capacity = (int)Math.Min(CacheProtocol.DataLimit, (long)missing * RecordSize);
-        string signal = $@"Local\{endpoint}.supplement.{job:X16}";
-        var transfer = Open(id, missing, capacity, $"{signal}.{pid:X8}.{id:N}", signal,
+        if (id == default || job <= 0 || pid <= 0 || entries <= 0) return null;
+        int capacity = (int)Math.Min(CacheProtocol.DataLimit, (long)entries * RecordSize);
+        string signal = $@"Local\{endpoint}.supplement-v2.{job:X16}";
+        var transfer = Open(id, entries, capacity, $"{signal}.{pid:X8}.{id:N}", signal,
             supplement: true, client: client);
-        if (client && transfer != null && Volatile.Read(ref transfer.header->State) != Armed)
+        if (client && transfer != null && !transfer.Observing)
         {
             transfer.Dispose();
             return null;
         }
         return transfer;
+    }
+
+    // An idle-pipe miss may race the server opening the same mapping.
+    // Keep one address throughout, including a late successful Arm.
+    internal static TrackedHandoff? PrepareSupplement(string endpoint, CacheRequest request, long job, int pid)
+    {
+        var frame = Supplement(endpoint, request.Handoff, job, pid, request.Version.Entries, client: false);
+        if (frame == null || frame.Waiting || frame.Observing) return frame;
+        frame.Dispose();
+        return null;
     }
 
     private static TrackedHandoff? Open(Guid id, int entries, int capacity, string name, string? signal,
@@ -93,7 +108,6 @@ internal sealed unsafe class TrackedHandoff : IDisposable
             int size = sizeof(Header) + capacity;
             const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
             map = client ? MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite) :
-                supplement ? MemoryMappedFile.CreateNew(name, size, access) :
                 MemoryMappedFile.CreateOrOpen(name, size, access);
             view = map.CreateViewAccessor(0, size, access);
             if (signal != null)
@@ -113,6 +127,10 @@ internal sealed unsafe class TrackedHandoff : IDisposable
     }
 
     internal bool Arm() => Interlocked.CompareExchange(ref header->State, Armed, 0) == 0;
+
+    internal void Notify() => Interlocked.Increment(ref header->Progress);
+
+    internal void SetPeers(bool present) => Volatile.Write(ref header->Peers, present ? 1 : 0);
 
     internal void Revoke() => Interlocked.Exchange(ref header->State, Consumed);
 

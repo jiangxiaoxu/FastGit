@@ -149,7 +149,11 @@ function Invoke-CheckedListing {
 					if (($Source -ne 'raw' -and !$started.Contains('directory/prefetched')) -or
 						($Source -ne 'local' -and !$started.Contains('directory/listings_available')) -or
 						$started.Contains('directory/listings_reused')) {
-						throw "$Step did not prepare $Source listings before the root rule read"
+						$seen = foreach ($key in 'directory/prefetched', 'directory/listings_available',
+							'directory/listings_reused', 'rebuild_bypass', 'rebuild_transition') {
+							"$key=$([int]$started.Contains($key))"
+						}
+						throw "$Step did not prepare $Source listings before the root rule read. Events seen $($seen -join ' ')"
 					}
 					& $Edit
 				} finally { $lease.Dispose() }
@@ -219,13 +223,17 @@ function Get-FastGitTraceValue([string]$Path, [string]$Key) {
     $value
 }
 
-# The triggering preload may stage its own checks for the worker. It
-# cannot claim a hit, a publication or any work done by that process.
-function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
+# Only a successful refresh during the triggering preload can supply a
+# hit. Its own checkpoints and final frame can cover the same records.
+function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0, [switch]$PassThru) {
     $sid = $null
     $count = 0
     $unexpected = $null
     $tracked = @{}
+    $refreshes = $refreshed = 0
+    $pending = $entries = $batches = $ready = 0L
+    $listings = @{}
+    $pages = $attempted = $prefetched = 0L
     $recheck = @{}
     $literals = @{}
     $budgetKeys = 'scan/requested_workers', 'scan/granted_workers', 'scan/contention'
@@ -236,6 +244,16 @@ function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
         if (!$line.Contains('"fastgit"')) { continue }
         $event = $line | ConvertFrom-Json
         if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit') { continue }
+        if ($pending) {
+            if ($event.key -cne 'tracked/checkpoint_ready' -or [long]$event.value -notin 0, 1) {
+                throw "Missing checkpoint result in $Path. $line"
+            }
+            $entries += $pending
+            $batches++
+            $ready += [long]$event.value
+            $pending = 0L
+            continue
+        }
         # The tracked scan and a private directory prefetch can each
         # request workers. Older builds emit no budget records.
         if (!$budget.Count -and $event.key -ceq 'scan/rebuild_yield' -and [long]$event.value -eq 1) { continue }
@@ -258,10 +276,48 @@ function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
                 ([long]$event.value -lt 512 -or [long]$event.value -gt $candidates))) {
             throw "Invalid directory prefetch plan in $Path. $line"
         }
-        # Monitored prefetch and UNTR checks also run inside a private
-        # walk. Keep daemon hits, subtree restores and publications out.
+        # A listings ticket can lend raw pages, never an exact directory
+        # result. A page may be opened for a check and again for a walk.
+        if ($event.key -ceq 'directory/prefetch_attempted') { $attempted += [long]$event.value }
+        if ($event.key -ceq 'directory/prefetched') { $prefetched += [long]$event.value }
+        if ($event.key -ceq 'directory/listings_checkpoint') {
+            if (!$listings['listings_ticket'] -or !$candidates -or [long]$event.value -lt 0) {
+                throw "Unexpected listing checkpoint in $Path. $line"
+            }
+            $pages += [long]$event.value
+            continue
+        }
+        if ($event.key -ceq 'directory/dirty_bytes') {
+            if ($listings.Count -or [long]$event.value -lt 1 -or [long]$event.value -gt 16MB) {
+                throw "Invalid listing changes in $Path. $line"
+            }
+            $listings['dirty_bytes'] = [long]$event.value
+            continue
+        }
+        # Each source frame can report clean descendants before the
+        # receiver counts the distinct pages available for this walk.
+        if ($event.key -ceq 'directory/listings_clean_descendants' -and $listings['listings_ticket'] -and
+            !$listings.ContainsKey('listings_available') -and [long]$event.value -gt 0) { continue }
+        if ($event.key -cmatch '^directory/(reused|checks|listings_(ticket|available|reused|scopes|changed|scoped_used))$' -or
+            $event.key -cmatch '^directory/(listings_(covered|expired|invalidated|subscopes|rechecked|child_probes|prefetch_retry))$') {
+            $key = $Matches[1]
+            $value = [long]$event.value
+            if ($listings.ContainsKey($key) -or $value -lt 0 -or
+                ($key -ceq 'listings_ticket' -and $value -ne 1) -or
+                ($key -cne 'listings_ticket' -and !$listings['listings_ticket']) -or
+                ($key -cin 'reused', 'checks' -and $value -ne 0)) {
+                throw "Invalid directory borrowing in $Path. $line"
+            }
+            $listings[$key] = $value
+            continue
+        }
+        # ReFS can also prove a tracked lookup from private prefetch.
+        if ($event.key -ceq 'directory/tracked_lookups_reused' -and [long]$event.value -gt 0 -and
+            ($attempted -or $listings['listings_available'])) { continue }
+        # Watch setup may fail before the service issues a ticket.
         if (($event.key -ceq 'directory/fallback' -and $event.value -eq 10) -or
             (($event.key -cmatch '^directory/(hooks_us|prepare_us|prefetched|prefetch_[a-z_]+)$' -or
+              $event.key -cmatch '^directory/listings_(watch_us|watch_error|scope_failures|scope_error)$' -or
               $event.key -cmatch '^directory/(reused_directory_lookups|inline_leaves)$' -or
               $event.key -cmatch '^directory/reopen_(root|walk|times|names|open_us|rules_us)$') -and
              [long]$event.value -ge 0)) { continue }
@@ -280,7 +336,22 @@ function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
             $recheck[$Matches[1]] = [long]$event.value
             continue
         }
-        if ($event.key -cmatch '^tracked/(workers|by_parent|by_name|fscache|hits|checked|handoff|handoff_listings|handoff_listing_bytes|git_us|fastgit_client_us)$') {
+        if ($event.key -cin 'tracked/checkpoint_entries', 'tracked/refresh') {
+            $value = [long]$event.value
+            if (!$tracked['workers'] -or $tracked.ContainsKey('armed')) {
+                throw "Unexpected preload progress in $Path. $line"
+            }
+            if ($event.key -ceq 'tracked/checkpoint_entries') {
+                if ($value -lt 1 -or $value -gt 131072) { throw "Invalid checkpoint in $Path. $line" }
+                $pending = $value
+            } else {
+                $refreshes++
+                if ($value -notin 0, 1 -or $refreshes -gt 8) { throw "Invalid refresh in $Path. $line" }
+                $refreshed += $value
+            }
+            continue
+        }
+        if ($event.key -cmatch '^tracked/(workers|armed|late_hits|by_parent|by_name|fscache|hits|checked|handoff|handoff_listings|handoff_listing_bytes|git_us|fastgit_client_us)$') {
             if ([long]$event.value -lt 0 -or $tracked.ContainsKey($Matches[1])) {
                 throw "Invalid foreground check in $Path. $line"
             }
@@ -294,6 +365,13 @@ function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
         $count++
     }
     if ($budget.Count) { throw "Incomplete scan budget in $Path. $budget" }
+    if ($pending) { throw "Incomplete checkpoint in $Path" }
+    if ($listings.Count -and (!$listings['listings_ticket'] -or
+        !$listings.ContainsKey('reused') -or !$listings.ContainsKey('checks') -or
+        !$listings.ContainsKey('listings_reused') -or ($listings.listings_reused -and !$listings['listings_available']) -or
+        $pages -gt $prefetched -or $prefetched -gt $attempted)) {
+        throw "Invalid listing transfer in $Path. $pages shared, $prefetched read, $attempted attempted. $($listings | ConvertTo-Json -Compress)"
+    }
     if ($unexpected) { throw "Unexpected FastGit data during native fallback in $Path. $unexpected" }
     if ($count -ne 1) { throw "Expected one rebuild bypass in $Path, got $count" }
     if ($LiteralCount -gt 0 -and $literals.Count -ne 2) {
@@ -310,12 +388,20 @@ function Assert-RebuildTrace([string]$Path, [int]$LiteralCount = 0) {
             throw "Invalid directory handoff in $Path. $($tracked | ConvertTo-Json -Compress)"
         }
     }
-    if ($tracked.Count -and ($tracked['hits'] -ne 0 -or !$tracked.ContainsKey('checked') -or
+    if ($tracked.Count -and ($tracked['armed'] -notin 0, 1 -or
+        $tracked.ContainsKey('late_hits') -ne [bool]$refreshes -or
+        $tracked['hits'] -ne [long]$tracked['late_hits'] -or (!$refreshed -and $tracked.hits) -or
+        !$tracked.ContainsKey('checked') -or $entries -gt $tracked.checked -or
         !$tracked.ContainsKey('handoff') -or $tracked.handoff -gt $tracked.checked -or
+        $tracked.handoff -gt 64MB / 20 -or
         ($tracked.ContainsKey('fscache') -and $tracked.fscache -ne $tracked.checked) -or
-        ($tracked.ContainsKey('by_name') -and $tracked.by_name -gt $tracked.checked) -or
-        ($tracked.ContainsKey('by_parent') -and $tracked.by_parent -gt $tracked.checked))) {
+        [long]$tracked['by_name'] + [long]$tracked['by_parent'] -gt $tracked.checked)) {
         throw "Invalid tracked handoff in $Path. $($tracked | ConvertTo-Json -Compress)"
+    }
+    if ($PassThru) {
+        [pscustomobject]@{
+            Sid = $sid; Handoff = [long]$tracked['handoff']; Entries = $entries; Batches = $batches; Ready = $ready
+        }
     }
 }
 
@@ -331,12 +417,13 @@ function Assert-InitialRebuild($Stats, [string]$Trace) {
 
 # Read only after stopping the original daemon so all queued events are on disk.
 function Assert-RebuildPreload($Stats, [string]$Trace, [int]$Entries, [switch]$TrackedOnly) {
-    $reader = [IO.File]::OpenText($Trace)
-    try { $sid = ($reader.ReadLine() | ConvertFrom-Json).sid }
-    finally { $reader.Dispose() }
-    if ($sid -notmatch '-P([0-9a-f]{8})$') { throw "Missing Git PID in $Trace" }
+    $progress = Assert-RebuildTrace $Trace -PassThru
+    if ($progress.Sid -notmatch '-P([0-9a-f]{8})$') { throw "Missing Git PID in $Trace" }
     $foreground = [Convert]::ToInt32($Matches[1], 16)
-    $staged = Get-FastGitTraceValue $Trace 'tracked/handoff'
+    $staged = $progress.Handoff
+    # These fixtures fit a single handoff. A successful final frame
+    # covers all earlier checkpoints, not just the newly added entries.
+    $offered = if ($staged) { $staged } else { $progress.Entries }
     $result = Invoke-Program $Exe @('self', 'logs', '--json') $Stats.root
     $events = [Text.Encoding]::UTF8.GetString($result.Stdout) | ConvertFrom-Json
     $fills = @($events | Where-Object {
@@ -350,22 +437,28 @@ function Assert-RebuildPreload($Stats, [string]$Trace, [int]$Entries, [switch]$T
     if ($fills.Count -ne $expected -or $fills[0].command -ne 'tracked' -or
         $fills[0].clientPid -le 0 -or $fills[0].clientPid -in $foreground, $Stats.pid -or
         $fills[0].trackedHits + $fills[0].trackedChecked -ne $Entries -or
-        $fills[0].trackedHits -gt [long]$staged) {
+        $fills[0].trackedHits -gt $offered) {
         throw "Expected one background preload covering $Entries entries. $($fills | ConvertTo-Json -Compress)"
     }
     $partial = $fills[0].reason -eq 'partial fill'
-    if ($staged) {
+    if ($staged -or $progress.Batches) {
         $job = @($events | Where-Object {
             $_.kind -eq 'rebuild' -and $_.pid -eq $Stats.pid -and
             $_.rebuildId -eq $fills[0].rebuildId -and $_.reason -eq 'completed'
         })
+        # Checkpoints may have been consumed before the owner closed its
+        # gate. The service counts only net additions from each source.
         if ($job.Count -ne 1 -or $job[0].triggerPid -ne $foreground -or
             $job[0].workerPid -ne $fills[0].clientPid -or $job[0].handoffEntries -gt $staged -or
-            $job[0].handoffEntries -lt $fills[0].trackedHits) {
+            $job[0].foregroundOffers -gt $progress.Batches -or $job[0].foregroundBatches -lt $progress.Ready -or
+            $job[0].foregroundBatches -gt $job[0].foregroundOffers -or
+            $job[0].foregroundVerified -lt $progress.Ready -or $job[0].foregroundVerified -gt $progress.Entries -or
+            $job[0].handoffEntries + $job[0].foregroundVerified -gt $offered -or
+            $job[0].handoffEntries + $job[0].foregroundVerified -lt $fills[0].trackedHits) {
             throw "Foreground, service and worker disagree on the handoff. $($job | ConvertTo-Json -Compress)"
         }
     }
-    if ($fills[0].trackedMode -ne 'fscache' -or ($partial -and !$staged) -or
+    if ($fills[0].trackedMode -ne 'fscache' -or ($partial -and !$offered) -or
         (!$partial -and $fills[0].trackedHits)) {
         throw "Unexpected worker preload after staging $staged entries. $($fills[0] | ConvertTo-Json -Compress)"
     }

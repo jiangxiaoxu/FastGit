@@ -14,12 +14,22 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
     private const int Header = 3 * sizeof(int);
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private readonly Dictionary<string, View> views = new(StringComparer.Ordinal);
-    private View? listings;
-    private long clock, history, listedAt;
+    // Each independent RAW1 stream starts at a complete path. Its changes
+    // belong to its own observation, even when another stream has the same
+    // path or was published first by a later reader.
+    private readonly List<Listing> listings = [];
+    private long clock, history, clearedAt, listingBytes, expandedBytes;
+    private int batches;
 
     internal int Count => views.Count;
     internal long Bytes { get; private set; }
     internal bool Contains(string key) => views.ContainsKey(key);
+    internal bool HasListings(Guid ticket)
+    {
+        foreach (var stream in listings)
+            if (stream.Ticket == ticket) return true;
+        return false;
+    }
 
     private sealed class View(byte[] records)
     {
@@ -29,6 +39,7 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
         private int size, levels;
 
         internal bool Clean => dirty.Count == 0;
+        internal int DirtyBytes => size;
 
         // Estimate UTF-16 names, string headers and the set's slots and buckets.
         internal long History => 2L * size + 24L * dirty.Count + 20L * dirty.Capacity;
@@ -74,10 +85,49 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
         {
             if (size == 0) return [];
             byte[] bytes = new byte[size];
+            WriteChanges(bytes);
+            return bytes;
+        }
+
+        internal void WriteChanges(Span<byte> bytes)
+        {
             int offset = 0;
             foreach (string path in dirty)
-                offset += Utf8.GetBytes(path, bytes.AsSpan(offset)) + 1;
-            return bytes;
+            {
+                offset += Utf8.GetBytes(path, bytes[offset..]);
+                bytes[offset++] = 0;
+            }
+        }
+    }
+
+    // Every batch from a ticket covers exactly the same interval. Keep
+    // that ticket's history once and evict the payloads individually.
+    private sealed class Listing(Guid ticket, long started)
+    {
+        internal readonly Guid Ticket = ticket;
+        internal readonly long Started = started;
+        internal readonly View Window = new([]);
+        internal readonly List<(byte[] Data, long Expanded)> Parts = [];
+        internal int Bytes, Count;
+        internal int WireBytes => Bytes - (Parts.Count - 1) * (Header + sizeof(int));
+
+        internal int Write(Span<byte> bytes, bool inline)
+        {
+            int dirty = inline ? Window.DirtyBytes : 0;
+            WriteUInt32LittleEndian(bytes, ListingFormat);
+            WriteInt32LittleEndian(bytes[4..], dirty);
+            WriteInt32LittleEndian(bytes[8..], WireBytes - Header);
+            WriteInt32LittleEndian(bytes[Header..], Count);
+            var cursor = bytes[(Header + sizeof(int))..];
+            foreach (var part in Parts)
+            {
+                // The first path in each batch has a zero prefix.
+                var paths = part.Data.AsSpan(Header + sizeof(int));
+                paths.CopyTo(cursor);
+                cursor = cursor[paths.Length..];
+            }
+            if (inline) Window.WriteChanges(cursor);
+            return WireBytes + dirty;
         }
     }
 
@@ -130,41 +180,150 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
 
     internal byte[]? GetListings(out byte[] dirty)
     {
-        dirty = listings?.Changes() ?? [];
-        return listings?.Data;
+        dirty = [];
+        if (listings.Count == 0) return null;
+        // Return whole streams only. The middle RAW1 word is the length
+        // of the following invalidations in a listing-only reply. Keep
+        // it zero for a single stream using the ordinary Extra field.
+        int bytes = 0, changes = 0, first = listings.Count;
+        while (first > 0)
+        {
+            var frame = listings[first - 1];
+            int size = frame.Window.DirtyBytes;
+            if (bytes != 0 && (size > dirtyLimit - changes ||
+                frame.WireBytes + size > CacheProtocol.DataLimit - bytes - changes)) break;
+            bytes += frame.WireBytes;
+            changes += size;
+            first--;
+        }
+        bool multiple = first + 1 < listings.Count;
+        if (!multiple)
+        {
+            var last = listings[first];
+            dirty = last.Window.Changes();
+            if (last.Parts.Count == 1) return last.Parts[0].Data;
+        }
+        byte[] result = GC.AllocateUninitializedArray<byte>(bytes + (multiple ? changes : 0));
+        var cursor = result.AsSpan();
+        for (int i = first; i < listings.Count; i++)
+            cursor = cursor[listings[i].Write(cursor, multiple)..];
+        return result;
     }
 
-    // One independent snapshot for the worktree. Replacing a query never
-    // consumes these invalidations. A late publisher on another query key
-    // cannot displace a snapshot observed from a newer ticket.
-    internal void PutListings(ReadOnlySpan<byte> pages, IReadOnlyList<PathChange> concurrent, long started)
+    // Measure front-coded paths without keeping a second set of keys
+    // or interpreting Git's directory decisions. Never accept a prefix
+    // of a broken batch.
+    // Git checks paths, names, types and eligibility again on every loan.
+    private static long Measure(ReadOnlySpan<byte> pages)
     {
-        if (!ValidListings(pages) || started <= listedAt ||
-            Bytes - (listings?.Data.Length ?? 0) + Header + pages.Length > ByteLimit) return;
-        // A fresh walk can still skip most leaves through Git's UNTR.
-        if (listings is { Clean: true } &&
-            ReadInt32LittleEndian(pages) < ReadInt32LittleEndian(listings.Data.AsSpan(Header))) return;
+        Span<byte> previous = stackalloc byte[4096];
+        int count = ReadInt32LittleEndian(pages), path = 0;
+        pages = pages[4..];
+        long expanded = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (pages.Length < 4) return 0;
+            int shared = ReadUInt16LittleEndian(pages);
+            pages = pages[2..];
+            int suffix = pages.IndexOf((byte)0);
+            if (shared > path || suffix < 0 || shared + suffix is < 2 or >= 4096) return 0;
+            pages[..suffix].CopyTo(previous[shared..]);
+            path = shared + suffix;
+            if (previous[path - 1] != '/') return 0;
+            expanded += 40 + path + 1; // sizeof(struct directory_page) plus its key
+            if (expanded > ByteLimit) return 0;
+            pages = pages[(suffix + 1)..];
+            while (!pages.IsEmpty && pages[0] != 0)
+            {
+                if (pages[0] is not (1 or 2 or 3)) return 0; // DT_DIR, DT_REG, DT_LNK
+                int name = pages[1..].IndexOf((byte)0);
+                if (name is <= 0 or > 780 || pages.Slice(1, name).IndexOfAny((byte)'/', (byte)'\\', (byte)':') >= 0 ||
+                    System.Text.Ascii.EqualsIgnoreCase(pages.Slice(1, name), ".gitignore"u8)) return 0;
+                pages = pages[(name + 2)..];
+            }
+            if (pages.IsEmpty) return 0;
+            pages = pages[1..];
+        }
+        return pages.IsEmpty ? expanded : 0;
+    }
+
+    internal bool PutListings(ReadOnlySpan<byte> pages, IReadOnlyList<PathChange> concurrent, long started,
+        Guid ticket = default)
+    {
+        if (started <= clearedAt || !ValidListings(pages)) return false;
+        long expanded = Measure(pages);
+        if (expanded == 0) return false;
+        // A complete walk can include the pages it borrowed. Replace only
+        // that baseline. A checkpoint contributes solely new enumerations.
+        Listing? target = null;
+        Listing? replace = null;
+        int duplicate = 0;
+        foreach (var stream in listings)
+        {
+            if (stream.Ticket == ticket)
+            {
+                if (ticket == default)
+                {
+                    if (started <= stream.Started || stream.Window.Clean &&
+                        ReadInt32LittleEndian(pages) < stream.Count) return false;
+                    replace = stream;
+                    break;
+                }
+                if (stream.Started != started) return false;
+                target = stream;
+            }
+            if (ticket == default) continue;
+            for (int i = 0; i < stream.Parts.Count; i++)
+                if (pages.SequenceEqual(stream.Parts[i].Data.AsSpan(Header)))
+                {
+                    if (stream.Window.Clean || stream.Started >= started) return false;
+                    replace = stream;
+                    duplicate = i;
+                    break;
+                }
+        }
+        if (Bytes - listingBytes + Header + pages.Length > ByteLimit) return false;
+        if (target == null)
+        {
+            target = new(ticket, started);
+            if (!target.Window.Invalidate(concurrent, dirtyLimit)) return false;
+            int position = listings.Count;
+            while (position > 0 && listings[position - 1].Started > started) position--;
+            listings.Insert(position, target);
+            history += target.Window.History;
+        }
+        // From its first successful batch on, every later drain updates
+        // this stream through Invalidate, even between two publications.
+        if (replace != null) RemovePart(replace, duplicate);
         byte[] data = GC.AllocateUninitializedArray<byte>(Header + pages.Length);
         WriteUInt32LittleEndian(data, ListingFormat);
         WriteInt32LittleEndian(data.AsSpan(4), 0);
         WriteInt32LittleEndian(data.AsSpan(8), pages.Length);
         pages.CopyTo(data.AsSpan(Header));
-        var next = new View(data);
-        if (!next.Invalidate(concurrent, dirtyLimit)) return;
-        RemoveListings();
-        listings = next;
-        listedAt = started;
+        target.Parts.Add((data, expanded));
+        target.Bytes += data.Length;
+        target.Count += ReadInt32LittleEndian(pages);
+        batches++;
         Bytes += data.Length;
-        history += next.History;
+        listingBytes += data.Length;
+        expandedBytes += expanded;
         Trim();
+        return target.Parts.Count != 0;
     }
 
-    private void RemoveListings()
+    private void RemovePart(Listing stream, int position)
     {
-        if (listings == null) return;
-        Bytes -= listings.Data.Length;
-        history -= listings.History;
-        listings = null;
+        var frame = stream.Parts[position];
+        stream.Parts.RemoveAt(position);
+        stream.Bytes -= frame.Data.Length;
+        stream.Count -= ReadInt32LittleEndian(frame.Data.AsSpan(Header));
+        batches--;
+        Bytes -= frame.Data.Length;
+        listingBytes -= frame.Data.Length;
+        expandedBytes -= frame.Expanded;
+        if (stream.Parts.Count != 0) return;
+        history -= stream.Window.History;
+        listings.Remove(stream);
     }
 
     // Count transitions during the existing walk, not repeated notifications
@@ -172,12 +331,14 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
     internal int Invalidate(IReadOnlyList<PathChange> paths)
     {
         int dirty = 0;
-        if (listings != null)
+        for (int i = listings.Count - 1; i >= 0; i--)
         {
-            long before = listings.History;
-            bool valid = listings.Invalidate(paths, dirtyLimit);
-            history += listings.History - before;
-            if (!valid || history > HistoryLimit) RemoveListings();
+            var stream = listings[i];
+            long before = stream.Window.History;
+            bool valid = stream.Window.Invalidate(paths, dirtyLimit);
+            history += stream.Window.History - before;
+            if (!valid || history > HistoryLimit)
+                while (stream.Parts.Count != 0) RemovePart(stream, stream.Parts.Count - 1);
         }
         foreach (var (key, view) in views)
         {
@@ -211,7 +372,9 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
     private void Trim()
     {
         // Optional pages share the budget but must not evict exact views.
-        if (Bytes > ByteLimit || history > HistoryLimit) RemoveListings();
+        while (listings.Count > 0 && (listingBytes > CacheProtocol.DataLimit || expandedBytes > ByteLimit ||
+            Bytes > ByteLimit || history > HistoryLimit || batches > 512))
+            RemovePart(listings[0], 0);
         while (views.Count > Capacity || Bytes > ByteLimit || history > HistoryLimit)
             Remove(views.MinBy(pair => pair.Value.Used).Key);
     }
@@ -226,10 +389,11 @@ internal sealed class DirectoryCache(int dirtyLimit = CacheProtocol.DirtyLimit)
     internal void Clear()
     {
         views.Clear();
-        listings = null;
-        Bytes = history = 0;
+        listings.Clear();
+        batches = 0;
+        Bytes = history = listingBytes = expandedBytes = 0;
         // A tracked ticket can survive a rules or alias invalidation.
         // Its older directory pages cannot cross that boundary.
-        listedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        clearedAt = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 }

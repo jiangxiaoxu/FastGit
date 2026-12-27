@@ -43,6 +43,7 @@ public sealed class LogCommandTests
 			"""{"kind":"foreground","elapsedMs":499.999,"mainThreadCpuMs":0,"directoryOpenWarnings":0,"directoryWarningMs":0,"trackedLateHits":0,"preloadRoute":"direct"}""",
 			"""{"kind":"foreground","elapsedMs":500,"mainThreadCpuMs":-1,"directoryOpenWarnings":2,"directoryWarningMs":500.001,"trackedHits":2,"trackedLateHits":3,"preloadRoute":"mixed"}""",
 			"""{"kind":"foreground","elapsedMs":600,"mainThreadCpuMs":"private","directoryOpenWarnings":2147483648,"directoryWarningMs":1,"trackedHits":2,"trackedLateHits":1,"preloadRoute":"fscache"}""",
+			"""{"kind":"foreground","trackedHits":2,"trackedLateHits":1,"preloadRoute":"private"}""",
 			"""{"kind":"foreground","elapsedMs":18446744073710,"mainThreadCpuMs":18446744073709.553,"directoryOpenWarnings":1,"directoryWarningMs":18446744073709.553,"trackedHits":2,"trackedLateHits":0}""",
 			"""{"kind":"foreground","mainThreadCpuMs":1,"directoryOpenWarnings":1,"directoryWarningMs":0,"preloadRoute":"direct","trackedHits":1,"trackedLateHits":-1,"pathspecKind":"private/path","warning":"private"}""",
 			"""{"kind":"foreground","elapsedMs":500,"directoryOpenWarnings":1.5,"directoryWarningMs":"private","trackedLateHits":{},"mainThreadCpuMs":false}""",
@@ -52,7 +53,8 @@ public sealed class LogCommandTests
 		[
 			"""{"kind":"foreground","elapsedMs":499.999,"directoryOpenWarnings":0,"preloadRoute":"direct"}""",
 			"""{"kind":"foreground","elapsedMs":500,"directoryOpenWarnings":2,"trackedHits":2,"preloadRoute":"mixed"}""",
-			"""{"kind":"foreground","elapsedMs":600,"trackedHits":2,"preloadRoute":"fscache"}""",
+			"""{"kind":"foreground","elapsedMs":600,"trackedHits":2,"trackedLateHits":1,"preloadRoute":"fscache"}""",
+			"""{"kind":"foreground","trackedHits":2}""",
 			"""{"kind":"foreground","elapsedMs":18446744073710,"directoryOpenWarnings":1,"trackedHits":2}""",
 			"""{"kind":"foreground","directoryOpenWarnings":1,"preloadRoute":"direct","trackedHits":1}""",
 			"""{"kind":"foreground","elapsedMs":500}""",

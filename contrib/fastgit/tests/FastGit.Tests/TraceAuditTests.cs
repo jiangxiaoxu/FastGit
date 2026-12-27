@@ -465,49 +465,134 @@ public sealed class TraceAuditTests
     }
 
     [Fact]
-    public void DirectCheckpointAndRefreshResultsBelongToOnePendingQueue()
+    public void MultipleCheckpointsAndRefreshesBelongToOnePendingQueue()
     {
-        string entries = Data("tracked/checkpoint_entries", 682, 2);
+        string entries = Data("tracked/checkpoint_entries", 1008, 2);
         string ready = Data("tracked/checkpoint_ready", 1, 2);
-        string early = Data("tracked/early_refresh", 1, 2);
-        string final = Data("tracked/final_refresh", 0, 2);
+        string refresh = Data("tracked/refresh", 1, 2);
+        string miss = Data("tracked/refresh", 0, 2);
         TraceAudit Read(int? late, params string[] events)
         {
             int checks = 2048 - (late ?? 0);
             string[] result = late == null ? [] : [Data("tracked/late_hits", late.Value, 2)];
             return TraceAudit.Read([.. Start(), .. Route(0), Region("region_enter", "index", "preload", null),
-                .. events, .. result, Data("tracked/by_name", checks, 2), Data("tracked/hits", 2049 - checks, 2),
+                Data("tracked/workers", 2, 2), .. events, .. result,
+                Data("tracked/by_name", checks, 2), Data("tracked/hits", 2049 - checks, 2),
                 Data("tracked/checked", checks, 2), Region("region_leave", "index", "preload", null), Exit()]);
         }
-        var audit = Read(32, early, entries, ready, final);
+        var audit = Read(32, refresh, entries, ready, refresh, entries, ready, miss);
         Assert.Equal(0, audit.ExitCode);
-        Assert.Equal(682, audit.CheckpointEntries);
-        Assert.Equal(1, audit.CheckpointsReady);
-        Assert.Equal(1, audit.EarlyRefreshes);
-        Assert.Equal(0, audit.FinalRefreshes);
+        Assert.Equal(2016, audit.CheckpointEntries);
+        Assert.Equal(2, audit.CheckpointsReady);
+        Assert.Equal(3, audit.TrackedRefreshAttempts);
+        Assert.Equal(2, audit.TrackedRefreshes);
+        Assert.Null(audit.TrackedArmed);
         Assert.Equal(32, audit.TrackedLateHits);
         Assert.Equal(33, audit.TrackedHits);
         Assert.Equal(2016, audit.TrackedChecked);
-        Assert.Equal(0, Read(0, entries, ready, early).ExitCode);
-        Assert.Equal(0, Read(0, final).ExitCode);
+        Assert.Equal(0, Read(0, entries, ready, refresh).ExitCode);
+        Assert.Equal(0, Read(0, miss).TrackedRefreshes);
+        var legacy = Read(1, Data("tracked/early_refresh", 1, 2), entries, ready,
+            Data("tracked/final_refresh", 0, 2));
+        Assert.Equal(0, legacy.ExitCode);
+        Assert.Equal(2, legacy.TrackedRefreshAttempts);
+        Assert.Equal(1, legacy.TrackedRefreshes);
         var offered = Read(null, entries, Data("tracked/checkpoint_ready", 0, 2));
         Assert.Equal(0, offered.ExitCode);
         Assert.Equal(0, offered.CheckpointsReady);
         Assert.Null(offered.TrackedLateHits);
-        Assert.Null(offered.FinalRefreshes);
-        Assert.Equal(1, Read(1, final).ExitCode);
-        Assert.Equal(1, Read(2000, entries, ready, early).ExitCode);
-        Assert.Equal(1, Read(null, Data("tracked/checkpoint_entries", 683, 2), ready).ExitCode);
+        Assert.Null(offered.TrackedRefreshAttempts);
+        Assert.Null(offered.TrackedRefreshes);
+        Assert.Equal(1, Read(1, miss).ExitCode);
+        Assert.Equal(1, Read(33, entries, ready, entries, ready, refresh).ExitCode);
+        Assert.Equal(1, Read(null, Data("tracked/checkpoint_entries", 0, 2), ready).ExitCode);
+        Assert.Equal(1, Read(null, Data("tracked/checkpoint_entries", 131073, 2), ready).ExitCode);
         Assert.Equal(1, Read(null, entries, Data("tracked/checkpoint_ready", 2, 2)).ExitCode);
-        Assert.Equal(1, Read(0, Data("tracked/early_refresh", 2, 2)).ExitCode);
-        Assert.Equal(2, Read(null, early).ExitCode);
+        Assert.Equal(1, Read(0, Data("tracked/refresh", 2, 2)).ExitCode);
+        Assert.Equal(2, Read(null, refresh).ExitCode);
         Assert.Equal(2, Read(0, entries, ready).ExitCode);
-        Assert.Equal(2, Read(0, final, early).ExitCode);
-        Assert.Equal(2, Read(0, final, entries, ready).ExitCode);
-        Assert.Equal(2, Read(0, early, early).ExitCode);
-        Assert.Equal(2, Read(null, entries, ready, entries, ready).ExitCode);
+        Assert.Equal(2, Read(null, Data("tracked/workers", 2, 2)).ExitCode);
         Assert.Equal(2, Read(null, entries, Data("other", 1, 2), ready).ExitCode);
         Assert.Equal(2, Read(null, entries, Data("tracked/checkpoint_ready", 1, 2, repo: 2)).ExitCode);
+    }
+
+    [Fact]
+    public void FsCacheProgressUsesOnlyPendingSlotsEvenWithExtraPhysicalChecks()
+    {
+        TraceAudit Read(int late) => TraceAudit.Read([
+            .. Start(), .. Route(1), Region("region_enter", "index", "preload", null),
+            Data("tracked/workers", 2, 2), Data("tracked/checkpoint_entries", 2000, 2),
+            Data("tracked/checkpoint_ready", 1, 2), Data("tracked/refresh", 1, 2),
+            Data("tracked/fscache", 2048, 2), Data("tracked/late_hits", late, 2),
+            Data("tracked/hits", 50, 2), Data("tracked/checked", 2048, 2),
+            Region("region_leave", "index", "preload", null), Exit()
+        ]);
+        Assert.Equal(0, Read(48).ExitCode);
+        Assert.Equal(1, Read(49).ExitCode);
+    }
+
+    [Fact]
+    public void SmallDirectRemaindersCanFinishInlineUnderTheirOwnGate()
+    {
+        string armed = Data("tracked/armed", 1);
+        TraceAudit Read(params string[] data) => TraceAudit.Read([
+            .. Start(), Data("rebuild_partial", 1), .. data, Data("tracked/hits", 1022),
+            Data("tracked/checked", 2), Data("tracked/supplement", 1), Exit()
+        ]);
+        Assert.Equal(1, Read(armed).TrackedArmed);
+        Assert.Equal(0, Read(armed, Data("tracked/by_name", 2)).ExitCode);
+        Assert.Equal(2, Read(armed, armed).ExitCode);
+        Assert.Equal(2, Read(Data("tracked/armed", 1, repo: 2)).ExitCode);
+        Assert.Equal(2, Read(Data("tracked/armed", 1, thread: "other")).ExitCode);
+        string[] owner = [.. Start(), Region("region_enter", "fastgit", "tracked-begin"),
+            Region("region_leave", "fastgit", "tracked-begin"), armed,
+            Data("tracked/hits", 0), Data("tracked/checked", 2)];
+        string handoff = Data("tracked/handoff", 2);
+        Assert.Equal(0, TraceAudit.Read([.. owner, handoff, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. owner, Exit()]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. owner, handoff, Data("other", 1, 2), Exit()]).ExitCode);
+    }
+
+    [Fact]
+    public void RebuildingPreloadsCanUseProgressWithoutADynamicRoute()
+    {
+        string workers = Data("tracked/workers", 2, 2);
+        string armed = Data("tracked/armed", 1, 2);
+        string refresh = Data("tracked/refresh", 1, 2);
+        string late = Data("tracked/late_hits", 3, 2);
+        string fs = Data("tracked/fscache", 7, 2);
+        string byName = Data("tracked/by_name", 5, 2);
+        TraceAudit Read(params string[] data) => TraceAudit.Read([
+            .. Start(), Data("rebuild_partial", 1), Region("region_enter", "index", "preload", null),
+            .. data, Data("tracked/hits", 3, 2), Data("tracked/checked", 7, 2),
+            Data("tracked/supplement", 4, 2), Region("region_leave", "index", "preload", null), Exit()
+        ]);
+        var audit = Read(workers, Data("tracked/checkpoint_entries", 4, 2), Data("tracked/checkpoint_ready", 1, 2),
+            refresh, armed, fs, late, byName);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(1, audit.TrackedArmed);
+        Assert.Equal(1, audit.TrackedRefreshes);
+        Assert.Equal(0, audit.PreloadRoutes);
+        Assert.Equal(3, audit.TrackedLateHits);
+        Assert.Equal(3, audit.TrackedHits);
+        Assert.Equal(7, audit.TrackedChecked);
+        Assert.Equal(4, audit.CheckpointEntries);
+        Assert.Equal(4, audit.SupplementEntries);
+        Assert.Equal(0, Read(workers, refresh, armed, late, byName).ExitCode);
+        Assert.Equal(0, Read(workers, refresh, armed, fs, late).ExitCode);
+        Assert.Equal(0, Read(workers, armed, fs, byName).ExitCode);
+        Assert.Equal(0, Read([.. Budget(2, 1), workers, armed, fs]).ExitCode);
+        Assert.Equal(1, Read([.. Budget(1, 1), workers, armed, fs]).ExitCode);
+        Assert.Equal(0, Read(workers, Data("tracked/armed", 0, 2), fs).TrackedArmed);
+        Assert.Equal(1, Read(workers, Data("tracked/armed", 2, 2), fs).ExitCode);
+        Assert.Equal(1, Read(workers, armed, fs, Data("tracked/by_name", 8, 2)).ExitCode);
+        Assert.Equal(2, Read(workers, armed, fs, late).ExitCode);
+        Assert.Equal(2, Read(workers, refresh, armed, fs).ExitCode);
+        Assert.Equal(2, Read(workers, armed, refresh, fs, late).ExitCode);
+        Assert.Equal(2, Read(workers, armed, armed, fs).ExitCode);
+        Assert.Equal(2, Read(refresh, armed, fs, late).ExitCode);
+        Assert.Equal(2, Read(workers, Data("tracked/refresh", 1, 2, repo: 2), armed, fs, late).ExitCode);
+        Assert.Equal(2, Read(workers, Data("tracked/refresh", 1, 2, thread: "other"), armed, fs, late).ExitCode);
     }
 
     [Fact]
@@ -630,6 +715,39 @@ public sealed class TraceAuditTests
             Data("directory/prefetch_workers", workers, 3),
             Region("region_leave", "fastgit", "directory-prefetch", nesting: 2)
         ];
+    }
+
+    [Fact]
+    public void ListingCheckpointsUseTheirOwnPrefetchAndNeverRestoreASubtree()
+    {
+        string ticket = Data("directory/listings_ticket", 1, 2, repo: null);
+        string checkpoint = Data("directory/listings_checkpoint", 100, 3, repo: null);
+        string[] pass = Prefetch(4096);
+        TraceAudit Read(string marker, int reused, params string[] batches) => TraceAudit.Read([
+            .. Start(), Data("rebuild_bypass", 1), Region("region_enter"), marker,
+            .. pass[..^2], .. batches, .. pass[^2..], Data("directory/prefetch_attempted", 300, 2),
+            Data("directory/prefetched", 200, 2),
+            Data("directory/reused", reused, 2, repo: null), Data("directory/checks", 0, 2, repo: null),
+            Data("directory/listings_reused", 0, 2, repo: null), Region("region_leave"), Exit()
+        ]);
+        var audit = Read(ticket, 0, checkpoint, checkpoint);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(1, audit.ListingTickets);
+        Assert.Equal(200, audit.CheckpointListings);
+        Assert.Equal(0, audit.DirectoryReused);
+        Assert.Null(Read(ticket, 0).CheckpointListings);
+        Assert.Equal(0, Read(ticket, 0, Data("directory/listings_checkpoint", 0, 3, repo: null)).CheckpointListings);
+        Assert.Equal(1, Read(ticket, 0, checkpoint, checkpoint, checkpoint).ExitCode);
+        Assert.Equal(1, Read(ticket, 1, checkpoint).ExitCode);
+        Assert.Equal(1, Read(Data("directory/listings_ticket", 2, 2, repo: null), 0).ExitCode);
+        Assert.Equal(2, Read(Data("other", 1), 0, checkpoint).ExitCode);
+        Assert.Equal(2, Read(ticket, 0, ticket, checkpoint).ExitCode);
+        Assert.Equal(2, Read(ticket, 0, Data("directory/listings_checkpoint", 1, 3)).ExitCode);
+        Assert.Equal(2, Read(ticket, 0, Data("directory/listings_checkpoint", 1, 2, repo: null)).ExitCode);
+        Assert.Equal(2, Read(ticket, 0, Data("directory/listings_checkpoint", 1, 3, repo: null, thread: "other")).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. Start(), Data("rebuild_bypass", 1), Region("region_enter"),
+            ticket, Data("directory/reused", 0, 2, repo: null), Data("directory/checks", 0, 2, repo: null),
+            Region("region_leave"), Exit()]).ExitCode);
     }
 
     [Fact]

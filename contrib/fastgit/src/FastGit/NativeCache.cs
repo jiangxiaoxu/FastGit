@@ -91,6 +91,23 @@ internal static unsafe partial class NativeClient
     private static bool receivedTicket;
     private static ForegroundSamples.Tag activityTag;
     private static TrackedHandoff? handoff;
+    private static PendingReader? pendingJoin;
+
+    // A direct scan can offer new file proofs on its own. A cold FSCache
+    // peer only consumes results. Advertise its presence once in flight,
+    // then leave the pipe free until a verified batch becomes available.
+    private sealed class PendingReader(CacheRequest request, string endpoint, ForegroundSamples.Tag job, bool fsCache)
+    {
+        private bool attempted;
+
+        internal byte[]? Borrow(string root, Guid token, int entries)
+        {
+            if (request.Handoff != token || request.Root != root || request.Version.Entries != entries ||
+                fsCache && attempted && !Service.Rebuild.HasProgress(endpoint)) return null;
+            attempted = true;
+            return Service.BorrowTracked(request, endpoint, job)?.Data;
+        }
+    }
 
     // Called once at Git's normal exit, only for sampled or slow commands.
     // No pipe, file, JSON serialization or quota lock on this path.
@@ -107,12 +124,23 @@ internal static unsafe partial class NativeClient
         finally { activityName = null; }
     }
 
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v6")]
+    // The gate is borrowed until the final publication. Its address never
+    // aliases a bitmap or the separate, caller-owned recheck allocation.
+    private static int Attach(TrackedHandoff transfer, Span<byte> output, ulong volume)
+    {
+        handoff = transfer;
+        transfer.Id.TryWriteBytes(output);
+        WriteUInt64LittleEndian(output[40..], volume);
+        WriteUInt64LittleEndian(output[56..], (ulong)transfer.Gate);
+        return transfer.IsSupplement ? 4 : 3;
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_begin_v7")]
     public static int CacheBegin(byte* worktree, byte* gitDir, byte* commonDir,
         byte* index, byte* version, int kind, byte* key, int keyLength, byte* reply)
     {
         if (reply == null) return 0;
-        var output = new Span<byte>(reply, 56);
+        var output = new Span<byte>(reply, 64);
         output.Clear();
         byte* block = null;
         try
@@ -123,12 +151,15 @@ internal static unsafe partial class NativeClient
             string root = CacheRoot(worktree);
             string DirectoryPath(byte* path) => Path.TrimEndingDirectorySeparator(
                 Path.GetFullPath(Argument(path), root));
-            bool offer = (kind & 0xffff) == (0x600 | (int)CacheKind.Tracked) &&
+            // FASTGIT_LOCAL_FSCACHE describes the current preload, not
+            // the helper's eventual plan or any shared stat key.
+            const int localFsCache = 0x800;
+            bool offer = (kind & (0xffff ^ localFsCache)) == (0x600 | (int)CacheKind.Tracked) &&
                 !receivedTicket && handoff == null;
             var request = new CacheRequest(root, DirectoryPath(gitDir),
                 DirectoryPath(commonDir), Path.GetFullPath(Argument(index), root),
                 CacheProtocol.ReadVersion(new(version, CacheProtocol.VersionSize)),
-                (CacheKind)(kind & 0xf8ff), new ReadOnlySpan<byte>(key, keyLength).ToArray())
+                (CacheKind)(kind & 0xf0ff), new ReadOnlySpan<byte>(key, keyLength).ToArray())
                 { Command = kind >> 16, Handoff = offer ? Guid.NewGuid() : default };
             rebuildWorker = (kind & 0x100) != 0;
             (string Name, ulong Volume) endpoint = default;
@@ -161,18 +192,22 @@ internal static unsafe partial class NativeClient
                     WriteUInt64LittleEndian(output[48..], (ulong)block);
                 }
                 activityTag = receivedTicket ? cache.Job with { Phase = ForegroundSamples.Phase.Transition } : cache.Job;
-                // Only the trigger can start before the watch is armed.
-                // Its gate is borrowed until CachePublish, never a hit
-                // or a buffer to free.
-                if (offer && activityTag.Phase == ForegroundSamples.Phase.Trigger &&
-                    activityTag.Owner == Environment.ProcessId && request.Version.Id.Volume == endpoint.Volume &&
-                    TrackedHandoff.Open(request, activityTag) is { } transfer)
+                if (offer && request.Version.Id.Volume == endpoint.Volume)
                 {
-                    handoff = transfer;
-                    transfer.Id.TryWriteBytes(output);
-                    WriteUInt64LittleEndian(output[16..], (ulong)transfer.Gate);
-                    WriteUInt64LittleEndian(output[40..], endpoint.Volume);
-                    return 3;
+                    int pid = Environment.ProcessId;
+                    if (activityTag.Phase == ForegroundSamples.Phase.Trigger && activityTag.Owner == pid &&
+                        TrackedHandoff.Open(request, activityTag) is { } owner)
+                        return Attach(owner, output, endpoint.Volume);
+                    // A peer may arrive before the daemon can accept a
+                    // connection. Its workers start normally. Only work
+                    // after a later successful Arm can be contributed.
+                    if (activityTag.Phase == ForegroundSamples.Phase.Bypass && activityTag.Owner != pid &&
+                        TrackedHandoff.CanSupplement(request) &&
+                        TrackedHandoff.PrepareSupplement(endpoint.Name, request, activityTag.Id, pid) is { } reader)
+                    {
+                        pendingJoin = new(request, endpoint.Name, activityTag, (kind & localFsCache) != 0);
+                        return Attach(reader, output, endpoint.Volume);
+                    }
                 }
                 return receivedTicket ? -3 : -1;
             }
@@ -196,24 +231,16 @@ internal static unsafe partial class NativeClient
             WriteInt32LittleEndian(output[32..], cache.Hit ? 1 : 0);
             WriteInt32LittleEndian(output[36..], cache.Refs ? 1 : 0);
             WriteUInt64LittleEndian(output[40..], endpoint.Volume);
-            receivedTicket = true;
+            if (request.Kind != CacheKind.Listings) receivedTicket = true;
             if (cache.Sample) activityTag = cache.Job;
             // A later reader gets the ordinary read-only preview. Only
             // a mapping already armed for this exact request allows Git
             // to return independent positive checks of the missing bits.
             if (offer && cache.Hit && cache.Token == default && cache.Job.Phase == ForegroundSamples.Phase.Bypass &&
-                request.Version.Id.Volume == endpoint.Volume && TrackedHandoff.CanSupplement(request))
-            {
-                int missing = request.Version.Entries;
-                foreach (byte bits in cache.Data) missing -= System.Numerics.BitOperations.PopCount(bits);
-                if (TrackedHandoff.Supplement(endpoint.Name, request.Handoff, cache.Job.Id,
-                    Environment.ProcessId, missing, client: true) is { } contribution)
-                {
-                    handoff = contribution;
-                    contribution.Id.TryWriteBytes(output);
-                    return 4;
-                }
-            }
+                request.Version.Id.Volume == endpoint.Volume && TrackedHandoff.CanSupplement(request) &&
+                TrackedHandoff.Supplement(endpoint.Name, request.Handoff, cache.Job.Id,
+                    Environment.ProcessId, request.Version.Entries, client: true) is { } contribution)
+                return Attach(contribution, output, endpoint.Volume);
             return cache.Sample ? 2 : 1;
         }
         catch (Exception)
@@ -224,38 +251,64 @@ internal static unsafe partial class NativeClient
         }
     }
 
-    // The foreground reader keeps its original publication ticket.
+    // An MMF nonce resolves only to this pipe client's observation.
+    // Ordinary fills retain their original publication ticket.
     [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_checkpoint_v1")]
     public static int CacheCheckpoint(byte* worktree, byte* token, byte* data, int length)
     {
         try
         {
-            if (rebuildWorker || !receivedTicket || handoff != null || worktree == null || token == null ||
+            if (rebuildWorker || worktree == null || token == null ||
                 data == null || length is <= 0 or > CacheProtocol.CheckpointLimit || length % 20 != 0) return 0;
             Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
-            if (ticket == default) return 0;
+            if (ticket == default || (handoff is { } frame ?
+                ticket != frame.Id || !frame.Observing : !receivedTicket)) return 0;
             using var body = new BorrowedBuffer(data, length);
             return Service.Checkpoint(CacheRoot(worktree), ticket, body.Memory) ? 1 : 0;
         }
         catch (Exception) { return 0; }
     }
 
-    // A concurrent publication can benefit the unfinished part of a
-    // foreground scan. No new ticket, fill or handoff is issued here.
-    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_refresh_v2")]
-    public static int CacheRefresh(byte* worktree, byte* token, int entries, int early, byte** bitmap)
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_listing_checkpoint_v1")]
+    public static int ListingCheckpoint(byte* worktree, byte* token, byte* data, int length)
+    {
+        try
+        {
+            if (rebuildWorker || worktree == null || token == null || data == null ||
+                length is <= sizeof(int) or > CacheProtocol.ListingCheckpointLimit) return 0;
+            Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
+            if (ticket == default) return 0;
+            using var body = new BorrowedBuffer(data, length);
+            return Service.ListingCheckpoint(CacheRoot(worktree), ticket, body.Memory) ? 1 : 0;
+        }
+        catch (Exception) { return 0; }
+    }
+
+    // A late join can open a still-pending gate only once. All subsequent
+    // probes refresh that exact observation, never start another window.
+    [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_refresh_v3")]
+    public static int CacheRefresh(byte* worktree, byte* token, int entries, byte** bitmap)
     {
         if (bitmap == null) return 0;
         *bitmap = null;
         byte* block = null;
         try
         {
-            if (rebuildWorker || !receivedTicket || handoff != null || worktree == null || token == null ||
-                (uint)early > 1 || CacheProtocol.HintBitmapSize(entries) == 0) return 0;
+            if (rebuildWorker || worktree == null || token == null || CacheProtocol.HintBitmapSize(entries) == 0)
+                return 0;
             Guid ticket = new(new ReadOnlySpan<byte>(token, 16));
-            if (ticket == default) return 0;
-            var reply = Service.RefreshTracked(CacheRoot(worktree), ticket, entries, early == 1);
-            if (reply == null || reply.Length == 0 || !CacheProtocol.ValidHintBitmap(reply, entries)) return 0;
+            var frame = handoff;
+            if (ticket == default || (frame != null ? ticket != frame.Id : !receivedTicket)) return 0;
+            string root = CacheRoot(worktree);
+            byte[]? reply;
+            if (frame is { Waiting: true })
+                reply = pendingJoin?.Borrow(root, ticket, entries);
+            else
+            {
+                if (frame is { Observing: false }) return 0;
+                reply = Service.RefreshTracked(root, ticket, entries);
+            }
+            if (frame is { Observing: false } || reply is not { Length: > 0 }) return 0;
             block = (byte*)NativeMemory.Alloc((nuint)reply.Length);
             reply.CopyTo(new Span<byte>(block, reply.Length));
             *bitmap = block;
@@ -268,8 +321,7 @@ internal static unsafe partial class NativeClient
         }
     }
 
-    // Only the worker can send intermediate records. A scheduling hint
-    // is independent of the original view and has its own native lifetime.
+    // Only the private helper receives worker scheduling hints.
     [UnmanagedCallersOnly(EntryPoint = "fastgit_cache_progress_v1")]
     public static int CacheProgress(byte* worktree, byte* token, byte* data, int length,
         int entries, byte** hints)
@@ -312,6 +364,7 @@ internal static unsafe partial class NativeClient
             if (handoff is { } transfer && ticket == transfer.Id)
             {
                 handoff = null;
+                pendingJoin = null;
                 // Only this mapping can carry raw directory pages here.
                 // Ordinary publications still use the smaller rule limit.
                 var pages = extra == null || (uint)extraLength > CacheProtocol.DataLimit

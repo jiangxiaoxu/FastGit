@@ -247,9 +247,9 @@ try {
 {"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":3000,"directoryPrefetchMs":2000,"indexEntries":5,"preloadLstat":2,"preloadMs":0,"preloadRoute":"direct","limitedScans":2}
 {"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":4999.999,"indexEntries":5,"preloadLstat":3,"preloadMs":10000.001,"preloadRoute":"fscache","limitedScans":3}
 {"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":10000.001,"preloadMs":10000,"preloadRoute":"mixed"}
-{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":10000.002,"indexEntries":0,"preloadLstat":1,"preloadMs":"1","preloadRoute":"private","limitedScans":1.5}
+{"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":10000,"directoryWalkMs":10000.002,"indexEntries":0,"preloadLstat":1,"preloadMs":"1","preloadRoute":"private","limitedScans":1.5,"trackedHits":1,"trackedLateHits":1}
 {"version":"0.5.35","kind":"foreground","command":"status","elapsedMs":9999.999,"directoryWalkMs":5000,"indexEntries":2,"preloadLstat":1,"preloadMs":-1,"preloadRoute":"DIRECT","limitedScans":-1}
-{"version":"0.5.35","kind":"foreground","command":"diff","preloadMs":0,"limitedScans":0}
+{"version":"0.5.35","kind":"foreground","command":"diff","preloadMs":0,"limitedScans":0,"trackedHits":1,"trackedLateHits":1}
 '@ | Set-Content -LiteralPath $raw
 	$json = & $measure -Path $raw -SlowMs 5
 	$old, $g = ($json | ConvertFrom-Json).groups
@@ -262,6 +262,7 @@ try {
 		throw 'Unexpected long foreground sample counts or overlap.'
 	}
 	if ($json -match 'private' -or $missing.preload.timed -or $null -ne $missing.limitedScans -or
+		$null -ne $missing.trackedLateHits -or $null -ne $s.trackedLateHits -or
 		$s.preload.timed -ne 2 -or $s.preload.medianMs -ne 5000 -or $s.preload.p95Ms -ne 10000 -or
 		$s.preload.maxMs -ne 10000 -or $s.limitedScans -ne 5 -or
 		$s.directRoutes -ne 1 -or $s.fsCacheRoutes -ne 1 -or $s.mixedRoutes -ne 1) {
@@ -278,8 +279,8 @@ try {
 {"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":499.999,"mainThreadCpuMs":8,"directoryOpenWarnings":4,"directoryWarningMs":500,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":3}
 {"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":20000000000000,"mainThreadCpuMs":18446744073710,"directoryOpenWarnings":3,"directoryWarningMs":18446744073710,"preloadRoute":"fscache","trackedHits":5,"trackedLateHits":5}
 {"version":"0.5.39","kind":"foreground","command":"status","elapsedMs":"private","mainThreadCpuMs":4,"directoryOpenWarnings":2147483648,"directoryWarningMs":2,"trackedLateHits":true}
-{"version":"0.5.39","kind":"foreground","command":"diff-files","pathspecItems":3,"pathspecKind":"literal","preloadRoute":"direct","trackedHits":0,"trackedLateHits":0}
-{"version":"0.5.39","kind":"cache","command":"tracked","elapsedMs":700,"mainThreadCpuMs":8,"directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"direct","trackedHits":2,"trackedLateHits":1,"pid":7,"generation":10}
+{"version":"0.5.39","kind":"foreground","command":"diff-files","pathspecItems":3,"pathspecKind":"literal","preloadRoute":"fscache","trackedHits":0,"trackedLateHits":0}
+{"version":"0.5.39","kind":"cache","command":"tracked","elapsedMs":700,"mainThreadCpuMs":8,"directoryOpenWarnings":1,"directoryWarningMs":1,"preloadRoute":"fscache","trackedHits":2,"trackedLateHits":1,"pid":7,"generation":10}
 {"version":"0.5.39","kind":"gap","command":"watch","pid":7,"generation":10,"deleteStage":"index named"}
 {"version":"0.5.39","kind":"usn","command":"watch","reason":"requesting"}
 {"version":"0.5.39","kind":"usn","command":"watch","reason":"ready","sampleDrops":9,"generation":99}
@@ -309,7 +310,7 @@ try {
 		throw 'Unexpected missing observations or extra directory query.'
 	}
 	if ($s.samples -ne 6 -or $s.trackedHits -ne 14 -or $s.trackedReused -ne 3 -or
-		$s.trackedLateHits -ne 3 -or $s.trackedLateSamples -ne 2 -or
+		$s.trackedLateHits -ne 8 -or $s.trackedLateSamples -ne 3 -or
 		$s.directoryOpenWarnings -ne 10 -or $s.directoryWarningSamples -ne 4 -or
 		$s.mainThreadCpu.timed -ne 2 -or $s.mainThreadCpu.medianMs -ne 250.001 -or $s.mainThreadCpu.p95Ms -ne 500.002 -or
 		$s.directoryWarning.timed -ne 2 -or $s.directoryWarning.medianMs -ne 50.0625 -or $s.directoryWarning.maxMs -ne 100.125) {

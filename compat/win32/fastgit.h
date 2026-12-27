@@ -21,13 +21,15 @@ enum fastgit_cache_kind {
 	FASTGIT_TRACKED = 1,
 	FASTGIT_DIRECTORY,
 	FASTGIT_SEED,
-	FASTGIT_LOOKUP
+	FASTGIT_LOOKUP,
+	FASTGIT_LISTINGS
 };
 
 /* Optional foreground preload capabilities in NativeCache.cs. */
 enum fastgit_begin_flags {
 	FASTGIT_ALLOW_PROGRESS = 0x200,
-	FASTGIT_ALLOW_HANDOFF = 0x400
+	FASTGIT_ALLOW_HANDOFF = 0x400,
+	FASTGIT_LOCAL_FSCACHE = 0x800
 };
 
 /* Same-build publish diagnostics only. Keep in sync with FillTiming in
@@ -126,21 +128,20 @@ struct fastgit_view {
 	const unsigned char *data;
 	/* Worker scheduling only. Never merge this with the Begin bitmap. */
 	const unsigned char *progress_hints, *previous_progress_hints;
-	/* Keep both foreground probes live until every reader has joined. */
-	const unsigned char *early_refreshed, *refreshed;
 	size_t len;
 	const char *dirty;
 	size_t dirty_len;
 	enum fastgit_cache_kind kind;
 	int hit;
 	int refs;
-	/* A preview with an independent, already armed stats-only transfer. */
+	/* A stats-only contributor can join before its watch is armed. */
 	int supplement;
 	uint64_t volume;
 	unsigned char token[16];
 	const char *root;
-	/* Borrowed from the client until publication. Never a cache hit. */
-	const uint32_t *handoff;
+	/* Borrowed until publication. Only the first word gates capture.
+	 * Generation and peer presence are advisory, never cache hits. */
+	const uint32_t *gate;
 	/* Local monotonic durations only. No shared epoch with the daemon. */
 	uint64_t client_start;
 	struct fastgit_fill fill;
@@ -161,8 +162,10 @@ int fastgit_cache_begin(struct index_state *istate, enum fastgit_cache_kind kind
 int fastgit_cache_publish(struct fastgit_view *view, const void *data,
 			  size_t len, const void *extra, size_t extra_len);
 int fastgit_rebuild_progress(struct fastgit_view *view, const void *data, size_t len);
+int fastgit_listing_checkpoint(struct fastgit_view *view, const void *data, size_t len);
 int fastgit_cache_checkpoint(struct fastgit_view *view, const void *data, size_t len);
-const unsigned char *fastgit_refresh_tracked(struct fastgit_view *view, int early);
+const unsigned char *fastgit_refresh_tracked(const struct fastgit_view *view);
+void fastgit_free_refresh(const unsigned char *bits);
 void fastgit_cache_release(struct fastgit_view *view);
 void fastgit_seed_index(struct index_state *istate);
 int fastgit_lookup_index(struct repository *repo, const char *name,

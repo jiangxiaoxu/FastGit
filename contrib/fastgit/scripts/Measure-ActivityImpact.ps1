@@ -545,7 +545,7 @@ try {
 			foreach ($field in $foregroundCounts) { $sample[$field] = Get-ActivityCounter $e[$field] }
 			if ($sample.limitedScans -eq 0) { $sample.limitedScans = $null }
 			if ($null -eq $sample.elapsedMs -or $sample.preloadMs -gt $sample.elapsedMs) { $sample.preloadMs = $null }
-			if ($sample.preloadRoute -notin 'direct','mixed' -or $null -eq $sample.trackedHits -or
+			if ($null -eq $sample.preloadRoute -or $null -eq $sample.trackedHits -or
 				$sample.trackedLateHits -gt $sample.trackedHits) { $sample.trackedLateHits = $null }
 			if ($sample.elapsedMs -ge 500) {
 				$cpu = Get-ActivityTime $e.mainThreadCpuMs

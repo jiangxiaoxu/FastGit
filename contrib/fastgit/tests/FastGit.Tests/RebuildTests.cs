@@ -14,7 +14,7 @@ public sealed class RebuildTests
         return view with { Kind = CacheKind.Tracked, Key = key };
     }
 
-    private static ServiceStats Stats(Repository repo, CacheRequest view) =>
+    internal static ServiceStats Stats(Repository repo, CacheRequest view) =>
         JsonSerializer.Deserialize(repo.Execute(new(view.Root, ["stats", "--json"])).Output,
             Reports.Default.ServiceStats)!;
 
@@ -90,7 +90,7 @@ public sealed class RebuildTests
     }
 
     [Fact]
-    public void ProgressRequiresTheWorkerAndNeverSuppliesAPublicationTicket() =>
+    public void WorkerBatchesRequireAWorkerTicketAndProgressReadsNeverIssueOne() =>
         RepositoryFixture.WithIndex((repo, view) =>
         {
             var query = Tracked(view) with { Command = 1 };
@@ -132,7 +132,7 @@ public sealed class RebuildTests
         });
 
     [Fact]
-    public void OneColdReaderSchedulesWorkAndAllOtherRequestsStayNative() =>
+    public void OneColdReaderSchedulesWorkAndOrdinaryBeginsBypassUntilReady() =>
         RepositoryFixture.WithIndex((_, view) =>
         {
             var tracked = Tracked(view) with { Command = 1 };
@@ -393,7 +393,7 @@ public sealed class RebuildTests
         });
 
     [Fact]
-    public void BusySignalAvoidsConnectingEvenForWritersAndLatePublishers() =>
+    public void WritersAndLatePublishersBypassABusyRebuild() =>
         RepositoryFixture.WithIndex((_, view) =>
         {
             string? previous = Git.InstallRoot;
@@ -413,7 +413,6 @@ public sealed class RebuildTests
                 Assert.Equal(FileIdentity.At(view.Root)!.Value.Volume, endpoint.Volume);
                 Assert.False(Service.Publish(view.Root, Guid.NewGuid(), new byte[1], default, default,
                     worker: false, out var tag));
-                Assert.Null(Service.RefreshTracked(view.Root, Guid.NewGuid(), query.Version.Entries, early: false));
                 Assert.Equal(job.Job, tag);
                 byte[] hints = new byte[2];
                 Assert.Null(Service.WriterHints(view.Root, view.IndexPath, hints));

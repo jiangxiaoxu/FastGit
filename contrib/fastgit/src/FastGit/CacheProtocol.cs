@@ -4,7 +4,7 @@ using static System.Buffers.Binary.BinaryPrimitives;
 
 namespace FastGit;
 
-internal enum CacheKind { Tracked = 1, Directory, Seed, Lookup }
+internal enum CacheKind { Tracked = 1, Directory, Seed, Lookup, Listings }
 internal readonly record struct IndexVersion(FileIdentity Id, long ChangeTime,
     long LastWrite, long Length, int Entries, int HashLength,
     UInt128 DigestLow = default, UInt128 DigestHigh = default)
@@ -171,7 +171,7 @@ internal enum ServiceCommand
 {
     Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
     LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead, TrackedRefresh,
-    TrackedCheckpoint, TrackedEarlyRead
+    TrackedCheckpoint, ListingCheckpoint
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
@@ -210,7 +210,9 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
             Length is > 0 and <= CacheProtocol.ProgressLimit && Length % 20 == 0,
         ServiceCommand.TrackedCheckpoint => Token != default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.CheckpointLimit && Length % 20 == 0,
-        ServiceCommand.TrackedEarlyRead or ServiceCommand.TrackedRefresh =>
+        ServiceCommand.ListingCheckpoint => Token != default && Extra == 0 &&
+            Length is > sizeof(int) and <= CacheProtocol.ListingCheckpointLimit,
+        ServiceCommand.TrackedRefresh =>
             Token != default && Length == 0 && Extra == 0,
         ServiceCommand.Publish => Token != default &&
             (uint)Length <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.ExtraLimit,
@@ -235,6 +237,12 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
 
     internal bool ValidReply(CacheRequest request, bool progress = false)
     {
+        // A listing ticket can only submit complete, independently
+        // observed pages. It never grants an exact directory view.
+        if (request.Kind == CacheKind.Listings)
+            return progress && Code == 0 && !Sample && Token != default &&
+                (Hit ? Length is > 0 and <= CacheProtocol.DataLimit && (uint)Extra <= CacheProtocol.DirtyLimit :
+                    Length == 0 && Extra == 0);
         // Only a separate progress probe can receive a read-only hit.
         // Every ordinary tracked hit retains its publication ticket.
         if (progress)
@@ -271,6 +279,7 @@ internal static class CacheProtocol
     internal const int DataLimit = 64 * 1024 * 1024;
     internal const int ProgressLimit = 4 * 1024 * 1024;
     internal const int CheckpointLimit = 128 * 1024 * 20;
+    internal const int ListingCheckpointLimit = 4 * 1024 * 1024;
     internal const int ExtraLimit = 4 * 1024 * 1024;
     internal const int DirtyLimit = 16 * 1024 * 1024;
     internal const int KeySize = SHA256.HashSizeInBytes;
@@ -285,9 +294,12 @@ internal static class CacheProtocol
     internal static int HintBitmapSize(int entries) =>
         entries > 0 && entries <= ExtraLimit * 8 ? (entries + 7) / 8 : 0;
 
+    internal static bool ValidBitmap(ReadOnlySpan<byte> bitmap, int entries) =>
+        entries > 0 && bitmap.Length == (entries + 7L) / 8 &&
+        ((entries & 7) == 0 || (bitmap[^1] >> (entries & 7)) == 0);
+
     internal static bool ValidHintBitmap(ReadOnlySpan<byte> hints, int entries) =>
-        hints.IsEmpty || hints.Length == HintBitmapSize(entries) &&
-        ((entries & 7) == 0 || (hints[^1] >> (entries & 7)) == 0);
+        hints.IsEmpty || hints.Length <= ExtraLimit && ValidBitmap(hints, entries);
 
     internal static bool ValidRecheck(CacheRequest request, ReadOnlySpan<byte> data,
         ForegroundSamples.Tag job, int pid, ulong volume) =>
@@ -408,7 +420,7 @@ internal static class CacheProtocol
                     key.AsSpan(HandoffOffset, 16).ContainsAnyExcept((byte)0),
                 CacheKind.Directory => version.Entries < 0 ||
                     key.Length is not (KeySize or DirectoryPairSize) && request.PreloadToken == default,
-                CacheKind.Seed => key.Length != 0 || version.Entries < 0,
+                CacheKind.Seed or CacheKind.Listings => key.Length != 0 || version.Entries < 0,
                 CacheKind.Lookup => version != version.Metadata || key.Length < 2 || key[0] > 3 ||
                     key.AsSpan(1).Contains((byte)0) || Utf8.GetCharCount(key.AsSpan(1)) == 0,
                 _ => true

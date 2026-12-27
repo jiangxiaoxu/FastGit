@@ -14,6 +14,7 @@ internal sealed partial class Repository
             return false;
         BypassOnce(Bypass.Index, "index", "index unavailable");
         checkIndex = true;
+        rebuild?.ObservationLost("index unavailable");
         fills.Clear();
         RevokePreloads("index");
         return false;
@@ -124,6 +125,7 @@ internal sealed partial class Repository
                 emptyBaseline = false;
                 lastRejection = default;
                 lastInvalidation = "index update";
+                rebuild?.ObservationLost("index unavailable");
                 fills.Clear();
                 RevokePreloads("generation");
                 tracked?.Transition(next, changed!);

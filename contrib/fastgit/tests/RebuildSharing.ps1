@@ -80,13 +80,27 @@ function Read-Tree([string]$Step, [string[]]$Command, [switch]$LiteralSubset) {
 		Assert-LiteralSubset $trace
 		return
 	}
+	$sid = $null
+	$fields = @{}
+	foreach ($line in [File]::ReadLines($trace)) {
+		if (!$sid) { $sid = ($line | ConvertFrom-Json).sid }
+		if (!$line.Contains('"fastgit"')) { continue }
+		$event = $line | ConvertFrom-Json
+		if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit' -or
+			$event.key -cnotmatch '^(rebuild_partial|tracked/(armed|hits|late_hits|checked|supplement|fscache|by_name|by_parent))$') { continue }
+		if ($fields.ContainsKey($event.key) -or [long]$event.value -lt 0) { throw "Invalid reader data for $Step. $line" }
+		$fields[$event.key] = [long]$event.value
+	}
 	[pscustomobject]@{
-		Partial = Get-FastGitTraceValue $trace 'rebuild_partial'
-		Hits = Get-FastGitTraceValue $trace 'tracked/hits'
-		Checked = Get-FastGitTraceValue $trace 'tracked/checked'
-		Supplement = Get-FastGitTraceValue $trace 'tracked/supplement'
-		FSCache = Get-FastGitTraceValue $trace 'tracked/fscache'
-		ByName = Get-FastGitTraceValue $trace 'tracked/by_name'
+		Partial = $fields['rebuild_partial']
+		Armed = $fields['tracked/armed']
+		Hits = $fields['tracked/hits']
+		LateHits = $fields['tracked/late_hits']
+		Checked = $fields['tracked/checked']
+		Supplement = $fields['tracked/supplement']
+		FSCache = $fields['tracked/fscache']
+		ByName = $fields['tracked/by_name']
+		ByParent = $fields['tracked/by_parent']
 		Output = [Text.Encoding]::UTF8.GetString($actual.Stdout)
 	}
 }
@@ -110,7 +124,7 @@ function Test-Readers {
 	# Only the previously dirty file and the hard link. Neither has a proof.
 	Read-Tree subset (@('--literal-pathspecs') + $diff + @('tree/1', 'tree/2')) -LiteralSubset
 	$donor = Read-Tree donor $diff
-	if ($donor.Partial -ne 1 -or $donor.Hits -ne $scoped.Hits -or $donor.Supplement -lt 1 -or
+	if ($donor.Partial -ne 1 -or $donor.Armed -ne 1 -or $donor.Hits -ne $scoped.Hits -or $donor.Supplement -lt 1 -or
 		$donor.Hits + $donor.Checked -ne $count -or $donor.Supplement -ne $donor.Checked - 1 -or $donor.Output) {
 		throw "Expected newly verified entries only. $donor"
 	}
@@ -118,20 +132,22 @@ function Test-Readers {
 	# A warm directory walk also checks its first hit. Neither may be
 	# submitted as fresh evidence, even when both are unchanged.
 	$warm = Read-Tree warm @('-c', 'core.fscache=true', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall')
-	if ($warm.Partial -ne 1 -or $warm.FSCache -ne 2 -or $warm.Checked -ne 2 -or
+	if ($warm.Partial -ne 1 -or $warm.Armed -ne 1 -or $warm.FSCache -ne 2 -or $warm.Checked -ne 2 -or
+		[long]$warm.ByName + [long]$warm.ByParent -gt $warm.Checked -or
 		$warm.Hits -ne $count - 2 -or $warm.Supplement -ne 0) {
 		throw "Expected one parent and one hard link. Hits=$($warm.Hits) checked=$($warm.Checked) FSCache=$($warm.FSCache) supplement=$($warm.Supplement)"
 	}
-	# diff-files enables FSCache in its preload workers only. A supplement
-	# must not replace that enumeration with one Win32 query per miss.
+	# The FSCache lookup still runs. A spare worker may check its ID by
+	# name, but the second link prevents that check from becoming proof.
 	$next = Read-Tree next (@('-c', 'core.fscache=true') + $diff)
-	if ($next.Partial -ne 1 -or $next.Hits -ne $count - 1 -or $next.Checked -ne 1 -or
-		$next.FSCache -ne 1 -or $null -ne $next.ByName -or $next.Supplement -ne 0 -or $next.Output) {
+	if ($next.Partial -ne 1 -or $next.Armed -ne 1 -or $next.Hits -ne $count - 1 -or $next.Checked -ne 1 -or
+		$next.FSCache -ne 1 -or ($null -ne $next.ByName -and $next.ByName -ne 1) -or
+		[long]$next.ByName + [long]$next.ByParent -gt 1 -or $next.Supplement -ne 0 -or $next.Output) {
 		throw "Expected only the hard link to need FSCache verification. $next"
 	}
 	[File]::WriteAllText($file, 'modified after sharing')
 	$changed = Read-Tree changed $diff
-	if ($changed.Partial -ne 1 -or $changed.Checked -ne 2 -or $changed.Hits -ne $count - 2 -or
+	if ($changed.Partial -ne 1 -or $changed.Armed -ne 1 -or $changed.Checked -ne 2 -or $changed.Hits -ne $count - 2 -or
 		$changed.Supplement -ne 0 -or $changed.Output -cne "tree/1`0") {
 		throw "Expected the contributed entry to be revoked. $changed"
 	}
@@ -140,7 +156,12 @@ function Test-Readers {
 	$script:initial = [File]::ReadAllBytes($index)
 	$script:stamp = [File]::GetLastWriteTimeUtc($index)
 	$replaced = Read-Tree replaced $diff
-	if ($replaced.Partial -or $null -ne $replaced.Supplement -or $replaced.Output -cne "tree/1`0") {
+	# A reader can prepare a gate before the service rejects the new
+	# index version. It must stay unarmed and check every remaining slot.
+	if ($replaced.Output -cne "tree/1`0" -or $replaced.Hits -or $replaced.LateHits -or
+		($replaced.Partial -and ($replaced.Partial -ne 1 -or $replaced.Armed -ne 0 -or
+			$replaced.Hits -ne 0 -or $replaced.Checked -ne $count - 1 -or $replaced.Supplement -ne 0)) -or
+		(!$replaced.Partial -and ($null -ne $replaced.Supplement -or $null -ne $replaced.Armed))) {
 		throw "An old preview survived an index replacement. $replaced"
 	}
 	$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
@@ -199,6 +220,9 @@ try {
 	Assert-Index 'Git owner'
 	if ($want.Stdout.Length -le 64KB) { throw 'Expected enough output to block the owner' }
 	$start = $settings.Start
+	$ownerTrace = "$sandbox/owner.jsonl".Replace('\', '/')
+	$start.Environment['GIT_TRACE2_EVENT'] = $ownerTrace
+	$start.Environment['GIT_TRACE2_EVENT_NESTING'] = '16'
 	$start.ArgumentList.Clear()
 	foreach ($arg in $status) { $start.ArgumentList.Add($arg) }
 	$owner = [Diagnostics.Process]::Start($start)
@@ -232,6 +256,7 @@ try {
 		$err.Dispose()
 	}
 	Assert-Index 'Cancelled owner'
+	$progress = Assert-RebuildTrace $ownerTrace -PassThru
 	$recovery = Read-Tree recovery $diff
 	$done = Get-Stats -Wait
 	Assert-Index 'Recovery'
@@ -247,11 +272,17 @@ try {
 		$_.kind -eq 'rebuild' -and $_.reason -eq 'cancelled' -and
 		$_.pid -eq $seed.pid -and $_.triggerPid -eq $ownerId
 	})
+	# A checkpoint can precede the same records in the final handoff.
+	# Only the net additions across both sources count as clean entries.
 	if ($jobs.Count -ne 1 -or $jobs[0].rebuildDetail -ne 'invalidate' -or $jobs[0].workerVerified -ne 0 -or
-		$jobs[0].foregroundOffers -ne 4 -or $jobs[0].foregroundBatches -ne 1 -or
-		$jobs[0].foregroundVerified -ne $added -or $jobs[0].foregroundRejected -ne 3 -or
+		$jobs[0].foregroundOffers -lt 4 + $progress.Ready -or $jobs[0].foregroundOffers -gt 4 + $progress.Batches -or
+		$jobs[0].foregroundBatches -ne $jobs[0].foregroundOffers - 3 -or $jobs[0].foregroundRejected -ne 3 -or
+		$jobs[0].foregroundVerified -lt $added + $progress.Ready -or
+		$jobs[0].foregroundVerified -gt $added + $progress.Entries -or
+		$jobs[0].handoffEntries -gt $progress.Handoff -or
+		$jobs[0].handoffEntries + $jobs[0].foregroundVerified -ne $count - 1 -or
 		$jobs[0].foregroundRejectReason -ne 'no records') {
-		throw "Expected one accepted and three empty contributions. $($jobs | ConvertTo-Json -Compress)"
+		throw "Expected one new contribution and three empty ones after $progress. $($jobs | ConvertTo-Json -Compress)"
 	}
 	Write-Host 'Foreground rebuild sharing, revocation and cancellation passed.'
 } finally {

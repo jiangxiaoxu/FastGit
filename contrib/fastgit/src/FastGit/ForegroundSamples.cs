@@ -202,6 +202,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             _ => null
         };
         if (reason == null) return null;
+        string? route = data.PreloadRoutes switch { 1 => "direct", 2 => "fscache", 3 => "mixed", _ => null };
         var entry = new ActivityEntry("foreground", CommandName(row.Command), Ms(data.ElapsedNs), reason)
         {
             TimeUtc = new(row.Finished, DateTimeKind.Utc), ClientPid = row.Pid,
@@ -216,11 +217,11 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             DirectoryWarningMs = data.DirectoryOpenWarnings > 0 && data.DirectoryWarningNs != ulong.MaxValue &&
                 data.DirectoryWarningNs <= data.ElapsedNs ? Ms(data.DirectoryWarningNs) : null,
             TrackedHits = Count(data.TrackedHits), TrackedChecked = Count(data.TrackedChecked),
-            TrackedLateHits = data.PreloadRoutes is 1 or 3 && data.TrackedLateHits <= data.TrackedHits ?
+            TrackedLateHits = route != null && data.TrackedLateHits <= data.TrackedHits ?
                 Count(data.TrackedLateHits) : null,
             PreloadLstat = Count(data.PreloadLstat), RefreshLstat = Count(data.RefreshLstat),
             PreloadMs = data.PreloadLstat >= 0 && data.PreloadNs <= data.ElapsedNs ? Ms(data.PreloadNs) : null,
-            PreloadRoute = data.PreloadRoutes switch { 1 => "direct", 2 => "fscache", 3 => "mixed", _ => null },
+            PreloadRoute = route,
             LimitedScans = data.LimitedScans > 0 ? data.LimitedScans : null,
             DirectoriesVisited = Count(data.DirectoriesVisited),
             DirectoryHit = data.DirectoryHit is 0 or 1 ? data.DirectoryHit == 1 : null

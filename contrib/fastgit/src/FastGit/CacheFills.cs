@@ -4,28 +4,32 @@ namespace FastGit;
 
 // Begin and Publish are separate connections. Record events even when a
 // different client drained them before we learned the new file IDs.
-internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
+internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024,
+    long previewBudget = 256L * 1024 * 1024)
 {
     internal sealed record Ticket(int Pid, CacheKind Kind, string Key, bool Hit, long Start,
-        bool Preload, int ColdInFlight, bool Win32Names)
+        bool Preload, int ColdInFlight, bool Win32Names, CacheFills Owner, byte[]? Borrowed)
     {
-        // Keep the slot until retirement, even after dropping the reference
-        // to the original, immutable Begin reply. Neither probe renews Start.
-        internal bool Refreshable { get; set; }
-        internal bool EarlySlot { get; init; }
-        internal byte[]? Initial { get; set; }
-        private bool readEarly;
+        internal bool Frame { get; init; }
 
-        internal bool TakeRefresh(bool early)
+        // Null means no probes. A producer with no initial hits starts
+        // with an empty mask. Never mutate a reply still on the pipe.
+        public byte[]? Borrowed { get; private set; } = Borrowed;
+        private bool ownsMask;
+
+        // The union is only a veto on returning borrowed positives.
+        // Every read still gets a fresh copy of the *live* bitmap.
+        internal byte[]? Lend(byte[] current)
         {
-            if (!Refreshable || early && (!EarlySlot || readEarly)) return false;
-            if (early) readEarly = true;
-            else
+            if (Borrowed == null) return null;
+            if (!ownsMask)
             {
-                Refreshable = false;
-                Initial = null;
+                if (Borrowed.Length == 0 && current.Length > Owner.Available()) return null;
+                Borrowed = Borrowed.Length == 0 ? new byte[current.Length] : (byte[])Borrowed.Clone();
+                ownsMask = true;
             }
-            return true;
+            for (int i = 0; i < current.Length; i++) Borrowed[i] |= current[i];
+            return current;
         }
     }
 
@@ -47,11 +51,11 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         internal bool HasPaths => Blocked != null || Paths.Count != 0;
     }
 
-    // Only the worker needs an incremental preview on a ticket. Its threads
-    // finish out of order, so each batch and the final report need the union
-    // of every change since Begin, even if a previous report was rejected.
+    // Threads finish out of order. Each batch and the final report need
+    // every change since this reader's own Begin, even on a rejected batch.
     private sealed class Preview(Batch first)
     {
+        internal long Size;
         private Batch current = first;
         private int files, paths;
         private readonly HashSet<UInt128> changed = [];
@@ -82,36 +86,65 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     private Batch? tail;
     private long oldest, end;
 
+    // Only the service thread grows a reader's state. Count the live
+    // tickets at admission so removal by any route immediately frees space.
+    private long Available()
+    {
+        long remaining = previewBudget;
+        foreach (var item in pending.Values)
+            remaining -= (item.Ticket.Borrowed?.Length ?? 0) + (item.Preview?.Size ?? 0);
+        return remaining;
+    }
+
+    // A Begin reply may already carry positives. Losing that mask would
+    // let a reader return them as its own. Prefer dropping reconstructible
+    // previews, then retire old hits just as we do at ticket capacity.
+    private bool AdmitMask(int size)
+    {
+        if (size > previewBudget) return false;
+        long needed = size - Available();
+        if (needed <= 0) return true;
+        foreach (var (token, item) in pending)
+        {
+            if (item.Preview == null) continue;
+            pending[token] = (item.Ticket, item.From, null);
+            needed -= item.Preview.Size;
+            if (needed <= 0) return true;
+        }
+        foreach (var (token, item) in pending.OrderBy(pair => pair.Value.Ticket.Start))
+        {
+            if (item.Ticket is not { Hit: true, Borrowed.Length: > 0 }) continue;
+            pending.Remove(token);
+            needed -= item.Ticket.Borrowed.Length;
+            if (needed <= 0) return true;
+        }
+        return false;
+    }
+
     internal Guid Begin(int pid, CacheKind kind, string key, bool hit, bool preload = false,
-        long? started = null, bool win32Names = false, byte[]? refresh = null)
+        long? started = null, bool win32Names = false, byte[]? refresh = null, bool frame = false)
     {
         long now = started ?? Stopwatch.GetTimestamp();
-        int cold = 0, early = 0;
+        int cold = 0;
         // Complete hits never need to return their ticket. A stream of
         // them should not evict a cold fill still walking a large tree.
         foreach (var (token, item) in pending)
             if (Stopwatch.GetElapsedTime(item.Ticket.Start, now).TotalMilliseconds > LifetimeMs)
                 pending.Remove(token);
-            else
-            {
-                if (item.Ticket.EarlySlot) early++;
-                if (!item.Ticket.Hit && item.Ticket.Kind == kind && item.Ticket.Key == key) cold++;
-            }
+            else if (!item.Ticket.Hit && item.Ticket.Kind == kind && item.Ticket.Key == key) cold++;
         if (pending.Count == Capacity)
         {
             var victim = pending.MinBy(pair => (!pair.Value.Ticket.Hit, pair.Value.Ticket.Start));
-            if (victim.Value.Ticket.EarlySlot) early--;
             pending.Remove(victim.Key);
         }
+        var id = Guid.NewGuid();
+        bool admitted = refresh is not { Length: > 0 } || AdmitMask(refresh.Length);
         if (pending.Count == 0) Clear();
+        if (!admitted) return id; // No room for the veto mask. Treat this ticket as already retired.
         if (tail == null) tail = new(end);
         else if (tail.Offset != end) tail = tail.Next = new(end);
-        var id = Guid.NewGuid();
-        // Two slots of at most 4 MiB each. All other eligible readers
-        // retain their independent final probe, with no bitmap attached.
-        bool slot = early < 2 && refresh is { Length: > 0 and <= CacheProtocol.ExtraLimit };
-        pending.Add(id, (new Ticket(pid, kind, key, hit, now, preload, cold, win32Names)
-            { Refreshable = refresh != null, EarlySlot = slot, Initial = slot ? refresh : null }, tail, null));
+        pending.Add(id, (new Ticket(pid, kind, key, hit, now, preload, cold, win32Names,
+            this, refresh) { Frame = frame }, tail, null));
         return id;
     }
 
@@ -134,27 +167,25 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
 
     internal bool Owns(int pid, Guid token) => Pending(pid, token) != null;
 
-    // An ordinary reader gets one small, temporary ID set. Refuse path
-    // changes before allocating anything, and leave From for final Publish.
-    internal HashSet<UInt128>? CheckpointChanges(int pid, Guid token)
+    // Raw listings are filtered by all names observed since enumeration
+    // started. A tracked preview's position mask is insufficient here.
+    internal List<PathChange>? ListingChanges(int pid, Guid token)
     {
-        if (!pending.TryGetValue(token, out var item) || item.Ticket.Pid != pid ||
-            !item.Ticket.EarlySlot || end - item.From.Offset > 2 * 1024 * 1024) return null;
-        int files = 0;
-        for (var batch = item.From; batch != null; batch = batch.Next)
-        {
-            if (batch.Paths.Count != 0) return null;
-            files += batch.Files.Count;
-        }
-        var changed = new HashSet<UInt128>(files);
-        for (var batch = item.From; batch != null; batch = batch.Next)
-            foreach (var id in batch.Files) changed.Add(id);
-        return changed;
+        if (Pending(pid, token) is not { Kind: CacheKind.Listings }) return null;
+        return PathsSince(pending[token].From);
+    }
+
+    private static List<PathChange> PathsSince(Batch first)
+    {
+        List<PathChange> paths = [];
+        for (var batch = first; batch != null; batch = batch.Next)
+            paths.AddRange(batch.Paths);
+        return paths;
     }
 
     // Allow for list growth (32 bytes per slot) and Collect's pre-sized
     // hash set (48) or path list and string overhead (16 + 32). Only the
-    // active worker can additionally retain a preview's set and bitmap.
+    // readers taking checkpoints retain a cumulative ID set and bitmap.
     internal void Observe(UInt128 id) => Reserve(80)?.Files.Add(id);
 
     internal void Observe(List<PathChange> changes)
@@ -192,23 +223,39 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         return tail;
     }
 
-    internal Ticket? TakePublication(int pid, Guid token, bool progress, TrackedCache? worker,
-        out Publication changes)
+    internal Ticket? TakePublication(int pid, Guid token, bool progress, TrackedCache? cache,
+        out Publication changes, bool listings = false)
     {
         changes = default;
         if (Pending(pid, token) is not { } ticket) return null;
         var item = pending[token];
         if (progress || item.Preview != null)
         {
-            if (worker == null || ticket.Kind != CacheKind.Tracked) return null;
-            if (item.Preview == null)
+            if (cache == null || ticket.Kind != CacheKind.Tracked) return null;
+            // Charge the full window before growing the private ID set or
+            // path mask. From stays intact even when a preview is discarded.
+            long size = end - item.From.Offset + cache.BitmapLength;
+            long growth = size - (item.Preview?.Size ?? 0);
+            if (growth > 0 && growth > Available())
             {
-                item.Preview = new(item.From);
-                // Keep From intact. Reserve must still evict the whole ticket
-                // if the shared history no longer covers its original Begin.
-                pending[token] = item;
+                if (progress)
+                {
+                    if (item.Preview != null) pending[token] = (ticket, item.From, null);
+                    return null;
+                }
+                changes = Collect(item.From);
             }
-            changes = item.Preview.Read(worker);
+            else
+            {
+                if (item.Preview == null)
+                {
+                    item.Preview = new(item.From);
+                    pending[token] = item;
+                }
+                item.Preview.Size = size;
+                changes = item.Preview.Read(cache);
+                if (listings) changes = changes with { Paths = PathsSince(item.From) };
+            }
         }
         else changes = Collect(item.From);
         if (!progress)
@@ -219,7 +266,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
         return ticket;
     }
 
-    // One-shot handoffs and supplements have their own observation windows.
+    // A non-streaming reader never has a cached preview.
     internal Ticket? Take(int pid, Guid token,
         out HashSet<UInt128> changed, out List<PathChange> delta)
     {
@@ -251,6 +298,13 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024)
     {
         foreach (var (token, item) in pending)
             if (item.Ticket.Kind == kind) pending.Remove(token);
+        if (pending.Count == 0) Clear();
+    }
+
+    internal void Retire(int pid)
+    {
+        foreach (var (token, item) in pending)
+            if (item.Ticket.Pid == pid) pending.Remove(token);
         if (pending.Count == 0) Clear();
     }
 

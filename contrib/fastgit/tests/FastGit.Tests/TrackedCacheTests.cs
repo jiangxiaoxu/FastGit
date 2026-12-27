@@ -84,10 +84,10 @@ public sealed class TrackedCacheTests
         fills.Observe(2u);
         Assert.NotNull(fills.TakePublication(1, token, true, cache, out var preview));
         Assert.False(cache.Apply(Records((2, 3), (1, 2)), preview.Files,
-            progress: true, rebuilding: true, blocked: preview.Blocked));
+            progress: true, blocked: preview.Blocked));
         Assert.NotNull(fills.TakePublication(1, token, false, cache, out var final));
         Assert.True(cache.Apply(Records((0, 1), (1, 2), (2, 3)), final.Files,
-            rebuilding: true, blocked: final.Blocked));
+            blocked: final.Blocked));
         Assert.Equal(new byte[] { 4 }, cache.Bitmap());
     }
 
@@ -140,16 +140,16 @@ public sealed class TrackedCacheTests
             Assert.Empty(changed);
             Assert.Empty(delta);
             var borrowed = cache.Bitmap();
-            Assert.True(cache.Apply(records, changed, delta, progress: true, rebuilding: true, borrowed: borrowed));
-            Assert.True(replay.Apply(records, [], progress: true, rebuilding: true, borrowed: borrowed));
+            Assert.True(cache.Apply(records, changed, delta, progress: true, excluded: borrowed));
+            Assert.True(replay.Apply(records, [], progress: true, excluded: borrowed));
         }
 
         void Report(byte[] records, byte expected, bool progress = true)
         {
             Assert.NotNull(fills.TakePublication(1, token, progress, cache, out var changes));
             Assert.True(cache.Apply(records, changes.Files, changes.Paths, progress: progress,
-                rebuilding: true, blocked: changes.Blocked));
-            Assert.True(replay.Apply(records, ids, paths, progress: progress, rebuilding: true));
+                blocked: changes.Blocked));
+            Assert.True(replay.Apply(records, ids, paths, progress: progress));
             Assert.Equal(replay.Bitmap(), cache.Bitmap());
             Assert.Equal(new[] { expected }, cache.Bitmap());
         }
@@ -166,13 +166,13 @@ public sealed class TrackedCacheTests
         // A write through an outside link has no matching worktree path.
         // The newer reader began after the ID was invalidated.
         cache.Invalidate(7u);
-        Assert.True(cache.Apply(same, [], progress: true, rebuilding: true, borrowed: [0]));
-        Assert.True(cache.Apply(same, [7u], progress: true, rebuilding: true));
-        Assert.True(cache.Apply(same, [7u], rebuilding: true));
+        Assert.True(cache.Apply(same, [], progress: true, excluded: [0]));
+        Assert.True(cache.Apply(same, [7u], progress: true));
+        Assert.True(cache.Apply(same, [7u]));
         Assert.Equal(new byte[] { (byte)(1 << fresh) }, cache.Bitmap());
-        Assert.True(cache.Apply(Records((0, 7), (1, 7)), [7u], rebuilding: true));
+        Assert.True(cache.Apply(Records((0, 7), (1, 7)), [7u]));
         Assert.Equal(0, cache.Count);
-        Assert.True(cache.Apply(same, [], progress: true, rebuilding: true, borrowed: [0]));
+        Assert.True(cache.Apply(same, [], progress: true, excluded: [0]));
         cache.Invalidate(7u);
         Assert.Equal(0, cache.Count);
     }
@@ -182,16 +182,20 @@ public sealed class TrackedCacheTests
     {
         var cache = new TrackedCache(Index("É", "图"));
         var data = Records((0, 1), (1, 2));
-        Assert.True(cache.Apply(data, [], win32Names: true, progress: true, rebuilding: true));
+        Assert.True(cache.Apply(data, [], win32Names: true, progress: true));
         // An older spelling check for ID 1 cannot upgrade the current raw
         // proof. The check for ID 2 is current, even if a raw frame follows.
-        Assert.True(cache.Apply(data, [1u], rebuilding: true));
-        Assert.True(cache.Apply(data, [], win32Names: true, rebuilding: true));
+        Assert.True(cache.Apply(data, [1u]));
+        Assert.True(cache.Apply(data, [], win32Names: true));
         Assert.Equal(1, cache.RequireGitSpelling());
         Assert.Equal(new byte[] { 2 }, cache.Bitmap());
-        // A malformed supplement cannot apply even its valid prefix.
-        Assert.False(cache.Apply(data, [], progress: true, rebuilding: true, borrowed: [2]));
+        // Even an excluded position must be well formed. A valid overlap
+        // is ignored without dropping the independent spelling proof.
+        Assert.False(cache.Apply(Records((0, 1), (1, 0)), [], progress: true, excluded: [2]));
         Assert.Equal(new byte[] { 2 }, cache.Bitmap());
+        Assert.True(cache.Apply(Records((0, 1), (1, 1)), [], progress: true, excluded: [2]));
+        Assert.Equal(new byte[] { 3 }, cache.Bitmap());
+        Assert.Equal((UInt128)2, cache.VerifiedId("图"));
     }
 
     [Fact]

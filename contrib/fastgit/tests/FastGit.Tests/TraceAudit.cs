@@ -26,8 +26,9 @@ public sealed class TraceAudit
     public long? TrackedLateHits { get; private set; }
     public long? CheckpointEntries { get; private set; }
     public long? CheckpointsReady { get; private set; }
-    public long? EarlyRefreshes { get; private set; }
-    public long? FinalRefreshes { get; private set; }
+    public long? TrackedRefreshAttempts { get; private set; }
+    public long? TrackedRefreshes { get; private set; }
+    public long? TrackedArmed { get; private set; }
     public int LiteralDiffFiles { get; private set; }
     public int LiteralPreloads { get; private set; }
     public long? TrackedRecheckPaths { get; private set; }
@@ -63,6 +64,8 @@ public sealed class TraceAudit
     public long DirectoryHits { get; private set; }
     public long DirectoryReused { get; private set; }
     public long? TrackedLookupsReused { get; private set; }
+    public long? ListingTickets { get; private set; }
+    public long? CheckpointListings { get; private set; }
     public long ListingsAvailable { get; private set; }
     public long ListingsReused { get; private set; }
     public long ListingScopes { get; private set; }
@@ -91,7 +94,7 @@ public sealed class TraceAudit
     // Each group is emitted by adjacent calls on the same thread. Other
     // threads and even child commands may interleave their own records.
     private sealed record Pending(int Repo, int Depth, string Next, long Value,
-        string? Source = null, long? Preload = null, bool Optional = false);
+        string? Source = null, long? Preload = null, bool Optional = false, bool MayName = false);
 
     private sealed record PartialReply(int Repo, int Depth, long? Checked = null, bool Staged = false);
 
@@ -101,6 +104,8 @@ public sealed class TraceAudit
         public bool Full, Scanned, Directories;
         public long? Paths, TrackedLookups;
         public long? Opens, ScopedOpens, Available, Scopes;
+        public bool ListingTicket;
+        public long? CheckpointListings;
         public PrefetchPass? Pass;
         public long Planned;
         public bool MissingPlan, Shallow;
@@ -119,10 +124,15 @@ public sealed class TraceAudit
         public long? Candidates, Previous, Planned, Granted, Workers;
     }
 
-    private sealed record Route(int Repo, bool FsCache, long Pending)
+    // Progress belongs to one preload. A cold reader or a rebuild participant
+    // can offer and consume batches without a dynamic route decision.
+    private sealed class Preload
     {
-        public bool Entered, Checked, Early, Final, Refreshed;
-        public long? Late, Checkpoint;
+        public int Repo, Probes;
+        public bool? FsCache;
+        public bool Entered, Workers, Armed, Checked, Refreshed;
+        public long Pending, Checkpoint;
+        public long? Late, Granted;
     }
 
     private sealed record Literals(int Repo, int Depth, long? Count)
@@ -135,13 +145,16 @@ public sealed class TraceAudit
         public readonly Dictionary<string, Pending> Pairs = new();
         public readonly Dictionary<string, PartialReply> Replies = new();
         public readonly Dictionary<(string, int), Walk> Walks = new();
-        public readonly Dictionary<(string, int), Route> Routes = new();
+        public readonly Dictionary<(string, int), Preload> Preloads = new();
         public int MaxDepth, ShallowLimit = int.MaxValue;
         public int Start, TrackedBatches, DirectoryBatches;
         public bool Partial, RebuildBypass, RebuildTransition, RebuildPartial;
+        public (string Thread, int Repo, int Depth)? InlineOwner;
         public long Hits, Checked, Full, Reused;
         public long? LateHits, RecheckPaths, RecheckLstat;
-        public long? CheckpointEntries, CheckpointsReady, EarlyRefreshes, FinalRefreshes, TrackedLookupsReused;
+        public long? CheckpointEntries, CheckpointsReady, TrackedRefreshAttempts, TrackedRefreshes;
+        public long? TrackedArmed, TrackedLookupsReused;
+        public long? ListingTickets, CheckpointListings;
         public Literals? Literal;
         public string? DiffThread;
         public int Names;
@@ -271,7 +284,8 @@ public sealed class TraceAudit
         if (kind is "region_enter" or "region_leave" or "data" or "data_json")
             sample.MaxDepth = Math.Max(sample.MaxDepth, depth);
         if (sample.Pairs.Remove(thread, out var prior) &&
-            (kind != "data" || category != "fastgit" || prior.Next != field ||
+            (kind != "data" || category != "fastgit" ||
+             (prior.Next != field && !(prior.MayName && field == "tracked/by_name")) ||
              prior.Repo != repo || prior.Depth != depth))
         {
             if (!prior.Optional) sample.Partial = true;
@@ -338,18 +352,23 @@ public sealed class TraceAudit
             sample.Prints++;
         // The decision and both region boundaries share a depth. Only
         // counters inside preload can disappear at the nesting limit.
-        if (category == "index" && Text(item, "label") == "preload" &&
-            sample.Routes.TryGetValue((thread, depth + 1), out var route))
+        if (category == "index" && Text(item, "label") == "preload")
         {
-            if (kind == "region_enter" && !route.Entered)
-                route.Entered = true;
-            else if (kind == "region_leave" && route.Entered)
+            var scope = (thread, depth + 1);
+            if (kind == "region_enter")
             {
-                sample.Routes.Remove((thread, depth + 1));
-                if (!route.Checked) sample.ShallowLimit = Math.Min(sample.ShallowLimit, depth);
+                if (!sample.Preloads.TryGetValue(scope, out var preload))
+                    sample.Preloads[scope] = preload = new();
+                if (preload.Entered) sample.Partial = true;
+                preload.Entered = true;
             }
-            else
-                sample.Partial = true;
+            else if (kind == "region_leave")
+            {
+                if (!sample.Preloads.Remove(scope, out var preload) || !preload.Entered)
+                    sample.Partial = true;
+                else if (!preload.Checked && (preload.Workers || preload.FsCache != null))
+                    sample.ShallowLimit = Math.Min(sample.ShallowLimit, depth);
+            }
         }
         if (category == "fastgit" && Text(item, "label") == "directory-prefetch")
         {
@@ -397,17 +416,20 @@ public sealed class TraceAudit
             or "directory/listings_invalidated" or "directory/listings_subscopes"
             or "directory/prefetch_rechecked" or "directory/listings_rechecked"
             or "directory/prefetch_child_probes" or "directory/listings_child_probes";
+        // Historical traces named each of the two probes separately.
+        if (field is "tracked/early_refresh" or "tracked/final_refresh") field = "tracked/refresh";
         if (category == "fastgit" && !watch && field is not ("rebuild_bypass" or "rebuild_transition" or "rebuild_partial"
             or "cow/bytes" or "cow/cloned"
             or "scan/requested_workers" or "scan/granted_workers" or "scan/contention"
             or "tracked/route_stalled" or "tracked/route_pending" or "tracked/route_parents" or "tracked/route_direct_us"
             or "tracked/route_fscache_us" or "tracked/route_fscache"
             or "tracked/hits" or "tracked/checked" or "tracked/supplement" or "tracked/late_hits"
-            or "tracked/checkpoint_entries" or "tracked/checkpoint_ready" or "tracked/early_refresh" or "tracked/final_refresh"
+            or "tracked/checkpoint_entries" or "tracked/checkpoint_ready" or "tracked/refresh" or "tracked/armed" or "tracked/workers"
             or "pathspec/preload_literals" or "pathspec/diff_literals" or "directory/tracked_lookups_reused"
             or "tracked/recheck_paths" or "tracked/recheck_lstat"
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
             or "tracked/by_name" or "tracked/fscache" or "directory/hit"
+            or "directory/listings_ticket" or "directory/listings_checkpoint"
             or "directory/listings_available" or "directory/listings_reused"
             or "directory/listings_scopes" or "directory/listings_changed"
             or "directory/listings_scoped_used" or "directory/listings_prefetch_retry"
@@ -418,6 +440,7 @@ public sealed class TraceAudit
         {
             "scan/requested_workers" or "scan/granted_workers" or "scan/contention" or
                 "cow/bytes" or "cow/cloned" or "tracked/recheck_lstat" or "directory/reused" or "directory/checks" or
+                "directory/listings_ticket" or "directory/listings_checkpoint" or
                 "directory/listings_available" or "directory/listings_reused" or "directory/listings_scopes" or
                 "directory/listings_changed" or "directory/listings_scoped_used" or
                 "directory/listings_prefetch_retry" => item.TryGetProperty("repo", out _),
@@ -476,6 +499,19 @@ public sealed class TraceAudit
 
     private void FinishWalk(Sample sample, Walk walk)
     {
+        if (walk.ListingTicket)
+        {
+            if (walk.Opens == null || (walk.CheckpointListings != null &&
+                (walk.Attempted == null || walk.Prefetched == null)))
+                sample.Partial = true;
+            // Pages can expire between a checkpoint and final acceptance.
+            // They still count toward successful reads across all passes.
+            else if (walk.CheckpointListings is long pages)
+                Check(pages <= walk.Prefetched && walk.Prefetched <= walk.Attempted,
+                    "Listing checkpoints exceed completed prefetch reads");
+            sample.ListingTickets = SumOptional(sample.ListingTickets, 1);
+            sample.CheckpointListings = SumOptional(sample.CheckpointListings, walk.CheckpointListings);
+        }
         if (walk.TrackedLookups is long reused)
         {
             if (!walk.Directories || walk.Paths is not >= 0) sample.Partial = true;
@@ -623,6 +659,8 @@ public sealed class TraceAudit
                 sample.Pairs[thread] = new(repo, depth, "scan/contention", n < prior.Value ? 1 : 0);
                 if (sample.Walks.TryGetValue((thread, depth - 1), out var owner) && owner.Pass != null)
                     owner.Pass.Granted = n;
+                else if (sample.Preloads.TryGetValue((thread, depth), out var scanBudget))
+                    scanBudget.Granted = n;
                 break;
             case "scan/contention" when prior != null:
                 Check(n == prior.Value, "Scan contention disagrees with grant");
@@ -654,7 +692,7 @@ public sealed class TraceAudit
                     Check(n == 0, "Stalled preload did not select direct checks");
                     if (n == 0) sample.StalledRoutes++;
                 }
-                if (!sample.Routes.TryAdd((thread, depth + 1), new(repo, n == 1, prior.Value)))
+                if (!sample.Preloads.TryAdd((thread, depth + 1), new() { Repo = repo, FsCache = n == 1, Pending = prior.Value }))
                     sample.Partial = true;
                 sample.PreloadRoutes++;
                 if (n == 1) sample.FsCacheRoutes++;
@@ -680,63 +718,105 @@ public sealed class TraceAudit
                 if (sample.RecheckLstat != null) sample.Partial = true;
                 sample.RecheckLstat = n;
                 break;
-            case "tracked/checkpoint_entries":
-            case "tracked/checkpoint_ready":
-            case "tracked/early_refresh":
-            case "tracked/final_refresh":
-            case "tracked/late_hits":
-                if (!sample.Routes.TryGetValue((thread, depth), out var activeRoute) ||
-                    !activeRoute.Entered || activeRoute.Checked || activeRoute.Late != null ||
-                    activeRoute.Repo != repo || (activeRoute.Final && field != "tracked/late_hits"))
+            case "tracked/workers":
+                if (!sample.Preloads.TryGetValue((thread, depth), out var workers) ||
+                    !workers.Entered || workers.Checked || workers.Workers ||
+                    (workers.Repo != 0 && workers.Repo != repo))
                 {
                     sample.Partial = true;
                     break;
                 }
-                Check(!activeRoute.FsCache, "Direct probe on FSCache route");
+                Check(n > 0 && (workers.Granted == null || n == workers.Granted), "Invalid preload worker count");
+                workers.Repo = repo;
+                workers.Workers = true;
+                break;
+            case "tracked/armed" when !sample.Preloads.ContainsKey((thread, depth)):
+                // After applying the initial bitmap, a small direct queue
+                // finishes inline, without a worker count or preload region.
+                if (!sample.Replies.TryGetValue(thread, out var serial))
+                {
+                    // The owner's bypass marker is inside tracked-begin,
+                    // one level deeper than the gate and final handoff.
+                    if (sample.InlineOwner != null) sample.Partial = true;
+                    sample.InlineOwner = (thread, repo, depth);
+                    if (!sample.RebuildBypass) sample.ShallowLimit = Math.Min(sample.ShallowLimit, depth);
+                }
+                else if (serial.Repo != repo || serial.Depth != depth || serial.Checked != null)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                Check(n is 0 or 1, "Invalid preload gate state");
+                sample.TrackedArmed = SumOptional(sample.TrackedArmed, n);
+                sample.Pairs[thread] = new(repo, depth, "tracked/hits", 0, MayName: true);
+                break;
+            case "tracked/checkpoint_entries":
+            case "tracked/checkpoint_ready":
+            case "tracked/refresh":
+            case "tracked/armed":
+            case "tracked/late_hits":
+                if (!sample.Preloads.TryGetValue((thread, depth), out var active) ||
+                    !active.Entered || active.Checked || active.Late != null || active.Repo != repo ||
+                    (field != "tracked/late_hits" && (!active.Workers || active.Armed)))
+                {
+                    sample.Partial = true;
+                    break;
+                }
                 if (field == "tracked/checkpoint_entries")
                 {
-                    if (activeRoute.Checkpoint != null) { sample.Partial = true; break; }
-                    Check(n is > 0 and <= 131072 && n <= activeRoute.Pending / 3, "Invalid direct checkpoint size");
-                    activeRoute.Checkpoint = n;
+                    Check(n is > 0 and <= 131072, "Invalid checkpoint size");
                     sample.Pairs[thread] = new(repo, depth, "tracked/checkpoint_ready", n);
                     break;
                 }
                 if (field == "tracked/checkpoint_ready")
                 {
                     if (prior == null) { sample.Partial = true; break; }
-                    Check(n is 0 or 1, "Invalid direct checkpoint result");
+                    Check(n is 0 or 1, "Invalid checkpoint result");
+                    active.Checkpoint += prior.Value;
                     sample.CheckpointEntries = SumOptional(sample.CheckpointEntries, prior.Value);
                     sample.CheckpointsReady = SumOptional(sample.CheckpointsReady, n);
                     break;
                 }
-                if (field is "tracked/early_refresh" or "tracked/final_refresh")
+                if (field == "tracked/refresh")
                 {
-                    Check(n is 0 or 1, "Invalid direct refresh result");
-                    if (field == "tracked/early_refresh")
-                    {
-                        if (activeRoute.Early) { sample.Partial = true; break; }
-                        activeRoute.Early = true;
-                        sample.EarlyRefreshes = SumOptional(sample.EarlyRefreshes, n);
-                    }
-                    else
-                    {
-                        activeRoute.Final = true;
-                        sample.FinalRefreshes = SumOptional(sample.FinalRefreshes, n);
-                    }
-                    activeRoute.Refreshed |= n == 1;
+                    Check(n is 0 or 1, "Invalid refresh result");
+                    // The scheduler's probe budget varies between builds.
+                    // Trace2 carries the individual results, not that limit.
+                    active.Probes++;
+                    active.Refreshed |= n == 1;
+                    sample.TrackedRefreshes = SumOptional(sample.TrackedRefreshes, n);
                     break;
                 }
-                // A legacy final probe has no explicit refresh counter.
-                if (activeRoute.Early || activeRoute.Final)
-                    Check(activeRoute.Refreshed || n == 0, "Late hits without a successful refresh");
-                else if (activeRoute.Checkpoint != null) sample.Partial = true;
-                Check(n <= activeRoute.Pending, "Invalid late direct hits");
-                activeRoute.Late = n;
-                sample.Pairs[thread] = new(repo, depth, "tracked/by_name", n);
+                if (field == "tracked/armed")
+                {
+                    Check(n is 0 or 1, "Invalid preload gate state");
+                    active.Armed = true;
+                    sample.TrackedArmed = SumOptional(sample.TrackedArmed, n);
+                    break;
+                }
+                // Older direct routes reported late hits without a probe.
+                if (active.Probes > 0)
+                    Check(active.Refreshed || n == 0, "Late hits without a successful refresh");
+                else if (active.FsCache != false || active.Checkpoint > 0 || active.Armed)
+                    sample.Partial = true;
+                active.Late = n;
+                sample.Pairs[thread] = new(repo, depth, "tracked/hits", 0, prior?.Source, prior?.Preload, MayName: true);
                 break;
             case "tracked/by_name":
-            case "tracked/fscache":
+                if (prior?.Source == "tracked/fscache")
+                {
+                    // Opportunistic single-link checks are additional lookups
+                    // on this enumeration, not a second batch or a direct route.
+                    Check(n <= prior.Preload, "Name checks exceed FSCache checks");
+                    sample.Pairs[thread] = prior with { MayName = false };
+                    break;
+                }
                 sample.Pairs[thread] = new(repo, depth, "tracked/hits", 0, field, n);
+                break;
+            case "tracked/fscache":
+                bool expectLate = sample.Preloads.TryGetValue((thread, depth), out var scan) && scan.Probes > 0;
+                sample.Pairs[thread] = new(repo, depth, expectLate ? "tracked/late_hits" : "tracked/hits",
+                    0, field, n, MayName: !expectLate);
                 break;
             case "tracked/hits":
                 sample.Pairs[thread] = new(repo, depth, "tracked/checked", n,
@@ -744,24 +824,31 @@ public sealed class TraceAudit
                 break;
             case "tracked/checked":
                 if (prior == null) { sample.Partial = true; break; }
-                if (sample.Routes.TryGetValue((thread, depth), out var route))
+                if (sample.Preloads.TryGetValue((thread, depth), out var route))
                 {
-                    // Dynamic selection requires an existing hit and support
-                    // for relative stat. Only direct checks consume the exact
-                    // pending queue. FSCache traverses physical index slots.
-                    if (!route.Entered || route.Checked || route.Repo != repo || prior.Source == null)
+                    if (!route.Entered || route.Checked || (route.Repo != 0 && route.Repo != repo) ||
+                        (route.FsCache != null && prior.Source == null) || (route.Probes > 0 && route.Late == null))
                         sample.Partial = true;
                     else
                     {
-                        Check(route.FsCache == (prior.Source == "tracked/fscache"),
-                            "Tracked checks disagree with preload route");
-                        if ((route.Early || route.Final) && route.Late == null) sample.Partial = true;
-                        Check(route.Checkpoint == null || route.Checkpoint <= n, "Direct checkpoint exceeds checks");
                         long late = route.Late ?? 0;
-                        Check(prior.Value > late, "Preload route without initial tracked hits");
-                        Check(route.FsCache || n == route.Pending - late,
-                            "Direct checks and late hits differ from pending queue");
+                        Check(late <= prior.Value, "Late hits exceed tracked hits");
+                        Check(route.Checkpoint <= n, "Checkpoints exceed checks");
+                        // Only direct checks consume the exact pending queue.
+                        // FSCache traverses physical index slots.
+                        if (route.FsCache is bool fsCache)
+                        {
+                            Check(prior.Value > late, "Dynamic route without initial tracked hits");
+                            Check(fsCache == (prior.Source == "tracked/fscache"),
+                                "Tracked checks disagree with preload route");
+                            Check(route.Checkpoint <= route.Pending - late,
+                                "Checkpoints and late hits exceed pending queue");
+                            Check(fsCache || n == route.Pending - late,
+                                "Direct checks and late hits differ from pending queue");
+                        }
                         sample.LateHits = SumOptional(sample.LateHits, route.Late);
+                        if (route.Probes > 0)
+                            sample.TrackedRefreshAttempts = SumOptional(sample.TrackedRefreshAttempts, route.Probes);
                     }
                     route.Checked = true;
                 }
@@ -801,12 +888,31 @@ public sealed class TraceAudit
                 break;
             case "tracked/handoff":
                 if (sample.TrackedBatches == 0) { sample.Partial = true; break; }
+                if (sample.InlineOwner == (thread, repo, depth)) sample.InlineOwner = null;
                 // A command may stage only tracked records. A listing payload,
                 // when present, shares the same 64 MiB transfer.
                 long bytes = prior?.Value ?? 0;
                 Check(n <= sample.Checked && bytes is >= 0 and <= limit && n <= (limit - bytes) / 20,
                     "Invalid tracked handoff");
                 sample.StagedEntries += n;
+                break;
+            case "directory/listings_ticket":
+                if (walk == null || walk.ListingTicket || walk.Available != null || walk.Scanned)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                Check(n == 1, "Invalid listing ticket");
+                walk.ListingTicket = true;
+                break;
+            case "directory/listings_checkpoint":
+                if (!sample.Walks.TryGetValue((thread, depth - 1), out var listing) ||
+                    !listing.ListingTicket || listing.Pass is not { Planned: not null, Workers: null })
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                listing.CheckpointListings = SumOptional(listing.CheckpointListings, n);
                 break;
             case "directory/listings_available":
                 if (walk == null || walk.Available != null) { sample.Partial = true; break; }
@@ -979,6 +1085,7 @@ public sealed class TraceAudit
                     break;
                 }
                 Check(n <= prior.Value, "Directory checks exceed reused subtrees");
+                Check(!walk.ListingTicket || prior.Value == 0, "Listing ticket reused a cached subtree");
                 Check(!walk.Full && !walk.Scanned, "Multiple outcomes for one directory walk");
                 walk.Scanned = true;
                 sample.Reused += prior.Value;
@@ -1024,8 +1131,8 @@ public sealed class TraceAudit
             sample.Partial = true;
         if (sample.Literal is { } literal && (literal.Used || literal.Preloaded) &&
             (!literal.Used || literal.Broken || sample.Names != 1)) sample.Partial = true;
-        if (code < 0 || sample.Partial || sample.Pairs.Count != 0 || sample.Walks.Count != 0 ||
-            sample.Routes.Count != 0 || sample.MaxDepth > sample.ShallowLimit)
+        if (code < 0 || sample.Partial || sample.InlineOwner != null || sample.Pairs.Count != 0 || sample.Walks.Count != 0 ||
+            sample.Preloads.Count != 0 || sample.MaxDepth > sample.ShallowLimit)
         {
             Incomplete++;
             FirstProblem ??= $"Line {line}: incomplete command or counter pair";
@@ -1045,8 +1152,11 @@ public sealed class TraceAudit
         }
         CheckpointEntries = SumOptional(CheckpointEntries, sample.CheckpointEntries);
         CheckpointsReady = SumOptional(CheckpointsReady, sample.CheckpointsReady);
-        EarlyRefreshes = SumOptional(EarlyRefreshes, sample.EarlyRefreshes);
-        FinalRefreshes = SumOptional(FinalRefreshes, sample.FinalRefreshes);
+        TrackedRefreshAttempts = SumOptional(TrackedRefreshAttempts, sample.TrackedRefreshAttempts);
+        TrackedRefreshes = SumOptional(TrackedRefreshes, sample.TrackedRefreshes);
+        TrackedArmed = SumOptional(TrackedArmed, sample.TrackedArmed);
+        ListingTickets = SumOptional(ListingTickets, sample.ListingTickets);
+        CheckpointListings = SumOptional(CheckpointListings, sample.CheckpointListings);
         TrackedLookupsReused = SumOptional(TrackedLookupsReused, sample.TrackedLookupsReused);
         FileCopies += sample.Copies;
         CopyBytes += sample.CopyBytes;

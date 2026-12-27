@@ -109,6 +109,14 @@ unsigned int fscache_invalidated_scopes(const struct fscache_watch *watch);
 LONG fscache_close_watch(struct fscache_watch *watch);
 
 struct fscache_batch;
+/* Zero per worker before starting, then optionally set a shared wake event.
+ * Only the joining thread visits completed lists, always before acceptance. */
+struct fscache_progress {
+	HANDLE event;
+	struct fscache_batch *batch;
+	size_t ready, consumed;
+};
+
 struct fastgit_fill;
 #define FSCACHE_PREFETCH_PER_WORKER 256u
 #define FSCACHE_PREFETCH_MIN (2 * FSCACHE_PREFETCH_PER_WORKER)
@@ -127,7 +135,10 @@ DIR *fscache_open_prefetched(struct fscache *cache, const char *dirname, int *re
 int fscache_prefetched_missing_exclude(struct fscache *cache, const char *path,
 				       size_t baselen, int borrowed_only);
 struct fscache_batch *fscache_prefetch(struct fscache *cache,
-				      const struct fscache_path *paths, size_t nr);
+				      const struct fscache_path *paths, size_t nr,
+				      struct fscache_progress *progress);
+void fscache_visit_prefetch(struct fscache *cache, struct fscache_progress *progress,
+			    int (*visit)(DIR *, const char *, size_t, void *), void *data);
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
 			      size_t *attempted);
 size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,

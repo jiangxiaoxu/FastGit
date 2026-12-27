@@ -1,5 +1,6 @@
 using System.Text;
 using static System.Buffers.Binary.BinaryPrimitives;
+using static FastGit.ListingFixture;
 
 namespace FastGit;
 
@@ -41,16 +42,6 @@ public sealed class DirectoryCacheTests
         key[0] |= 0x80;
         key[1] = query;
         return view with { Key = key };
-    }
-
-    // The native tests cover the page contents. Exercise the common
-    // envelope with one opaque page identifiable by its last byte.
-    private static byte[] Frame(byte[] exact, byte marker)
-    {
-        byte[] result = [.. "RAW1"u8, .. new byte[8], .. exact, 1, 0, 0, 0, marker];
-        WriteInt32LittleEndian(result.AsSpan(4), exact.Length);
-        WriteInt32LittleEndian(result.AsSpan(8), 5);
-        return result;
     }
 
     [Theory]
@@ -392,11 +383,11 @@ public sealed class DirectoryCacheTests
         var cache = new DirectoryCache(8);
         Assert.True(DirectoryCache.Split(Frame([2, 3], 1), out var exact, out var pages));
         Assert.True(cache.Put("source", exact, []));
-        cache.PutListings([2, 0, 0, 0, 1, 2], [], 1);
+        Assert.True(cache.PutListings(ChildThenParent(), [], 1));
         var shared = cache.GetListings(out var dirty);
         Assert.NotNull(shared);
         Assert.Empty(dirty);
-        cache.PutListings(pages, [], 2);
+        Assert.False(cache.PutListings(pages, [], 2));
         Assert.Same(shared, cache.GetListings(out _));
         for (int i = 0; i < 32; i++) Assert.True(cache.Put($"k{i}", [(byte)i], []));
         Assert.False(cache.Contains("source"));
