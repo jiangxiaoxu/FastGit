@@ -1820,7 +1820,8 @@ int fscache_enabled(const char *path)
 /*
  * Looks up or creates a cache entry for the specified key.
  */
-static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
+static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key,
+				   struct fsentry **fresh)
 {
 	struct fsentry *fse;
 	struct fsentry *directory = key->list ? key->list : key;
@@ -1859,8 +1860,11 @@ static struct fsentry *fscache_get(struct fscache *cache, struct fsentry *key)
 		return fse;
 	}
 #endif
-	if (!fse)
+	if (!fse) {
 		fse = fsentry_create_list(cache, directory, &dir_not_found, 0);
+		if (fresh)
+			*fresh = fse;
+	}
 
 	/* leave on error (errno set by fsentry_create_list) */
 	if (!fse) {
@@ -2067,7 +2071,7 @@ void fastgit_end_rechecks(int exiting)
  */
 static int do_fscache_lstat(const char *filename, struct stat *st,
 			    int *coherent MAYBE_UNUSED, unsigned char *id MAYBE_UNUSED,
-			    HANDLE *parent MAYBE_UNUSED)
+			    HANDLE *parent MAYBE_UNUSED, struct fsentry **fresh)
 {
 	int dirlen, base, len;
 #pragma GCC diagnostic push
@@ -2095,7 +2099,7 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 	/* lookup entry for path + name in cache */
 	fsentry_init(&key[0].u.ent, NULL, filename, dirlen);
 	fsentry_init(&key[1].u.ent, &key[0].u.ent, filename + base, len - base);
-	fse = fscache_get(cache, &key[1].u.ent);
+	fse = fscache_get(cache, &key[1].u.ent, fresh);
 	if (!fse) {
 		errno = ENOENT;
 		return -1;
@@ -2175,7 +2179,7 @@ static int do_fscache_lstat(const char *filename, struct stat *st,
 
 int fscache_lstat(const char *filename, struct stat *st)
 {
-	return do_fscache_lstat(filename, st, NULL, NULL, NULL);
+	return do_fscache_lstat(filename, st, NULL, NULL, NULL, NULL);
 }
 
 #ifdef WITH_FASTGIT
@@ -2196,7 +2200,7 @@ int fscache_lstat_file(const char *filename, struct stat *st,
 	*parent = NULL;
 	if (lstat != fscache_lstat)
 		return lstat(filename, st);
-	return do_fscache_lstat(filename, st, NULL, id, parent);
+	return do_fscache_lstat(filename, st, NULL, id, parent, NULL);
 }
 
 int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent)
@@ -2204,7 +2208,7 @@ int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent
 	*coherent = 0;
 	if (lstat != fscache_lstat)
 		return lstat(filename, st);
-	return do_fscache_lstat(filename, st, coherent, NULL, NULL);
+	return do_fscache_lstat(filename, st, coherent, NULL, NULL, NULL);
 }
 #endif
 
@@ -2240,7 +2244,7 @@ int fscache_is_mount_point(struct strbuf *path)
 	/* lookup entry for path + name in cache */
 	fsentry_init(&key[0].u.ent, NULL, path->buf, dirlen);
 	fsentry_init(&key[1].u.ent, &key[0].u.ent, path->buf + base, len - base);
-	fse = fscache_get(cache, &key[1].u.ent);
+	fse = fscache_get(cache, &key[1].u.ent, NULL);
 	if (!fse)
 		return mingw_is_mount_point(path);
 	return fse->reparse_tag == IO_REPARSE_TAG_MOUNT_POINT;
@@ -2288,6 +2292,28 @@ static DIR *open_list(struct fsentry *list)
 }
 
 #ifdef WITH_FASTGIT
+/* Only the directory read by this very lookup can also serve as the
+ * foreground walk's new cursor. Never reopen an older case-folded entry,
+ * a speculative list or a negative cache record. */
+int fscache_lstat_exclude(const char *filename, size_t baselen, struct stat *st, DIR **stream)
+{
+	struct fsentry *fresh = NULL;
+	int ret;
+
+	if (lstat != fscache_lstat)
+		return lstat(filename, st);
+	ret = do_fscache_lstat(filename, st, NULL, NULL, NULL, &fresh);
+	if (ret < 0 && fresh && !fresh->has_ignore && fresh->len + 1u == baselen &&
+	    !memcmp(fresh->dirent.d_name, filename, fresh->len)) {
+		int saved_errno = errno;
+
+		fsentry_addref(fresh);
+		*stream = open_list(fresh);
+		errno = saved_errno;
+	}
+	return ret;
+}
+
 /* Lend each unopened cursor only for the duration of this callback. */
 static int visit_listing(struct fsentry *list, char *path,
 			 int (*visit)(DIR *, const char *, size_t, void *), void *data)
@@ -2426,7 +2452,7 @@ DIR *fscache_opendir(const char *dirname)
 
 	/* get directory listing from cache */
 	fsentry_init(&key.u.ent, NULL, dirname, len);
-	list = fscache_get(cache, &key.u.ent);
+	list = fscache_get(cache, &key.u.ent, NULL);
 	if (!list)
 		return NULL;
 

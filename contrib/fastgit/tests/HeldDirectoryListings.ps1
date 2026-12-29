@@ -161,6 +161,55 @@ function Test-Unlink([string]$Origin, [bool]$Peer, [switch]$Tree) {
 	$null = Invoke-CheckedListing $query "closed $step"
 }
 
+function Test-UntrackedRecheck {
+	# Git wrote UNTR before the tracked warmup. Populate RAW1 with an
+	# independent query, leaving both UNTR keys cold.
+	$read = @('--no-optional-locks') + $untracked
+	$null = Invoke-CheckedListing $status 'seed UNTR recheck'
+	$null = Invoke-CheckedListing $read 'read-only UNTR recheck'
+	$local = Get-FastGitTraceValue $trace 'directory/reopen_local'
+	$rechecked = Get-FastGitTraceValue $trace 'directory/listings_rechecked'
+	$hits = Get-FastGitTraceValue $trace 'directory/untracked_cache'
+	if ($local -ne 5 -or $local -gt $rechecked -or $hits -lt 1000) {
+		throw "Expected fresh rule lookups for all multi-child parents, got $local/$rechecked, hits=$hits"
+	}
+	$null = Invoke-CheckedListing $untracked 'writable UNTR recheck'
+	if ((Get-FastGitTraceValue $trace 'directory/reopen_local') -ne $local -or
+		(Get-FastGitTraceValue $trace 'directory/untracked_encoded') -ne ($pages + 1) -or
+		(Get-FastGitTraceValue $trace 'directory/published') -ne 1) {
+		throw 'Expected unchanged UNTR and a complete writable view'
+	}
+	$null = Invoke-CheckedListing $untracked 'repeat writable UNTR'
+	if ((Get-FastGitTraceValue $trace 'directory/hit') -ne 1 -or
+		(Get-FastGitTraceValue $trace 'directory/untracked_verified') -ne ($pages + 1)) {
+		throw 'Expected the next writer to reuse the verified UNTR view'
+	}
+
+	# Retire both keys without changing the exclude bytes stored in UNTR.
+	# Restore the parent's timestamp so the new .gitignore, not an
+	# obvious stat change, invalidates its 256 leaves. Give one child
+	# a distinct time so stock Git can also find the visible name.
+	[File]::SetLastWriteTimeUtc("$repo/.git/info/exclude", $old)
+	$null = Invoke-CheckedListing $status 'seed changed UNTR parent'
+	$parent = "$repo/tree/Left"
+	$before = [Directory]::GetLastWriteTimeUtc($parent)
+	$names = @(Invoke-CheckedListing $read 'new local ignore file' {
+		[File]::WriteAllText("$parent/.gitignore", "/hidden`n")
+		[File]::WriteAllText("$parent/hidden", 'hidden')
+		[File]::WriteAllText("$parent/1/visible", 'visible')
+		[Directory]::SetLastWriteTimeUtc("$parent/1", $old)
+		[Directory]::SetLastWriteTimeUtc($parent, $before)
+	} -Source raw)
+	if ($names -cnotcontains '?? tree/Left/1/visible' -or $names -ccontains '?? tree/Left/hidden' -or
+		(Get-FastGitTraceValue $trace 'directory/reopen_local') -ne ($local - 1) -or
+		(Get-FastGitTraceValue $trace 'directory/untracked_cache') -ne (3 * 256) -or
+		(Get-FastGitTraceValue $trace 'directory/published') -ne 0) {
+		throw "Expected fresh rules for the changed parent and local reads for its siblings. $names"
+	}
+	foreach ($name in '.gitignore', 'hidden', '1/visible') { [File]::Delete("$parent/$name") }
+	Write-Host "Reused $local new ReFS rule lookups in both UNTR walks and rejected the changed parent."
+}
+
 $sandbox = New-TestSandbox
 $repo = "$sandbox/tree"
 $unit = "$repo/tree/Target/2/unit"
@@ -170,6 +219,7 @@ $options = @{ GIT_TEST_FSCACHE = '1' }
 # A separate exact key forces the second query to consume RAW1.
 $query = '--no-optional-locks', 'ls-files', '-oz', '--exclude-standard', '-x', '/unused/'
 $status = '--no-optional-locks', '-c', 'core.preloadIndex=false', 'status', '--porcelain=v1', '-z', '-uall'
+$untracked = '-c', 'core.untrackedCache=true', '-c', 'status.showUntrackedFiles=all', 'status', '-z', '-uall'
 $pages = 1 + 4 * (1 + 256) + 1
 try {
 	[void][Directory]::CreateDirectory($repo)
@@ -183,7 +233,9 @@ try {
 	# fixture and the index are created within the same timestamp tick.
 	$old = [DateTime]::UnixEpoch.AddYears(50)
 	[File]::SetLastWriteTimeUtc("$repo/.gitignore", $old)
+	[File]::SetLastWriteTimeUtc("$repo/.git/config", $old)
 	[void][Directory]::CreateDirectory("$repo/.git/info")
+	[File]::WriteAllText("$repo/.git/info/exclude", "/tree/Left/.gitignore`n")
 	# A single top reaches both the directory and index-sampling thresholds.
 	foreach ($group in 'Left', 'Peer', 'Right', 'Target') {
 		foreach ($i in 1..256) {
@@ -196,8 +248,10 @@ try {
 	}
 	$null = Invoke-Program $Git @('add', '-A')
 	$null = Invoke-Program $Git @('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
-	[File]::WriteAllText("$repo/tree/Peer/1/changed", 'initial')
-	[File]::WriteAllText("$repo/tree/Right/1/control", 'visible')
+	$null = Invoke-Program $Git $untracked -Environment $options
+	# Move the index past Git's racy second without changing any ReFS
+	# directory's write time relative to its change time.
+	[File]::SetLastWriteTimeUtc($index, [File]::GetLastWriteTimeUtc($index).AddSeconds(2))
 	$initial = [File]::ReadAllBytes($index)
 	$stamp = [File]::GetLastWriteTimeUtc($index)
 	$null = Invoke-CheckedListing @('--no-optional-locks', '-c', 'core.fscache=false', 'status', '--porcelain=v1', '-z', '-uno') 'warm'
@@ -205,6 +259,9 @@ try {
 	if (!$ready.running -or !$ready.watching -or $ready.rebuilding -or $ready.indexEntries -ne 1025) {
 		throw 'Missing tracked-only warmup'
 	}
+	if ($ready.journal) { Test-UntrackedRecheck }
+	[File]::WriteAllText("$repo/tree/Peer/1/changed", 'initial')
+	[File]::WriteAllText("$repo/tree/Right/1/control", 'visible')
 	foreach ($branch in 'local', 'raw') { Test-SiblingChanges $branch }
 	foreach ($peer in $true, $false) {
 		foreach ($branch in 'local', 'raw') { Test-Unlink $branch $peer }

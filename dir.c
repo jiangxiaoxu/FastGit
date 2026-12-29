@@ -1162,13 +1162,16 @@ static void invalidate_directory(struct untracked_cache *uc,
 static int add_patterns(const char *fname, const char *base, int baselen,
 			struct pattern_list *pl, struct index_state *istate,
 			unsigned flags, struct oid_stat *oid_stat,
-			struct dir_struct *dir MAYBE_UNUSED)
+			struct dir_struct *dir MAYBE_UNUSED, DIR **fresh MAYBE_UNUSED)
 {
 	struct stat st;
 	int r;
 	int fd;
 	size_t size = 0;
 	char *buf;
+#ifdef WITH_FASTGIT
+	int recheck = 0;
+#endif
 
 	/*
 	 * A performance optimization for status.
@@ -1199,13 +1202,19 @@ static int add_patterns(const char *fname, const char *base, int baselen,
 	 * though, so let's use the `NOT_CONSTANT()` trick to suppress that error.
 	 */
 #ifdef WITH_FASTGIT
-	if (dir && fastgit_missing_exclude(dir, fname, baselen)) {
+	if (dir && fastgit_missing_exclude(dir, fname, baselen, fresh ? &recheck : NULL)) {
 		errno = ENOENT;
 		fd = -1;
 	} else
 #endif
 	if (NOT_CONSTANT(is_fscache_enabled(fname))) {
-		if (lstat(fname, &st) < 0) {
+#ifdef WITH_FASTGIT
+		if (recheck)
+			r = fscache_lstat_exclude(fname, baselen, &st, fresh);
+		else
+#endif
+			r = lstat(fname, &st);
+		if (r < 0) {
 #ifdef WITH_FASTGIT
 			if (!is_missing_file_error(errno))
 				fastgit_check_others = 0;
@@ -1358,7 +1367,7 @@ int add_patterns_from_file_to_list(const char *fname, const char *base,
 				   struct index_state *istate,
 				   unsigned flags)
 {
-	return add_patterns(fname, base, baselen, pl, istate, flags, NULL, NULL);
+	return add_patterns(fname, base, baselen, pl, istate, flags, NULL, NULL, NULL);
 }
 
 int add_patterns_from_blob_to_list(
@@ -1415,7 +1424,7 @@ static void add_patterns_from_file_1(struct dir_struct *dir, const char *fname,
 	if (!dir->untracked)
 		dir->internal.unmanaged_exclude_files++;
 	pl = add_pattern_list(dir, EXC_FILE, fname);
-	if (add_patterns(fname, "", 0, pl, NULL, 0, oid_stat, NULL) < 0)
+	if (add_patterns(fname, "", 0, pl, NULL, 0, oid_stat, NULL, NULL) < 0)
 		die(_("cannot use %s as an exclude file"), fname);
 }
 
@@ -1748,7 +1757,7 @@ static struct path_pattern *last_matching_pattern_from_lists(
  */
 static void prep_exclude(struct dir_struct *dir,
 			 struct index_state *istate,
-			 const char *base, int baselen, int recheck MAYBE_UNUSED)
+			 const char *base, int baselen, int recheck MAYBE_UNUSED, DIR **fresh)
 {
 	struct exclude_list_group *group;
 	struct pattern_list *pl;
@@ -1874,7 +1883,8 @@ static void prep_exclude(struct dir_struct *dir,
 			strbuf_addstr(&sb, dir->exclude_per_dir);
 			pl->src = strbuf_detach(&sb, NULL);
 			add_patterns(pl->src, pl->src, stk->baselen, pl, istate, PATTERN_NOFOLLOW,
-				     untracked ? &oid_stat : NULL, dir);
+				     untracked ? &oid_stat : NULL, dir,
+				     stk->baselen == baselen ? fresh : NULL);
 		}
 		/*
 		 * NEEDSWORK: when untracked cache is enabled, prep_exclude()
@@ -1916,7 +1926,7 @@ struct path_pattern *last_matching_pattern(struct dir_struct *dir,
 	const char *basename = strrchr(pathname, '/');
 	basename = (basename) ? basename+1 : pathname;
 
-	prep_exclude(dir, istate, pathname, basename-pathname, 0);
+	prep_exclude(dir, istate, pathname, basename-pathname, 0, NULL);
 
 	if (dir->internal.pattern)
 		return dir->internal.pattern;
@@ -2793,7 +2803,7 @@ static int valid_cached_dir(struct dir_struct *dir,
 			    struct index_state *istate,
 			    struct strbuf *path,
 			    int check_only, int *coherent,
-			    uint64_t *rules_ns MAYBE_UNUSED)
+			    uint64_t *rules_ns MAYBE_UNUSED, DIR **fresh)
 {
 	struct stat st;
 
@@ -2869,10 +2879,10 @@ static int valid_cached_dir(struct dir_struct *dir,
 #endif
 	if (path->len && path->buf[path->len - 1] != '/') {
 		strbuf_addch(path, '/');
-		prep_exclude(dir, istate, path->buf, path->len, !*coherent);
+		prep_exclude(dir, istate, path->buf, path->len, !*coherent, NULL);
 		strbuf_setlen(path, path->len - 1);
 	} else
-		prep_exclude(dir, istate, path->buf, path->len, !*coherent);
+		prep_exclude(dir, istate, path->buf, path->len, !*coherent, fresh);
 #ifdef WITH_FASTGIT
 	if (*rules_ns)
 		*rules_ns = getnanotime() - *rules_ns;
@@ -3034,13 +3044,24 @@ static int open_cached_dir(struct cached_dir *cdir,
 	const char *c_path;
 	int coherent = 1;
 	uint64_t rules_ns = 0;
+	DIR **recheck = NULL;
 #ifdef WITH_FASTGIT
 	uint64_t reopen = 0;
+	DIR *fresh = NULL;
+
+	/* A full UNTR walk reopens valid directories for evidence. A
+	 * rejected ReFS listing needs a physical read, which the immediately
+	 * preceding .gitignore check may already perform for this directory. */
+	if (path->len && !check_only && !dir->flags && dir->internal.fastgit_use_untracked &&
+	    !dir->internal.fastgit_native_untracked && fastgit_check_others &&
+	    !dir->untracked->use_fsmonitor && !dir->untracked->fsmonitor_gap &&
+	    !istate->sparse_index)
+		recheck = &fresh;
 #endif
 
 	memset(cdir, 0, sizeof(*cdir));
 	cdir->untracked = untracked;
-	if (valid_cached_dir(dir, untracked, istate, path, check_only, &coherent, &rules_ns)) {
+	if (valid_cached_dir(dir, untracked, istate, path, check_only, &coherent, &rules_ns, recheck)) {
 #ifdef WITH_FASTGIT
 		if (coherent && reuse_native_untracked(dir, untracked, istate, path))
 			return 0;
@@ -3074,7 +3095,12 @@ static int open_cached_dir(struct cached_dir *cdir,
 	c_path = path->len ? path->buf : ".";
 #ifdef WITH_FASTGIT
 	if (dir->internal.fastgit || dir->internal.fastgit_listing_prefetch) {
-		cdir->fdir = fastgit_open_directory(dir, c_path, path->len, &cdir->tracked_files);
+		if (fresh && (!cdir->reopened || !fastgit_check_others)) {
+			closedir(fresh);
+			fresh = NULL;
+		}
+		cdir->fdir = fastgit_open_directory(dir, c_path, path->len, &cdir->tracked_files,
+						   fresh);
 		if (!path->len || dir->untracked || untracked || cdir->reopened ||
 		    (dir->internal.fastgit_query & FASTGIT_QUERY_WRITABLE))
 			cdir->tracked_files = NULL;
@@ -3751,6 +3777,9 @@ static void emit_traversal_statistics(struct dir_struct *dir,
 				   dir->internal.fastgit_leaf_hits);
 	}
 	if (dir->internal.fastgit_reopened) {
+		if (dir->internal.fastgit_reopen_local)
+			trace2_data_intmax("fastgit", repo, "directory/reopen_local",
+					   dir->internal.fastgit_reopen_local);
 		trace2_data_intmax("fastgit", repo, "directory/reopen_root",
 				   dir->internal.fastgit_reopen_root);
 		trace2_data_intmax("fastgit", repo, "directory/reopen_walk",

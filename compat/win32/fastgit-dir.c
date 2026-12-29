@@ -821,7 +821,8 @@ static int can_lend_page(struct directory_pages *pages, const struct directory_p
 /* During a rebuild no exact walk (including its rule evidence) is being
  * recorded. The listing still has its own watch. Recheck here since a
  * rule can appear after opendir. Git checks skip-worktree on ENOENT. */
-int fastgit_missing_exclude(struct dir_struct *dir, const char *path, int baselen)
+int fastgit_missing_exclude(struct dir_struct *dir, const char *path, int baselen,
+			    int *recheck)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	struct fscache *local = dir->internal.fastgit_listing_prefetch;
@@ -839,11 +840,21 @@ int fastgit_missing_exclude(struct dir_struct *dir, const char *path, int basele
 		struct directory_pages *pages = &cache->pages;
 		const struct directory_page *page = find_page(pages, path, baselen);
 
-		if (page && ((can_lend_page(pages, page, 0) &&
-			      pages_current(pages, page->scope, page) == FSCACHE_CURRENT) ||
-			     (pages->retry && fscache_prefetched_missing_exclude(
-				     pages->retry, path, baselen, 0))))
-			return 1;
+		if (page) {
+			if (can_lend_page(pages, page, 0)) {
+				if (pages_current(pages, page->scope, page) == FSCACHE_CURRENT)
+					return 1;
+			} else if (recheck && pages->watch.refs_volume && !pages->retry && !local &&
+				   fscache_can_open(page->path)) {
+				/* The page itself cannot describe the walk, even before
+				 * checking the watch or probing a single child. Have the
+				 * rule lookup perform the required fresh enumeration. */
+				*recheck = 1;
+			}
+			if (pages->retry && fscache_prefetched_missing_exclude(
+				    pages->retry, path, baselen, 0))
+				return 1;
+		}
 	}
 	return local && fscache_prefetched_missing_exclude(local, path, baselen, 1);
 }
@@ -969,7 +980,7 @@ static int can_borrow_page(struct directory_pages *pages, const struct directory
 }
 
 DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len,
-			    const struct index_state **tracked_files)
+			    const struct index_state **tracked_files, DIR *fresh)
 {
 	struct fastgit_directory *cache = dir->internal.fastgit;
 	const struct directory_page *page = NULL;
@@ -977,6 +988,13 @@ DIR *fastgit_open_directory(struct dir_struct *dir, const char *path, size_t len
 	int reread = 0;
 
 	*tracked_files = NULL;
+	if (fresh) {
+		/* Like the dirent_opendir fallback, this is a local recheck.
+		 * Do not replace the shared RAW1 stream with these pages. */
+		cache->pages.watch.rechecked++;
+		dir->internal.fastgit_reopen_local++;
+		return fresh;
+	}
 	if (cache && len && (fastgit_check_others || cache->view.kind == FASTGIT_LISTINGS) &&
 	    cache->pages.ready &&
 	    (page = find_page(&cache->pages, path, len)) &&
@@ -1742,6 +1760,13 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	uint32_t bucket, history;
 
 	count = min(nr / FSCACHE_PREFETCH_PER_WORKER, ARRAY_SIZE(workers));
+	/* Round a half-full second batch up on a cold ReFS status -uall.
+	 * A missing tracked directory can otherwise serialize the whole walk. */
+	if (count == 1 && nr % FSCACHE_PREFETCH_PER_WORKER >= FSCACHE_PREFETCH_PER_WORKER / 2 &&
+	    work->require_clean && !work->middle && !retry && view && view->refs &&
+	    view->kind == FASTGIT_DIRECTORY && !view->len &&
+	    (fill->query & ~FASTGIT_QUERY_UNTRACKED) == FASTGIT_QUERY_PRESENT)
+		count = 2;
 	/* A parent batch covers at least two leaves per path. Once the
 	 * minimum batch is met, use the full status budget even at its
 	 * lower edge. The volume still limits concurrent walks below. */

@@ -50,6 +50,7 @@ int fscache_lstat_file(const char *filename, struct stat *st,
 
 /* Report matching change and write times only for an exact directory entry. */
 int fscache_lstat_directory(const char *filename, struct stat *st, int *coherent);
+int fscache_lstat_exclude(const char *filename, size_t baselen, struct stat *st, DIR **stream);
 
 struct fscache_path {
 	const char *name;

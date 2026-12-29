@@ -70,7 +70,7 @@ struct fastgit_listing {
 	volatile LONG by_name, unverified;
 	SRWLOCK progress_lock;
 	SRWLOCK background_io;
-	char reader_name[64];
+	int parallel_rebuild;
 	int progress_sent, progress_failed;
 	struct tracked_entry *entries;
 	size_t alloc;
@@ -632,24 +632,6 @@ static void finish_traversal(struct fastgit_listing *scan, uint64_t fastgit_ns)
 	}
 }
 
-/* Only the lifetime of a handle matters. A terminated reader leaves no
- * counter to repair. A helper acknowledges overlap by setting the event,
- * but neither its presence nor its state is evidence about any path. */
-static void reader_name(char *name, size_t len, uint64_t volume)
-{
-	snprintf(name, len, "Local\\FastGit.scan.v1.%016" PRIX64, volume);
-}
-
-HANDLE fastgit_foreground_scan(uint64_t volume)
-{
-	char name[64];
-
-	if (!volume)
-		return NULL;
-	reader_name(name, sizeof(name), volume);
-	return CreateEventA(NULL, TRUE, FALSE, name);
-}
-
 static void start_exchange(struct fastgit_listing *scan, unsigned int workers);
 
 HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minimum,
@@ -677,7 +659,7 @@ HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minim
 	*workers = fastgit_scan_workers(budget, volume, *workers,
 					scan && scan->view.supplement && !scan->use_fscache);
 	if (fastgit_rebuild_key) {
-		reader_name(scan->reader_name, sizeof(scan->reader_name), volume);
+		scan->parallel_rebuild = 1;
 		return NULL;
 	}
 	if (scan && scan->entries && fastgit_preload_reader())
@@ -1306,7 +1288,6 @@ unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
 				   struct fastgit_rebuild_batch *batch, unsigned int pos)
 {
 	unsigned int step = min(MAX_PROGRESS, max(MIN_PROGRESS, scan->nr / 32));
-	HANDLE reader;
 
 	fastgit_end_rebuild_batch(scan, batch);
 	if (!batch->size) {
@@ -1330,18 +1311,13 @@ unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
 			batch->until_report = early ? step - EARLY_PROGRESS : step;
 		}
 	}
-	if (scan->reader_name[0]) {
+	if (scan->parallel_rebuild) {
 		/* Probe after taking the local gate. Workers queued behind a
 		 * reader's last batch can all resume as soon as it leaves. */
 		AcquireSRWLockExclusive(&scan->background_io);
-		reader = OpenEventA(EVENT_MODIFY_STATE, FALSE, scan->reader_name);
-		batch->limited = !!reader;
-		if (reader) {
-			SetEvent(reader);
-			CloseHandle(reader);
-		} else {
+		batch->limited = fastgit_yield_scan();
+		if (!batch->limited)
 			ReleaseSRWLockExclusive(&scan->background_io);
-		}
 	} else {
 		/* A serial worker needs publication checkpoints only. */
 		batch->size = step;

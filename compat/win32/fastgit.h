@@ -180,7 +180,7 @@ void fastgit_lock_index_before_read(struct repository *repo,
  * before splitting the full scan and releases it after all workers join. */
 struct fastgit_scan_budget {
 	uint64_t *lanes, ticket;
-	HANDLE owner;
+	HANDLE owner, slot;
 	unsigned int nr;
 	int contended; /* Overlap observed by release, even if no reduction. */
 };
@@ -193,6 +193,7 @@ enum fastgit_scan_metric {
 };
 
 uint64_t fastgit_worktree_volume(uint64_t volume);
+int fastgit_yield_scan(void);
 unsigned int fastgit_scan_workers(struct fastgit_scan_budget *budget,
 				  uint64_t volume, unsigned int requested,
 				  int speculative);
