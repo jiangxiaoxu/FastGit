@@ -824,8 +824,9 @@ Later batches and the final publication remain subject to the full
 observation window. No probe extends it. `CacheFills.cs` budgets
 256 MiB across borrowed masks and per-ticket change summaries.
 It can discard a summary and reconstruct the changes from the
-shared history at publication. Losing required history or changing
-the index retires the ticket.
+shared history at publication. Losing required history retires the
+ticket. An index change retires foreground tickets after the service
+has processed any eligible tracked batch already being published.
 
 After a foreground reader adds verified entries, an FSCache worker or
 a direct worker without a directory walk can receive the current bitmap
@@ -859,10 +860,20 @@ publication ticket. Keep Git's pathspec, timestamp and FSMonitor checks
 and the first metadata lookup per parent when a status walk needs
 FSCache. Git performs all unverified work locally.
 
-The helper's ticket is independent of foreground tickets. An index
-replacement can cancel an obsolete helper even before its first
-checkpoint. Retire old tickets and migrate only entries with identical
-persisted fields. At job completion, retire the helper's tickets and
+For a tracked publication on the monitored volume, read and validate
+the replacement index before accepting the batch. Apply the batch and
+its revocations at their original positions, then let
+`TrackedCache.Transition` carry over only entries with identical
+persisted fields. Never apply an old bitmap directly to a new index.
+
+A private helper can finish checking untouched positions across a
+same-volume replacement if the journal is continuous, its ticket is
+still valid and the index delta proves that no paths moved between
+slots. Add every changed slot to the helper's exclusion mask, including
+changes that a later update reverses. Preserve its full change history.
+Disable further hints, directory publication and empty-baseline reuse
+from that worker. A change in path layout retires the scan.
+At job completion, retire the helper's tickets and
 the job's mappings. After failure or cancellation validate surviving
 data against the current worktree and index.
 A monitoring gap, root change or explicit invalidation revokes the
@@ -903,19 +914,29 @@ does not cancel the full publication.
   reader can traverse each worker's range in reverse. During a rebuild
   each participating reader uses its own gate. The trigger scans forward
   and later direct readers start from the other end of their ranges.
-  FSCache follows Git's index order.
+  An FSCache reader with no initial hits can also start at the far
+  end of each range. First check for directory prefixes that could
+  collide in FSCache's case-insensitive lookup. Keep Git's forward
+  order for an ambiguous range.
 - A later FSCache reader joining a rebuild with no usable initial
   hits can still borrow matches during preload. It collects no file IDs
   for the service and does no extra by-name verification. If the service
   arms its gate, an empty final frame releases the slot. The trigger
   and readers with initial hits can use spare workers to verify candidates.
+  With a peer present, a spare thread on the trigger can verify a
+  prefix already scanned by another thread. Only one verifier can
+  claim a range at a time. The last scanning thread ends this work.
 - Each preload coordinator can try up to eight refreshes while joining
   workers. Space attempts by one eighth of the scan, rounded up to
   at least 64 positions. Count the direct queue or the full index for
   FSCache. An FSCache reader joining without initial hits can first
   retry after this interval or 4,096 positions, whichever comes first.
-  If its gate is still pending, later attempts check `.tracked` before
-  trying the pipe. These attempts can count even if no pipe opens.
+  If its gate is still pending, attempts 1, 3 and 5 can try an idle
+  pipe even before the first progress signal. Other attempts check
+  `.tracked` first. An attempt can count even if no pipe opens.
+  Once that reader joins, space further probes by one eighth of the
+  remaining work, with a minimum of 64 positions. Each probe still
+  requires a new progress notification and counts toward the same cap.
 - With a peer present, offer the first batch after a quarter of the
   refresh interval, capped at 1,024 positions. Count only positions
   whose results the worker can no longer change. For subsequent offers
@@ -1099,7 +1120,11 @@ does not cancel the full publication.
   uses Git's own early pruning. Full status, ReFS and rebuild bypasses
   use at most four workers. Other eligible walks use at most 16 workers,
   limited by CPU and candidate count. During a rebuild, a matching glob
-  or listing can prefetch even without a ticket. The pages omit stat
+  or listing can prefetch even without a ticket. A read-only, unscoped
+  `status` with normal or all untracked output can also prefetch on a
+  rebuild or an unavailable directory view if neither UNTR nor a native
+  preload has warmed the walk. Keep these fallback pages local unless
+  a separate listings ticket covers them. The pages omit stat
   data and the `.` and `..` entries that Git would discard. After
   borrowing one for `opendir`, the same walk can recheck its watch to
   establish that `.gitignore` is absent on disk. Preserve path
@@ -1259,6 +1284,13 @@ using the plan. Revoke the affected file IDs and parent scopes,
 including pending fills, and retire directory views. Link counts
 cannot be inferred from the number of change records.
 
+For a deletion batch with independent local link changes, keep the
+link parents separate from the disappearing tree. Check each file in
+those parents against the original notifications and the full link
+history. Require both proofs to agree on the set of link parents, with
+disjoint file identities. Check the combined journal suffix before
+invalidating the enclosing subtrees and link parents together.
+
 `Monitoring/ExteriorLinks.cs` separates exterior links from local
 changes in a mixed batch. Follow the affected IDs through directory
 creation and removal, verify every surviving alias and its parent, and
@@ -1296,11 +1328,20 @@ For mixed ReFS directory moves and deletions,
 `Monitoring/DirectoryBoundaries.cs` builds one `BoundaryPlan`. Keep
 the notification paths and group journal records by physical ID.
 Check each rename pair, both endpoints and every intermediate parent.
-A newly created parent at either end needs a verified stable parent
-of its own below the worktree root. Require creation and close before
-any use. If it disappears, require a deletion after the last use.
+Follow newly created parents at either end back to a stable ancestor
+below the worktree root. Discover that chain backwards, then verify
+the creation and close of each parent before its first use in forward
+order. If it disappears, require a deletion after the last use.
 Verify surviving names, single-link files, explicit deletions and the
 absence of retired IDs. Unrelated branches can change in any order.
+
+An ordinary file can carry its creation and write flags through a
+delete on close. Require the accumulated reasons and confirm physical
+absence. For a replacement that preserves security information, check
+the accumulated flags through the rename and close. Changes to a new
+directory's permissions invalidate its entire verified parent. Only
+the creating handle can report a transient sparse attribute and the
+file must have ordinary attributes at close.
 
 Take the union of the enclosing stable, non-root subtrees. Recheck
 the journal suffix before applying the plan to cached data and
@@ -1317,9 +1358,11 @@ recreation of vacated names against live identities, explicit
 deletions and ordered writes and closes. Delayed closes cannot
 supply missing removal notifications.
 
-During a deletion under stable parents an independent file write can
-still be open. Require an uninterrupted sequence of create or data
-changes, reopen the exact single-link file and invalidate its parent.
+With complete observations, an independent file write can still be
+open. Verify the accumulated write history, reopen the exact
+single-link file and invalidate its parent. If another directory
+moved, require the file's creation within this batch and verify that
+its parent stayed outside every moved branch.
 A newly written file can also leave the worktree in a single rename.
 Check its complete write and rename sequence and reopen the file under
 the verified exterior parent. Include both ends in the suffix check.
@@ -1824,7 +1867,9 @@ On ReFS it also checks the first read after an alias write and removal,
 before a direct Git lookup can refresh the listing. Check the trace to
 see whether that read encountered a monitoring gap.
 Use `just test-portable RebuildSharing` for a held trigger, scoped and
-unscoped readers, later changes and an index switch. On NTFS, select
+unscoped readers, later changes and an index switch. Use
+`just test-portable DirectoryFallback` to compare unscoped status
+during a rebuild with Git for Windows. On NTFS, select
 `ScopedDirectoryWatch` for writes and renames within a large branch.
 On ReFS, `HeldDirectoryListings` removes an open file's name and
 also tests removing its parent while both handles remain open.

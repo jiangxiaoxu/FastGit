@@ -231,11 +231,12 @@ on the worktree volume.
 
 Readers checking files by name can share batches of independently
 verified single-link files. The first reader scans forward. Later
-readers can start from the other end of each range. FSCache keeps
-Git's usual order and worker count. The first reader and those with
-initial hits can use spare threads to verify file IDs, link counts
-and metadata. A later FSCache reader with no initial hits skips this
-extra work. It can still borrow matches for checks it has yet to start.
+readers can start from the other end of each range. With FSCache, a
+later reader with no initial hits can also reverse ranges where the
+directory spellings cannot conflict. It keeps Git's worker count and
+borrows matches only for checks it has yet to start. The first reader
+and those with initial hits can use spare threads to verify file IDs,
+link counts and metadata.
 
 A busy pipe makes Git skip the current probe and continue checking files.
 Writers receive no cache hints during a rebuild and Git LFS skips
@@ -245,6 +246,9 @@ If the helper fails, the daemon retires that rebuild's outstanding
 file checks. It can retain [verified results](#follow-a-rebuild) after
 rechecking monitoring, the root and the index. To carry a tracked
 entry over to a replacement index, its stored fields must still match.
+With continuous monitoring on the same volume, a background scan can
+finish checking unchanged entries if all paths kept their positions.
+Git rechecks the changed entries.
 A change of root or a gap in monitoring discards the observation.
 
 - **Tracked files.** `status`, worktree comparisons in `diff`,
@@ -393,6 +397,9 @@ When the changes can be traced to stable enclosing directories, it
 invalidates those subtrees for cached results and pending transfers.
 For a top-level rename it also checks both notifications in order,
 confirms the old name is gone and reopens the destination.
+An independent hard link change in a stable directory can share a
+batch with a deletion. The daemon checks the file's history and
+remaining names and invalidates the affected parent directories.
 A move out and back by an ancestor, an unexplained hard link or
 incomplete records can require a full scan.
 
@@ -709,7 +716,7 @@ target release. Adjust the version and compare the checksum with the
 one on that release before continuing.
 
 ```powershell
-$setup = (Resolve-Path '.\FastGit-0.5.40-Git-2.56.1.2-64-bit.exe').Path
+$setup = (Resolve-Path '.\FastGit-0.5.41-Git-2.56.1.2-64-bit.exe').Path
 Get-FileHash -LiteralPath $setup -Algorithm SHA256
 ```
 
@@ -1116,7 +1123,9 @@ mixed patterns. The log omits pattern text.
 Check `directoryRestore` and `directoryFallback` to see why Git walked
 directories. For example, `scope` with `pathspec` or `display flags`
 means the query prevented partial reuse. `rebuild` means Git handled
-the walk during a rebuild. It can still use individual listings.
+the walk during a rebuild. An unscoped read-only status can still
+prefetch directory listings with `rebuild` or `unavailable` when
+neither UNTR nor Git's own preload supplies the directories.
 On a foreground row, `directoryHit=true` marks a complete restore.
 Compare `directoriesVisited` with `directoriesReused` for a partial
 walk. `checksReused` counts the subset needing only a decision
