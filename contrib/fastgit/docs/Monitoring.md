@@ -15,13 +15,16 @@ checks below live in [Monitoring](../src/FastGit/Monitoring/).
 
 ## Drains and deadlines
 
-Tracked reuse requires journal coverage on the worktree volume. ReFS
-also requires it for directory reuse. Where notifications alone suffice,
-snapshots expire after 30 seconds. For an index on another volume, watch
-its directory separately and check Git's full index version on reads.
-Before answering writer or object probes or accepting a fill without a
-fresh digest, compare the external index bytes and recheck the open
-handle and path identities.
+Tracked reuse requires journal coverage on the worktree volume. Directory
+reuse also requires it on ReFS or when the volume format is unknown.
+Where notifications alone suffice, snapshots expire after 30 seconds.
+
+[`Observation.cs`](../src/FastGit/Monitoring/Observation.cs) watches the
+index directory separately whenever the index is outside the worktree.
+If the index is on **another volume**, the worktree journal cannot cover
+it. Check Git's full index version on reads. For writer or object probes
+and fills without a fresh digest, [compare the index bytes](../src/FastGit/IndexChanges.cs)
+and recheck the open handle and path identities.
 
 The service thread consumes one `DrainResult` per read. Only diagnostics
 convert reasons to text. A known watch failure overrides a timeout.
@@ -52,14 +55,16 @@ importing a directory.
 
 ### Busy full reads
 
-- **Notifications.** `DirectoryWatch.cs` starts with 16 MiB on fixed
-  local worktrees. Two consecutive completions of at most 64 KiB let a
-  full drain request 1 MiB next. After 32 batches allow 24 ms if new
-  notifications total at most 64 KiB, otherwise 12 ms. Probes keep the
-  short limit.
-- **Journal.** In [ReadBudget](../src/FastGit/Monitoring/JournalFence.cs),
-  add the **largest** of three estimates to 40 ms. Allow 1 ms per
-  eight notifications beyond 128,
+- **Notifications.** [`DirectoryWatch.cs`](../src/FastGit/Monitoring/DirectoryWatch.cs)
+  starts with a 16 MiB buffer on fixed local worktrees. Two consecutive
+  completions of at most 64 KiB let a full drain request 1 MiB next.
+  After 32 batches the limit is 12 ms. Allow 24 ms only for a full
+  read with the 16 MiB buffer and at most 64 KiB of new notifications.
+- **Journal.** A fifth page or 129th distinct parent can activate the
+  busy-read budget. A directory deletion race alone gets 12 ms.
+  [ReadBudget](../src/FastGit/Monitoring/JournalFence.cs) adds the
+  **largest** of three estimates to 40 ms. Allow 1 ms per eight queued
+  worktree notifications beyond 128 (excluding `.git`),
   per 64 KiB of initial backlog or per four expected parent lookups.
   Cap each of the last two at 1 ms per 128 verified tracked entries.
   Count lookups once in the first complete parent table, skipping known
@@ -74,9 +79,12 @@ importing a directory.
 
 ## Writes and links
 
-For tracked edits, an exact notification plus a verified single-link
-file ID can account for USN writes without reopening the parent. Always
-clear the child's clean bit. Check parents for mixed or ambiguous edits.
+With more than 128 notifications in the worktree queue, an exact edit
+notification plus a verified single-link file ID can account for USN
+writes without reopening the parent. Once the cache accepts IDs without
+link counts, [even an index transition](../tests/FastGit.Tests/TrackedCacheTests.cs)
+cannot restore this shortcut. Always clear the child's clean bit.
+Check parents for mixed or ambiguous edits.
 On ReFS, keep parent evidence for an unmatched initial close from a
 previous write if the parent was recently located in the worktree. A
 remembered location can only demand more checks. Within a USN page,
@@ -104,11 +112,12 @@ Notifications can arrive one read before the corresponding USN records.
 
 For a temporary file with link changes after create, write and close,
 `LateLinks.cs` verifies the parent by ID. Accept one remaining name there
-or an explicit deletion with a confirmed missing ID. For multiple live
-names, enumerate and reopen **all** names. Check ID, volume, link count
-and physical parent. Every ordinary name needs a creation notification
-from the original batch. A path recovered from USN cannot substitute,
-and record counts cannot establish link counts.
+or an explicit deletion with a confirmed missing ID. For 2–64 live names,
+[reopen every name](../src/FastGit/Monitoring/WorktreeLinks.cs) and verify
+the ID, volume, link count and same physical parent. Reject larger sets.
+Each name needs a creation notification still in effect in the original
+batch. A path recovered from USN cannot substitute, and record counts
+cannot establish link counts.
 
 Keep local link parents separate from a disappearing tree. Check each
 file against the original notifications and full link history. Both
@@ -172,9 +181,11 @@ the entire observation.
   with ordinary attributes at close. Accept `Normal` only for a complete
   non-root same-parent cleanup with basic attribute change, close and
   final deletion.
-- **Repeated bare close in the suffix.** Require a physically verified,
-  already closed single-link file with identical ID, parent and `Archive`
-  attributes. Exclude directory moves, root changes and link checks.
+- **Repeated bare close in the suffix.** Only a deletion check can accept
+  another bare `CLOSE` for a verified single-link file whose last record
+  was itself a bare `CLOSE`. Require the same file ID, parent and `Archive`
+  attributes. Exclude directory moves, root changes, independent terminal
+  records and link checks.
 
 ## Deletion history
 
@@ -295,8 +306,10 @@ privileges. The triggering read falls back. Approval covers new requests.
 
 `Program.cs` limits `fastgit-usn.exe` to this read-only check.
 [UsnPipe.cs](../src/FastGit/UsnPipe.cs) uses a private local pipe for one
-volume and journal. Both ends check peer process, user and session. A
-160-byte request identifies interval, parent and two files. A 45-byte
+volume and journal. The daemon checks the launched helper's PID, image
+and session. Before the handshake the helper [checks the daemon's identity](../src/FastGit/UsnIdentity.cs)
+against its linked token, matching the user, session and logon.
+A 160-byte request identifies interval, parent and two files. A 45-byte
 reply binds yes/no to sequence and request digest. Names, pages and
 device handles stay with the reader.
 
@@ -309,4 +322,4 @@ exchanges or abnormal exits. Direct matches cannot emit the helper's
 `proven` event.
 
 When relaxing a check, [pair complete and incomplete observations](Testing.md#choosing-cache-regression-cases)
-and select [affected tests](../BUILD.md#validation).
+and select the [managed tests for that check](Testing.md#managed-test-filters).

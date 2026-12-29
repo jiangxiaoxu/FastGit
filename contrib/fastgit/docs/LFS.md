@@ -40,9 +40,11 @@ Only standard `git-lfs filter-process` can negotiate `fastgit-file-v1`.
 Both clean and smudge can decline before streaming without replaying
 the filter.
 
-1. `convert.c` can offer any nonempty ReFS file by volume serial,
-   128-bit file ID and length. Git LFS reopens the matching worktree
-   file without writers and answers before Git sends data. For a whole
+1. [`fastgit-lfs.c`](../../../compat/win32/fastgit-lfs.c) offers a nonempty
+   ReFS file at offset zero by volume serial, 128-bit file ID and length.
+   Standard input and named streams stay on the streaming path.
+   Git LFS reopens the matching worktree file without writers and
+   answers before Git sends data. For a whole
    mapping, `diff_populate_filespec` offers a descriptor matching the
    mapped length to the required filter and sends the mapping on refusal.
 2. `filter-process.patch` preserves existing pointer bytes in small inputs
@@ -65,8 +67,9 @@ files, including small ones.
 **Across commands**, `verified-clean.patch` lets diff or status register
 sources of at least 1 MiB before snapshotting (`fastgit-preview=1`).
 A cold preview allows 250 ms total for service startup, connection and
-reply. A direct add only queries a running service. Each worktree can
-track 4,096 sources for three minutes and share object observations.
+reply. A direct add only queries a running service. A [busy rebuild](Cache.md#background-rebuilds)
+blocks both lookups and publication. Each worktree can track 4,096
+sources for three minutes and share object observations.
 
 `fastgit_lfs_clean_v2` exchanges 104 bytes containing both file IDs,
 length, ticket and SHA-256. Reuse requires uninterrupted read-handle
@@ -140,8 +143,11 @@ Inspect physical extents to confirm sharing at EOF.
 
 `git lfs checkout` uses local objects only. Missing content is a
 nonfatal skip. For `git lfs pull`, the scanner and download watcher
-can both submit writes. `parallel-checkout.patch` uses eight workers
-and six clone slots. The coordinator handles fallback, progress and
+can both submit writes. [`parallel-checkout.patch`](../lfs/parallel-checkout.patch)
+uses eight workers and six clone slots when LFS block cloning is enabled,
+no extensions are configured and the worktree and object store share a
+fixed ReFS volume. Otherwise checkout stays serial.
+The coordinator handles fallback, progress and
 index refresh in submission order. Scan, write and index errors
 propagate to the exit status. Trace `fastgit-lfs: checkout` for local
 writes, fallbacks and flushes.
@@ -182,8 +188,9 @@ and recheck before emitting the header. A hook can change the directory
 during the read. Only filesystems lacking `FileIdInfo` allow a separately
 tagged legacy ID. Lock ownership still requires the full ID.
 
-**Validate the selected entries.** Git LFS runs
-`git update-index --fastgit-lfs-index-v2=<target>` once per batch.
+**Validate the selected entries.** For a v2 scan, Git LFS starts
+`git update-index --fastgit-lfs-index-v2=<target>` on the first index
+record and streams later records to that same process, even across flushes.
 Under lock, verify the target before consuming NUL-terminated
 `--cacheinfo` records of original mode, Git blob ID and path.
 Reject missing, unmerged or `skip-worktree` entries and changed modes
@@ -202,7 +209,9 @@ noncanonical pointers and files of at least 4 GiB with
 `fastgit-lfs-index.c` checks the live Git LFS process, sequence,
 identity, size, attributes and indexed pointer before reusing the
 blob ID. Missing, expired or mismatched proofs use normal refresh.
-Trace2 records `lfs/index_lines`, `lfs/index_verified` and `lfs/index_bytes`.
+With a valid handoff, Trace2 records the number of proof checks
+(`lfs/index_lines`), accepted proofs (`lfs/index_verified`) and bytes
+covered by those proofs (`lfs/index_bytes`).
 Only the exact v2 `update-index` invocation above can defer full refresh
 until EOF to avoid scanning pointers mid-write. It requires the worktree
 root, a locked index, a valid handoff from the running `git-lfs.exe`
@@ -210,9 +219,10 @@ and `core.ignoreStat=false`.
 
 ## ReFS volume flushes
 
-Both queues drain every 4,800 files. Only an explicit true value for
+Both queues drain every 4,800 successful queued writes. Skips and
+serial fallbacks do not count. Only an explicit true value for
 [`FASTGIT_LFS_FLUSH`](../PORTABLE.md#batch-writes-and-volume-flushes)
-enables volume handles and elevation. After 4,800 successful writes,
+enables volume handles and elevation. At that boundary,
 `fastgit-flush.c` or `volume-flush.patch` calls `FlushFileBuffers` on
 the fixed ReFS volume. Both callers wait for the flush after each full
 batch and after any final partial batch following a full one.

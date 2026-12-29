@@ -8,9 +8,10 @@ or the [Chinese quick start](README.md).
 
 ## Build
 
-Use Windows x64, PowerShell 7.2+, [just](https://just.systems/) 1.59,
-a .NET 10 SDK and the Visual Studio C++ desktop toolchain with a Windows
-SDK for NativeAOT.
+For a full package, use Windows x64, PowerShell 7.2+,
+[just](https://just.systems/) 1.59, a stable [.NET 10 SDK](global.json)
+and the Visual Studio C++ desktop toolchain with a Windows SDK for
+NativeAOT. For development, build only the component you changed.
 
 | Goal | Command | Result |
 | --- | --- | --- |
@@ -27,10 +28,25 @@ runtime that [Build-Setup.ps1](scripts/Build-Setup.ps1) packages.
 - Publish `artifacts/dist/<version>/FastGit-<version>-Git-2.56.1.2-64-bit.exe`
 - Run tests and benchmarks against `artifacts/runtime/FastGit-<version>-PortableGit-2.56.1.2-64-bit`
 
-Use a clean commit for releases. The installer includes the source at
-`usr/share/fastgit/source.zip`. To rebuild unmodified extracted sources,
-pass the original ZIP path to `just package`. Commit any changes in a
-Git repository before creating a new release.
+### Matching the source to the package
+
+For releases, run `just package` from a clean checkout. The runtime
+builder rejects changes reported by `git status --porcelain` and archives
+`HEAD` as `usr/share/fastgit/source.zip`.
+
+To rebuild the **unmodified** source shipped in an installation, extract
+that ZIP, open PowerShell in its top-level `Git-2.56.1.2-64-bit` directory
+and pass the original ZIP as the only argument.
+
+```powershell
+just package 'C:\Program Files\Git\usr\share\fastgit\source.zip'
+```
+
+With this argument the builder copies the ZIP unchanged. It checks the
+[directory prefix](scripts/Get-PackageNames.ps1) and FastGit version
+without comparing the files you compiled. A GitHub source download uses
+a different prefix. If you edit the source, commit your changes and
+build from that checkout without the ZIP argument.
 
 ### Workspace Git SDK
 
@@ -59,21 +75,28 @@ build product.
 
 ## Validation
 
-Choose [tests for the affected component](docs/Testing.md). Reuse
-results for the same build and scope. Documentation edits and version
-bumps alone need no test run.
-
-| Changed area | Start with |
-| --- | --- |
-| Managed code | `just test <filter>` with a .NET test filter |
-| Standalone CLI | `just test-cli <suite>` or `just test-publish <suite>` for the NativeAOT executable |
-| Assembled distribution | `just test-portable list`, then `just test-portable <group-or-script>` |
-| Git LFS and ReFS copies | [LFS and block cloning](docs/Testing.md#lfs-and-block-cloning) |
+Use the [test selection table](docs/Testing.md) for managed code, CLI,
+packaged Git and LFS. Reuse results for the same build and scope.
+Documentation edits and version bumps alone need no product tests.
 
 After repackaging, check the source commit, versions and installer
 SHA-256 digest against the release inputs and build output. After an
-actual upgrade, run `cmd\git.exe --version` from the installation
+actual upgrade, run `.\cmd\git.exe --version` from the installation
 directory to confirm the version without opening the UI.
+
+### Checking documentation
+
+Run [`just check-docs`](scripts/Check-Docs.ps1) from the checkout root
+to check local links offline. It reads the working copies of the root
+`README.md` and `AGENTS.md`, the Markdown guides in `contrib/fastgit`
+and the topics and archives under `docs/`. New files visible to Git
+are included. No SDK or FastGit build is needed.
+
+The check uses PowerShell's bundled Markdown parser. It matches paths
+case-sensitively, checks headings in these pages and flags links from
+[the installed guide](PORTABLE.md) to other local files. It skips raw
+HTML and external URLs. Include new files in the commit along with the
+links that point to them.
 
 ### Choosing cache regression cases
 
@@ -98,19 +121,24 @@ commit `730154c22e58a84361cf27e1c3a7fdfaee756f69`. Git LFS is rebuilt
 from the matching 3.8.1 source with the [local patches](lfs/).
 See [LFS data paths](docs/LFS.md) for checkout and copy behavior.
 
-The preparation scripts verify pinned downloads before extraction.
-Keep these inputs in the corresponding directories for offline builds.
+`just prepare` covers the SDK and PortableGit. Before building offline,
+also cache the installer and LFS inputs below and the NuGet packages
+needed to publish the client, daemon and updater for `win-x64`.
+The [runtime builder](scripts/Build-Runtime.ps1) reads NativeAOT notices
+from the restored package directory.
 
 - `artifacts/sdk/git-sdk-x86_64-minimal.tar.gz`, the [UCRT64 SDK][sdk].
 - `artifacts/portable-base/PortableGit-2.56.1.2-64-bit.7z.exe`, from
-  the matching [Windows release][release].
-- `artifacts/lfs`, populated by `scripts/Build-Lfs.ps1`. It verifies
+  the matching [Windows release][release]. Keep the archive even after
+  extraction. Installer staging extracts a fresh copy.
+- `artifacts/lfs`, populated by [Build-Lfs.ps1](scripts/Build-Lfs.ps1). It verifies
   `go1.27.3.windows-amd64.zip`, `goversioninfo-v1.7.0.zip`,
   `rsrc-v0.10.2.zip` and `git-lfs-vendor-v3.8.1.tar.gz`. The last archive
   and its license ship in `usr/share/fastgit/lfs`. The build applies the
   patches in file name order, then uses local Go tools with the module
-  proxy disabled. Use `-Offline` to reject missing inputs.
-- `artifacts/gfw-installer`, populated by `scripts/Prepare-Setup.ps1`.
+  proxy disabled. Only the LFS script accepts `-Offline` to reject
+  missing downloads. Neither `just lfs` nor `just package` passes it.
+- `artifacts/gfw-installer`, populated by [Prepare-Setup.ps1](scripts/Prepare-Setup.ps1).
   The [build-extra archive][extra] supplies the Git installer sources,
   resources and Inno Setup 7 compiler. Other inputs include 7zr,
   WinToast, Markdown and the release package list.
@@ -187,21 +215,24 @@ operation changes the [user setting](PORTABLE.md#optional-refs-usn-helper).
 
 ## GitHub release
 
-Tag the commit used for the release build as `v<version>` and title the
-release `FastGit <version> for Windows x64`. From the repository root,
-identify the standard installer and compute its SHA-256 digest.
+Before tagging a release, check the assembled Git and compute the
+installer digest from the repository root.
 
 ```powershell
 $names = & ./contrib/fastgit/scripts/Get-PackageNames.ps1
 $tag = "v$($names.Tag)"
 $installer = "artifacts/dist/$($names.Tag)/$($names.Installer)"
+& "./artifacts/runtime/$($names.Runtime)/cmd/git.exe" version --build-options
 Get-FileHash -Algorithm SHA256 -LiteralPath $installer |
     Format-List Path, Hash
 ```
 
-Attach only `$names.Installer`. It also handles hot updates. Include the
-download link, digest, supported upgrade paths and changes since the
-previous release in the notes.
+Check both versions, `feature: worktree-accelerator` and the commit
+against the intended release build. Tag that commit as `v<version>` and
+title the release `FastGit <version> for Windows x64`. Attach only
+`$names.Installer`. It also handles hot updates. Include the download
+link, digest, supported upgrade paths and changes since the previous
+release in the notes.
 
 Write each paragraph on one source line, including paragraphs in list
 items. GitHub renders line breaks inside release paragraphs as `<br>`.
@@ -219,17 +250,18 @@ gh api -H 'Accept: application/vnd.github.full+json' `
 
 ## Manual Windows builds
 
-`.github/workflows/main.yml` runs one `windows-2025` x64 job only on
+[The Windows workflow](../../.github/workflows/main.yml) runs one
+`windows-2025` x64 job only on
 `workflow_dispatch`. Use **Run workflow** in the Actions tab to start it.
 Pushes, tags and pull requests do not start builds. There is no schedule.
 The job puts the pinned reference Git first on PATH. Native builds use
 `DEVELOPER=1`. The NativeAOT publish commands run under this directory's
 `global.json` to select the .NET 10 SDK.
 
-The job logs the test volume type. If both ReFS and NTFS are available,
-the LFS checkout checks run on both. Only ReFS exercises physical
-block sharing. The job keeps the verified installer as a workflow
-artifact for three days.
+The job runs packaged tests under `TEMP`. If `GITHUB_WORKSPACE` or
+`LOCALAPPDATA` uses a different supported file system (ReFS or NTFS),
+it repeats `PortableLfsCow` there. Only ReFS exercises physical block
+sharing. The job keeps the installer as a workflow artifact for three days.
 
 ## Updating the fork
 

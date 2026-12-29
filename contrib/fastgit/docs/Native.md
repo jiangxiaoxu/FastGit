@@ -9,9 +9,11 @@
   [invalidation](#fsmonitor-and-untr-writeback), [locking](#index-locks-and-queues)
   and [rollback](#protecting-local-changes).
 
-See the [cache protocol](Cache.md#cache-protocol) for ticket lifetimes
-and [validation](../BUILD.md#validation) for selecting tests. C paths start
-at the repository root and C# paths at [src/FastGit](../src/FastGit).
+See the [cache protocol](Cache.md#cache-protocol) for ticket lifetimes.
+Choose [paired cache cases](Testing.md#choosing-cache-regression-cases)
+for reuse changes or [Git's native tests](Testing.md#native-git-tests)
+for stash and merge. C paths start at the repository root and C# paths
+at [src/FastGit](../src/FastGit).
 
 ## Native cache users
 
@@ -39,7 +41,7 @@ for the shared stat key and retains the source on each ticket.
 | Offset | Meaning |
 | --- | --- |
 | 0 | Key version 2 |
-| 8 | Preload request |
+| 8 | FSCache preload requested for a later directory walk. The actual foreground scan may still use direct lookups. |
 | 9 | With `core.ignoreCase=false`, separate exact FSCache names from case-insensitive Win32 lookups. With FSCache but no exact preload, check locally. |
 | 10 | Follow-up directory walk (none, normal or all) |
 | 11 | Direct Win32 lookup with `core.ignoreCase=true` and FSCache off |
@@ -61,7 +63,8 @@ unverified, try one direct pass if the estimate differs from the next
 queue length by at most 1/16 of that length. Estimates only schedule work.
 
 Whole-tree parallel readers with `core.ignoreCase=true` can exchange
-verified matches. Outside a [rebuild](Cache.md#background-rebuilds) require
+verified matches for up to 33,554,432 physical index entries. Outside
+a [rebuild](Cache.md#background-rebuilds) require
 FSCache, worktree-relative lookups and at least 16,384 pending checks.
 The second direct reader can reverse each worker range. During a rebuild,
 each reader has its own gate. The trigger scans forward, later direct
@@ -82,10 +85,10 @@ rounded up to at least 64 positions.
 - **Refresh while joining workers.** Try once per stride, up to eight
   attempts including probes that open no pipe. For FSCache joining without
   hits, first retry after one stride or 4,096 positions, whichever comes
-  first. With a pending gate, attempts 1, 3 and 5 may try an idle pipe
-  before progress. Otherwise check `.tracked` first. After joining use one
-  eighth of remaining work (minimum 64), require new progress and keep the
-  same attempt cap.
+  first. While that FSCache reader's gate is pending, attempts 1, 3 and 5
+  may try an idle pipe before progress. Other attempts check `.tracked`
+  first. After joining, this reader uses one eighth of remaining work
+  (minimum 64), requires new progress and keeps the same attempt cap.
 - **Offer stable results to a peer.** Wait a quarter stride (cap 1,024),
   then one stride (cap 131,072). Count only positions workers can no longer
   change, starting from each prior call's return. For spare FSCache work
@@ -227,9 +230,11 @@ four workers, other walks at 16 subject to CPU and candidate count.
   without a separate listings ticket.
 - On NTFS cold read-only `status -uall` can prefetch intermediate directories
   after root stat and ignore checks. Require expanded index, no FSMonitor,
-  pathspec, preload, exact or shared listing reply. Predict from valid UNTR
-  groups with at least two empty children, deriving paths from clean index
-  entries. At 512 predictions request four monitored FSCache workers within
+  pathspec, preload, exact or shared listing reply. Predict from valid
+  non-root UNTR groups with at least two children, all leaves. Require
+  no local rules or untracked names in the group and verify a clean
+  indexed descendant under each of the first two children.
+  At 512 predictions request four monitored FSCache workers within
   the shared volume budget. Git handles empty leaves and later rule pruning.
   Time preparation separately even when scheduled after root checks.
 - Root `git --no-optional-locks status --ignored=matching` with one or two
@@ -253,27 +258,33 @@ four workers, other walks at 16 subject to CPU and candidate count.
 Git retains traversal, ignore evaluation, UNTR construction and ordering.
 Skip predictions for parents of tracked `.gitignore` files. Speculative
 pages must fit one buffer, be complete and exact and contain no `.gitignore`.
-Omit stat data, `.` and `..`. Exclude metadata and local ignore files from
-shared pages. After `opendir`, recheck the watch to prove an ignore file
+Shared pages omit stat data, `.`, `..`, repository metadata and local
+ignore files. Only ordinary local prefetch on confirmed NTFS can supply
+stat data while the whole-tree watch stays quiet.
+After `opendir`, recheck the watch to prove an ignore file
 absent. Preserve conversion and length errors and the index check for
 `skip-worktree` rules.
 
-1. **Plan coverage.** [fscache.c](../../../compat/win32/fscache.c) plans
+1. **Plan coverage.** [fscache.c](../../../compat/win32/fscache.c) first
+   arms a recursive watch over the entire worktree. Without it, decline
+   reuse. Before the first speculative read or `RAW1` Begin, plan
    up to 255 scopes per watch, largest first, to depth four. Require 64
    predictions per branch and 1,024 to consider children (2 and 32 samples
-   for `RAW1`, sampling every 32nd index entry). Before Begin arm the
-   nonrecursive root, then up to 16 recursive top-level 512 KiB
-   `ReadDirectoryChangesW` streams. Deeper handles can block NTFS ancestor
-   renames. On setup failure keep the nearest protected prefix.
+   for `RAW1`, sampling every 32nd index entry). For these scopes add a
+   nonrecursive root watch, then recursive watches on top-level branches.
+   Up to 16 branches can also use 512 KiB `ReadDirectoryChangesW` streams
+   for finer detail. Deeper handles can block NTFS ancestor renames.
+   On setup failure keep the nearest protected prefix.
 2. **Validate each loan.** Match the longest protected prefix exactly.
    Reject dirty ancestors and descendants. A complete slash-terminated
    prefix proved disjoint can share only that dirty-path check with subsequent
    pages under the entire byte prefix. Recheck if it shrinks or the suffix
    contains non-ASCII. Validate format, watch and loan separately per page.
-3. **Drain changes.** Any worktree change disables speculative stat data.
-   Root replacement invalidates all branches. Before accepting or lending
-   a child page, drain the top-level stream and revoke overlapping prefixes
-   in both directions including case variants. Guard ambiguous NTFS short
+3. **Drain changes.** Once the whole-tree watch fires, check the root
+   and branch watches. Root replacement invalidates all branches. For a
+   changed branch, drain its stream before accepting or lending a child
+   page and revoke overlapping prefixes in both directions including
+   case variants. Guard ambiguous NTFS short
    names more broadly. Overflow, incomplete rename or lost detail invalidates
    the branch. Require continuous branch and root coverage.
 4. **Filter ReFS groups.** For complete streams sort changed relative paths,
@@ -292,9 +303,10 @@ name hash, reuse this match for `DT_REG` only in the current read-only
 stream. Exclude root, UNTR and reopened directories. Drop the shortcut
 before descent and preserve directory visits and stat checks.
 
-Confirmed ReFS can lend a page with **one** subdirectory. Require a valid
-path, no conflicting index entry and an exact slash-delimited prefix to
-a stage-zero regular file. Confirm a physical directory on the worktree
+Confirmed ReFS can lend a page with **one** subdirectory. Require
+`core.protectNTFS`, a valid path, no case-insensitive index conflict
+and an exact slash-delimited prefix to a stage-zero regular file.
+Confirm a physical directory on the worktree
 volume with `GetFileInformationByName` and recheck watches. Missing-ignore
 probes need index and watch evidence without another child lookup. For
 multiple subdirectories or insufficient evidence use `dirent_opendir` even if
@@ -378,9 +390,10 @@ with the main thread applying results.
    holds an event. Recheck the head after signals or timeouts to skip exited
    clients. Interactive add gets preflight only.
 2. **Acquire once.** `fastgit_lock_index_v1` invokes Git's exclusive create
-   synchronously. Only the head waits for the lock or retries early `EEXIST`,
-   sharing the queue timeout. Release the ticket on acquisition. `add` reads
-   pathspec input under lock. `rm` binds the index before input and queues
+   synchronously. Among queued writers only the head waits for the lock
+   or retries early `EEXIST`. If the queue is unavailable, retain the
+   timeout and Git's exclusive create. Release the ticket on acquisition.
+   `add` reads pathspec input under lock. `rm` binds the index before input and queues
    after consuming it. Call `fastgit_recheck()` (DLL `fastgit_recheck_v1`)
    just before the index read, after pathspec input. **Never retry a write
    after Git reads the index.**
@@ -393,12 +406,13 @@ with the main thread applying results.
    A hook editing the lock marks `index.lock.lock` independently. This needs
    no worktree files or persistent directory handles.
 4. **Recover only a verified candidate.** [IndexLock.cs](../src/FastGit/Index/IndexLock.cs)
-   records possible owners at first stable observation. CIM process metadata
-   without command lines distinguishes participants and launchers from older
-   Git. Direct `cat-file --batch` readers are harmless. Existing unclassified
-   processes can block recovery. Recheck the exact candidate through an
-   exclusive handle before renaming to backup. A nonrecursive index directory
-   watch wakes waiters. Keep timer checks even if the watch is lost.
+   records possible owners at first stable observation. CIM queries filter
+   on command lines without returning them. Distinguish participants and
+   launchers from older Git. Direct `cat-file --batch` readers are harmless.
+   Existing unclassified processes can block recovery. Recheck the exact
+   candidate through an exclusive handle before renaming to backup. A
+   nonrecursive index directory watch wakes waiters. Keep timer checks
+   even if the watch is lost.
 
 ### Protecting local changes
 
@@ -406,8 +420,8 @@ with the main thread applying results.
   staged check with FSMonitor off, including two-parent merge rollback.
   With FSMonitor on, autostash checks disk before hard reset. Merge requests
   this rollback check after parent invalidations because the child cannot
-  see in-memory flags. Push without hints invalidates the monitor bitmap
-  before collecting changes.
+  see in-memory flags. Without hints, `stash push` invalidates the monitor
+  bitmap before collecting changes unless `--patch` or `--staged` is set.
 - Recheck partially staged paths in the temporary index. A file/directory
   replacement can need a third parent even without `-u`. Protected reset
   in `reset.c` verifies saved contents before treating them as tracked in

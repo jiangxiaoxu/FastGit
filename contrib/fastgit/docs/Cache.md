@@ -4,7 +4,8 @@ Follow a command through [process startup](Architecture.md#process-startup)
 or jump to the part of the service you need to change.
 
 - [Change the DLL or pipe](#cache-protocol) and [check record layouts](#timing-records).
-- [Accept or reject a fill](#publishing-evidence) and [handle index replacement](#index-transitions).
+- [Accept or reject a fill](#publishing-evidence), [handle index replacement](#index-transitions)
+  and [test a late publication](Testing.md#choosing-cache-regression-cases).
 - [Start a rebuild](#background-rebuilds), [share foreground work](#foreground-transfers)
   or [skip work in the helper](#helper-checkpoints).
 - [Tune overlapping scans](#volume-budgets) or [retire temporary services](#service-retirement).
@@ -15,8 +16,9 @@ or jump to the part of the service you need to change.
 installation, worktree path and identity. One service owns the watches
 and data for one worktree. It compares the installed build fingerprint
 and loaded assembly version before serving data. Older pipe families
-can coexist during updates. The client signals the installer's stop
-event to retire the previous service. `DaemonProcess.cs` starts a
+can coexist during updates. The v3 service signals the installer's stop
+event to retire a previous v2 instance. An explicit stop also makes
+the client wait for that instance. `DaemonProcess.cs` starts a
 private copy without inheriting handles. It receives no user command
 line and stores no formatted output.
 
@@ -67,7 +69,7 @@ serial from the worktree identity used to select the pipe.
 | 2 | Sample a hit. Only tracked and directory hits can set `Sample` (mask 4). |
 | 3, 4 | Trigger (3) or join (4) a rebuild. The gate grants no hit. Only 4 can also carry an initial hit bitmap. |
 | 0 | Continue locally. The cache is unavailable. |
-| -1, -3 | Bypass for a rebuild, with -3 indicating an earlier ticket. |
+| -1, -3 | Bypass for a rebuild. After an earlier successful non-`Listings` Begin, return -3 even if that call issued no ticket. |
 | -2 | The helper received an index-only reply. |
 
 Release each successful Begin with `fastgit_cache_release`. It calls
@@ -103,14 +105,16 @@ rechecks the watch and index. Rejection leaves the builtin's result
 intact. A return of -1 also signals a rebuild during the command.
 
 - **Tracked.** Each 20-byte record gives an index position and file
-  ID. Zero revokes a clean bit. If a bitmap is smaller or records
-  exceed 64 MiB, put all revocations in the extra field and reserve
-  records for positive checks. Use reply positions. The bitmap fits
-  in 4 MiB because each supported entry needs at least 64 bytes in a
-  file under 2 GiB. Validate both fields before changing any bit.
+  ID. Zero revokes a clean bit. For a hit with an ordinary publication
+  ticket, if a bitmap is smaller or records exceed 64 MiB, put all
+  revocations in the extra field and reserve records for positive
+  checks. Use reply positions. The bitmap fits in 4 MiB because each
+  supported entry needs at least 64 bytes in a file under 2 GiB.
+  Validate both fields before changing any bit.
 - **Directories.** Allow 64 MiB for the walk and 4 MiB for rules.
-  Optional subtree checks take only leftover space. Above 16 MiB of
-  combined rules, reclaim rules used only by evicted views, retiring
+  Optional subtree checks take only leftover space. If the union would
+  exceed 16 MiB or need more than [64 owners](../src/FastGit/Monitoring/IgnoreInputs.cs),
+  reclaim rules used only by evicted views, retiring
   dependent tickets before dropping evidence. Decline the new fill
   if still over budget. Conflicting versions invalidate all views.
 
@@ -160,7 +164,8 @@ and rebuild refusals alone append `ForegroundSamples.Tag` to the reply
 header (64-bit job ID, 32-bit trigger PID, 16-bit trigger and phase
 codes). Readers skipping the pipe check the shared job against readiness.
 
-The [activity log](Diagnostics.md#reading-fill-times) splits each ticket.
+For each recorded cold or partial fill, the
+[activity log](Diagnostics.md#reading-fill-times) splits the ticket lifetime.
 Server monotonic time runs from issue through validation after both
 buffers arrive. Native `getnanotime()` covers Begin return to Publish
 entry. The pre-validation difference includes transport and scheduling.
@@ -268,9 +273,10 @@ increment `trackedPublishes`.
 
 After foreground gains, return a bitmap on the next successful nonempty
 checkpoint from an FSCache worker or a direct worker without a walk.
-Combine contributions before that checkpoint. A second bitmap requires
-later net gains covering its size at 20 bytes per match. Check live job,
-PID, ticket and index each time. Ordinary acknowledgments have no body.
+The reply includes all intervening contributions. A second bitmap
+requires [one later batch](../src/FastGit/Service.Supplements.cs) to add
+enough matches to cover its size at 20 bytes each. Check live job, PID,
+ticket and index each time. Ordinary acknowledgments have no body.
 
 - Allow two replies per job, 4 MiB total, one bit per entry with zero
   padding. Replace hints atomically without merging. Retain both and

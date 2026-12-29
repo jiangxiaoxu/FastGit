@@ -47,6 +47,11 @@ test-portable $suite="smoke":
     pwsh -NoProfile -File {{backend}}/tests/Run-Portable.ps1 \
         -Root {{portable}} -Git {{base}}/cmd/git.exe -Suite $env:suite; exit $LASTEXITCODE
 
+# Check local links in the FastGit documentation offline.
+check-docs:
+    @$ErrorActionPreference = 'Stop'; \
+    & ./{{backend}}/scripts/Check-Docs.ps1; exit $LASTEXITCODE
+
 # Check existing Trace2 events offline. Never replay the recorded commands.
 audit-trace $trace_file:
     @$ErrorActionPreference = 'Stop'; \

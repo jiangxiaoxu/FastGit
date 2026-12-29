@@ -25,7 +25,7 @@
 - Trace2 只说明已观测到的执行路径. 语义变更或异常用最小代表场景与同版本 Git for Windows 差分核对参数, stdin, stdout, stderr, 退出码和实际索引. 不重放写操作.
 - 有副作用的测试只用新建的临时仓库, 优先小型 NTFS 仓. 已有大仓按需用 `--no-optional-locks status`, `ls-files` 或 `self verify` 只读验收, 避免反复冷扫 ReFS. `update-index --refresh` 是显式写操作.
 - 只选[受影响的测试](contrib/fastgit/docs/Testing.md). 托管用 `just test <过滤器>`, 独立入口用 `just test-cli <用例>`, 涉及 NativeAOT 才用 `just test-publish <用例>`, 集成包用 `just test-portable <组或脚本>`.
-- 实现变更同步更新对应专题, 其他文档按需链接. 实测数据, 反例和撤回方案的原因按版本归入[验证记录](contrib/fastgit/docs/validation/README.md). 保持随包的 `PORTABLE.md` 可离线独立使用.
+- 实现变更同步更新对应专题, 其他文档按需链接. 实测数据, 反例和撤回原因按版本归入[验证记录](contrib/fastgit/docs/validation/README.md). 保持随包的 `PORTABLE.md` 可离线独立使用. 改动链接或标题后用 [`just check-docs`](contrib/fastgit/BUILD.md#checking-documentation) 离线核对.
 
 ## 交付
 

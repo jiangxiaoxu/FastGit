@@ -22,33 +22,41 @@ requirements and fallback behavior.
 
 ## Try it in one repository
 
-Use the same [installer][releases] for a new installation and for
-upgrades. Close active Git commands before full setup. For a registered
-FastGit installation on the same Git for Windows base, choose
+Download the [Windows x64 installer][releases]. Close active Git commands
+before [full setup](contrib/fastgit/PORTABLE.md#full-setup), including
+when switching from stock Git. To upgrade a registered FastGit installation
+on the same Git for Windows base, choose
 **[Hot update](contrib/fastgit/PORTABLE.md#hot-update)** when offered.
-Running commands can finish while you update.
+Running commands can finish. Wait for the update to finish before
+starting new commands.
 
-Open PowerShell in the installation directory and substitute the path
-of a local worktree.
+Open PowerShell in the installation directory. Using the executable
+directly lets you try it even if another Git comes first on `PATH`.
+Replace `D:\Repos\Example` with the root of a local worktree.
 
 ```powershell
 $git = (Resolve-Path .\cmd\git.exe).Path
 $repo = 'D:\Repos\Example'
 & $git --version
-& $git -C $repo --no-optional-locks status --short -uall
-& $git -C $repo fastgit stats --wait --full --json
-& $git -C $repo --no-optional-locks status --porcelain=v2 -uall
-& $git -C $repo fastgit stats --full --json
+& $git -C $repo --no-optional-locks status -sb -unormal
+& $git -C $repo fastgit stats --wait --full --json |
+    ConvertFrom-Json | Format-Table running, pid, startedAt, trackedHits, directoryHits
 ```
 
-The version string includes `(FastGit <version>)`. On a cold cache,
-the first `status` can check the worktree while the daemon starts.
-After `status` exits, the daemon can rebuild the cache in the background.
-Only the example's `stats --wait` waits for that work. Compare
-`trackedHits` and `directoryHits` before and after the second query
-to see what Git reused across output formats.
+Look for `(FastGit <version>)` in the version string. If plain
+`git --version` shows a different build, point your editor at the path
+in `$git` or put this installation's `cmd` directory first on `PATH`.
+The offline guide is in `usr\share\fastgit\README.md` under the installation.
 
-Run `git update` to see the installed FastGit version, the
+The first `status` can check files while the daemon starts. The daemon
+can rebuild the cache after `status` exits. Only `stats --wait` waits
+for that work. Run the stats command again after your next Git query.
+Compare rows with `running` true and matching `pid` and `startedAt`.
+Increases in the two hit counters show how many requests the daemon
+served from each cache. A request can cover many files.
+See [Read the counters](contrib/fastgit/PORTABLE.md#read-the-counters).
+
+Run `& $git update` to see the installed FastGit version, the
 [latest release][releases] URL and manual upgrade instructions. It works
 offline. The installer does not schedule automatic updates.
 
@@ -66,16 +74,17 @@ offline. The installer does not schedule automatic updates.
   it can exit after five idle minutes.
 - **Git owns staging.** Ordinary `status` can refresh verified file
   metadata. Use `--no-optional-locks` for read-only status.
-- **Concurrent writers can queue.** Ordinary `add`, `stage`, `rm` and
-  `mv` take turns acquiring the [index lock][locks]. Linked worktrees
-  with different indexes can write independently.
+- **Concurrent writers can queue.** Commands such as `git add` and
+  `git mv` take turns acquiring the [index lock][locks]. Linked
+  worktrees with different indexes can write independently.
 - **Reuse requires a valid baseline.** A monitoring gap or an
   incompatible index can require a fresh scan. Git continues locally
   if the cache is unavailable. The standalone `fastgit.exe` forwards
   ordinary commands to the Git on PATH. With stock Git it runs without
   a FastGit cache.
 
-Run these commands at a worktree root with FastGit on your PATH.
+Run these commands at a worktree root with FastGit first on your PATH.
+From the PowerShell example above, replace `git` with `& $git -C $repo`.
 
 | Command | When to use it |
 | --- | --- |
@@ -97,8 +106,10 @@ afterward. [Follow a rebuild][logs] by its ID to check what Git reused.
 The log survives daemon restarts. Ordinary fast hits are omitted, so
 use the [counters](contrib/fastgit/PORTABLE.md#read-the-counters) for
 overall activity in the same daemon process.
-If a file is missing, try `git check-ignore -v -- <path>` first. A full
-verification can take as long as a fresh disk scan.
+If a new file is missing from `status`, try `git check-ignore -v -- <path>`.
+For an unexpected result on a tracked file, start with
+[`git fastgit check -- <path>`](contrib/fastgit/PORTABLE.md#check-a-worktree).
+A full verification can take as long as a fresh disk scan.
 
 ## Build a package
 

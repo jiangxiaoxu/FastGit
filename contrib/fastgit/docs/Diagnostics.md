@@ -2,9 +2,9 @@
 
 ## Inspecting cache reuse
 
-Choose evidence by the question you need to answer. Start with existing
-logs. Run the `just` recipes from the fork root and `git fastgit` in the
-affected worktree.
+Start with existing logs. Run `just` from the fork root. Run
+`git fastgit` at the affected worktree root or use
+`git -C <root> fastgit ...`.
 
 | Question | Evidence |
 | --- | --- |
@@ -12,15 +12,18 @@ affected worktree.
 | What took time inside Git? | Compare [foreground samples](#investigate-a-slow-command), [directory queries](#inspect-directory-queries) and [fill times](#reading-fill-times) in `git fastgit report --json`. |
 | When could readers reuse the rebuild? | [Follow a rebuild](#follow-a-rebuild) from the gap through the first verified entries and final validation. |
 | Why did the cache go cold again? | [Inspect cache events](#inspect-cache-events) and [monitoring gaps](#check-monitoring-gaps) in activity JSONL. |
-| Did the daemon serve requests? | Compare [worktree counters](../PORTABLE.md#read-the-counters) from `git fastgit stats --full --json` for the same PID. |
+| Did the daemon serve requests? | Compare [worktree counters](../PORTABLE.md#read-the-counters) from `git fastgit stats --full --json` with matching `pid` and `startedAt`. |
 
-Stats read passively. With `--wait`, the client closes the pipe before
-waiting for the current rebuild and requests stats again. During a
-rebuild, `cleanEntries` and `directoryViews` both read zero. The daemon's
-`trackedHits`, `directoryHits` and `indexHits` count successful requests.
-`directoryRefreshes` counts directory hits carrying dirty paths. One
-command can hit several caches and still check files. Trace2 omits single-entry
-index hits. Missing fields mean unknown throughout this guide.
+Read `trackedHits` in context. In `stats` it counts requests that supplied
+tracked data. In a `foreground` event it counts file checks Git skipped.
+One command can hit several caches and still check files. Single-entry
+index hits appear in `stats` but lack a Trace2 marker. Missing fields
+mean unknown throughout this guide.
+
+For a passive snapshot during a rebuild, omit `--wait`. Both `cleanEntries`
+and `directoryViews` read zero even when readers can borrow results.
+With `--wait`, the client closes the pipe and requests stats again after
+the current rebuild ends.
 
 For performance, [measure the affected operation](Testing.md#measuring-the-affected-operation)
 from launch through exit against matching stock Git. Fewer checks alone
@@ -71,7 +74,7 @@ Trace keys below belong to `fastgit` unless another category is named.
 | Trace2 key | What it proves |
 | --- | --- |
 | `rebuild_bypass=1` | `RebuildBypasses` includes commands that skipped the pipe locally and are absent from the daemon's `rebuildBypasses`. A bypass alone adds no batch. |
-| `rebuild_transition=1` | `RebuildTransitions` counts commands switching after receiving a ticket. Earlier work still counts. |
+| `rebuild_transition=1` | `RebuildTransitions` counts commands that encountered a rebuild after an [earlier cache reply](Cache.md#begin-and-release) or during publication. The earlier reply need not include a ticket. |
 | `rebuild_partial=1` | `RebuildPartials` includes readers with no initial bitmap. Check hits for actual reuse. |
 | `tracked/checkpoint_entries`, `tracked/checkpoint_ready` | `CheckpointEntries` totals matches offered early. `CheckpointsReady` counts confirmed gains. The final transfer can repeat earlier offers. |
 | `tracked/refresh`, `tracked/armed` | `TrackedRefreshAttempts` includes failures and probes skipped before opening the pipe. `TrackedRefreshes` counts bitmap replies. `TrackedArmed` counts preloads whose observation window remained open at the end. Publication still requires validation. |
@@ -101,24 +104,33 @@ is signaled. The helper disables Trace2. Find its PID in the activity log.
 
 ## Investigate a slow command
 
-Use [activity logs](../PORTABLE.md#activity-logs) for the recent window.
-For a longer interval, locate the file with `git fastgit logs --path`
-and run `just audit-activity <file>` on one existing JSONL file in append
-order. The offline report separates versions. In aggregate input, include
-a hexadecimal worktree digest in each row's `file` and preserve each
-worktree's event order. Check skipped lines and [losses](#log-delivery).
+Choose the input that covers the command. Keep log files in append
+order for the offline audit. Sort by `timeUtc` only when displaying
+[related events](../PORTABLE.md#follow-a-rebuild).
 
-Match `foreground` groups by version, command, reason, trigger and workload.
-When `mixedVersions=true`, inspect `versions` before using totals.
-Ordinary fast hits are omitted. Outside rebuild sampling, `slow command`
-captures cache clients taking at least 500 ms. A stalled process may
-never reach the exit callback. These samples cannot give an overall hit rate.
+| Scope | What to read | What to check first |
+| --- | --- | --- |
+| Up to 1,000 recent events across both segments | [`git fastgit report --json`](../PORTABLE.md#activity-logs) | `atLimit` flags a full window. Check `versions` when `mixedVersions=true` before interpreting totals such as `cacheMs`. |
+| One existing activity JSONL file | `just audit-activity <file>` | Inspect `skippedLines` and `groups` by worktree and version. Invalid lines can break the link from a gap to later fills. |
+| One invocation | `git fastgit logs --jsonl --limit 1000` | Match the `foreground` row and fills by daemon `pid`, `clientPid` and time. Check `workerPid` separately for background work. |
+
+`git fastgit logs --path` identifies only the current segment. If combining
+segments for an audit, put the previous `.1.jsonl` first. For multiple
+worktrees, give every row a `file` value of 8 to 64 hexadecimal digits,
+distinct per worktree. Without `file`, the audit assumes one worktree.
+
+Compare `foreground` groups for the same version, command, reason, trigger
+and workload. Outside rebuild sampling, `slow command` captures cache
+clients taking at least 500 ms. Fast hits usually leave no record. A
+stalled process may never reach the exit callback. Check [losses](#log-delivery)
+before interpreting the samples. They cannot give an overall hit rate.
 
 | Individual row | How to compare samples |
 | --- | --- |
 | `elapsedMs` | Windows entry to Git's exit callback, excluding launcher, earlier loading and final cleanup. `timed` is the denominator for `medianMs`, `p95Ms` and `maxMs`. `slow` and `over10s` start at 500 ms and 10 seconds respectively. |
 | `cacheBeginMs`, `cachePublishMs`, `preloadMs` | Client calls and elapsed preload across workers. Preload excludes initial lookup and final publication but overlaps probes and early batches. Never sum these intervals or their separate P95s. |
-| `trackedHits`, `trackedChecked`, `directoryHit` | Compare `reused` with `reuseSamples` recording hits or a directory flag, and `trackedReused` with `trackedSamples` recording hits. `trackedLateSamples` includes measured zeroes for `trackedLateHits`. |
+| `trackedHits`, `trackedChecked`, `trackedLateHits` | Compare skipped and actual checks. `trackedReused` counts samples with positive hits, `trackedSamples` all samples reporting hits. `trackedLateSamples` includes zeroes. Late hits are part of `trackedHits`. |
+| `trackedHits`, `directoryHit` | `reuseSamples` counts rows reporting either field, including zero or false. `reused` requires positive tracked hits or a complete directory restore. Partial subtree or listing reuse alone does not qualify. |
 | `preloadRoute`, `limitedScans` | Compare `directRoutes`, `fsCacheRoutes`, `mixedRoutes` and scans limited by contention on the same volume. Check `preloadLstat`, `refreshLstat` and `directoriesVisited` for actual work. |
 | `mainThreadCpuMs` | Cumulative user and kernel CPU on the main thread for commands taking at least 500 ms. Low CPU alone cannot identify the wait. Workers are excluded. |
 | `directoryOpenWarnings`, `directoryWarningMs` | Compare `directoryWarningSamples` with total warnings. Warning time includes synchronous stderr writes, can overlap traversal and is absent without warnings. Check that the caller drains both streams. |
@@ -137,7 +149,7 @@ window to the command. Events can arrive out of order.
 
 | Event or field | Interpretation |
 | --- | --- |
-| `foreground` | `rebuild trigger` initiated work. `rebuild in progress` could borrow matches. `rebuild during command` already had a ticket and may have reused data. |
+| `foreground` | `rebuild trigger` initiated work. `rebuild in progress` could borrow matches. `rebuild during command` means the command had already received a cache reply and may have reused data. |
 | `rebuild` | Follow `queued`, `started`, then `completed`, `failed` or `cancelled`. Check `trigger`, `rebuildDetail`, `triggerKind` (tracked, seed or manual) and `triggerPlan`. A gap can reuse an earlier plan. `triggerCommand` can identify the reader even without an exit sample. |
 | `triggerPid`, `workerPid` | Initiator and helper. Compare `ownerExitCode` and `workerExitCode` when observed. A cold index-only `ls-files` can run inside the daemon without a helper or worktree scan. |
 | `elapsedMs` on outcome | Queue to outcome including `queueMs`, `workerMs` and `validationMs`. `startupMs` covers the earlier handoff. `firstVerifiedMs` runs from queuing to first availability, possibly before trigger exit or only at final publication with zero `progressBatches`. |
@@ -159,16 +171,17 @@ marks the 180-second limit. A cancelled ticket cannot contribute again.
 Already verified data can survive a failed scan if worktree and index
 validation still succeed.
 
-In `rebuilds.outcomes`, count each task once. `supplementTasks` includes
-tasks reporting zero offers. Each of `startup`, `queue`, `worker`,
-`validation` and `firstVerified` has its own `timed` count. A phase with
-`timed=0` has no recorded duration. The daemon
-counts cancellations in `rebuildsFailed`. Both reports list them separately.
-Inspect `missingQueue`, `missingStart`, `missingEnd`, `conflictingEnds`,
-`queuedOnly` and `unlinkedEvents` before drawing conclusions. A task
-may still be running or straddle the window. Foreground `unlinked`
-means no matching task. Manual rebuilds and writer probes alone produce
-no foreground sample.
+Both reports group rebuild events by worktree, version and `rebuildId`.
+Check `missingQueue`, `missingStart`, `missingEnd`, `conflictingEnds`,
+`queuedOnly` and `unlinkedEvents`. A task may still be running or straddle
+the window. Foreground `unlinked` counts rebuild samples without a matching
+task. Manual rebuilds and writer probes alone produce no foreground sample.
+
+Each task contributes once to `rebuilds.outcomes`. Each of `startup`,
+`queue`, `worker`, `validation` and `firstVerified` has its own `timed`
+count. Zero means no recorded duration. `supplementTasks` includes tasks
+reporting zero offers. Both reports separate cancellations from failures.
+The daemon includes cancellations in `rebuildsFailed`.
 
 ## Inspect cache events
 
@@ -180,8 +193,8 @@ compare `generation`, `indexTransitions`, `rejectedPublishes`, `journal`,
 | --- | --- |
 | `service` | Match version and `serviceId` within a worktree, or PID and time in older logs. `serviceDetail` distinguishes `cold start` from `start`. On `stopped`, `elapsedMs` gives lifetime. Reasons include `stop`, `detached` (worktree changed), `retire` (build changed) and `error`. For `temporary idle`, compare verified `indexEntries` with `indexSamples` and `indexEntriesMax`. |
 | `cache` | `tracked`, `directory` or `index` requests. Distinguish cold fills, partial fills and slow requests. Partial fills appear for tracked rebuilds and slow requests. `clientPid` can identify a helper. |
-| `reject` | Daemon declined the fill. Git can still use its own result. For a rejected preload, `preloadDetail` explains loss of the tracked ticket for the directory walk. |
-| `bypass` | Git may need local checks. Persistent limitations such as an unavailable journal can appear once across many requests. Ordinary lookup misses are omitted. |
+| `reject` | The daemon declined the fill. Repeated rejections with the same source and reason can produce just one row. Compare `rejectedPublishes` in `stats --full --json` for the count. |
+| `bypass` | For `reason=preload rejected`, check `preloadDetail` to see why the directory walk lost its tracked ticket. Persistent limitations such as an unavailable journal can appear once across many requests. Ordinary lookup misses are omitted. |
 | `invalidate` | Worktree change batch (`watch`), index update (`index`) or reset. Loss of coverage produces a separate [gap](#check-monitoring-gaps). |
 | `lock` | `command` identifies the writer. Lock wait `elapsedMs` includes `queueMs` spent waiting for a turn. |
 
@@ -222,13 +235,11 @@ Compare `deleteAttempts`, retained span `deleteRetainedBytes`, farthest
 lookback before the cursor `deleteLookbackBytes` and total `deleteReadBytes`.
 Retries can count the same bytes repeatedly.
 
-For index closes, `usn` rows with `command=watch` track the
-[ReFS helper](../PORTABLE.md#optional-refs-usn-helper) through `requesting`,
-`denied` or `failed`, `ready` (authenticated connection) and `proven`
-(first positive reply). Only `invalidate` with `deleteStage=index named`
-confirms acceptance of named history for a complete batch. The daemon can
-read it independently. `index sampled` uses its own index observation.
-Check for increased `recoveredDeletes` and any gaps on that daemon.
+For index closes, check the [ReFS helper events](../PORTABLE.md#inspect-cache-events)
+in the original log. The offline audit skips valid `usn` rows when linking
+gaps to fills. A named or sampled index observation on a `gap` row cannot
+prove batch acceptance. Look for the corresponding `invalidate` row and
+compare `recoveredDeletes` in `stats --full --json` on the same daemon.
 
 `largeGaps` counts gaps revoking at least 500,000 verified tracked
 entries. In the offline audit, `nextSlowFills` counts cold or partial
