@@ -14,17 +14,18 @@
 
 ## 实现与验证
 
-- 调优时同时检查 Git 和 FastGit 的实现. 按需直接改进 Git 原生代码及其与 FastGit 的衔接, 复用 Git 已做的解析和核验, 避免重复遍历.
+- 调优时按[架构索引](contrib/fastgit/docs/Architecture.md)同时检查 Git 和 FastGit 的实现. 按需直接改进 Git 原生代码及其与 FastGit 的衔接, 复用 Git 已做的解析和核验, 避免重复遍历.
 - 分开排查单次长等待和高频重复工作. 按工作树, 服务进程和重建编号还原时间线, 用客户端进程和时间窗口关联命令与回填. 重叠耗时不重复累加, 缺失计数不当作零.
 - 按目标操作选择测量范围. 并发查询看首条和末条退出时间, 索引交接看当前和下一条命令, 重建分别记录前后台实查量和后台就绪时间. 只观察到检查次数减少时, 不据此宣称提速.
 - 面向超大型仓库, 允许用空间换时间. 按仓库规模和实际开销宽松设置缓存, 队列和增量处理预算, 避免因过低的固定路径数上限丢弃整份快照. 调整时实测边界前后的耗时, 峰值内存和全扫次数, 保留监控缺口和写入核验的安全回退.
 - Git 负责普通命令的解析, 执行, 输出和索引写入. FastGit 仅缓存已核实的数据和 Git 计算的结构化记录, 不缓存最终输出或退出码. 缺失时由当前 Git 继续处理. 独立版配官方 Git 时直接转发.
 - Git 决定命令内的扫描顺序和并行度, FastGit 核验结果能否复用. 分开判断任务是否结束, 是否仍可回填, 已核实的数据是否仍有效. 索引替换时按原位置核验在途结果, 仅迁移持久字段一致的条目.
-- 从现场问题提取文件身份, 父子关系, 事件顺序和观察窗口. 优先扩展通用核验, 避免按软件或目录名特判, 覆盖旧逻辑后清理重复分支. 放宽复用条件时, 用[成对用例](contrib/fastgit/BUILD.md#choosing-cache-regression-cases)验证证据完整时可复用, 缺少关键证据时拒绝复用.
+- 从现场问题提取文件身份, 父子关系, 事件顺序和观察窗口. 优先扩展通用核验, 避免按软件或目录名特判, 覆盖旧逻辑后清理重复分支. 放宽复用条件时, 用[成对用例](contrib/fastgit/docs/Testing.md#choosing-cache-regression-cases)验证证据完整时可复用, 缺少关键证据时拒绝复用.
 - 按数据来源, 复用条件, 失效和发布边界验证缓存. 先用 `just audit-trace <文件>` 离线核对已有 Trace2 EVENT. 缺证时只跟踪原定操作, 不逐条重跑命令或轮询命中率. 快速命中通常不写活动日志.
 - Trace2 只说明已观测到的执行路径. 语义变更或异常用最小代表场景与同版本 Git for Windows 差分核对参数, stdin, stdout, stderr, 退出码和实际索引. 不重放写操作.
 - 有副作用的测试只用新建的临时仓库, 优先小型 NTFS 仓. 已有大仓按需用 `--no-optional-locks status`, `ls-files` 或 `self verify` 只读验收, 避免反复冷扫 ReFS. `update-index --refresh` 是显式写操作.
-- 只选[受影响的测试](contrib/fastgit/BUILD.md#validation). 托管用 `just test <过滤器>`, 独立入口用 `just test-cli <用例>`, 涉及 NativeAOT 才用 `just test-publish <用例>`, 集成包用 `just test-portable <组或脚本>`.
+- 只选[受影响的测试](contrib/fastgit/docs/Testing.md). 托管用 `just test <过滤器>`, 独立入口用 `just test-cli <用例>`, 涉及 NativeAOT 才用 `just test-publish <用例>`, 集成包用 `just test-portable <组或脚本>`.
+- 实现变更同步更新对应专题, 其他文档按需链接. 实测数据, 反例和撤回方案的原因按版本归入[验证记录](contrib/fastgit/docs/validation/README.md). 保持随包的 `PORTABLE.md` 可离线独立使用.
 
 ## 交付
 

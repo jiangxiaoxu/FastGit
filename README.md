@@ -16,8 +16,9 @@ requirements and fallback behavior.
 
 [Download FastGit for Windows x64][releases] |
 [Install and update](contrib/fastgit/PORTABLE.md) |
-[Build and test](contrib/fastgit/BUILD.md) |
-[Accelerator source](contrib/fastgit/src/FastGit)
+[中文指南](contrib/fastgit/README.md) |
+[Build](contrib/fastgit/BUILD.md) |
+[Developer guide](contrib/fastgit/docs/Architecture.md)
 
 ## Try it in one repository
 
@@ -114,13 +115,12 @@ prints its SHA-256 digest. The file name includes the
 [FastGit version](contrib/fastgit/VERSION) and Git for Windows release.
 Local builds are unsigned.
 
-During development, [test the affected area](contrib/fastgit/BUILD.md#validation).
-Use `just audit-trace <file>` to check cache activity in an existing
-[Trace2 event log](contrib/fastgit/BUILD.md#inspecting-cache-reuse) offline.
-`just test` runs managed tests except those marked `Category=Slow`.
-Use `just test unit` for all managed tests. For a built package,
-`just test-portable` runs a smoke test and `just test-portable list`
-shows the available groups and scripts.
+For development, start with the [integration points](contrib/fastgit/docs/Architecture.md#integration-points)
+and [accelerator source](contrib/fastgit/src/FastGit). Choose
+[tests for the affected area](contrib/fastgit/docs/Testing.md).
+To investigate a slow command, [inspect existing logs](contrib/fastgit/docs/Diagnostics.md#inspecting-cache-reuse)
+and check the [recorded experiments](contrib/fastgit/docs/validation/README.md)
+for similar workloads.
 
 ## Origin and license
 

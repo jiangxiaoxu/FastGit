@@ -1,0 +1,252 @@
+# Testing FastGit
+
+Run the selected checks from the **Git source root**.
+See [when to test](../BUILD.md#validation) for packaging and upgrades.
+
+[Cache regressions](#choosing-cache-regression-cases) · [Event replay](#replaying-event-orders) · [Native tests](#native-git-tests) · [Measurement](#measuring-the-affected-operation) · [Benchmarks](#benchmarks)
+
+| Change | Example | Default without a selector |
+| --- | --- | --- |
+| [Managed code](#managed-test-filters) | `just test 'FullyQualifiedName~IndexQueueTests'` | Excludes `Category=Slow` |
+| Development launcher | `just test-cli Formats,Listings` | Forwarding and `self` smoke test |
+| Standalone NativeAOT | `just test-publish PathQueries` | Publish, then run the same smoke test |
+| [Packaged Git](#file-system-checks) | `just test-portable diff,WarmStatus` | Versions, status before and after edits, staging and service shutdown |
+| [Git LFS and block cloning](#lfs-and-block-cloning) | `just test-lfs` | Patched Go tests |
+
+Use a disposable repository for writes, including `update-index --refresh`.
+Set `TEMP` and `TMP` on the target volume. Check both NTFS and ReFS if
+their behavior differs. For comparisons with Git for Windows, prepare
+the matching release once and put it first on the test process's PATH.
+
+```powershell
+just prepare
+$stock = "$PWD\artifacts\portable-base\PortableGit-2.56.1.2-64-bit"
+$env:Path = "$stock\cmd;$env:Path"
+```
+
+- A .NET filter replaces the default exclusion. Select `Category=Slow`
+  for the rename burst that overflows the directory watcher.
+- Select [CLI suites](../tests/Run-Cli.ps1) with commas to build once
+  and run up to two PowerShell processes at a time. `Integration` covers
+  broad comparisons. Narrower suites include `Formats`, `PathQueries`,
+  `CommitDiff`, `StatusOptions`, `WorktreeDiff`, `Listings` and `Refresh`.
+- Packaged tests need a current [runtime](../BUILD.md#build). Use
+  `just test-portable list` to find groups and scripts. Overlapping
+  selectors run each script once.
+- For full runs, `just test unit` includes slow managed tests and
+  `just test all` adds all eight development CLI comparisons.
+  `just test-cli all`, `just test-publish all` and `just test-portable all`
+  target each suite separately. [Manual Windows CI](../BUILD.md#manual-windows-builds)
+  runs full coverage.
+
+## Choosing cache regression cases
+
+[Audit existing traces](Diagnostics.md#inspecting-cache-reuse) from the
+same build first. Commands using the same cache path can share evidence
+of reuse, invalidation and publication. For changed behavior, give stock
+Git and FastGit the same arguments and stdin in a small fixture. Compare
+stdout, stderr, exit code and index. Never replay writes from a trace.
+
+Start with the affected row and reuse existing coverage. When extending
+reuse, pair a case that can safely reuse data with one that removes a
+necessary piece of evidence. Check both the next read and any fill
+that started before the change. A late fill must not restore a revoked
+match.
+
+| Change and starting point | Small comparison | What to check |
+| --- | --- | --- |
+| Parallel preload · [RebuildSharing](../tests/RebuildSharing.ps1) | Start two readers together, then start the second just before or after the first verified batch. For FSCache, compare `-uno` and `-uall` with one or several files per directory. | Count checks skipped while work remained. A bitmap can arrive after the reader checked those files. Git may still need the first lookup in each parent for a later walk. |
+| Index replacement · [TrackedTransitionTests](../tests/FastGit.Tests/TrackedTransitionTests.cs) | Replace the index during a read with an identical copy, then repeat with one changed staged object. Insert an entry to shift positions when testing a [continuing helper](../tests/FastGit.Tests/RebuildProgressTests.cs). | Unchanged entries can survive. The changed entry needs a fresh check. An old slot must never certify a different path, and a helper using the old layout must lose permission to publish. |
+| Directory sharing · [DirectoryFallback](../tests/DirectoryFallback.ps1) | After borrowing listings, change an ignore rule and add files under one parent. Leave a sibling unchanged. Compare with a native preload or Git's untracked cache (UNTR) already available. | Compare visible and ignored names, warnings and the index with stock Git. Check that the affected directory is read again and whether Git unnecessarily prefetched directories it had already read. |
+| ReFS deletions and hard links · [DirectoryBoundaryLinkTests](../tests/FastGit.Tests/DirectoryBoundaryLinkTests.cs) | Combine a directory deletion with an independent link change. Remove a required notification or write through an unaccounted alias. | Limit invalidation to verified scopes only while the journal is continuous and all aliases are accounted for. Check that an unresolved edit cannot leave a clean bit in the live cache or a pending publication. |
+
+To test cancellation, stop a producer after a verified batch. Check which
+results remain usable under continuous observation, then introduce a
+monitoring gap and verify that neither those results nor a late batch
+can be reused. For journal replays, record which identities, parent
+locations, notifications and subsequent records were simulated.
+
+## Replaying event orders
+
+Run `just test 'FullyQualifiedName~CacheInterleaving'` or substitute a
+filter below. For watcher changes, check [actual notification delivery](#file-system-checks)
+separately.
+
+- [TrackedCacheTests](../tests/FastGit.Tests/TrackedCacheTests.cs) checks
+  the bitmap and file identity at every step of 1,260 orders of two read
+  and publish pairs, an edit, a replacement and a gap.
+  [CacheFills](../src/FastGit/CacheFills.cs) records changes since a read
+  began. [Publication](../src/FastGit/Repository.cs) rechecks the ticket
+  and index version. A gap revokes all outstanding tickets.
+- [CacheInterleaving](../tests/FastGit.Tests/CacheInterleavingTests.cs)
+  checks 1,260 orders with cold and warm listings, reducing failures to
+  minimal sequences. It interleaves tracked and directory reads, an index
+  replacement, an ignore-file edit through another name and a worktree edit.
+- `ReplayLateWrites` feeds synthetic USN pages with controlled identity
+  lookups, including a missing identity and a fill begun before an edit.
+  [ObservationTests](../tests/FastGit.Tests/ObservationTests.cs) checks
+  the watch queues and journal cursor across repeated short probes.
+- [JournalInterleaving](../tests/FastGit.Tests/JournalInterleavingReplay.cs)
+  preserves each file's event order while varying page boundaries, query
+  cuts, missing evidence and conflicting IDs. Stale matches and late fills
+  that restore them fail the test. A different cut may change the evidence
+  available. Detailed output reports these cost differences separately.
+
+To replay the shortest legal sequence that reproduces a journal failure,
+substitute the value printed by the reducer.
+
+```powershell
+$env:FASTGIT_TEST_INTERLEAVING = 'None:|UONEDR'
+try { just test 'FullyQualifiedName=FastGit.JournalInterleavingTests.JournalInterleavingReplay' }
+finally { $env:FASTGIT_TEST_INTERLEAVING = $null }
+```
+
+`|` starts the final drain. `UD` removes an open file's name and closes
+it. `ONR` moves a directory and closes it. `E` edits a tracked file and
+`L` changes another link. `CWF` interleaves creation, write and first
+close with the move.
+
+[ReFS replays](../tests/FastGit.Tests/JournalInterleavingReFSTests.cs)
+cover temporary trees, replacements and delayed deletions observed from
+different worktrees. Set `$env:FASTGIT_TEST_REFS` to the reduced value
+and run `just test 'FullyQualifiedName~JournalInterleavingReplayReFS'`.
+
+## Managed test filters
+
+Pass these names after `FullyQualifiedName~` in the .NET filter.
+
+| Behavior to check | Filter names |
+| --- | --- |
+| Incomplete directory operations, competing IDs, journal rollover | `DirectoryBoundary`, `LinkHistory`, `DeleteHistoryWindow` |
+| Delayed closes and named index history | `DeferredDeletesTests`, `IndexHistoryProofTests` |
+| USN reader, peer identity and message framing | `UsnDeviceTests`, `UsnIdentityTests`, `UsnPipeTests` |
+| Request scope, machine registration and prompts | `NamedUsnTests`, `UsnRegistrationTests` |
+| Installer options, image protection and failures after Git updates | `UpdateOptionsTests`, `UsnProvisionTests` |
+| Idle or busy pipes, late joins and protocol checks | `TrackedProbeTests`, `ReaderBatchTests` |
+| First borrowed match, repeated batches on a ticket, revocation and reuse after timeout | `RebuildMergeTests`, `TrackedCheckpointTests`, `RebuildProgressTests` |
+| Overlapping directory fills, invalid frames and eviction | `ListingCheckpointTests` |
+| Idle deadline and accept race | `TemporaryServiceTests` |
+| Binary timing records and foreground samples | `FillTimingTests`, `ForegroundSamplesTests` |
+| Built-in summaries and [offline activity reports](../tests/ActivityImpact.ps1) | `LogCommandTests`, `DirectoryReportTests`, `RebuildReportTests` |
+| Missing, contradictory or repeated counters | `TraceAuditTests` |
+
+## File system checks
+
+Use `just test-portable <name>`. A stale parent can produce the right names
+with an extra warning. Compare stderr and avoid probing the directory
+before Git opens it. [Writing through another hard link](validation/0.5.38.md#通过另一个硬链接写入)
+can also leave a stale file size in the listing.
+
+| Script | Scenario |
+| --- | --- |
+| `PortableTrackedLinks` | Keep a writer open on an external hard link. Cover long paths where only the parent can be enumerated. On ReFS trace the first read after writing and removing an alias, before a direct lookup refreshes the listing. Check for a monitoring gap. |
+| `RebuildSharing` | Hold the trigger, mix scoped and unscoped readers, then introduce changes and switch indexes. |
+| `DirectoryFallback` | Compare unscoped status during a rebuild with stock Git. |
+| `ScopedDirectoryWatch` | On NTFS with at least two processors, write and rename within a large branch. |
+| `HeldDirectoryListings` | On ReFS with at least two processors, remove an open file's name, then test removal of its parent with both handles still open. |
+| `AdaptiveScans` | Check prefetch reduction and recovery when an excluded branch becomes visible. |
+
+## LFS and block cloning
+
+For [LFS data paths](LFS.md), `just test-lfs` covers the protocol,
+snapshots, local transfers, checkout, index handoff, volume flushes
+and `gitobj` pack delta reuse. Use `just test 'FullyQualifiedName~LfsCleanCacheTests'`
+for the managed digest cache and `CacheProtocolTests` for request formats.
+Run Git's `t0021-conversion.sh` for packet changes.
+
+Select `just test-portable lfs` or an individual script. Use
+`just test-portable PortableFileCopy` for ordinary copies in the separate
+`write` group.
+
+| Script | Check |
+| --- | --- |
+| `PortableFileCopy` | Compare local clones and `stash apply --index` with stock Git. Check shared extents, write isolation and conflicting writers on ReFS, byte copies on NTFS. |
+| `PortableLfsSparse` | Conflicts, scan errors, concurrent staging and index redirection during download |
+| `PortableLfsStore` | Store selection and object integrity |
+| `PortableLfsDiff` | Changes during a diff |
+| `PortableLfsCow` | Checkout order and block sharing |
+| `PortableLfsReuse` | Reuse and invalidation between diff and add on ReFS |
+
+Point `TEMP` and `TMP` to ReFS for `PortableLfsReuse` and physical checks.
+[LfsCowBlocks.cs](../tests/LfsCowBlocks.cs) flushes dense fixtures and
+uses retrieval pointers to compare allocated clusters and distinct file IDs.
+NTFS covers streaming and content checks.
+
+## Native Git tests
+
+Run [Git's test harness](../../../t/README) in the SDK shell against
+the packaged command. Point `GIT_TEST_INSTALLED` at the runtime's `cmd`
+directory and `TEST_OUTPUT_DIRECTORY` at a short, isolated path.
+
+- For stash, run `t2500-untracked-overwriting.sh`, `t3420-rebase-autostash.sh`,
+  `t3903-stash.sh`, `t3904-stash-patch.sh` and `t3905-stash-include-untracked.sh`.
+  Cover both replacement directions, concurrent edits during clean,
+  selected paths, unrelated staged changes and index extensions.
+- For directory replacement with the resolve strategy, check that the
+  installed exec path resolves the packaged helper. Run `t1004-read-tree-m-u-wf.sh`,
+  `t1012-read-tree-df.sh`, `t6060-merge-index.sh`, `t6415-merge-dir-to-symlink.sh`,
+  `t7605-merge-resolve.sh` and `t7611-merge-abort.sh`. Portable tests also
+  call `git merge-one-file` directly.
+
+## Measuring the affected operation
+
+Look for both long individual waits and repeated work across short
+commands. Group rebuilds by worktree, service process and `rebuildId`.
+Match a foreground sample to its cache requests by client PID and
+time window. Do not count an overlapping request twice or interpret
+an absent counter as zero.
+
+- For concurrent readers, measure from the first launch to the first
+  and last exits. Report foreground and helper checks separately, along
+  with time from queuing to readiness when background work changes.
+- For an index handoff, measure the publishing command, the next
+  reader and the elapsed time across both. Moving work into publication
+  can increase the first command's latency.
+
+Report fewer checks as a reduction in work. Claim a speedup only for
+the operation whose elapsed time improved. In one
+[ReFS comparison](validation/0.5.41.md#目录删除与另一处硬链接变更),
+checks fell from 8,192 to 10 while the two reads took 147 ms instead
+of 144 ms. See [more counterexamples](validation/README.md#从反例查起).
+
+## Benchmarks
+
+Use the assembled distribution. The first command takes a small test
+worktree. The others create disposable repositories.
+
+```powershell
+just benchmark D:\Repos\Example 30
+just benchmark-edit 30 2000
+just benchmark-refresh 30 20000
+just benchmark-writes 20000 3
+```
+
+- [Measure.ps1](../benchmarks/Measure.ps1) compares stock and packaged
+  `status` and `ls-files --stage` with optional writes disabled. Check
+  index digests before and after, stdout and stderr digests and exit
+  codes. Extra stock status checks disable FSMonitor, the untracked cache
+  and FSCache. First samples retain service and OS caches. Warmups are
+  separate. `-Trace` records Trace2 in separate runs after timing.
+- `benchmark-edit` compares successive edits and restores with stock Git.
+  `benchmark-refresh` runs `update-index --refresh` on separate indexes and
+  compares staged entries and stat fields.
+- `benchmark-writes` compares the same Git with `FASTGIT_BYPASS=1` and the
+  client enabled. It times `add`, `commit`, `checkout`, a fast-forward and
+  a two-parent merge plus the next two read-only status requests. Call
+  [Writers.ps1](../benchmarks/Writers.ps1) with `-Root <runtime directory>`
+  and `-SkipHash` for zero-checksum indexes.
+
+### Intermittent changes
+
+Reserve the local runtime for `just observe D:\Repos\Example 10 60 5`.
+This samples read-only status ten times, waiting 60 seconds between rounds.
+Every fifth round and the final round run a stock disk check between
+two packaged queries.
+A full disk check can run LFS filters. Changing results and matches without
+tracked or directory hits are inconclusive. The script rechecks stable
+differences and fails on errors, confirmed mismatches or no comparable samples.
+
+[Observe.ps1](../benchmarks/Observe.ps1) refuses an existing service for
+this installation and worktree and stops its own on exit. Reports default
+to `contrib/fastgit/artifacts`. Use `-Output` for a new local report path
+outside the measured worktree and its Git directories.
