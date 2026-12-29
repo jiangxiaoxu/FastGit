@@ -1742,6 +1742,8 @@ directories or index entries) and by reuse, invalidation and publication.
 Commands sharing a cache path can share this evidence. Keep small
 comparisons with matching stock Git at changed boundaries for output,
 diagnostics, exit codes and the resulting index. Never replay writes.
+Use the [cache regression cases](#choosing-cache-regression-cases)
+below to choose a small comparison for the boundary that changed.
 
 For tracked files, the key question is whether an old read can certify
 a file after it changed. [CacheFills](src/FastGit/CacheFills.cs) records
@@ -1913,6 +1915,47 @@ For directory replacements in the resolve strategy, run
 `t6415-merge-dir-to-symlink.sh`, `t7605-merge-resolve.sh` and
 `t7611-merge-abort.sh`. Check that the installed exec path resolves the
 packaged helper. The portable tests also call `git merge-one-file` directly.
+
+### Choosing cache regression cases
+
+Start with the affected row and reuse existing coverage. When extending
+reuse, pair a case that can safely reuse data with one that removes a
+necessary piece of evidence. Check both the next read and any fill
+that started before the change. A late fill must not restore a revoked
+match.
+
+| Change and starting point | Small comparison | What to check |
+| --- | --- | --- |
+| Parallel preload · [RebuildSharing](tests/RebuildSharing.ps1) | Start two readers together, then start the second just before or after the first verified batch. For FSCache, compare `-uno` and `-uall` with one or several files per directory. | Count checks skipped while work remained. A bitmap can arrive after the reader checked those files. Git may still need the first lookup in each parent for a later walk. |
+| Index replacement · [TrackedTransitionTests](tests/FastGit.Tests/TrackedTransitionTests.cs) | Replace the index during a read with an identical copy, then repeat with one changed staged object. Insert an entry to shift positions when testing a [continuing helper](tests/FastGit.Tests/RebuildProgressTests.cs). | Unchanged entries can survive. The changed entry needs a fresh check. An old slot must never certify a different path, and a helper using the old layout must lose permission to publish. |
+| Directory sharing · [DirectoryFallback](tests/DirectoryFallback.ps1) | After borrowing listings, change an ignore rule and add files under one parent. Leave a sibling unchanged. Compare with a native preload or Git's untracked cache (UNTR) already available. | Compare visible and ignored names, warnings and the index with stock Git. Check that the affected directory is read again and whether Git unnecessarily prefetched directories it had already read. |
+| ReFS deletions and hard links · [DirectoryBoundaryLinkTests](tests/FastGit.Tests/DirectoryBoundaryLinkTests.cs) | Combine a directory deletion with an independent link change. Remove a required notification or write through an unaccounted alias. | Limit invalidation to verified scopes only while the journal is continuous and all aliases are accounted for. Check that an unresolved edit cannot leave a clean bit in the live cache or a pending publication. |
+
+To test cancellation, stop a producer after a verified batch. Check which
+results remain usable under continuous observation, then introduce a
+monitoring gap and verify that neither those results nor a late batch
+can be reused. For journal replays, record which identities, parent
+locations, notifications and subsequent records were simulated.
+
+### Measuring the affected operation
+
+Look for both long individual waits and repeated work across short
+commands. Group rebuilds by worktree, service process and `rebuildId`.
+Match a foreground sample to its cache requests by client PID and
+time window. Do not count an overlapping request twice or interpret
+an absent counter as zero.
+
+- For concurrent readers, measure from the first launch to the first
+  and last exits. Report foreground and helper checks separately, along
+  with time from queuing to readiness when background work changes.
+- For an index handoff, measure the publishing command, the next
+  reader and the elapsed time across both. Moving work into publication
+  can increase the first command's latency.
+
+Report fewer checks as a reduction in work. Claim a speedup only for
+the operation whose elapsed time improved. The
+[validation records](docs/Validation.md) include cases where these
+measures moved in opposite directions.
 
 ### Inspecting cache reuse
 
