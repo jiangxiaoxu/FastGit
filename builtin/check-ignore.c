@@ -7,6 +7,7 @@
 #include "quote.h"
 #include "pathspec.h"
 #include "parse-options.h"
+#include "read-cache.h"
 #include "submodule.h"
 #include "write-or-die.h"
 
@@ -70,6 +71,64 @@ static void output_pattern(const char *path, struct path_pattern *pattern)
 	}
 }
 
+#ifdef WITH_FASTGIT
+/* The insertion point can be the first stage of an unmerged name. */
+static unsigned int index_lower_bound(struct index_state *istate,
+				      const char *name, int len)
+{
+	int pos = index_name_pos_sparse(istate, name, len);
+
+	return pos < 0 ? -1 - pos : pos;
+}
+
+/*
+ * --stdin checks one path at a time. For a literal path we only need to
+ * know whether any entry matches. Keep the full checks for an indexed
+ * ancestor (possibly a submodule) and let Git match the candidates.
+ */
+static int try_single_path(struct index_state *istate,
+			   const struct pathspec *ps, char *seen)
+{
+	const struct pathspec_item *item = ps->items;
+	struct strbuf dir = STRBUF_INIT;
+	const char *path;
+	unsigned int pos;
+	int len;
+
+	if (ps->nr != 1 || ps->has_wildcard || istate->sparse_index ||
+	    item->len <= 0 || item->len == INT_MAX)
+		return 0;
+
+	path = item->match;
+	len = item->len - (path[item->len - 1] == '/');
+	for (int i = 0; i <= len; i++) {
+		if (i < len && path[i] != '/')
+			continue;
+		pos = index_lower_bound(istate, path, i);
+		for (; pos < istate->cache_nr; pos++) {
+			const struct cache_entry *ce = istate->cache[pos];
+
+			if (ce_namelen(ce) != (unsigned int)i || memcmp(ce->name, path, i))
+				break;
+			if (i < len)
+				return 0;
+			/* With a trailing slash only some stages may match. */
+			if (ce_path_match(istate, ce, ps, seen))
+				return 1;
+		}
+	}
+
+	/* "a.txt" can sort between "a" and the first entry below "a/". */
+	strbuf_add(&dir, path, len);
+	strbuf_addch(&dir, '/');
+	pos = index_lower_bound(istate, dir.buf, len + 1);
+	strbuf_release(&dir);
+	if (pos < istate->cache_nr)
+		ce_path_match(istate, istate->cache[pos], ps, seen);
+	return 1;
+}
+#endif
+
 static int check_ignore(struct dir_struct *dir,
 			const char *prefix, int argc, const char **argv)
 {
@@ -95,15 +154,20 @@ static int check_ignore(struct dir_struct *dir,
 		       PATHSPEC_KEEP_ORDER,
 		       prefix, argv);
 
-	die_path_inside_submodule(the_repository->index, &pathspec);
-
 	/*
 	 * look for pathspecs matching entries in the index, since these
 	 * should not be ignored, in order to be consistent with
 	 * 'git status', 'git add' etc.
 	 */
-	seen = find_pathspecs_matching_against_index(&pathspec, the_repository->index,
-						     PS_HEED_SKIP_WORKTREE);
+	seen = xcalloc(pathspec.nr, sizeof(*seen));
+#ifdef WITH_FASTGIT
+	if (!try_single_path(the_repository->index, &pathspec, seen))
+#endif
+	{
+		die_path_inside_submodule(the_repository->index, &pathspec);
+		add_pathspec_matches_against_index(&pathspec, the_repository->index,
+						   seen, PS_HEED_SKIP_WORKTREE);
+	}
 	for (i = 0; i < pathspec.nr; i++) {
 		full_path = pathspec.items[i].match;
 		pattern = NULL;
