@@ -449,12 +449,10 @@ internal sealed class Observation : IDisposable
         // this path. Retain every watch name.
         if (gap is GapReason.UnmatchedNotifications or GapReason.DeletedDirectory &&
             VolumeFormat == "ReFS" &&
-            (edits.LinkParents == null && (!edits.UnsafeDirectory || journal is { LinksChanged: false }) ||
-                imports?.HasScopedUnlinks == true) &&
             (edits.ScopedDeletes == null || edits.UnsafeDirectory) &&
             (edits.UnmatchedTree != null || deleted != null || journal is { LinksChanged: false }) &&
             imports?.RecoverBoundaries(journal!, layout.Root, RootIdentity, parents, paths,
-                deleted != null || edits.UnmatchedTree != null) is { } boundary)
+                deleted != null || edits.UnmatchedTree != null, edits.LinkParents) is { } boundary)
         {
             boundary.Apply(paths, ObserveFile);
             // Never lend a history-derived name to the watch proof.

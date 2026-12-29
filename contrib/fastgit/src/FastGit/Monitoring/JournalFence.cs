@@ -1053,11 +1053,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (files.UnmatchedTree != null)
         {
             budget.Extend(busy: true);
-            // A folded tree and independent exterior links can share
-            // one physical boundary proof after both watches drain.
-            // Never combine a partial capture or unverified local link.
-            if (capture == null || deferred != null ||
-                LinksChanged && (files.UnsafeDirectory || files.LinkParents != null))
+            // Keep every LINK for the mandatory physical boundary proof
+            // after both watches drain. A partial capture or a separate
+            // parentless close cannot establish that proof.
+            if (capture == null || deferred != null)
             {
                 GapDetail = GapDetailCode.MixedCapture;
                 return Lost(budget.Expired ? GapReason.TimeLimit : GapReason.DeletedDirectory);

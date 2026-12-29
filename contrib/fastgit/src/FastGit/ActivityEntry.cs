@@ -468,6 +468,7 @@ internal sealed class ActivityEntry(string kind, string command,
 
     internal static string? SafeBoundaryDetail(string? value) => value is
         "capture" or "scope" or "ancestry" or "attributes" or "sequence" or "exterior" or
+        "late link history" or "late link parent" or "late link identity" or "late link notifications" or
         "parent" or "gone" or "live" or "root" or "suffix" or "time limit" ? value : null;
 
     internal static string? SafeDeleteStage(string? value) => value is

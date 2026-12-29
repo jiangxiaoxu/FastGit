@@ -332,6 +332,48 @@ public sealed partial class JournalFenceTests
     }
 
     [Fact]
+    public void DirectoryBoundaryRequiresEveryNewAncestorToCloseBeforeUse()
+    {
+        Row[] birth = [
+            new(1, 2, 0x100, Dir), new(1, 2, 0x80000100, Dir),
+            new(2, 3, 0x100, Dir), new(2, 3, 0x80000100, Dir)
+        ];
+        static ImportedDirectories.BoundaryPlan? Check(Row[] rows, bool wrongParent = false,
+            bool absent = false, bool suffix = true)
+        {
+            var batch = new ImportedDirectories();
+            foreach (var row in rows)
+                batch.Record(new(row.Parent, true), row.Child, row.Reason, row.Attributes);
+            foreach (uint reason in new uint[] { 0x1000, 0x2000, 0x80002000 })
+                batch.Record(new(3, true), 4, reason, Dir);
+            batch.Locate(new(1, true), "assets");
+            batch.Locate(new(2, true), "assets/2");
+            batch.Locate(new(3, true), "assets/2/3");
+            batch.Locate(new(5, true), "other");
+            return batch.CheckBoundaries([], false,
+                (file, dir) => absent && file.Child == 2 ? null : BoundaryName(file, dir),
+                BoundaryChecks with
+                {
+                    Parent = p => !wrongParent || p.ParentId != 1,
+                    Confirm = (ids, _) => suffix && ids.SetEquals([1, 2, 3, 4])
+                }, watch: new([], _ => false));
+        }
+        var plan = Assert.NotNull(Check(birth));
+        Assert.Equal(new PathChange("assets", ChangeKind.Removed), Assert.Single(plan.Scopes));
+        Assert.Null(Check(birth, wrongParent: true));
+        Assert.Null(Check(birth, absent: true));
+        Assert.Null(Check(birth, suffix: false));
+        for (int i = 0; i < birth.Length; i++)
+            Assert.Null(Check([.. birth[..i], .. birth[(i + 1)..]]));
+        Assert.Null(Check([birth[0], birth[2], birth[1], birth[3]]));
+        Assert.Null(Check([.. birth[2..], .. birth[..2]]));
+        Assert.Null(Check([birth[0], birth[1] with { Parent = 5 }, .. birth[2..]]));
+        Assert.Null(Check([.. birth, .. birth[..2]]));
+        Assert.Null(Check([.. birth, new(5, 1, 0x1000, Dir), new(5, 1, 0x2000, Dir),
+            new(5, 1, 0x80002000, Dir)]));
+    }
+
+    [Fact]
     public void DirectoryBoundaryAnchorsNewMoveParentsAtTheirVerifiedStableParent()
     {
         static BoundaryPlan? Check(bool missingCreate = false, bool lateClose = false,

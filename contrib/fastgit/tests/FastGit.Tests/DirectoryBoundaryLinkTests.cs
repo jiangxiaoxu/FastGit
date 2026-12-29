@@ -5,6 +5,107 @@ namespace FastGit;
 
 public sealed partial class JournalFenceTests
 {
+    // Two LINK records can leave one or three names. In the next batch
+    // the file may instead have gone away with a final DELETE. Neither
+    // case can borrow a name from the independent, disappearing tree.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void DirectoryBoundaryCombinesLocalLinksWithDeletedTrees(bool deleted, bool multiple)
+    {
+        var index = GitIndex.Parse(IndexFixture.Create(2, [
+            IndexFixture.Entry("alias"), IndexFixture.Entry("cache/old"), IndexFixture.Entry("cache/sub/item"),
+            IndexFixture.Entry("keep"), IndexFixture.Entry("runs/old/file"), IndexFixture.Entry("runs/sibling")
+        ]));
+        var cache = new ReplayCache(index, SeedReplay(19, 71, 72, 73, 74, 75));
+        List<Row> rows = [
+            new(20, 18, Deleted), .. Written(20, 19), new(20, 19, LinkClose),
+            new(241, 230, Deleted), new(20, 19, LinkClose), new(249, 241, Deleted, Dir)
+        ];
+        if (deleted) rows.Add(new(20, 19, Deleted));
+        var batch = new ImportedDirectories();
+        var budget = new ReadBudget(new TestClock(), largeRead: true);
+        var parents = ReadReplay([.. rows], 100, 2, ref budget, cache.Observe, batch, out var closing);
+        Assert.Null(closing);
+        var edits = new FileEdits();
+        foreach (var parent in parents)
+        {
+            if (!parent.DeletedSubtree) edits.ObserveParent(parent, "cache");
+            batch.Locate(parent, parent.DeletedSubtree ? "runs" : "cache");
+        }
+        var byId = cache.Bits;
+        Assert.Equal(0b111110, byId);
+        List<PathChange> paths = [new("runs/old", ChangeKind.Removed)];
+        string[] names = ["cache/a", "cache/b", "cache/c"];
+        if (multiple) paths.AddRange(names.Select(n => new PathChange(n, ChangeKind.Added)));
+        var original = paths.ToArray();
+        var checks = new LateWriteChecks(
+            id => id == Id(241) || id == Id(230) || id == Id(18) || deleted && id == Id(19),
+            file => file.ParentId == Id(20) && file.Parent == "cache" ||
+                file.ParentId == Id(249) && file.Parent == "runs", _ => false,
+            (ids, _) => ids.SetEquals([Id(20), Id(18), Id(19), Id(249), Id(241), Id(230)]),
+            new(paths, (file, _) => multiple && file.Child == Id(19) ? names : null));
+        var watch = new RootWatch(paths, _ => false, LinkParents: edits.LinkParents);
+        BoundaryPlan? Check(LateWriteChecks verify) =>
+            batch.CheckBoundaries(multiple ? [] : ["cache"], true,
+                (file, _) => !deleted && !multiple && file.Child == Id(19) ? names[0] : null,
+                verify, budget, watch);
+        var plan = Assert.NotNull(Check(checks));
+        Assert.Equal(original, paths);
+        Assert.Equal(["cache", "runs"], plan.Scopes.Select(p => p.Path).Order());
+        Assert.All(plan.Scopes, p => Assert.Equal(ChangeKind.Removed, p.Kind));
+        Assert.Null(Check(checks with { Confirm = (_, _) => false }));
+        Assert.Equal(GapDetailCode.BoundarySuffix, batch.BoundaryFailure);
+        Assert.Null(Check(checks with { Parent = f => f.ParentId != Id(20) }));
+        Assert.Equal(GapDetailCode.LateLinkParent, batch.BoundaryFailure);
+        Assert.Null(Check(checks with { Gone = id => id != Id(18) }));
+        if (multiple)
+        {
+            paths.RemoveAt(paths.Count - 1);
+            Assert.Null(Check(checks));
+            Assert.Equal(GapDetailCode.LateLinkNotifications, batch.BoundaryFailure);
+            paths.Add(original[^1]);
+        }
+        plan.Apply(paths, cache.Observe);
+        Assert.Equal(new ReplayResult("scoped", byId, 8, 8), cache.Finish("scoped", paths, byId));
+    }
+
+    [Fact]
+    public void DirectoryBoundaryRejectsPartialOrSharedLinkHistories()
+    {
+        BoundaryPlan? Check(string owner, uint[] reasons, params LinkRecord[] other)
+        {
+            var batch = new ImportedDirectories();
+            foreach (var row in other)
+                batch.Record(new(row.Parent, true), row.Child, row.Reason, row.Attributes);
+            foreach (var reason in reasons) batch.Record(LinkFolder, LinkedId, reason, Archive);
+            batch.Record(new(11, true), 14, Deleted, Archive);
+            batch.Record(new(10, true), 11, Deleted, Dir);
+            batch.Locate(new(10, true) { DeletedSubtree = true }, "runs");
+            batch.Locate(LinkFolder, owner);
+            batch.Locate(new(30, true), null);
+            return batch.CheckBoundaries([], true, BoundaryName,
+                BoundaryChecks with { Watch = new([], (_, _) => null) },
+                watch: new([], _ => false, LinkParents: new HashSet<string> { owner }));
+        }
+        Assert.NotNull(Check("cache", LinkReasons));
+        Assert.Null(Check(".git", LinkReasons));
+        Assert.Null(Check("", LinkReasons));
+        Assert.Null(Check("cache", [LinkClose]));
+        Assert.Null(Check("cache", LinkReasons[1..]));
+        Assert.Null(Check("cache", [.. LinkReasons, Deleted, LinkClose]));
+        Assert.Null(Check("cache", LinkReasons, new LinkRecord(11, LinkedId, Deleted)));
+        Assert.Null(Check("cache", LinkReasons, new LinkRecord(30, LinkedId, 0x80000002)));
+        Assert.Null(Check("cache", LinkReasons, new LinkRecord(12, 14, Deleted)));
+        Assert.Null(Check("cache", LinkReasons, new LinkRecord(30, 12, 0x100, Dir)));
+        Assert.Null(Check("cache", LinkReasons, new(10, 15, 0x1000, Dir),
+            new(10, 15, 0x2000, Dir), new(10, 15, 0x80002000, Dir)));
+        foreach (var code in new[] { GapDetailCode.LateLinkHistory, GapDetailCode.LateLinkParent,
+                     GapDetailCode.LateLinkIdentity, GapDetailCode.LateLinkNotifications })
+            Assert.Equal(code.Text(), ActivityEntry.SafeBoundaryDetail(code.Text()));
+    }
+
     private static ImportedDirectories LinkedBoundary(bool close = true)
     {
         const FileAttributes dir = FileAttributes.Directory, file = FileAttributes.Archive;
