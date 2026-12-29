@@ -57,9 +57,11 @@ match.
 | Change and starting point | Small comparison | What to check |
 | --- | --- | --- |
 | Parallel preload · [RebuildSharing](../tests/RebuildSharing.ps1) | Start two readers together, then start the second just before or after the first verified batch. For FSCache, compare `-uno` and `-uall` with one or several files per directory. | Count checks skipped while work remained. A bitmap can arrive after the reader checked those files. Git may still need the first lookup in each parent for a later walk. |
+| Windows sessions · [SessionServiceTests](../tests/FastGit.Tests/SessionServiceTests.cs) | Compare [service and client session IDs](../PORTABLE.md#manage-the-service) for two callers in the same worktree. Test a missing local inbox and a failed handoff. | Check the daemon PID and start time, the next read and cancellation. A busy listener can drop a diagnostic sample. Record whether the test used separate Windows logins or [simulated sessions](validation/0.5.42.md#两个会话访问同一工作树). |
 | Index replacement · [TrackedTransitionTests](../tests/FastGit.Tests/TrackedTransitionTests.cs) | Replace the index during a read with an identical copy, then repeat with one changed staged object. Insert an entry to shift positions when testing a [continuing helper](../tests/FastGit.Tests/RebuildProgressTests.cs). | Unchanged entries can survive. The changed entry needs a fresh check. An old slot must never certify a different path, and a helper using the old layout must lose permission to publish. |
 | Directory sharing · [DirectoryFallback](../tests/DirectoryFallback.ps1) | After borrowing listings, change an ignore rule and add files under one parent. Leave a sibling unchanged. Compare with a native preload or Git's untracked cache (UNTR) already available. | Compare visible and ignored names, warnings and the index with stock Git. Check that the affected directory is read again and whether Git unnecessarily prefetched directories it had already read. |
 | ReFS deletions and hard links · [DirectoryBoundaryLinkTests](../tests/FastGit.Tests/DirectoryBoundaryLinkTests.cs) | Combine a directory deletion with an independent link change. Remove a required notification or write through an unaccounted alias. | Limit invalidation to verified scopes only while the journal is continuous and all aliases are accounted for. Check that an unresolved edit cannot leave a clean bit in the live cache or a pending publication. |
+| ReFS moves · [TrackedRootMoveTests](../tests/FastGit.Tests/TrackedRootMoveTests.cs) | Rename a top-level directory and edit a sibling of its first tracked file. Repeat with an edit to that first file instead. | When the old directory ID is unknown, only an untouched, verified direct child can support the [narrower invalidation](validation/0.5.42.md#实际移动与重查范围). |
 
 To test cancellation, stop a producer after a verified batch. Check which
 results remain usable under continuous observation, then introduce a
@@ -128,6 +130,7 @@ Pass these names after `FullyQualifiedName~` in the .NET filter.
 | Request scope, machine registration and prompts | `NamedUsnTests`, `UsnRegistrationTests` |
 | Installer options, image protection and failures after Git updates | `UpdateOptionsTests`, `UsnProvisionTests` |
 | Idle or busy pipes, late joins and protocol checks | `TrackedProbeTests`, `ReaderBatchTests` |
+| Global signals, service retirement and cross-session transfers | `SessionServiceTests`, `PreviousServiceTests`, `SessionMapTests`, `TrackedHandoffTests` |
 | First borrowed match, repeated batches on a ticket, revocation and reuse after timeout | `RebuildMergeTests`, `TrackedCheckpointTests`, `RebuildProgressTests` |
 | Overlapping directory fills, invalid frames and eviction | `ListingCheckpointTests` |
 | Idle deadline and accept race | `TemporaryServiceTests` |
@@ -148,12 +151,14 @@ can also leave a stale file size in the listing.
 
 | Script | Scenario |
 | --- | --- |
+| [`CheckIgnore`](../tests/CheckIgnore.ps1) | Compare NUL-delimited `check-ignore --stdin` output, including a directory prefix, every conflict stage and the last reply before a submodule error. [Index lookup measurements](validation/0.5.42.md#批量查询忽略规则) include process startup. |
 | `PortableTrackedLinks` | Keep a writer open on an external hard link. Cover long paths where only the parent can be enumerated. On ReFS trace the first read after writing and removing an alias, before a direct lookup refreshes the listing. Check for a monitoring gap. |
 | `RebuildSharing` | With a live USN journal on NTFS or ReFS, hold the trigger, mix scoped and unscoped readers, then introduce changes and switch indexes. |
 | `DirectoryFallback` | With a live USN journal on NTFS or ReFS and at least two processors, compare unscoped status during a rebuild with stock Git. |
 | `ScopedDirectoryWatch` | On NTFS with at least two processors, write and rename within a large branch. |
-| `HeldDirectoryListings` | On ReFS with at least two processors, remove an open file's name, then test removal of its parent with both handles still open. |
+| `HeldDirectoryListings` | On ReFS with at least two processors, remove an open file's name, then its parent with both handles still open. Check a fresh ignore-rule lookup and a concurrent rule change when Git cannot use a shared listing. |
 | `AdaptiveScans` | On NTFS with at least two processors, check prefetch reduction and recovery when an excluded branch becomes visible. |
+| [`ScanSessions`](../tests/ScanSessions.ps1) | On NTFS with a live journal and at least two processors, check global scan signals against local controls. Keep required foreground workers. Run separately from other scan tests on that volume. |
 
 ## LFS and block cloning
 

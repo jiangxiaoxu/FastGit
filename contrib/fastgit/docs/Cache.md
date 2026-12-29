@@ -12,15 +12,23 @@ or jump to the part of the service you need to change.
 
 ## Cache protocol
 
-`Service.cs` scopes the `fastgit-v3-` pipe to the Windows user,
-installation, worktree path and identity. One service owns the watches
-and data for one worktree. It compares the installed build fingerprint
-and loaded assembly version before serving data. Older pipe families
-can coexist during updates. The v3 service signals the installer's stop
-event to retire a previous v2 instance. An explicit stop also makes
-the client wait for that instance. `DaemonProcess.cs` starts a
-private copy without inheriting handles. It receives no user command
-line and stores no formatted output.
+`Service.cs` scopes the `fastgit-v4-` pipe to the Windows user SID,
+token owner, installation, worktree path and identity. Matching clients
+share one service across Windows sessions, including session zero.
+The service mutex, startup and progress events, publication signal,
+handoff notifications and retirement marker use `NamedWaitHandleOptions`
+with `CurrentUserOnly` enabled and `CurrentSessionOnly` disabled.
+The pipe keeps its own `CurrentUserOnly` check. Sharing the service
+does not grant a different session permission to request a USN prompt.
+
+Compare the installed build fingerprint and loaded assembly version
+before serving data. `Service.Previous.cs` derives the original v3 and
+v2 account-name hashes independently. Open each available old pipe
+only to obtain its PID. Check the installation and current build before
+setting the installer's stop event. A health check skips busy listeners.
+An explicit stop can wait for older instances within one shared deadline.
+`DaemonProcess.cs` starts a private copy without inheriting handles.
+It receives no user command line and stores no formatted output.
 
 Keep the x64 layouts in [fastgit.c](../../../compat/win32/fastgit.c),
 [fastgit.h](../../../compat/win32/fastgit.h),
@@ -29,14 +37,14 @@ Keep the x64 layouts in [fastgit.c](../../../compat/win32/fastgit.c),
 version takes 88 bytes and the DLL reply 64. Pipe requests start with a
 32-byte header and a 32-byte build digest. `Service.BuildDigest` includes
 the fill record size and
-`progress-v2+recheck-v1+refresh-v3+checkpoint-v1+listings-v1+usn-v1`.
+`progress-v2+recheck-v1+refresh-v3+checkpoint-v1+listings-v1+usn-v1+sessions-v1`.
 Reject mismatched builds before reading a fill or the 64-bit job ID
 following the digest in `RebuildRead`. Tracked probes specify the
 original job. Listing probes send zero and request their own ticket.
 
 Set up the trigger's observation before listening again. For
-`RebuildRead`, `TrackedRefresh`, `TrackedCheckpoint` and
-`ListingCheckpoint`, `OpenIdlePipe` makes one `CreateFileW` attempt
+`RebuildRead`, `RebuildStatus`, `TrackedRefresh`, `TrackedCheckpoint`,
+`ListingCheckpoint` and `Sample`, `OpenIdlePipe` makes one `CreateFileW` attempt
 and checks the pipe owner's SID against the caller's token owner.
 Give up on a busy pipe. Allow 50 ms once connected, with the normal
 payload timeout for valid listing replies over 128 KiB.
@@ -148,9 +156,14 @@ certifies an entry.
 | 272–287 | Four 32-bit fields for warnings, tracked refresh probe hits, parsed `diff-files` pathspec count and flags |
 
 `pathspecItems` and `pathspecKind` can appear without a directory
-query. They identify neither paths nor the matcher. The client posts
-without waiting or file I/O to one of 256 `.samples-v5` slots.
-`ForegroundSamples.cs` validates samples for the 128-event activity
+query. They identify neither paths nor the matcher. Within the daemon's
+session the client posts without waiting or file I/O to one of 256
+`.samples-v5` slots. If the local inbox is unavailable, post a single
+320-byte `Sample` body to the original endpoint. Never wait for a
+reply or start a service for diagnostics. A busy listener can miss a
+sample. Take the client PID and session from the pipe. `sessionId`
+identifies the logging process and `clientSessionId` the foreground Git.
+`ForegroundSamples.cs` validates both forms for the 128-event activity
 queue. Samples and job IDs cannot authorize reuse.
 
 ### Interpreting timings
@@ -189,7 +202,9 @@ UNTR encoding.
 ### Startup and helper lifetime
 
 One pending or active rebuild per worktree keeps `.ready` unsignaled,
-as does startup. Clients can skip the pipe. Parallel preload can ask
+as does startup. Clients with the local inbox can skip the pipe.
+Otherwise `RebuildStatus` can identify the current job on an idle
+connection. An unavailable listener still means bypass. Parallel preload can ask
 for tracked matches and eligible walks for raw listings. Neither grants
 a normal publication ticket. Reject unrelated publications, writer
 hints and LFS clean and lookup requests. Keep index lock coordination.
@@ -200,7 +215,7 @@ hints and LFS clean and lookup requests. Keep index lock coordination.
    The bundled daemon's `__prepare` creates and verifies a missing
    private image. Otherwise the client checks it against the manifest.
    The private `__serve` checks the installed executable too. Duplicated
-   handles preserve local readiness and sample objects if Git exits early.
+   handles preserve readiness and the local sample object if Git exits early.
 2. For automatic rebuilds wait for the trigger to exit. At startup
    compare process creation and request times to avoid a reused PID.
    An index-only listing needs only the daemon's own index validation.
@@ -235,7 +250,8 @@ endpoint, job and nonce. Scoped readers can borrow without offering.
 Preserve pathspec, timestamp and FSMonitor checks and the first lookup
 per parent when status needs FSCache.
 
-`TrackedHandoff.cs` gives each producer a pagefile-backed mapping.
+Within one session `TrackedHandoff.cs` gives each producer a
+pagefile-backed mapping.
 The trigger uses `FastGit.preload-v3` with fresh nonce, job ID and
 owner PID. Joining readers use `supplement-v2` with endpoint, job ID,
 client PID and request nonce. Git starts immediately. Only the service
@@ -243,6 +259,28 @@ can arm a gate after monitoring starts and it issues a same-volume
 index ticket. Discard checks preceding the worker's observation of
 that state. FSCache listings suggest IDs only. Verify the same ID,
 single link and Git stat match from the observed root.
+
+For a tracked offer from another session, the service can append a
+40-byte descriptor to the `Rebuilding` reply's extra field. It contains
+a fresh GUID and the volume serial and 128-bit file ID. An all-zero
+descriptor declines the transfer. Keep any unarmed peer frame until
+the matching probe, reader exit or job cancellation. Check the PID,
+request nonce, layout, stat key and full index version before arming.
+Ordinary hits, tickets and publications use the same pipe in every
+session and require no temporary file.
+
+`SessionMap.cs` uses a temporary file in
+`%LOCALAPPDATA%\FastGit\Session` only on a fixed drive outside the
+worktree. The service creates a new random name with a protected
+current-user ACL and delete-on-close. Each side derives its own path
+and checks file identity, token owner, access rules, temporary attribute
+and exact size. Map and lock just the first system page in both
+processes before accessing the binding and native gate. Read and write
+the payload with bounded file I/O starting at the next page. Write
+the records first, then any optional directory pages in 1 MiB batches.
+Publish the completion state only after the entire write. A failed mapping,
+lock or transfer grants no positive evidence. Git can still use a
+separately verified read-only preview and finish locally.
 
 Send intermediate batches via `TrackedCheckpoint`. After workers join,
 stage one final frame per producer using its nonce. Allow 20 bytes per
@@ -330,12 +368,16 @@ revives a ticket or extends its window.
 
 ### Volume budgets
 
-Foreground parallel preload and directory prefetch signal a session-local
-event per worktree volume. While a reader is present, each helper's
-direct and FSCache threads share one I/O slot, size batches by observed
-rate and release the slot before reporting progress. Resume parallel
-work when readers leave. The event dies with its last handle. Several
-readers may share one Trace2 `scan/rebuild_yield=1` acknowledgment.
+Foreground parallel preload and directory prefetch hold a global event
+per worktree volume, user SID and token owner (user or Administrators).
+Only the user gets access. Check the user SID of an existing event's
+owner before using it. If global signaling fails, try the session-local
+reader event. Missing signals only affect scheduling.
+
+While a reader is present, each helper's direct and FSCache threads
+share one I/O slot, size batches by observed rate and release the slot
+before reporting progress. Resume parallel work when readers leave.
+Several readers may share one Trace2 `scan/rebuild_yield=1` acknowledgment.
 
 `compat/win32/fastgit-volume.c` shares a 16 KiB pagefile mapping per
 session, account and worktree volume. The service keeps it open between
@@ -347,8 +389,15 @@ processes. It carries advisory budgets and timing hints only.
   FSCache, other foreground checks and full directory passes. Apply
   the same rule independently among helpers so yielding never reduces
   the reader's budget too. Keep at least two workers and half the
-  requested parallelism. Scan events disappear even on interruption.
-  Compare full tickets before reclaiming stale slots.
+  requested parallelism. Compare full tickets before reclaiming stale
+  local slots.
+- Across sessions, hold one of three global events per class. Further
+  scans share the third event. Observing an overlap disqualifies a
+  preload timing sample even when the later scan exits first. Two
+  occupied events in the same class can reduce an eligible scan by
+  one worker if the local table hasn't already counted two peers.
+  These events disappear with the last handle, including on process
+  exit. A suspended holder can outlive the local five-minute timeout.
 - Separate tables by metric and tag worktree and workload for directory
   passes and preload densities. Average two samples within a factor
   of two, rounding ties toward the new one. Restart on outliers and

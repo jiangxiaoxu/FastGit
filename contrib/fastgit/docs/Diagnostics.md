@@ -31,6 +31,22 @@ cannot establish a speedup. For suspected incorrect results, compare
 output, exit status and the actual index, using the same inputs. Never
 replay a recorded write to gather evidence.
 
+### Editor queries
+
+Compare the editor's Git path with the terminal's `git --version`.
+For VS Code Server, use the Git output on the machine hosting the
+extension. Estimate the start of each command by subtracting its
+duration from the logged finish time. Repository discovery can overlap
+the first `status`. Two nearby `status` rows can also come from different
+clients. See the [recorded comparison](validation/0.5.42.md#先区分客户端).
+
+Check [session IDs](../PORTABLE.md#manage-the-service) and the service
+lifetime before matching a Git process to a `foreground` row. Session 0
+is valid. An absent ID in an older log is unknown. If the editor omits
+PIDs and the time intervals disagree, keep the two observations separate.
+For a single command use [Trace2](#trace-a-git-command). The editor's
+`GIT_OPTIONAL_LOCKS=0` still permits cache reads.
+
 ## Trace a Git command
 
 `just audit-trace` reads an existing Git Trace2 EVENT JSONL file offline.
@@ -357,7 +373,10 @@ count. Nested times already contribute to their parents.
   It appears once per walk when positive and saves no directory visits.
 - `directory/reopen_*` separates root, ordinary walk, uncertain times
   and remaining name checks. `directory/reopen_rules_us` can populate
-  FSCache before `directory/reopen_open_us`. Git's `read_directory/opendir`
+  FSCache before `directory/reopen_open_us`. `directory/reopen_local`
+  counts fresh local enumerations that supplied the cursor during
+  that same rule check. They remain part of `directory/listings_rechecked`.
+  Git's `read_directory/opendir`
   includes these checks.
 - `directory/broad_literal_min` bounds index entries from below under
   a qualifying top-level directory. `directory/prefetch_missing_exclude`
@@ -390,9 +409,9 @@ predict stock Git runtime.
 
 ## Log delivery
 
-Git posts foreground samples through shared memory without waiting for
-disk writes. `timeUtc` records client sample time, `clientPid` the Git
-process and `pid` the receiving daemon. The daemon can wait one second
+Git posts a [foreground sample](../PORTABLE.md#log-delivery) through
+session-local shared memory or an idle pipe. An unavailable pipe can
+leave no row or drop count. The daemon can wait one second
 for the log lock. Git waits at most 5 ms when writing a lock diagnostic
 before exit. See [retention and rotation](../PORTABLE.md#log-delivery).
 

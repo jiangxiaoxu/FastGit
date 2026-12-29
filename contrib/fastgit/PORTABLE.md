@@ -140,7 +140,7 @@ target release. Adjust the version and compare the checksum with the
 one on that release before continuing.
 
 ```powershell
-$setup = (Resolve-Path '.\FastGit-0.5.41-Git-2.56.1.2-64-bit.exe').Path
+$setup = (Resolve-Path '.\FastGit-0.5.42-Git-2.56.1.2-64-bit.exe').Path
 Get-FileHash -LiteralPath $setup -Algorithm SHA256
 ```
 
@@ -214,7 +214,9 @@ same invocation. The daemon never replays your command, caches its
 output or writes the index.
 
 The first eligible request starts the service on demand. Processes
-using the same Windows account, installation and worktree share it.
+using the same Windows account, elevation level, installation and
+worktree can share it across Windows sessions. For example, a desktop
+Git client and VS Code Server can reuse each other's verified checks.
 Linked worktrees have independent daemons. A linked worktree can reuse
 tracked file checks even when its index is on another volume. FastGit
 watches the index directory separately and checks the index before
@@ -284,6 +286,14 @@ starts or restarts the daemon. Add `--full` for detailed counters and
 `"running": false`, `clientVersion` and `"daemonVersion": null`.
 After a [hot update](#hot-update), a stopped daemon is normal until
 the next query that starts the cache.
+
+To check two sessions, run `git fastgit stats --full --json` in each
+terminal after normal use. Matching `pid` and `startedAt` identify the
+same daemon. `sessionId` identifies its Windows session and
+`clientSessionId` the calling process's session. Zero is a valid ID.
+Either session can stop or invalidate a shared service. The
+[optional ReFS helper](#optional-refs-usn-helper) still requires a
+matching interactive session for an elevation prompt.
 
 Both `stats` and `status` accept `--wait` to report after the current
 background rebuild ends. Omit it for a snapshot. A completed rebuild
@@ -773,10 +783,12 @@ Measure launch through exit separately for an end-to-end comparison.
 
 ### Log delivery
 
-Git posts foreground samples to shared memory without waiting for the
-daemon to write them. `timeUtc` on those rows is the client's sample
-time. `clientPid` identifies that Git process and `pid` the receiving
-daemon. `triggerPid`, when present, identifies the initiating process.
+Git posts foreground samples to shared memory in the daemon's session.
+From another session it can send a sample through an idle pipe. A busy
+service can miss a sample. On a `foreground` row, `timeUtc` is the client's
+sample time. `clientPid` and `clientSessionId` identify that Git process
+and its Windows session. `pid` and `sessionId` identify the receiving daemon
+and its session. `triggerPid`, when present, identifies the initiating process.
 
 Check `sampleDrops` for lost foreground samples and `queueDrops` for
 lost events. An abrupt exit or a failed last write can go unrecorded.

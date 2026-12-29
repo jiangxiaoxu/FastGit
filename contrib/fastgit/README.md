@@ -55,10 +55,13 @@ ReFS 默认按当前账户权限读取卷日志. 如需核对延迟删除的旧�
 | 想确认什么 | 如何查看 |
 | --- | --- |
 | 多次查询是否复用 | 在原定操作前后比较 [`git fastgit stats --full --json`](PORTABLE.md#read-the-counters). 确认两次 `running` 均为真且 `pid` 和 `startedAt` 一致. `trackedHits` 和 `directoryHits` 统计命中请求数, 一次命令可以发起多个请求. |
+| 编辑器和终端是否共用服务 | 在两边的工作树根目录查看 [`git fastgit stats --full --json`](PORTABLE.md#manage-the-service). `clientSessionId` 是调用进程的 Windows 会话, `sessionId` 是服务会话, 两者可以不同. 比较服务的 `pid` 和 `startedAt`. |
 | 单条命令慢在哪里 | 用 `git fastgit report --json` 比较前台预加载、目录预取和遍历耗时. 在 `git fastgit logs --jsonl` 的前台记录中, `trackedHits` 和 `trackedChecked` 分别是复用和实查的条目数. `trackedLateHits` 已计入前者. |
 | 为什么重复重建 | 用工作树、服务 PID 和 [`rebuildId`](PORTABLE.md#follow-a-rebuild) 关联缺口、回填和重建结果. 在 `stats --full --json` 中看 `lastGap`、`lastGapDetail`、`lastBoundaryDetail` 及 `lastInvalidation`. 仅有入队记录不能证明服务崩溃. |
 | 哪些目录需要重读 | 在 [`foregroundDirectories`](docs/Diagnostics.md#inspect-directory-queries) 中检查回退原因和 `listingsReused`. 同一目录可能反复打开, 访问次数不能直接折算为磁盘读取量. |
 | 某个文件为何没显示 | 新文件先用 `git check-ignore -v -- <路径>` 查忽略规则. 已跟踪文件用 [`git fastgit check -- <路径>`](PORTABLE.md#check-a-worktree) 对比索引、文件属性和不同缓存设置下的状态. |
+
+VS Code 打开工作区时, 多次 `rev-parse --show-toplevel` 通常在查找仓库. 如果工作区只需识别根仓库, 可将工作区的 `git.repositoryScanMaxDepth` 设为 `0`, 跳过子目录扫描. 这不会缩小 `status -z -uall` 的查询范围. [对照日志时](docs/Diagnostics.md#editor-queries)要把仓库发现和并行执行的状态查询分开计时.
 
 有现成日志时, 从 **FastGit 源码根目录**[离线核对](docs/Diagnostics.md#inspecting-cache-reuse). `just audit-activity <活动日志路径>` 汇总单个文件中的样本, 用 `git fastgit logs --path` 在目标工作树定位当前分段. `just audit-trace <Trace2路径>` 检查 Git 的 Trace2 EVENT 记录.
 

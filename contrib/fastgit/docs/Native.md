@@ -121,6 +121,12 @@ Both can overlap preload.
   The service verifies the requested version before serving. Allow a busy
   service 50 ms to connect and another 50 ms for send and reply. Startup and
   replacement have separate timeouts. Git can finish without a reply.
+- For one nonempty path without wildcards, `check-ignore` searches Git's
+  expanded index by binary search for ancestors, same-name stages and the
+  first entry under the directory prefix. Git's `ce_path_match` decides
+  which candidates match. Indexed ancestors, sparse indexes, empty paths,
+  wildcards and multiple items keep the full checks. Each `--stdin` path
+  retains its own submodule diagnostics. No service request is needed.
 - For selected `rev-parse`, `cat-file` and `show` calls with one `:<path>`
   or `:<stage>:<path>`, `object-name.c` can ask an existing service for
   mode and object ID. Git handles misses and diagnostics. Batch and range
@@ -224,6 +230,11 @@ for a common directory prefix or narrow pattern list. Apply Git's early
 pruning for one wildcard. Cap full status, ReFS and rebuild bypasses at
 four workers, other walks at 16 subject to CPU and candidate count.
 
+- A cold, unscoped read-only `status -uall` on ReFS with a directory
+  ticket and no returned pages can request two workers at 384 predictions.
+  At that point the second batch of 256 is half full. Keep the normal
+  512 minimum for retries, UNTR parent batches, fallback walks and other
+  queries. The volume budget still determines the grant.
 - Rebuild globs and listings can prefetch without a ticket. Unscoped
   read-only normal/all status can too during rebuild or unavailable views
   if neither UNTR nor native preload warmed the walk. Keep pages local
@@ -309,8 +320,18 @@ and an exact slash-delimited prefix to a stage-zero regular file.
 Confirm a physical directory on the worktree
 volume with `GetFileInformationByName` and recheck watches. Missing-ignore
 probes need index and watch evidence without another child lookup. For
-multiple subdirectories or insufficient evidence use `dirent_opendir` even if
-the local listing is warm.
+multiple subdirectories or insufficient evidence read the directory again.
+
+During a cold, unscoped `status -uall` walk with UNTR, the check for
+`.gitignore` can perform that read. When ReFS rejects a shared page before
+the watch or child probe, pass the exact, complete directory just enumerated
+by FSCache to the same Git walk. Require a valid reopened node, no local
+rule and no Git FSMonitor reuse or gap. Keep Git's index check for the
+missing rule and its normal UNTR reconciliation. A warm or speculative
+listing, failed read, changed rule or later failed child probe still needs
+the ordinary fallback. This local cursor never seeds a shared page.
+Trace2 counts these reads in `directory/listings_rechecked` and reports
+the subset serving both operations as `directory/reopen_local`.
 
 ## Index writers
 

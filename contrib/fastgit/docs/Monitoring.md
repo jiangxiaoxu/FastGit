@@ -155,10 +155,22 @@ the entire observation.
 
 - **Root changes.** Moves involving ancestors, metadata or hard links
   need independent checks. For a single top-level directory rename,
-  bind the old name to its ID, confirm
-  absence and reopen the destination. Require exact old and new
-  notifications in order and invalidate both names. For a root link
-  probe, `TransientRootProbe.cs` checks complete creation and removal of
+  bind the old name to its ID, confirm absence and reopen the
+  destination. Require exact old and new
+  notifications in order and invalidate both names. If no prior journal
+  read located the old directory, a single same-parent rename can use
+  the first index entry in the old directory's range. Require an already
+  verified direct child, unambiguous spelling, no other directory operation
+  or link change, and no record or notification touching that child. Reopen its
+  full ID under the new parent with the same leaf name. On this handle
+  check the single link and a V3 USN that predates the watch, with
+  matching parent and child IDs. Include the file in the final suffix
+  check. A missing first slot ends this attempt without a search.
+  A parentless final close can coexist with this proof only when the
+  same batch verified its entire history, the unlink predates the
+  current read and no local deletion scope is needed. Exclude every
+  such file and its physical parent from the choice of child.
+  For a root link probe, `TransientRootProbe.cs` checks complete creation and removal of
   the temporary directory, empty child and directory link without
   following it. Preserve notifications for in-flight scans. An overlapping
   move and probe must each stand on their own.
@@ -167,12 +179,30 @@ the entire observation.
   removal notification. For a new file visiting one disappearing
   directory, require its whole lifetime in the batch. Verify creation,
   close and deletion of that directory and every file using it.
+  A file created there can survive one complete rename to the
+  directory's own stable parent. Require its creation, write and close,
+  both rename records and the matching close. Confirm the directory
+  is gone, reopen the single-link file and invalidate that parent.
 - **Open writes.** Check accumulated writes, reopen the exact single-link
   file and invalidate its parent. With a concurrent directory move, require
   creation in this batch and a parent outside every moved branch. A new
   file leaving in one rename needs its complete write and rename sequence,
   reopening under the verified exterior parent and both ends checked in
   the suffix.
+- **Writes during verification.** A large ReFS move can take long enough
+  to reopen that a sibling tree has already changed again.
+  [BoundaryContinuation.cs](../src/FastGit/Monitoring/BoundaryContinuation.cs)
+  can verify one additional interval under the original deadline. Require
+  a complete move in the first interval, no directory deletion, link or
+  root change, and a verified parent already marked for invalidation
+  outside the moved branch. Check every use of each affected ID across
+  both intervals. New directories must close before their first child.
+  Files must start with creation, keep one parent and complete any rename.
+  A missing file needs both an explicit final deletion and a failed
+  lookup confirming physical absence. Reopen survivors, check input
+  anchors again and reject further conflicts during those checks.
+  Invalidate all affected file IDs and parent subtrees, including pending
+  fills. Leave the additional interval for the next normal journal read.
 - **Attributes.** Delete on close must repeat accumulated creation and
   write reasons. Confirm physical absence. Follow security and rename
   flags through same-parent replacement and close. A new directory's
