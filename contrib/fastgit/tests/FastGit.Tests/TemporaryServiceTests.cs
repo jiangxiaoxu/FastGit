@@ -129,7 +129,7 @@ public sealed class TemporaryServiceTests
                      ServiceCommand.Stop, ServiceCommand.Start, ServiceCommand.Rebuild })
         {
             string name = $"fastgit-test-{Guid.NewGuid():N}";
-            using var running = new Mutex(false, name);
+            using var running = new Mutex(false, name, Service.UserScope);
             var waits = new List<int>();
             Assert.False(Service.WaitForExisting(name, command, long.MaxValue, wait =>
             {

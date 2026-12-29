@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using static System.Buffers.Binary.BinaryPrimitives;
 using static FastGit.IndexFixture;
@@ -64,6 +65,150 @@ public sealed class TrackedHandoffTests
         using var late = TrackedHandoff.Open(nonce, job with { Id = job.Id + 1 }, 2)!;
         Assert.True(late.Stage(data));
         Assert.Equal(data, next.Read(out _));
+    }
+
+    private static CacheRequest SessionRequest(DirectoryInfo temp)
+    {
+        string root = temp.CreateSubdirectory("worktree").FullName;
+        string git = Path.Combine(root, ".git");
+        return Offer(new(root, git, git, Path.Combine(git, "index"),
+            new(default, 1, 2, 128, 1, 20), CacheKind.Tracked, []));
+    }
+
+    [Theory]
+    [InlineData(11, false)]
+    [InlineData(11, true)]
+    [InlineData(22, true)]
+    [InlineData(0, false)]
+    public void SessionFramesKeepTheNativeGateAndShareOnlyTheLocalWakeup(int owner, bool listings)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var temp = Directory.CreateTempSubdirectory("fastgit-frame-");
+        try
+        {
+            const int pid = 11;
+            bool supplement = owner != pid;
+            string name = Guid.NewGuid().ToString("N");
+            var job = ForegroundSamples.Tag.Job(7, owner, "cold start");
+            var request = SessionRequest(temp);
+            if (listings) request.Key[8] = request.Key[10] = 0;
+            using var local = supplement ? TrackedHandoff.PrepareSupplement(name, request, job.Id, pid)! :
+                TrackedHandoff.Open(request, job)!;
+            using var daemon = TrackedHandoff.Offer(name, request, job, pid, out var offer, temp.FullName)!;
+            Assert.NotEqual(request.Handoff, offer.Nonce);
+            if (supplement) Assert.True(daemon.Arm());
+            using var client = TrackedHandoff.Accept(name, request, job, pid, offer, temp.FullName)!;
+            Assert.Equal(request.Handoff, client.Id);
+            Assert.Equal(supplement, client.IsSupplement);
+            byte[] records = new byte[20];
+            records[4] = 17;
+            if (!supplement)
+            {
+                Assert.True(client.Waiting);
+                Assert.False(client.Stage(records));
+                Assert.True(daemon.Arm());
+            }
+            daemon.Notify();
+            daemon.SetPeers(true);
+            Assert.Equal(1, Marshal.ReadInt32(client.Gate));
+            Assert.Equal(1, Marshal.ReadInt32(client.Gate, 4));
+            Assert.Equal(1, Marshal.ReadInt32(client.Gate, 8));
+            Assert.True(local.Waiting);
+            Assert.False(client.Stage(new byte[40]));
+            byte[] pages = [1, 0, 0, 0, 0, 0, (byte)'x', (byte)'/', 0, 0];
+            if (supplement) Assert.False(client.Stage(records, pages));
+            if (!listings || supplement) pages = [];
+            Assert.True(client.Stage(records, pages));
+            if (pages.Length == 0)
+            {
+                Assert.True(daemon.Staged!.WaitOne(0));
+                Assert.True(local.Staged!.WaitOne(0));
+            }
+            else Assert.Null(daemon.Staged);
+            Assert.Equal(records, daemon.Read(out var raw));
+            Assert.True(raw.SequenceEqual(pages));
+            Assert.Null(daemon.Read(out _));
+            Assert.Null(TrackedHandoff.Accept(name, request, job, pid, offer, temp.FullName));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(true, 1 << 20)]
+    [InlineData(false, 0)]
+    public void FailedSessionIoDiscardsTheEntireFrame(bool writing, int prefix)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var temp = Directory.CreateTempSubdirectory("fastgit-frame-io-");
+        try
+        {
+            const int pid = 11;
+            string name = Guid.NewGuid().ToString("N");
+            var job = ForegroundSamples.Tag.Job(7, pid, "cold start");
+            var request = SessionRequest(temp);
+            if (prefix != 0) request = request with { Version = request.Version with { Entries = 1 + prefix / 128 } };
+            request.Key[8] = request.Key[10] = 0;
+            using var daemon = TrackedHandoff.Offer(name, request, job, pid, out var offer, temp.FullName)!;
+            using var client = TrackedHandoff.Accept(name, request, job, pid, offer, temp.FullName)!;
+            Assert.True(daemon.Arm());
+            byte[] records = new byte[20];
+            byte[] pages = new byte[prefix + 10];
+            pages[0] = 1;
+            if (!writing) Assert.True(client.Stage(records, pages));
+
+            // Fail after the records and, optionally, a complete page batch.
+            string path = Assert.Single(temp.EnumerateFiles("*", SearchOption.AllDirectories)).FullName;
+            using (var blocker = new FileStream(path, FileMode.Open, FileAccess.ReadWrite,
+                FileShare.ReadWrite | FileShare.Delete))
+            {
+                long start = Environment.SystemPageSize + records.Length;
+                blocker.Lock(start + prefix, pages.Length - prefix);
+                if (writing) Assert.False(client.Stage(records, pages));
+                if (prefix != 0)
+                {
+                    blocker.Position = start;
+                    Assert.Equal(1, blocker.ReadByte());
+                }
+                Assert.Equal(!writing, daemon.Ready);
+                Assert.Null(daemon.Read(out var raw));
+                Assert.True(raw.IsEmpty);
+            }
+            Assert.False(client.Stage(records, pages));
+            Assert.False(daemon.Arm());
+            Assert.Null(daemon.Read(out _));
+        }
+        finally { temp.Delete(true); }
+    }
+
+    [Fact]
+    public void SessionOffersRejectMismatchedBindingsEvenWhenALocalFrameIsArmed()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var temp = Directory.CreateTempSubdirectory("fastgit-binding-");
+        try
+        {
+            const int pid = 11;
+            string name = Guid.NewGuid().ToString("N");
+            var job = ForegroundSamples.Tag.Job(7, 0, "manual");
+            var request = SessionRequest(temp);
+            using var local = TrackedHandoff.PrepareSupplement(name, request, job.Id, pid)!;
+            Assert.True(local.Arm());
+            using var daemon = TrackedHandoff.Offer(name, request, job, pid, out var offer, temp.FullName)!;
+            Assert.True(daemon.Arm());
+            Assert.Null(TrackedHandoff.Accept(name, request, job, pid, default, temp.FullName));
+            Assert.Null(TrackedHandoff.Accept(name, request, job, pid + 1, offer, temp.FullName));
+            Assert.Null(TrackedHandoff.Accept(name, request, job with { Id = 8 }, pid, offer, temp.FullName));
+            Assert.Null(TrackedHandoff.Accept(name, request, job with { Owner = pid }, pid, offer, temp.FullName));
+            Assert.Null(TrackedHandoff.Accept(name, request with { Handoff = Guid.NewGuid() },
+                job, pid, offer, temp.FullName));
+            Assert.Null(TrackedHandoff.Accept(name, request, job, pid,
+                offer with { Identity = offer.Identity with { Id = offer.Identity.Id + 1 } }, temp.FullName));
+            daemon.Revoke();
+            Assert.Null(TrackedHandoff.Accept(name, request, job, pid, offer, temp.FullName));
+            Assert.True(local.Observing);
+        }
+        finally { temp.Delete(true); }
     }
 
     [Theory]

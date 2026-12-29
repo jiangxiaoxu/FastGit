@@ -64,11 +64,11 @@ internal sealed class TemporaryService : IDisposable
         return !rebuilding && transfers.TrueForAll(t => t.IsCompleted);
     }
 
-    private static string RetiringName(string name) => @"Local\" + name + ".retiring";
+    private static string RetiringName(string name) => name + ".retiring";
 
     internal static bool Retiring(string name)
     {
-        if (!EventWaitHandle.TryOpenExisting(RetiringName(name), out var signal)) return false;
+        if (!EventWaitHandle.TryOpenExisting(RetiringName(name), Service.UserScope, out var signal)) return false;
         signal.Dispose();
         return true;
     }
@@ -84,7 +84,7 @@ internal sealed class TemporaryService : IDisposable
             return false;
         }
         EventWaitHandle signal;
-        try { signal = new(false, EventResetMode.ManualReset, RetiringName(name)); }
+        try { signal = new(false, EventResetMode.ManualReset, RetiringName(name), Service.UserScope); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
         { return false; }
         try

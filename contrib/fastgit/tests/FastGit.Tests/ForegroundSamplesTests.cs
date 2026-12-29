@@ -18,6 +18,49 @@ public sealed class ForegroundSamplesTests
     };
 
     [Fact]
+    public void PipeSampleUsesPeerIdentityAndPreservesTheV5Payload()
+    {
+        var job = Tag.Job(Job, 42, "cold cache") with { Phase = Phase.Recovery };
+        var bytes = Encode(job, "diff-files", 7, Unmeasured with
+        {
+            ElapsedNs = 501_000_000, TrackedHits = 0, DiffPathspecItems = 1, DiffPathspecFlags = FillQuery.Literal
+        });
+        Assert.Equal(328 - 2 * sizeof(int), SampleSize);
+        Assert.Equal(SampleSize, bytes.Length);
+        Assert.Equal(job, Tag.Read(bytes.AsSpan(16)));
+        var row = Assert.IsType<ActivityEntry>(Decode(bytes, 123, 0));
+        Assert.Equal(123, row.ClientPid);
+        Assert.Equal(0, row.ClientSessionId);
+        Assert.Equal(42, row.TriggerPid);
+        Assert.Equal(Job, row.RebuildId);
+        Assert.Equal("after rebuild", row.Reason);
+        Assert.Equal(501, row.ElapsedMs);
+        Assert.Equal(7, row.IndexEntries);
+        Assert.Equal(0, row.TrackedHits);
+        Assert.Null(row.TrackedChecked);
+        Assert.Equal("literal", row.PathspecKind);
+        Assert.Null(Decode(bytes, 0, 0));
+        Assert.Null(Decode(bytes, 123, -1));
+    }
+
+    [Fact]
+    public void PipeSampleRejectsMalformedRowsAndChecksTheTriggerAgainstThePeer()
+    {
+        var job = Tag.Job(Job, 42, "private trigger") with { Phase = Phase.Trigger };
+        var bytes = Encode(job, "show private-path", -1, Unmeasured);
+        var row = Assert.IsType<ActivityEntry>(Decode(bytes, 42, null));
+        Assert.Null(row.ClientSessionId);
+        Assert.Null(row.Trigger);
+        Assert.Equal("other", row.Command);
+        Assert.Null(Decode(bytes, 43, 0));
+        Assert.Null(Decode(bytes.AsSpan(1), 42, 0));
+        Assert.Null(Decode([.. bytes, 0], 42, 0));
+        Assert.Null(Decode(new byte[SampleSize], 42, 0));
+        var invalid = Unmeasured with { ElapsedNs = 10, BeginNs = 7, PublishNs = 4 };
+        Assert.Null(Decode(Encode(default, "status", 0, invalid), 42, 0));
+    }
+
+    [Fact]
     public void NativeActivityLayoutPreservesTimingsAndMeasuredZerosOnRecovery()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -245,6 +288,7 @@ public sealed class ForegroundSamplesTests
             var trigger = Assert.Single(entries);
             Assert.Equal("rebuild trigger", trigger.Reason);
             Assert.Equal(pid, trigger.ClientPid);
+            Assert.Equal(Service.SessionId, trigger.ClientSessionId);
             Assert.Equal(pid, trigger.TriggerPid);
             Assert.Equal(Job, trigger.RebuildId);
             Assert.Equal("cold start", trigger.Trigger);

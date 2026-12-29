@@ -106,7 +106,7 @@ public sealed class TrackedProbeTests
             File.WriteAllBytes(Git.ServiceExecutable, []);
             File.WriteAllText(Git.BuildFile, "tracked probes");
             string name = Service.Id(root.FullName, FileIdentity.At(root.FullName)!.Value);
-            using var running = new Mutex(false, name);
+            using var running = new Mutex(false, name, Service.UserScope);
             using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             var ticket = Guid.NewGuid();
             byte[] records = new byte[20];

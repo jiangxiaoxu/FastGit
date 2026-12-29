@@ -48,7 +48,7 @@ internal static partial class Service
             this.log = log;
             this.samples = samples;
             progressName = ProgressName(name);
-            ready = new(initialReadAt == 0, EventResetMode.ManualReset, ReadyName(name));
+            ready = new(initialReadAt == 0, EventResetMode.ManualReset, ReadyName(name), UserScope);
             if (initialReadAt == 0) ready.Set();
         }
 
@@ -88,17 +88,17 @@ internal static partial class Service
             SampleDirectory = null;
         }
 
-        private static string ReadyName(string name) => @"Local\" + name + ".ready";
-        private static string ProgressName(string name) => @"Local\" + name + ".tracked";
+        private static string ReadyName(string name) => name + ".ready";
+        private static string ProgressName(string name) => name + ".tracked";
 
         internal static EventWaitHandle Reserve(string name, out bool created) =>
-            new(false, EventResetMode.ManualReset, ReadyName(name), out created);
+            new(false, EventResetMode.ManualReset, ReadyName(name), UserScope, out created);
 
         // A caller can skip IPC even while the service is accepting a
         // large publication. The server checks again after connecting.
         internal static bool Busy(string name)
         {
-            if (!EventWaitHandle.TryOpenExisting(ReadyName(name), out var signal)) return false;
+            if (!EventWaitHandle.TryOpenExisting(ReadyName(name), UserScope, out var signal)) return false;
             using (signal) return !signal.WaitOne(0);
         }
 
@@ -106,7 +106,7 @@ internal static partial class Service
         // service verifies the worker, root, journal and index again.
         internal static bool HasProgress(string name)
         {
-            if (!EventWaitHandle.TryOpenExisting(ProgressName(name), out var signal)) return false;
+            if (!EventWaitHandle.TryOpenExisting(ProgressName(name), UserScope, out var signal)) return false;
             using (signal) return signal.WaitOne(0);
         }
 
@@ -137,7 +137,7 @@ internal static partial class Service
                 return;
             }
             if (progress != null) return;
-            progress = new(false, EventResetMode.ManualReset, progressName);
+            progress = new(false, EventResetMode.ManualReset, progressName, UserScope);
             firstVerifiedMs ??= Elapsed(Stopwatch.GetTimestamp());
             progress.Set();
         }
@@ -198,7 +198,7 @@ internal static partial class Service
         // while the worker needs it to publish the result.
         internal static bool Wait(string name, int pid)
         {
-            if (!EventWaitHandle.TryOpenExisting(ReadyName(name), out var signal)) return false;
+            if (!EventWaitHandle.TryOpenExisting(ReadyName(name), UserScope, out var signal)) return false;
             using (signal)
             using (var process = new ProcessExit(pid))
             {
@@ -274,6 +274,7 @@ internal static partial class Service
             // nonce must never arm a transfer for the current reader.
             prepareWatch = query is { Kind: CacheKind.Tracked } && Signal is ProcessExit;
             offerPending = prepareWatch && query!.Handoff != default && ReferenceEquals(reader, query);
+            remoteOwner = false;
             root = worktree;
             request = query;
             started = Stopwatch.GetTimestamp();
@@ -296,13 +297,23 @@ internal static partial class Service
             if (request == null || root == null || Signal is not ProcessExit owner ||
                 Expired || owner.WaitOne(0) ||
                 FileIdentity.VersionAt(root, directory: true) is not { } identity ||
-                identity.Id != attached) return;
+                identity.Id != attached)
+            {
+                CloseHandoff();
+                return;
+            }
             rootVersion = identity;
             ownerToken = repository.BeginHandoff(triggerPid,
                 offerPending ? request : request with { Handoff = default }, attached);
-            if (ownerToken == default) return;
+            if (ownerToken == default)
+            {
+                CloseHandoff();
+                return;
+            }
             ownerRepository = repository;
-            handoff = TrackedHandoff.Open(request, Job);
+            // A remote reader already has the descriptor for this exact
+            // frame. Never replace it with a new local observation.
+            if (!remoteOwner) handoff = TrackedHandoff.Open(request, Job);
             if (handoff != null && !Expired && !owner.WaitOne(0) && StableRoot() && handoff.Arm()) return;
             CloseHandoff();
         }

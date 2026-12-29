@@ -98,14 +98,36 @@ internal static partial class Service
                 return true;
             }
 
-            var client = new ProcessExit(pid);
-            var frame = client.Matches && !client.WaitOne(0) ?
-                TrackedHandoff.Supplement(endpoint, query.Handoff, Id, pid, query.Version.Entries, client: false) : null;
-            if (frame == null)
+            ProcessExit client;
+            TrackedHandoff? frame;
+            if (query.OtherSession)
             {
-                client.Dispose();
-                RejectSupplement("transfer unavailable");
-                return true;
+                if (TakeOffer(pid, query) is not { } offered)
+                {
+                    RejectSupplement("transfer unavailable");
+                    return true;
+                }
+                client = offered.Client;
+                frame = offered.Frame;
+            }
+            else
+            {
+                // A confirmed reader takes precedence over an unarmed
+                // remote offer. Keep both kinds within the same budget.
+                if (supplements.Count + offers.Count == MaxSupplements)
+                {
+                    offers[0].Dispose();
+                    offers.RemoveAt(0);
+                }
+                client = new ProcessExit(pid);
+                frame = client.Matches && !client.WaitOne(0) ?
+                    TrackedHandoff.Supplement(endpoint, query.Handoff, Id, pid, query.Version.Entries, client: false) : null;
+                if (frame == null)
+                {
+                    client.Dispose();
+                    RejectSupplement("transfer unavailable");
+                    return true;
+                }
             }
             var token = fills.Begin(pid, CacheKind.Tracked, key, hit: true,
                 win32Names: query.Key[11] == 1, refresh: borrowed, frame: true);
@@ -195,6 +217,8 @@ internal static partial class Service
         private void DropSupplements(string reason)
         {
             progressHint = default;
+            foreach (var offer in offers) offer.Dispose();
+            offers.Clear();
             foreach (var item in supplements)
             {
                 item.Dispose();

@@ -21,10 +21,52 @@ public sealed class StatsDisplayTests
         Assert.Equal(@"Z:\repo", summary.GetProperty("root").GetString());
         Assert.False(summary.TryGetProperty("processorAffinity", out _));
         Assert.Contains("daemon unknown (PID 42)", Display(old).Utf8);
+        Assert.DoesNotContain("session", Display(old).Utf8);
+        using var full = JsonDocument.Parse(Display(old, "--full", "--json").Output);
+        Assert.False(full.RootElement.TryGetProperty("sessionId", out _));
         Assert.DoesNotContain("Idle cache", Display(old, "--full").Utf8);
         Assert.DoesNotContain("Index cache", Display(old, "--full").Utf8);
         Assert.DoesNotContain("USN scope", Display(old, "--full").Utf8);
         Assert.DoesNotContain("Rebuild", Display(old, "--wait", "--full").Utf8);
+    }
+
+    [Fact]
+    public void ClientSessionComesOnlyFromTheLocalProcess()
+    {
+        int daemon = Service.SessionId == 0 ? 1 : 0;
+        string payload = $$"""
+            {"running":true,"pid":42,"sessionId":{{daemon}},"clientSessionId":{{daemon}}}
+            """;
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        using var full = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        Assert.False(summary.RootElement.TryGetProperty("clientSessionId", out _));
+        Assert.Equal(daemon, full.RootElement.GetProperty("sessionId").GetInt32());
+        if (Service.SessionId is { } session)
+        {
+            var field = Assert.Single(full.RootElement.EnumerateObject(), f => f.Name == "clientSessionId");
+            Assert.Equal(session, field.Value.GetInt32());
+            Assert.Contains($"session {daemon}   client session {session}", Display(payload).Utf8);
+            Assert.DoesNotContain("client session", Display($$"""
+                {"running":true,"pid":42,"sessionId":{{session}}}
+                """).Utf8);
+        }
+        else
+            Assert.False(full.RootElement.TryGetProperty("clientSessionId", out _));
+    }
+
+    [Fact]
+    public void RunningSessionZeroAppearsInTextAndDetailedJson()
+    {
+        const string payload = """{"running":true,"pid":42,"sessionId":0}""";
+        Assert.Contains("(PID 42)   session 0", Display(payload).Utf8);
+        Assert.Contains("(PID 42)   session 0", Display(payload, "--full").Utf8);
+        using var summary = JsonDocument.Parse(Display(payload, "--json").Output);
+        using var details = JsonDocument.Parse(Display(payload, "--full", "--json").Output);
+        Assert.False(summary.RootElement.TryGetProperty("sessionId", out _));
+        Assert.Equal(0, details.RootElement.GetProperty("sessionId").GetInt32());
+        const string invalid = """{"running":true,"pid":42,"sessionId":-1}""";
+        Assert.DoesNotContain("session", Display(invalid).Utf8);
+        Assert.DoesNotContain("sessionId", Display(invalid, "--full", "--json").Utf8);
     }
 
     [Fact]

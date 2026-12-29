@@ -4,6 +4,22 @@ namespace FastGit;
 
 public sealed class ActivityEntryTests
 {
+    [Fact]
+    public void ForegroundEntriesDistinguishTheLoggingProcessFromTheClient()
+    {
+        var entry = new ActivityEntry("foreground", "status", 500, "slow command")
+        {
+            ClientPid = 42, ClientSessionId = 0
+        };
+        var json = JsonSerializer.SerializeToElement(entry, ActivityJson.Default.ActivityEntry);
+        Assert.Equal(Environment.ProcessId, json.GetProperty("pid").GetInt32());
+        if (Service.SessionId is { } session)
+            Assert.Equal(session, json.GetProperty("sessionId").GetInt32());
+        else
+            Assert.False(json.TryGetProperty("sessionId", out _));
+        Assert.Equal(0, json.GetProperty("clientSessionId").GetInt32());
+    }
+
     [Theory]
     [InlineData("cache", "tracked", "cold fill")]
     [InlineData("cache", "directory", "partial fill")]

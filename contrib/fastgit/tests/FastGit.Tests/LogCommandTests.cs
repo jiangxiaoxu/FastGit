@@ -15,6 +15,35 @@ public sealed class LogCommandTests
 	}
 
 	[Fact]
+	public void SessionsAcceptZeroAndKeepTheClientOnForegroundRows()
+	{
+		string[] valid =
+		[
+			"""{"kind":"service","sessionId":0}""",
+			"""{"kind":"rebuild","sessionId":4}""",
+			"""{"kind":"usn","sessionId":4}""",
+			"""{"kind":"cache","sessionId":4}""",
+			"""{"kind":"foreground","sessionId":4,"clientPid":5,"clientSessionId":0}"""
+		];
+		var rows = CheckProjection([
+			.. valid,
+			"""{"kind":"cache","sessionId":-1,"clientPid":5,"clientSessionId":2}""",
+			"""{"kind":"service","sessionId":"private"}""",
+			"""{"kind":"foreground","sessionId":2147483648,"clientPid":5,"clientSessionId":1.5}""",
+			"""{"kind":"foreground","clientPid":0,"clientSessionId":1}"""
+		], [
+			.. valid,
+			"""{"kind":"cache","clientPid":5}""",
+			"""{"kind":"service"}""",
+			"""{"kind":"foreground","clientPid":5}""",
+			"""{"kind":"foreground"}"""
+		]);
+		Assert.Contains("sessionId=0", rows[0]);
+		Assert.All(rows[1..5], row => Assert.Contains("sessionId=4", row));
+		Assert.Contains("clientSessionId=0", rows[4]);
+	}
+
+	[Fact]
 	public void ForegroundMeasurementsKeepObservedZeroesAndUseTheirOwnTimeWindows()
 	{
 		string[] lines =

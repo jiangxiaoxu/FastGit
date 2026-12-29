@@ -17,7 +17,12 @@ internal sealed unsafe class TrackedHandoff : IDisposable
         internal int Length, Listings;
     }
 
-    private readonly MemoryMappedFile map;
+    // A file has a random service-chosen name. Keep the binding normally
+    // provided by the Local section name ahead of the native gate.
+    private readonly record struct Binding(Guid Id, long Job, int Owner, int Pid, int Entries);
+
+    private readonly MemoryMappedFile? local;
+    private readonly SessionMap? session;
     private readonly MemoryMappedViewAccessor view;
     private readonly EventWaitHandle? staged;
     private readonly Header* header;
@@ -31,19 +36,20 @@ internal sealed unsafe class TrackedHandoff : IDisposable
     internal bool Waiting => Volatile.Read(ref header->State) == 0;
     internal bool IsSupplement => supplement;
 
-    private TrackedHandoff(Guid id, int entries, int capacity, MemoryMappedFile map,
+    private TrackedHandoff(Guid id, int entries, int capacity, MemoryMappedFile? local, SessionMap? session,
         MemoryMappedViewAccessor view, EventWaitHandle? staged, bool supplement)
     {
         Id = id;
         this.capacity = capacity;
         recordLimit = (int)Math.Min(capacity, (long)entries * RecordSize);
-        this.map = map;
+        this.local = local;
+        this.session = session;
         this.view = view;
         this.staged = staged;
         this.supplement = supplement;
         byte* address = null;
         view.SafeMemoryMappedViewHandle.AcquirePointer(ref address);
-        header = (Header*)address;
+        header = (Header*)(address + (session == null ? 0 : sizeof(Binding)));
     }
 
     // Only a tracked-only helper leaves the owner responsible for
@@ -55,16 +61,24 @@ internal sealed unsafe class TrackedHandoff : IDisposable
     internal static bool CanSupplement(CacheRequest request) =>
         request.Kind == CacheKind.Tracked && request.Handoff != default && request.Command is 1 or 3 or 4 or 5;
 
+    private static int Capacity(int entries, bool listings) =>
+        (int)Math.Min(CacheProtocol.DataLimit, (long)entries * (listings ? BytesPerEntry : RecordSize));
+
+    private static string OwnerName(Guid id, ForegroundSamples.Tag job) =>
+        $"FastGit.preload-v3.{id:N}.{job.Id:X16}.{job.Owner:X8}";
+
+    private static string SupplementSignal(string endpoint, long job) =>
+        $"{endpoint}.supplement-v2.{job:X16}";
+
     internal static TrackedHandoff? Open(CacheRequest request, ForegroundSamples.Tag job) =>
         Open(request.Handoff, job, request.Version.Entries, CanShareListings(request));
 
     internal static TrackedHandoff? Open(Guid id, ForegroundSamples.Tag job, int entries, bool listings = false)
     {
         if (id == default || job.Id <= 0 || job.Owner <= 0 || entries <= 0) return null;
-        int capacity = (int)Math.Min(CacheProtocol.DataLimit, (long)entries * (listings ? BytesPerEntry : RecordSize));
-        string name = $@"Local\FastGit.preload-v3.{id:N}.{job.Id:X16}.{job.Owner:X8}";
+        string name = OwnerName(id, job);
         // Directory pages stay behind the owner-exit barrier.
-        return Open(id, entries, capacity, name, listings ? null : name + ".staged");
+        return Local(id, entries, Capacity(entries, listings), name, listings ? null : name + ".staged");
     }
 
     // All contributors wake the same service wait. Each has a private
@@ -75,9 +89,8 @@ internal sealed unsafe class TrackedHandoff : IDisposable
         int entries, bool client)
     {
         if (id == default || job <= 0 || pid <= 0 || entries <= 0) return null;
-        int capacity = (int)Math.Min(CacheProtocol.DataLimit, (long)entries * RecordSize);
-        string signal = $@"Local\{endpoint}.supplement-v2.{job:X16}";
-        var transfer = Open(id, entries, capacity, $"{signal}.{pid:X8}.{id:N}", signal,
+        string signal = SupplementSignal(endpoint, job);
+        var transfer = Local(id, entries, Capacity(entries, false), $"{signal}.{pid:X8}.{id:N}", signal,
             supplement: true, client: client);
         if (client && transfer != null && !transfer.Observing)
         {
@@ -89,39 +102,103 @@ internal sealed unsafe class TrackedHandoff : IDisposable
 
     // An idle-pipe miss may race the server opening the same mapping.
     // Keep one address throughout, including a late successful Arm.
-    internal static TrackedHandoff? PrepareSupplement(string endpoint, CacheRequest request, long job, int pid)
+    internal static TrackedHandoff? PrepareSupplement(string endpoint, CacheRequest request, long job, int pid) =>
+        Pending(Supplement(endpoint, request.Handoff, job, pid, request.Version.Entries, client: false));
+
+    private static TrackedHandoff? Pending(TrackedHandoff? frame)
     {
-        var frame = Supplement(endpoint, request.Handoff, job, pid, request.Version.Entries, client: false);
         if (frame == null || frame.Waiting || frame.Observing) return frame;
         frame.Dispose();
         return null;
     }
 
-    private static TrackedHandoff? Open(Guid id, int entries, int capacity, string name, string? signal,
+    internal static TrackedHandoff? Offer(string endpoint, CacheRequest request, ForegroundSamples.Tag job,
+        int pid, out SessionTransfer transfer, string? localAppData = null) =>
+        Session(endpoint, request, job, pid, null, out transfer, localAppData);
+
+    internal static TrackedHandoff? Accept(string endpoint, CacheRequest request, ForegroundSamples.Tag job,
+        int pid, SessionTransfer transfer, string? localAppData = null) =>
+        Pending(Session(endpoint, request, job, pid, transfer, out _, localAppData));
+
+    private static TrackedHandoff? Session(string endpoint, CacheRequest request, ForegroundSamples.Tag job,
+        int pid, SessionTransfer? offered, out SessionTransfer transfer, string? localAppData)
+    {
+        transfer = default;
+        int entries = request.Version.Entries;
+        bool supplement = job.Owner != pid;
+        if (job.Id <= 0 || job.Owner < 0 || pid <= 0 || entries <= 0 ||
+            request.Kind != CacheKind.Tracked || request.Handoff == default ||
+            request.Key.Length != CacheProtocol.KeySize || supplement && !CanSupplement(request)) return null;
+        bool listings = !supplement && CanShareListings(request);
+        int capacity = Capacity(entries, listings);
+        SessionMap? map;
+        if (offered is { } source)
+        {
+            if (source.Nonce == default || source.Identity == default) return null;
+            map = SessionMap.Open(request.Root, source.Nonce, capacity, source.Identity, localAppData);
+        }
+        else
+        {
+            var nonce = Guid.NewGuid();
+            map = SessionMap.Create(request.Root, nonce, capacity, out var identity, localAppData);
+            if (map != null) transfer = new(nonce, identity);
+        }
+        if (map == null) return null;
+        string? signal = supplement ? SupplementSignal(endpoint, job.Id) :
+            listings ? null : OwnerName(request.Handoff, job) + ".staged";
+        var binding = new Binding(request.Handoff, job.Id, job.Owner, pid, entries);
+        var frame = Attach(request.Handoff, entries, capacity, null, map, signal, supplement, binding, offered != null);
+        if (frame == null) transfer = default;
+        return frame;
+    }
+
+    private static TrackedHandoff? Local(Guid id, int entries, int capacity, string name, string? signal,
         bool supplement = false, bool client = false)
     {
-        MemoryMappedFile? map = null;
+        MemoryMappedFile map;
+        try
+        {
+            name = @"Local\" + name;
+            map = client ? MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite) :
+                MemoryMappedFile.CreateOrOpen(name, sizeof(Header) + capacity, MemoryMappedFileAccess.ReadWrite);
+        }
+        catch (Exception) { return null; }
+        return Attach(id, entries, capacity, map, null, signal, supplement);
+    }
+
+    private static TrackedHandoff? Attach(Guid id, int entries, int capacity, MemoryMappedFile? local,
+        SessionMap? session, string? signal, bool supplement, Binding binding = default, bool client = false)
+    {
         MemoryMappedViewAccessor? view = null;
         EventWaitHandle? staged = null;
         try
         {
-            int size = sizeof(Header) + capacity;
-            const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
-            map = client ? MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.ReadWrite) :
-                MemoryMappedFile.CreateOrOpen(name, size, access);
-            view = map.CreateViewAccessor(0, size, access);
+            view = session?.View ?? local!.CreateViewAccessor(0, sizeof(Header) + capacity, MemoryMappedFileAccess.ReadWrite);
+            if (session != null)
+            {
+                if (client)
+                {
+                    view.Read(0, out Binding actual);
+                    if (actual != binding) throw new InvalidDataException();
+                }
+                else view.Write(0, ref binding);
+            }
             if (signal != null)
             {
-                try { staged = new(false, EventResetMode.ManualReset, signal); }
+                try { staged = new(false, EventResetMode.ManualReset, signal, Service.UserScope); }
                 catch (Exception) when (!supplement) { } // Owner exit still delivers the frame.
             }
-            return new(id, entries, capacity, map, view, staged, supplement);
+            return new(id, entries, capacity, local, session, view, staged, supplement);
         }
         catch (Exception)
         {
             staged?.Dispose();
-            view?.Dispose();
-            map?.Dispose();
+            if (session != null) session.Dispose();
+            else
+            {
+                view?.Dispose();
+                local?.Dispose();
+            }
             return null;
         }
     }
@@ -148,9 +225,22 @@ internal sealed unsafe class TrackedHandoff : IDisposable
         // A contributor can release its slot even if no check matched.
         if (!supplement && records.IsEmpty && pages.IsEmpty) return false;
         if (Interlocked.CompareExchange(ref header->State, Writing, Armed) != Armed) return false;
-        var payload = new Span<byte>(header + 1, capacity);
-        records.CopyTo(payload);
-        pages.CopyTo(payload[records.Length..]);
+        // Only the locked control page is shared across sessions. A
+        // short or failed file write must never expose a partial frame.
+        if (session != null)
+        {
+            if (!session.Write(records, pages))
+            {
+                Revoke();
+                return false;
+            }
+        }
+        else
+        {
+            var payload = new Span<byte>(header + 1, capacity);
+            records.CopyTo(payload);
+            pages.CopyTo(payload[records.Length..]);
+        }
         header->Length = records.Length;
         header->Listings = pages.Length;
         if (Interlocked.CompareExchange(ref header->State, Complete, Writing) != Writing) return false;
@@ -167,6 +257,15 @@ internal sealed unsafe class TrackedHandoff : IDisposable
         if (Interlocked.CompareExchange(ref header->State, Consumed, Complete) != Complete) return null;
         int length = header->Length, bytes = header->Listings;
         if (!Valid(length) || supplement && bytes != 0) return null;
+        if (session != null)
+        {
+            if ((uint)bytes > capacity - length || !supplement && length == 0 && bytes == 0) return null;
+            var records = GC.AllocateUninitializedArray<byte>(length);
+            var listings = GC.AllocateUninitializedArray<byte>(bytes);
+            if (!session.Read(records, listings)) return null;
+            pages = listings;
+            return records;
+        }
         var payload = new ReadOnlySpan<byte>(header + 1, capacity);
         if ((uint)bytes <= capacity - length) pages = payload.Slice(length, bytes);
         return !supplement && length == 0 && pages.IsEmpty ? null : payload[..length].ToArray();
@@ -176,7 +275,11 @@ internal sealed unsafe class TrackedHandoff : IDisposable
     {
         staged?.Dispose();
         view.SafeMemoryMappedViewHandle.ReleasePointer();
-        view.Dispose();
-        map.Dispose();
+        if (session != null) session.Dispose();
+        else
+        {
+            view.Dispose();
+            local!.Dispose();
+        }
     }
 }

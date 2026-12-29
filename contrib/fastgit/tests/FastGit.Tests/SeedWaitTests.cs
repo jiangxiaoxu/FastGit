@@ -24,7 +24,7 @@ public sealed class SeedWaitTests
             var seed = new CacheRequest(root.FullName, git, git, Path.Combine(git, "index"),
                 new(id, 1, 2, 512, 3, 20), CacheKind.Seed, []);
             string name = Service.Id(root.FullName, id);
-            using var running = new Mutex(false, name);
+            using var running = new Mutex(false, name, Service.UserScope);
             using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(2));

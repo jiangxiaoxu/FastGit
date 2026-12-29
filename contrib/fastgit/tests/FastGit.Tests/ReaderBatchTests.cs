@@ -111,7 +111,7 @@ public sealed class ReaderBatchTests
             File.WriteAllText(Git.BuildFile, "reader");
             var id = FileIdentity.At(root.FullName)!.Value;
             string name = Service.Id(root.FullName, id);
-            using var running = new Mutex(false, name);
+            using var running = new Mutex(false, name, Service.UserScope);
             using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);

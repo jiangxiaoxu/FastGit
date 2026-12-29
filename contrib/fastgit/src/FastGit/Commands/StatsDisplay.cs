@@ -87,8 +87,12 @@ internal static class StatsDisplay
             {
                 if (full)
                 {
+                    if (Service.SessionId is { } clientSession)
+                        writer.WriteNumber("clientSessionId", clientSession);
                     foreach (var field in root.EnumerateObject())
-                        if (field.Name is not ("running" or "clientVersion" or "daemonVersion") &&
+                        if (field.Name is not ("running" or "clientVersion" or "daemonVersion" or "clientSessionId") &&
+                            (field.Name != "sessionId" || field.Value.ValueKind == JsonValueKind.Number &&
+                                field.Value.TryGetInt32(out int session) && session >= 0) &&
                             (field.Name != "lastGapDetail" || field.Value.ValueKind == JsonValueKind.Null ||
                                 field.Value.ValueKind == JsonValueKind.String &&
                                 ActivityEntry.SafeGapDetail(field.Value.GetString()) != null) &&
@@ -120,6 +124,12 @@ internal static class StatsDisplay
         bool hasCacheDetails = true)
     {
         string daemon = $"daemon {s.DaemonVersion ?? "unknown"} (PID {s.Pid})";
+        if (s.SessionId is >= 0)
+        {
+            daemon += $"   session {s.SessionId}";
+            if (client != null && Service.SessionId is { } session && session != s.SessionId)
+                daemon += $"   client session {session}";
+        }
         List<string> lines = [client == null ? $"FastGit {daemon}" : $"FastGit {client}   {daemon}"];
         if (client != null && s.DaemonVersion != null && client != s.DaemonVersion)
             lines.Add("The next cache request will reload the daemon.");

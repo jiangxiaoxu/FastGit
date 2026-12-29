@@ -31,6 +31,8 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
     // A parallel preload can offer its own post-watch stat records. This
     // nonce names the transfer only, never a cache key or a fill ticket.
     internal Guid Handoff { get; init; }
+    // Set by the server from the connected pipe, never from request bytes.
+    internal bool OtherSession { get; init; }
     // A status can present its previous tracked ticket after the walk
     // keys. The ticket lives for one handoff and never identifies a view.
     internal bool DirectoryPair => Kind == CacheKind.Directory &&
@@ -42,6 +44,9 @@ internal sealed record CacheRequest(string Root, string GitDir, string CommonDir
 internal sealed record CacheReply(Guid Token, bool Hit, bool Refs, byte[] Data,
     byte[] Dirty, int Code = 0, ForegroundSamples.Tag Job = default)
 {
+    // Null uses the local mapping. An empty remote offer permits only
+    // read-only progress, even when the client supplied a handoff nonce.
+    internal SessionTransfer? Transfer { get; init; }
     internal bool Sample => Job.Phase == ForegroundSamples.Phase.Recovery ||
         Hit && Job is { Id: > 0, Phase: ForegroundSamples.Phase.Bypass };
     // A negative reply never authorizes data reuse or a publication.
@@ -171,7 +176,7 @@ internal enum ServiceCommand
 {
     Begin = 1, Publish, Writer, Start, Stop, Stats, Doctor, DoctorJson, Invalidate,
     LfsClean, LfsLookup, RebuildBegin, Rebuild, RebuildProgress, RebuildRead, TrackedRefresh,
-    TrackedCheckpoint, ListingCheckpoint
+    TrackedCheckpoint, ListingCheckpoint, RebuildStatus, Sample
 }
 
 internal readonly record struct CacheHeader(int Code, int Length = 0,
@@ -206,6 +211,9 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
         ServiceCommand.Begin or ServiceCommand.RebuildBegin or ServiceCommand.RebuildRead or ServiceCommand.Writer =>
             Token == default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.RequestLimit,
+        ServiceCommand.RebuildStatus =>
+            Token == default && Extra == 0 && (uint)Length <= CacheProtocol.RequestLimit,
+        ServiceCommand.Sample => Token == default && Extra == 0 && Length == ForegroundSamples.SampleSize,
         ServiceCommand.RebuildProgress => Token != default && Extra == 0 &&
             Length is > 0 and <= CacheProtocol.ProgressLimit && Length % 20 == 0,
         ServiceCommand.TrackedCheckpoint => Token != default && Extra == 0 &&
@@ -250,8 +258,11 @@ internal readonly record struct CacheHeader(int Code, int Length = 0,
                 Extra == 0 && Length is > 0 and <= CacheProtocol.DataLimit &&
                 Length == (request.Version.Entries + 7L) / 8;
         if (Code == Rebuilding)
-            return this == new CacheHeader(Rebuilding) || request.Kind == CacheKind.Tracked &&
-                this == new CacheHeader(Rebuilding, CacheProtocol.HintBitmapSize(request.Version.Entries));
+            return (Extra == 0 || Extra == SessionTransfer.Size && request.Kind == CacheKind.Tracked &&
+                request.Handoff != default) &&
+                (Length == 0 || request.Kind == CacheKind.Tracked &&
+                    Length == CacheProtocol.HintBitmapSize(request.Version.Entries)) &&
+                this == new CacheHeader(Rebuilding, Length, Extra);
         if (Code == IndexOnly) return request.Kind == CacheKind.Tracked && this == new CacheHeader(IndexOnly);
         if (Sample && (!Hit || request.Kind is not (CacheKind.Tracked or CacheKind.Directory))) return false;
         if (Code != 0 || (uint)Length > CacheProtocol.DataLimit ||

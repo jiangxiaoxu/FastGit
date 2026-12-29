@@ -67,11 +67,32 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     private struct Row
     {
         internal int State; // free, writing, ready
-        internal int Pid, Command, Entries;
-        internal long Finished;
-        internal Tag Tag;
-        internal CommandActivity Activity;
+        internal int Pid;
+        internal Sample Sample;
     }
+
+    // The pipe carries only the payload of a v5 inbox row. Its peer
+    // supplies the PID and session, independent of the sampled job owner.
+    private readonly struct Sample(Tag tag, string command, int entries, CommandActivity data)
+    {
+        internal readonly int Command = Array.IndexOf(Commands, command), Entries = entries;
+        internal readonly long Finished = DateTime.UtcNow.Ticks;
+        internal readonly Tag Tag = tag;
+        internal readonly CommandActivity Activity = data;
+    }
+
+    internal static int SampleSize => sizeof(Sample);
+
+    internal static byte[] Encode(Tag tag, string command, int entries, CommandActivity data)
+    {
+        var bytes = new byte[SampleSize];
+        var sample = new Sample(tag, command, entries, data);
+        MemoryMarshal.Write(bytes, in sample);
+        return bytes;
+    }
+
+    internal static ActivityEntry? Decode(ReadOnlySpan<byte> bytes, int pid, int? clientSession) =>
+        bytes.Length == SampleSize ? Decode(MemoryMarshal.Read<Sample>(bytes), pid, clientSession) : null;
 
     private readonly MemoryMappedFile map;
     private readonly MemoryMappedViewAccessor view;
@@ -96,10 +117,12 @@ internal sealed unsafe class ForegroundSamples : IDisposable
         rows = (Row*)(address + HeaderBytes);
     }
 
+    private static string Key(string name) => @"Local\" + name + ".samples-v5";
+
     internal static ForegroundSamples? Open(string name, bool create = false, Action<ActivityEntry>? log = null)
     {
         const MemoryMappedFileAccess access = MemoryMappedFileAccess.ReadWrite;
-        string key = @"Local\" + name + ".samples-v5";
+        string key = Key(name);
         int size = HeaderBytes + Capacity * sizeof(Row);
         MemoryMappedFile? map = null;
         MemoryMappedViewAccessor? view = null;
@@ -141,9 +164,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
     {
         var row = new Row
         {
-            Pid = Environment.ProcessId, Finished = DateTime.UtcNow.Ticks,
-            Tag = tag, Command = Array.IndexOf(Commands, command),
-            Entries = entries, Activity = data
+            State = 1, Pid = Environment.ProcessId, Sample = new(tag, command, entries, data)
         };
         // Never wait for a consumer or for a writer which may have exited.
         int first = Interlocked.Increment(ref header->Next) - 1;
@@ -151,7 +172,6 @@ internal sealed unsafe class ForegroundSamples : IDisposable
         {
             ref var target = ref rows[(first + i) & (Capacity - 1)];
             if (Interlocked.CompareExchange(ref target.State, 1, 0) != 0) continue;
-            row.State = 1;
             target = row;
             Volatile.Write(ref target.State, 2);
             // The service also drains unconditionally on startup and exit.
@@ -175,7 +195,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             if (Volatile.Read(ref source.State) != 2) continue;
             Row row = source;
             Volatile.Write(ref source.State, 0);
-            var entry = Decode(row);
+            var entry = Decode(row.Sample, row.Pid, Service.SessionId);
             if (entry == null) { dropped++; continue; }
             if (dropped > 0) entry.SampleDrops = dropped;
             dropped = 0;
@@ -185,17 +205,18 @@ internal sealed unsafe class ForegroundSamples : IDisposable
             log(new ActivityEntry("bypass", "watch", 0, "activity queue full") { SampleDrops = dropped });
     }
 
-    private static ActivityEntry? Decode(Row row)
+    private static ActivityEntry? Decode(in Sample row, int pid, int? clientSession)
     {
         var data = row.Activity;
         var tag = row.Tag;
-        if (row.Pid <= 0 || row.Finished < DateTime.UnixEpoch.Ticks || row.Finished > DateTime.MaxValue.Ticks ||
+        if (pid <= 0 || clientSession is < 0 ||
+            row.Finished < DateTime.UnixEpoch.Ticks || row.Finished > DateTime.MaxValue.Ticks ||
             data.BeginNs > data.ElapsedNs || data.PublishNs > data.ElapsedNs - data.BeginNs)
             return null;
         string? reason = tag.Phase switch
         {
             Phase.Bypass => "rebuild in progress",
-            Phase.Trigger when tag.Owner == row.Pid => "rebuild trigger",
+            Phase.Trigger when tag.Owner == pid => "rebuild trigger",
             Phase.Recovery => "after rebuild",
             Phase.Transition => "rebuild during command",
             Phase.Slow => "slow command",
@@ -205,7 +226,7 @@ internal sealed unsafe class ForegroundSamples : IDisposable
         string? route = data.PreloadRoutes switch { 1 => "direct", 2 => "fscache", 3 => "mixed", _ => null };
         var entry = new ActivityEntry("foreground", CommandName(row.Command), Ms(data.ElapsedNs), reason)
         {
-            TimeUtc = new(row.Finished, DateTimeKind.Utc), ClientPid = row.Pid,
+            TimeUtc = new(row.Finished, DateTimeKind.Utc), ClientPid = pid, ClientSessionId = clientSession,
             RebuildId = tag.Id > 0 ? tag.Id : null, TriggerPid = Count(tag.Owner) is > 0 ? tag.Owner : null,
             Trigger = (uint)tag.Trigger < Triggers.Length ? Triggers[tag.Trigger] : null,
             IndexEntries = Count(row.Entries), CacheBeginMs = Ms(data.BeginNs), CachePublishMs = Ms(data.PublishNs),

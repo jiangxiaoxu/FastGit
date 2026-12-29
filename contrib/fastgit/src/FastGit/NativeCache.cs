@@ -110,7 +110,8 @@ internal static unsafe partial class NativeClient
     }
 
     // Called once at Git's normal exit, only for sampled or slow commands.
-    // No pipe, file, JSON serialization or quota lock on this path.
+    // The local inbox requires no pipe. A different session can only post
+    // one bounded sample to an idle listener at the original endpoint.
     [UnmanagedCallersOnly(EntryPoint = "fastgit_command_activity_v5")]
     public static void CommandFinished(byte* command, CommandActivity* data)
     {
@@ -118,7 +119,8 @@ internal static unsafe partial class NativeClient
         try
         {
             using var inbox = ForegroundSamples.Open(activityName);
-            inbox?.Post(activityTag, Argument(command), activityEntries, *data);
+            if (inbox != null) inbox.Post(activityTag, Argument(command), activityEntries, *data);
+            else Service.Sample(activityName, activityTag, Argument(command), activityEntries, *data);
         }
         catch (Exception) { } // Diagnostics never change Git's exit.
         finally { activityName = null; }
@@ -172,7 +174,7 @@ internal static unsafe partial class NativeClient
             finally
             {
                 // A timeout after endpoint resolution may be the slowest
-                // command in the whole log. It still has a local inbox.
+                // command in the whole log. Retain its original endpoint.
                 if (!rebuildWorker && endpoint.Name != null)
                 {
                     activityName ??= endpoint.Name;
@@ -196,14 +198,18 @@ internal static unsafe partial class NativeClient
                 {
                     int pid = Environment.ProcessId;
                     if (activityTag.Phase == ForegroundSamples.Phase.Trigger && activityTag.Owner == pid &&
-                        TrackedHandoff.Open(request, activityTag) is { } owner)
+                        (cache.Transfer is { } source
+                            ? TrackedHandoff.Accept(endpoint.Name, request, activityTag, pid, source)
+                            : TrackedHandoff.Open(request, activityTag)) is { } owner)
                         return Attach(owner, output, endpoint.Volume);
                     // A peer may arrive before the daemon can accept a
                     // connection. Its workers start normally. Only work
                     // after a later successful Arm can be contributed.
                     if (activityTag.Phase == ForegroundSamples.Phase.Bypass && activityTag.Owner != pid &&
                         TrackedHandoff.CanSupplement(request) &&
-                        TrackedHandoff.PrepareSupplement(endpoint.Name, request, activityTag.Id, pid) is { } reader)
+                        (cache.Transfer is { } pending
+                            ? TrackedHandoff.Accept(endpoint.Name, request, activityTag, pid, pending)
+                            : TrackedHandoff.PrepareSupplement(endpoint.Name, request, activityTag.Id, pid)) is { } reader)
                     {
                         pendingJoin = new(request, endpoint.Name, activityTag, (kind & localFsCache) != 0);
                         return Attach(reader, output, endpoint.Volume);
@@ -237,10 +243,15 @@ internal static unsafe partial class NativeClient
             // a mapping already armed for this exact request allows Git
             // to return independent positive checks of the missing bits.
             if (offer && cache.Hit && cache.Token == default && cache.Job.Phase == ForegroundSamples.Phase.Bypass &&
-                request.Version.Id.Volume == endpoint.Volume && TrackedHandoff.CanSupplement(request) &&
-                TrackedHandoff.Supplement(endpoint.Name, request.Handoff, cache.Job.Id,
-                    Environment.ProcessId, request.Version.Entries, client: true) is { } contribution)
-                return Attach(contribution, output, endpoint.Volume);
+                request.Version.Id.Volume == endpoint.Volume && TrackedHandoff.CanSupplement(request))
+            {
+                var contribution = cache.Transfer is { } offered
+                    ? TrackedHandoff.Accept(endpoint.Name, request, cache.Job, Environment.ProcessId, offered)
+                    : TrackedHandoff.Supplement(endpoint.Name, request.Handoff, cache.Job.Id,
+                        Environment.ProcessId, request.Version.Entries, client: true);
+                if (contribution is { Observing: true }) return Attach(contribution, output, endpoint.Volume);
+                contribution?.Dispose();
+            }
             return cache.Sample ? 2 : 1;
         }
         catch (Exception)

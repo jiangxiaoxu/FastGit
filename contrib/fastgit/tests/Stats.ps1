@@ -59,7 +59,9 @@ function Test-Stopped {
 
 function Test-Running([bool]$Watching) {
 	$before = Read-Stats stats --full --json
+	$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 	if (!$before.running -or $before.pid -ne $daemonId -or $before.watching -ne $Watching -or
+		$before.sessionId -ne $session -or $before.clientSessionId -ne $session -or
 		[bool]$before.indexEntries -ne $Watching -or !$before.git -or
 		!$before.startedAt -or $before.workingSetBytes -le 0) {
 		throw "Unexpected daemon state (watching=$Watching): $before"
@@ -94,7 +96,7 @@ function Test-Running([bool]$Watching) {
 	}
 	$text = Read-Stats stats
 	$full = Read-Stats stats --full
-	$header = "^FastGit\s+$label\s+daemon\s+$label\s+\(PID $($before.pid)\)"
+	$header = "^FastGit\s+$label\s+daemon\s+$label\s+\(PID $($before.pid)\)\s+session $session\b"
 	foreach ($view in $text, $full) {
 		if (!$view.Contains($repo) -or $view -notmatch $header -or
 			$view -notmatch '\d\d:\d\d:\d\d' -or $view -notmatch '\bMiB\b') {

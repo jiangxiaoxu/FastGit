@@ -75,11 +75,13 @@ internal sealed class ActivityEntry(string kind, string command,
     public string Reason { get; } = (kind == "usn" ? SafeUsnReason(reason) : SafeReason(reason)) ?? "other";
     public DateTime TimeUtc { get; init; } = DateTime.UtcNow;
     public int Pid { get; } = Environment.ProcessId;
+    public int? SessionId { get; } = Service.SessionId;
     public string Version =>
         typeof(Program).Assembly.GetName().Version!.ToString(3);
 
     // Multiple data requests can originate in the same Git process.
     public int? ClientPid { get; init; }
+    public int? ClientSessionId { get; init; }
     public long? RebuildId { get; init; }
     public string? Trigger { get; init => field = SafeTrigger(value); }
     public string? TriggerKind { get; init => field = SafeTriggerKind(value); }

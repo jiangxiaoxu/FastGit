@@ -11,6 +11,8 @@ internal sealed record ServiceStats(bool Running, int Pid, string Root, string G
     long AllocatedBytes, DateTime? ObservedAt)
 {
     public DateTime StartedAt { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SessionId { get; init; }
     public string? DaemonVersion { get; init; }
     public string PriorityClass { get; init; } = "";
     public string? ProcessorAffinity { get; init; }
@@ -239,6 +241,7 @@ internal sealed partial class Repository
             process.WorkingSet64, process.PrivateMemorySize64, GC.GetTotalAllocatedBytes(), observedAt)
         {
             StartedAt = startedAt,
+            SessionId = Service.SessionId,
             DaemonVersion = Program.Version,
             PriorityClass = process.PriorityClass.ToString(),
             ProcessorAffinity = affinity.Mask,

@@ -188,7 +188,7 @@ internal static unsafe partial class NativeClient
         try
         {
             if (publication != null &&
-                EventWaitHandle.TryOpenExisting(publication, out var signal))
+                EventWaitHandle.TryOpenExisting(publication, Service.UserScope, out var signal))
                 using (signal) signal.Set();
         }
         catch (Exception) { } // A reader always checks the actual index.

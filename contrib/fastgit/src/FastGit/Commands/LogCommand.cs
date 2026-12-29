@@ -333,10 +333,12 @@ internal static class LogCommand
 		string name = field.Name;
 		var value = field.Value;
 		string? Text() => value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-		if (usn && name is not ("kind" or "command" or "reason" or "timeUtc" or "version" or "pid" or
+		if (usn && name is not ("kind" or "command" or "reason" or "timeUtc" or "version" or "pid" or "sessionId" or
 			"elapsedMs" or "queueDrops")) return false;
 		return name switch
 		{
+			"sessionId" => Counter(entry, name) != null,
+			"clientSessionId" => foreground && Counter(entry, "clientPid") > 0 && Counter(entry, name) != null,
 			"rebuildId" => (job || kind is "cache" or "reject" or "gap" or "bypass") && Counter(entry, name) != null,
 			"workerPid" => (rebuild || kind is "cache" or "reject") && Counter(entry, name) > 0,
 			"triggerPid" => job && Counter(entry, name) > 0,
@@ -483,6 +485,7 @@ internal static class LogCommand
 			(detail == null ? "" : $" ({detail})") +
 			(renewal == null ? "" : $"  renewalBlocker=lfs ({renewal})") +
 			(recovered == 0 ? "" : $"  recoveredDeletes={recovered}");
+		if (Counter(entry, "sessionId") is { } session) line += $"  sessionId={session}";
 		if (kind is "cache" or "reject" or "gap" or "bypass" && Counter(entry, "rebuildId") is { } id)
 		{
 			line += $"  rebuildId={id}";
