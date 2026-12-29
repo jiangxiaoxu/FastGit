@@ -1759,8 +1759,11 @@ static struct fscache *prefetch_paths(struct index_state *istate, const struct f
 	are_long_paths_enabled();
 	are_wsl_compatible_mode_bits_enabled();
 	is_inside_windows_container();
-	prefetch = fscache_begin_prefetch(istate, retry || (fill->query & FASTGIT_QUERY_LISTING) ||
-					  fastgit_rebuild_bypass, paths, nr, work->exclude ? &roots : NULL);
+	/* A fallback has either a listings ticket or no ticket at all.
+	 * Neither may supply stat data, even outside a rebuild. */
+	prefetch = fscache_begin_prefetch(istate, retry || !view || work->ticket ||
+					  (fill->query & FASTGIT_QUERY_LISTING),
+					  paths, nr, work->exclude ? &roots : NULL);
 	if (!prefetch) {
 		fill->flags |= FASTGIT_FILL_PREFETCH_ERROR;
 		trace2_data_intmax("fastgit", istate->repo, "directory/prefetch_watch_error",
@@ -2197,9 +2200,9 @@ static void finish_prepare(struct fastgit_directory *cache, uint64_t now)
 	fill->prepare_ns = now - cache->view.client_start;
 }
 
-/* A rebuild can decline an exact view after ls-files already opened the
- * watch. Keep that uninterrupted observation, or establish a new one
- * before borrowing anything. No rule observer or stat cache is needed. */
+/* The exact view can be declined after Git already opened the watch.
+ * Keep that uninterrupted observation, or establish a new one before
+ * borrowing anything. No rule observer or stat cache is needed. */
 static int begin_listings(struct dir_struct *dir, struct index_state *istate,
 			  const struct pathspec *ps, struct fastgit_fill *fallback)
 {
@@ -2233,7 +2236,7 @@ static int begin_listings(struct dir_struct *dir, struct index_state *istate,
 	fill->query = fallback->query;
 	fill->pathspec_items = ps->nr;
 	fill->mode = FASTGIT_DIR_COLD;
-	fill->fallback = FASTGIT_FALLBACK_REBUILD;
+	fill->fallback = fallback->fallback;
 	cache->prefetch = prefetch_directories(istate, ps, fill, dir);
 	dir->internal.fastgit_listing_prefetch = cache->prefetch;
 	cache->hook_ns = 0;
@@ -2431,6 +2434,8 @@ native:
 	/* A worker without a ticket has no consumer for its walk. */
 	if (fastgit_rebuild_key)
 		return 1;
+	if (fastgit_rebuild_bypass)
+		fallback->fallback = FASTGIT_FALLBACK_REBUILD;
 	if (dir->untracked && (cache || fastgit_rebuild_bypass || fastgit_direct_stat(istate))) {
 		if (dir->untracked->use_fsmonitor) {
 			/* Do not re-enable stale bits ignored during refresh. */
@@ -2446,12 +2451,22 @@ native:
 					preloaded || fastgit_native_preload(istate);
 			}
 		}
-	} else if (fastgit_rebuild_bypass) {
+	} else if (fastgit_rebuild_bypass || fallback->fallback == FASTGIT_FALLBACK_UNAVAILABLE) {
+		unsigned int query = fallback->query;
+		int listing = ps && fastgit_rebuild_bypass && ((query & FASTGIT_QUERY_LISTING) ||
+			((query & FASTGIT_QUERY_MATCHING) && ps->has_wildcard));
+		/* A tracked hit or direct preload can leave every directory
+		 * cold. Only lend names to a full read-only status without
+		 * UNTR. A merged native preload already warmed its parents. */
+		int status = ps && !ps->nr && (query == FASTGIT_QUERY_PRESENT ||
+			query == (FASTGIT_QUERY_PRESENT | FASTGIT_QUERY_COLLAPSED)) &&
+			!preloaded && !fastgit_native_preload(istate) &&
+			!use_optional_locks() && is_fscache_enabled(".");
+
 		/* Without a valid observation use the same standalone prefetch
 		 * locally. It cannot seed another command or Git's stat cache. */
-		if (ps && !len && !repo_config_values(istate->repo)->apply_sparse_checkout &&
-		    ((fallback->query & FASTGIT_QUERY_LISTING) ||
-		     ((fallback->query & FASTGIT_QUERY_MATCHING) && ps->has_wildcard))) {
+		if ((listing || status) && !len &&
+		    !repo_config_values(istate->repo)->apply_sparse_checkout) {
 			if (begin_listings(dir, istate, ps, fallback))
 				return 0;
 			fastgit_clear_directory(dir);
@@ -2464,11 +2479,8 @@ native:
 		} else
 			fastgit_clear_directory(dir);
 	}
-	if (fallback->query) {
-		if (fastgit_rebuild_bypass)
-			fallback->fallback = FASTGIT_FALLBACK_REBUILD;
+	if (fallback->query)
 		fallback->client_ns = getnanotime();
-	}
 	return 0;
 }
 

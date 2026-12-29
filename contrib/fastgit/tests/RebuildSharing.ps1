@@ -155,14 +155,23 @@ function Test-Readers {
 	$null = Invoke-Program $Git @('update-index', '--force-remove', '--', 'tree/0')
 	$script:initial = [File]::ReadAllBytes($index)
 	$script:stamp = [File]::GetLastWriteTimeUtc($index)
-	$replaced = Read-Tree replaced $diff
 	# A reader can prepare a gate before the service rejects the new
 	# index version. It must stay unarmed and check every remaining slot.
-	if ($replaced.Output -cne "tree/1`0" -or $replaced.Hits -or $replaced.LateHits -or
-		($replaced.Partial -and ($replaced.Partial -ne 1 -or $replaced.Armed -ne 0 -or
-			$replaced.Hits -ne 0 -or $replaced.Checked -ne $count - 1 -or $replaced.Supplement -ne 0)) -or
-		(!$replaced.Partial -and ($null -ne $replaced.Supplement -or $null -ne $replaced.Armed))) {
-		throw "An old preview survived an index replacement. $replaced"
+	# Exercise both the compact queue and the cold FSCache reader's
+	# reverse traversal of the uneven physical ranges (512 and 511).
+	foreach ($mode in 'fscache', 'direct') {
+		$argsForRead = @('-c', "core.fscache=$($mode -eq 'fscache')") + $diff
+		$replaced = Read-Tree "replaced-$mode" $argsForRead
+		if ($replaced.Output -cne "tree/1`0" -or $replaced.Hits -or $replaced.LateHits -or
+			($replaced.Partial -and ($replaced.Partial -ne 1 -or $replaced.Armed -ne 0 -or
+				$replaced.Hits -ne 0 -or $replaced.Checked -ne $count - 1 -or $replaced.Supplement -ne 0)) -or
+			(!$replaced.Partial -and ($null -ne $replaced.Supplement -or $null -ne $replaced.Armed))) {
+			throw "An old preview survived an index replacement with $mode. $replaced"
+		}
+		if ($mode -eq 'fscache' -and $replaced.Partial -and
+			($replaced.FSCache -ne $count - 1 -or $replaced.ByName -or $replaced.ByParent)) {
+			throw "Expected a complete FSCache scan without additional checks. $replaced"
+		}
 	}
 	$null = Invoke-Program $Exe @('self', 'cache', 'invalidate')
 	$cancelled = Get-Stats

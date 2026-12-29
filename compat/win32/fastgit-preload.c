@@ -5,6 +5,7 @@
 #include "../../ewah/ewok.h"
 #include "../../fsmonitor.h"
 #include "../../hashmap.h"
+#include "../../khash.h"
 #include "../../preload-index.h"
 #include "../../pretty.h"
 #include "../../read-cache.h"
@@ -32,11 +33,13 @@ struct tracked_entry {
 	unsigned char id[16];
 };
 
-/* A range is owned by one worker. "ready" publishes the immutable
- * prefix (suffix for a reverse scan). Only the coordinator advances
- * "sent". The final fill always retains the complete local results. */
+/* A Git worker owns each range. For deferred checks it releases the
+ * scanned prefix to one spare verifier at a time. Only "ready" is
+ * immutable (a suffix on direct reverse scans). The coordinator alone
+ * advances "sent". The final fill retains the complete local results. */
 struct preload_range {
-	unsigned int offset, nr, ready, sent;
+	unsigned int offset, nr, scanned, ready, sent;
+	SRWLOCK verifier;
 };
 
 struct tracked_refresh {
@@ -126,7 +129,8 @@ void fastgit_enable_status_preload(struct repository *repo, int untracked)
  * a ticket for publishing directory records from an earlier preload. */
 int fastgit_native_preload(const struct index_state *istate)
 {
-	return istate->cache && istate->cache == preloaded.native_entries;
+	return istate->cache && (istate->cache == preloaded.native_entries ||
+				 (preloaded.index == istate && preloaded.entries == istate->cache));
 }
 
 /* Only a successful tracked publication can extend its observation
@@ -669,8 +673,7 @@ HANDLE fastgit_parallel_preload(struct fastgit_listing *scan, unsigned int minim
 	 * every worker enumerate all of its children. */
 	if (scan && scan->route.deferred && scan->route.parents < (unsigned int)*workers)
 		*workers = scan->route.parents;
-	/* Direct followers can draw on complementary ranges. Keep Git's
-	 * full parallelism for directory enumerations in the same order. */
+	/* Keep Git's full parallelism for directory enumerations. */
 	*workers = fastgit_scan_workers(budget, volume, *workers,
 					scan && scan->view.supplement && !scan->use_fscache);
 	if (fastgit_rebuild_key) {
@@ -808,37 +811,50 @@ static int spare_checks(const struct fastgit_listing *scan)
 	return scan->use_fscache && (scan->view.gate || scan->route.deferred);
 }
 
-/* Each worker reports disjoint immutable positions. A directory ID
- * alone isn't ready: its worker can still replace it in the spare pass.
- * Never ask the coordinating thread to do IPC for a lone scan. */
+static unsigned int range_step(unsigned int count)
+{
+	return min(EARLY_PROGRESS, max(32u, DIV_ROUND_UP(count, 32)));
+}
+
+static void verified_prefix(struct preload_exchange *exchange, struct preload_range *range,
+			    unsigned int done, unsigned int added)
+{
+	unsigned int verified;
+
+	__atomic_store_n(&range->ready, done, __ATOMIC_RELEASE);
+	verified = __atomic_add_fetch(&exchange->verified, added, __ATOMIC_RELAXED);
+	if (verified >= __atomic_load_n(&exchange->next_offer, __ATOMIC_RELAXED) &&
+	    has_peers(exchange))
+		SetEvent(exchange->tick);
+}
+
+/* A directory ID alone isn't ready: it can still be replaced in the
+ * spare pass. The worker never waits for that pass or a peer. */
 unsigned int fastgit_preload_boundary(struct fastgit_listing *scan, unsigned int rank,
 				      unsigned int offset, unsigned int count,
-				      unsigned int done, int spare)
+				      unsigned int done)
 {
 	struct preload_exchange *exchange = scan->route.exchange;
-	unsigned int step, verified = 0, completed;
+	unsigned int step, completed;
 	struct preload_range *range;
 
 	if (!exchange)
 		return count;
 	range = exchange->ranges + rank;
-	step = min(EARLY_PROGRESS, max(32u, DIV_ROUND_UP(count, 32)));
+	step = range_step(count);
 	if (!done) {
-		if (!spare) {
-			range->offset = offset;
-			range->nr = count;
-		}
+		range->offset = offset;
+		range->nr = count;
 		return step;
 	}
-	if (spare || !spare_checks(scan)) {
-		__atomic_store_n(&range->ready, done, __ATOMIC_RELEASE);
-		verified = __atomic_add_fetch(&exchange->verified, step, __ATOMIC_RELAXED);
-	}
-	completed = spare ? 0 : __atomic_add_fetch(&exchange->completed, step, __ATOMIC_RELAXED);
-	if ((verified >= __atomic_load_n(&exchange->next_offer, __ATOMIC_RELAXED) && has_peers(exchange)) ||
-	    (!spare && completed >= __atomic_load_n(&exchange->next_probe, __ATOMIC_RELAXED) &&
-	     (peer_progress(exchange) != __atomic_load_n(&exchange->observed, __ATOMIC_RELAXED) ||
-	      (scan->view.supplement && !__atomic_load_n(exchange->signal, __ATOMIC_ACQUIRE)))))
+	if (!spare_checks(scan))
+		verified_prefix(exchange, range, done, step);
+	else if (!scan->passive)
+		__atomic_store_n(&range->scanned, done, __ATOMIC_RELEASE);
+	completed = __atomic_add_fetch(&exchange->completed, step, __ATOMIC_RELAXED);
+	if (completed >= __atomic_load_n(&exchange->next_probe, __ATOMIC_RELAXED) &&
+	    (peer_progress(exchange) != __atomic_load_n(&exchange->observed, __ATOMIC_RELAXED) ||
+	     (scan->view.supplement && !__atomic_load_n(exchange->signal, __ATOMIC_ACQUIRE))))
 		SetEvent(exchange->tick);
 	return step;
 }
@@ -914,16 +930,20 @@ void fastgit_wait_preload_worker(struct fastgit_listing *scan, HANDLE thread)
 		if ((joining || (state == 1 && generation != exchange->observed)) &&
 		    done >= exchange->next_probe && exchange->probes < ARRAY_SIZE(exchange->replies)) {
 			struct tracked_refresh *reply = exchange->replies + exchange->probes++;
+			unsigned int stride = exchange->stride;
 
 			__atomic_store_n(&exchange->observed, generation, __ATOMIC_RELAXED);
 			__atomic_store_n(&exchange->latest, NULL, __ATOMIC_RELEASE);
 			reply->generation = generation;
 			reply->bits = fastgit_refresh_tracked(&scan->view);
-			/* Don't turn a busy service into back-to-back probes.
-			 * Workers continued making progress during this call. */
-			__atomic_store_n(&exchange->next_probe,
-					 __atomic_load_n(&exchange->completed, __ATOMIC_RELAXED) +
-					 exchange->stride, __ATOMIC_RELAXED);
+			/* Workers kept scanning during IPC. Once a passive reader
+			 * has joined, pace new notifications by the remaining work:
+			 * one slow range may be smaller than the original stride. */
+			done = __atomic_load_n(&exchange->completed, __ATOMIC_RELAXED);
+			if (scan->passive && __atomic_load_n(exchange->signal, __ATOMIC_ACQUIRE) == 1)
+				stride = max(64u, DIV_ROUND_UP(scan->nr - done, ARRAY_SIZE(exchange->replies)));
+			__atomic_store_n(&exchange->next_probe, exchange->probes == ARRAY_SIZE(exchange->replies) ?
+					 UINT_MAX : done + stride, __ATOMIC_RELAXED);
 			if (reply->bits)
 				__atomic_store_n(&exchange->latest, reply, __ATOMIC_RELEASE);
 			scan->route.probed = 1;
@@ -1121,9 +1141,8 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 				}
 			}
 		}
-		/* With no initial hits, parallel followers enumerate the same
-		 * directories as the trigger. Let Git do its normal work and
-		 * borrow later proofs without competing for extra file stats. */
+		/* Cold followers only borrow later proofs. They don't compete
+		 * for extra file stats or submit any results. */
 		scan->passive = scan->view.supplement && !scan->hits;
 		scan->git_start = getnanotime();
 		return scan;
@@ -1174,6 +1193,57 @@ struct fastgit_listing *fastgit_begin_preload(struct index_state *istate,
 int fastgit_preload_uses_fscache(const struct fastgit_listing *scan)
 {
 	return scan->use_fscache;
+}
+
+/* FSCache keys directories by folded path. Its first spelling wins,
+ * even on a case-sensitive tree. The index groups each exact prefix
+ * (including its slash) contiguously. Two runs with the same folded
+ * prefix keep this worker in native order. */
+struct preload_parent {
+	const char *name;
+	unsigned int len, hash;
+};
+
+static unsigned int parent_hash(struct preload_parent key)
+{
+	return key.hash;
+}
+
+static int parent_equal(struct preload_parent a, struct preload_parent b)
+{
+	return a.len == b.len && !fspathncmp(a.name, b.name, a.len);
+}
+
+KHASH_INIT(preload_parents, struct preload_parent, int, 0, parent_hash, parent_equal)
+
+int fastgit_reverse_preload(const struct fastgit_listing *scan, unsigned int offset,
+			    unsigned int count)
+{
+	kh_preload_parents_t parents = { 0 };
+	const char *previous = "";
+	int reverse = 1;
+
+	/* Only cold, non-publishing full-tree readers start at the far
+	 * end. Leave the owner's earliest proofs for last. */
+	if (!scan->passive || !scan->route.exchange)
+		return 0;
+	for (unsigned int i = offset; reverse && i < offset + count; i++) {
+		const char *name = scan->index->cache[i]->name, *p = name;
+
+		while (*p && *p == previous[p - name])
+			p++;
+		while ((p = strchr(p, '/'))) {
+			struct preload_parent key = { name, p - name, memihash(name, p - name) };
+
+			kh_put_preload_parents(&parents, key, &reverse);
+			if (!reverse)
+				break;
+			p++;
+		}
+		previous = name;
+	}
+	kh_release_preload_parents(&parents);
+	return reverse;
 }
 
 void fastgit_collect_preload_ids(const struct fastgit_listing *scan)
@@ -1384,31 +1454,92 @@ void fastgit_record_preload(struct fastgit_listing *scan, unsigned int pos,
 	}
 }
 
-/* Only spare workers spend time on additional checks. Each owns
- * its original range. The last Git worker stops the rest after at most
- * their current lookup. The merged FSCache no longer lends any handles. */
+/* With two simultaneous scans the fastest ranges tend to finish first
+ * in both. Prefer a released prefix of a still active range, where a
+ * reverse reader is most likely to have work left. A verifier only
+ * touches slots below "scanned", never another thread's FSCache. */
+static struct preload_range *claim_spare_range(struct fastgit_listing *scan,
+					       unsigned int rank, unsigned int *next)
+{
+	struct preload_exchange *exchange = scan->route.exchange;
+	struct preload_range *own = exchange->ranges + rank;
+
+	if (scan->view.gate && !scan->view.supplement && has_peers(exchange)) {
+		for (unsigned int i = 0; i < exchange->workers; i++) {
+			struct preload_range *range = exchange->ranges + *next;
+			unsigned int scanned = __atomic_load_n(&range->scanned, __ATOMIC_ACQUIRE);
+
+			if (++*next == exchange->workers)
+				*next = 0;
+			if (scanned && scanned < range->nr &&
+			    TryAcquireSRWLockExclusive(&range->verifier)) {
+				if (__atomic_load_n(&range->ready, __ATOMIC_RELAXED) < scanned)
+					return range;
+				ReleaseSRWLockExclusive(&range->verifier);
+			}
+		}
+	}
+	return TryAcquireSRWLockExclusive(&own->verifier) ? own : NULL;
+}
+
+/* Never spend more than the original range's budget. The last Git
+ * worker stops all verifiers after at most their current lookup. */
 void fastgit_finish_preload_worker(struct fastgit_listing *scan, unsigned int offset,
 				   unsigned int count, unsigned int workers, unsigned int rank)
 {
 	struct fastgit_lookup lookup = { 0 };
-	unsigned int next = 0;
+	struct preload_exchange *exchange = scan->route.exchange;
+	unsigned int next = rank;
 
-	if (scan->passive || !spare_checks(scan) ||
-	    __atomic_add_fetch(&scan->finished_workers, 1, __ATOMIC_RELEASE) == workers)
+	if (scan->passive) {
+		/* Boundaries precede their runs. Count the last run too, so
+		 * finished ranges don't inflate the next probe interval. */
+		if (exchange && count)
+			__atomic_add_fetch(&exchange->completed, (count - 1) % range_step(count) + 1,
+					   __ATOMIC_RELAXED);
 		return;
-	for (unsigned int i = offset; i < offset + count; i++) {
-		struct tracked_entry *entry = scan->entries + i;
+	}
+	if (!spare_checks(scan))
+		return;
+	if (exchange)
+		__atomic_store_n(&exchange->ranges[rank].scanned, count, __ATOMIC_RELEASE);
+	if (__atomic_add_fetch(&scan->finished_workers, 1, __ATOMIC_RELEASE) == workers)
+		return;
+	while (count && __atomic_load_n(&scan->finished_workers, __ATOMIC_ACQUIRE) < workers) {
+		struct preload_range *range = NULL;
+		unsigned int first = 0, nr = count, done = 0;
 
-		if (__atomic_load_n(&scan->finished_workers, __ATOMIC_ACQUIRE) == workers)
-			break;
-		if (i - offset == next)
-			next += fastgit_preload_boundary(scan, rank, offset, count, next, 1);
-		if (entry->pos == UINT_MAX && has_id(entry)) {
-			verify_preload_entry(scan, i, entry->id, &lookup, 1);
-			/* An unsuccessful check is not deferred work. */
-			if (entry->pos == UINT_MAX)
-				memset(entry->id, 0, sizeof(entry->id));
+		if (exchange) {
+			unsigned int scanned;
+
+			range = claim_spare_range(scan, rank, &next);
+			if (!range)
+				break;
+			scanned = __atomic_load_n(&range->scanned, __ATOMIC_ACQUIRE);
+			first = __atomic_load_n(&range->ready, __ATOMIC_RELAXED);
+			offset = range->offset + first;
+			nr = min(count, min(scanned - first, range_step(range->nr)));
 		}
+		for (; done < nr; done++) {
+			struct tracked_entry *entry = scan->entries + offset + done;
+
+			if (__atomic_load_n(&scan->finished_workers, __ATOMIC_ACQUIRE) == workers)
+				break;
+			if (entry->pos == UINT_MAX && has_id(entry)) {
+				verify_preload_entry(scan, offset + done, entry->id, &lookup, 1);
+				/* An unsuccessful check is not deferred work. */
+				if (entry->pos == UINT_MAX)
+					memset(entry->id, 0, sizeof(entry->id));
+			}
+		}
+		if (range) {
+			if (done)
+				verified_prefix(exchange, range, first + done, done);
+			ReleaseSRWLockExclusive(&range->verifier);
+		}
+		if (!done)
+			break;
+		count -= done;
 	}
 	if (lookup.by_name)
 		InterlockedExchangeAdd(&scan->by_name, lookup.by_name);
@@ -1522,7 +1653,7 @@ int fastgit_verify_preload(struct fastgit_listing *scan, unsigned int offset,
 		unsigned int i = offset + (reverse ? count - 1 - step : step);
 
 		if (step == share)
-			share += fastgit_preload_boundary(scan, rank, offset, count, step, 0);
+			share += fastgit_preload_boundary(scan, rank, offset, count, step);
 		if (i == next)
 			next += fastgit_rebuild_batch(scan, &batch, i);
 		if (tracked_only && skip_pending_check(scan, scan->entries[i].pos)) {

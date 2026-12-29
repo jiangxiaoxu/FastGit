@@ -60,10 +60,10 @@ struct thread_data {
 
 static void *preload_thread(void *_data)
 {
-	int nr, last_nr;
+	int nr, last_nr, step = 1;
 	struct thread_data *p = _data;
 	struct index_state *index = p->index;
-	struct cache_entry **cep = index->cache + p->offset;
+	int pos = p->offset;
 	struct cache_def cache = CACHE_DEF_INIT;
 
 #ifdef WITH_FASTGIT
@@ -88,23 +88,27 @@ static void *preload_thread(void *_data)
 
 	enable_fscache(nr);
 #ifdef WITH_FASTGIT
+	if (p->scan && fastgit_reverse_preload(p->scan, p->offset, nr)) {
+		pos += nr - 1;
+		step = -1;
+	}
 	if (capture)
 		fastgit_collect_preload_ids(p->scan);
 #endif
-	do {
-		struct cache_entry *ce = *cep++;
+	for (; nr > 0; nr--, pos += step) {
+		struct cache_entry *ce = index->cache[pos];
 		struct stat st;
 #ifdef WITH_FASTGIT
 		unsigned char id[16];
 
 		if (nr == next_share)
 			next_share -= (int)fastgit_preload_boundary(p->scan, p->rank, p->offset,
-								     p->nr, p->nr - nr, 0);
+								     p->nr, p->nr - nr);
 
 		if (nr == next) {
 			uint64_t start = getnanotime();
 
-			next -= (int)fastgit_rebuild_batch(p->scan, &batch, cep - index->cache - 1);
+			next -= (int)fastgit_rebuild_batch(p->scan, &batch, pos);
 			p->verify_ns += getnanotime() - start;
 		}
 #endif
@@ -142,21 +146,20 @@ static void *preload_thread(void *_data)
 		}
 #ifdef WITH_FASTGIT
 		if (p->matches) {
-			if (!bitmap_get(p->matches, cep - index->cache - 1))
+			if (!bitmap_get(p->matches, pos))
 				continue;
 		} else
 #endif
 		if (!ce_path_match(index, ce, &p->pathspec, NULL))
 			continue;
 #ifdef WITH_FASTGIT
-		if (p->borrowed && fastgit_borrow_clean(p->borrowed, cep - index->cache - 1,
-						      ce, &p->lookup)) {
+		if (p->borrowed && fastgit_borrow_clean(p->borrowed, pos, ce, &p->lookup)) {
 			ce_mark_uptodate(ce);
 			mark_fsmonitor_valid(index, ce);
 			p->borrowed_hits++;
 			continue;
 		}
-		if (p->scan && fastgit_borrow_late(p->scan, cep - index->cache - 1, ce, &p->lookup))
+		if (p->scan && fastgit_borrow_late(p->scan, pos, ce, &p->lookup))
 			continue;
 		if (p->scan && !capture && fastgit_preload_ready(p->scan)) {
 			/* Earlier listings have no IDs and stay local to Git.
@@ -188,12 +191,12 @@ static void *preload_thread(void *_data)
 		if (capture) {
 			uint64_t start = getnanotime();
 
-			fastgit_record_preload(p->scan, cep - index->cache - 1, id, &p->lookup);
+			fastgit_record_preload(p->scan, pos, id, &p->lookup);
 			p->verify_ns += getnanotime() - start;
 		}
 #endif
 		mark_fsmonitor_valid(index, ce);
-	} while (--nr > 0);
+	}
 #ifdef WITH_FASTGIT
 	fastgit_end_rebuild_batch(p->scan, &batch);
 #endif

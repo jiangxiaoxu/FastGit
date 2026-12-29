@@ -93,18 +93,18 @@ internal static unsafe partial class NativeClient
     private static TrackedHandoff? handoff;
     private static PendingReader? pendingJoin;
 
-    // A direct scan can offer new file proofs on its own. A cold FSCache
-    // peer only consumes results. Advertise its presence once in flight,
-    // then leave the pipe free until a verified batch becomes available.
+    // A cold FSCache peer only consumes results. If its first idle open
+    // raced service startup, the owner may still have no peer to notify.
+    // Native probes are paced by the reader's own scan (at most eight).
+    // Retry registration around 1/4 and 1/2 even without a progress hint.
     private sealed class PendingReader(CacheRequest request, string endpoint, ForegroundSamples.Tag job, bool fsCache)
     {
-        private bool attempted;
+        private int probes;
 
         internal byte[]? Borrow(string root, Guid token, int entries)
         {
             if (request.Handoff != token || request.Root != root || request.Version.Entries != entries ||
-                fsCache && attempted && !Service.Rebuild.HasProgress(endpoint)) return null;
-            attempted = true;
+                fsCache && ++probes is not (1 or 3 or 5) && !Service.Rebuild.HasProgress(endpoint)) return null;
             return Service.BorrowTracked(request, endpoint, job)?.Data;
         }
     }

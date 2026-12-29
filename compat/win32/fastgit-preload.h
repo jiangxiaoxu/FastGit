@@ -40,10 +40,12 @@ int fastgit_borrow_clean(const struct fastgit_listing *scan, unsigned int pos,
 			 const struct cache_entry *ce, struct fastgit_lookup *lookup);
 int fastgit_first_in_parent(const struct cache_entry *ce, struct fastgit_lookup *lookup);
 int fastgit_preload_uses_fscache(const struct fastgit_listing *scan);
+int fastgit_reverse_preload(const struct fastgit_listing *scan, unsigned int offset,
+			    unsigned int count);
 int fastgit_preload_ready(struct fastgit_listing *scan);
 unsigned int fastgit_preload_boundary(struct fastgit_listing *scan, unsigned int rank,
 				      unsigned int offset, unsigned int count,
-				      unsigned int done, int spare);
+				      unsigned int done);
 int fastgit_borrow_late(struct fastgit_listing *scan, unsigned int i,
 			struct cache_entry *ce, struct fastgit_lookup *lookup);
 void fastgit_collect_preload_ids(const struct fastgit_listing *scan);
