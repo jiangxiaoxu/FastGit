@@ -17,7 +17,7 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024,
         public byte[]? Borrowed { get; private set; } = Borrowed;
         private bool ownsMask;
 
-        // The union is only a veto on returning borrowed positives.
+        // The union only vetoes positives from borrowed or changed slots.
         // Every read still gets a fresh copy of the *live* bitmap.
         internal byte[]? Lend(byte[] current)
         {
@@ -332,5 +332,17 @@ internal sealed class CacheFills(long historyBudget = 512L * 1024 * 1024,
         tail = null;
         oldest = end = 0;
         pending.Clear();
+    }
+
+    internal void KeepOnly(Guid token)
+    {
+        if (!pending.TryGetValue(token, out var item))
+        {
+            Clear();
+            return;
+        }
+        pending.Clear();
+        pending.Add(token, item);
+        oldest = item.From.Offset;
     }
 }

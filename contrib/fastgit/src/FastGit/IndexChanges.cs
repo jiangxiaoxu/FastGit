@@ -42,11 +42,22 @@ internal sealed partial class Repository
     {
         if (index == null || checkIndex) return false;
         using var file = OpenIndex(target, out var actual);
+        if (file != null && actual != version.Metadata && rebuild is { ScanningTracked: true } job)
+        {
+            DeferWorkerIndex(job);
+            return false;
+        }
         if (file == null || actual != version.Metadata ||
             version.Id.Volume != watch!.RootIdentity.Volume &&
             !MatchesExternalIndex(file, target.IndexPath, version, index.Data))
             return RejectIndex();
         return true;
+    }
+
+    private void DeferWorkerIndex(Service.Rebuild job)
+    {
+        checkIndex = true;
+        job.WithdrawProgress();
     }
 
     // The worktree journal cannot see writes on another volume. Probes
@@ -73,9 +84,30 @@ internal sealed partial class Repository
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
+    // Only a private helper may keep producing after an index update.
+    // The ticket retains its original observation window and borrowed
+    // mask. Never issue hints from this generation to an older helper.
+    private Guid ContinuingWorker(GitIndex next, HashSet<string> changed, IndexVersion loaded)
+    {
+        if (rebuild is not { ScanningTracked: true, Pid: int pid } job) return default;
+        job.WorkerIndexChanged = true;
+        // A final publication has already consumed its own ticket.
+        if (fills.Pending(pid, job.TrackedToken) is not { Kind: CacheKind.Tracked } worker) return default;
+        if (watch is { HasJournal: true } && version.Id.Volume == watch.RootIdentity.Volume &&
+            loaded.Id.Volume == version.Id.Volume && worker.Key == statKey &&
+            index!.ChangedSlots(next, changed) is { } mask && worker.Lend(mask) != null)
+            return job.TrackedToken;
+        job.RevokeTracked(this, "index unavailable");
+        return default;
+    }
+
+    private readonly record struct TrackedBatch(CacheFills.Ticket Ticket, CacheFills.Publication Changes,
+        byte[] Data, byte[] Revoked, bool Positive);
+
     // The reader and the publisher each check identity on a real handle.
     // Even an unchanged version is reread after an observed index write.
-    private bool ReadIndex(RepositoryLayout target, IndexVersion? request, out bool existing)
+    private bool ReadIndex(RepositoryLayout target, IndexVersion? request, out bool existing,
+        TrackedBatch? batch = null)
     {
         existing = false;
         using var file = OpenIndex(target, out var actual);
@@ -119,6 +151,13 @@ internal sealed partial class Repository
         {
             if (loaded != version)
             {
+                // This is still the exact table checked by Git at Begin.
+                // Validate the replacement first, then apply records,
+                // revocations and the entire change window in OLD positions.
+                // Only Transition is allowed to transfer any clean bits.
+                if (batch is { } incoming && !MergeTracked(incoming.Ticket, incoming.Changes,
+                        incoming.Data, incoming.Revoked, incoming.Positive))
+                    return false;
                 int clean = tracked?.Count ?? 0, views = directories.Count, dirty = 0;
                 indexTransitions++;
                 generation++;
@@ -126,7 +165,7 @@ internal sealed partial class Repository
                 lastRejection = default;
                 lastInvalidation = "index update";
                 rebuild?.ObservationLost("index unavailable");
-                fills.Clear();
+                fills.KeepOnly(ContinuingWorker(next, changed!, loaded));
                 RevokePreloads("generation");
                 tracked?.Transition(next, changed!);
                 if (directories.Count != 0 && changed!.Count != 0)

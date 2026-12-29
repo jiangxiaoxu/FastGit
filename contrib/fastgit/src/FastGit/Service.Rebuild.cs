@@ -62,6 +62,7 @@ internal static partial class Service
         internal long Bypasses { get; private set; }
         internal double? LastMs { get; private set; }
         internal bool Published { get; set; }
+        internal bool WorkerIndexChanged { get; set; }
         internal bool IndexOnly { get; set; }
         internal Guid TrackedToken { get; set; }
         internal bool Readable => progress != null;
@@ -277,7 +278,7 @@ internal static partial class Service
             request = query;
             started = Stopwatch.GetTimestamp();
             deadline = Environment.TickCount64 + CacheFills.LifetimeMs;
-            Published = IndexOnly = false;
+            Published = IndexOnly = WorkerIndexChanged = false;
             Started++;
             Job = ForegroundSamples.Tag.Job(Id, triggerPid, trigger);
             samples?.SetJob(Job);
@@ -350,7 +351,8 @@ internal static partial class Service
                 query.Version.HashLength == expected.Version.HashLength &&
                 (query.Kind == CacheKind.Tracked && TrackedToken == default && !Published && !IndexOnly &&
                     query.Key.AsSpan().SequenceEqual(expected.Key) ||
-                 query.Kind == CacheKind.Directory && (Published || IndexOnly) && expected.Key[10] != 0);
+                 query.Kind == CacheKind.Directory && (Published || IndexOnly) &&
+                    !WorkerIndexChanged && expected.Key[10] != 0);
         }
 
         internal static ProcessStartInfo StartInfo(string root)
@@ -626,7 +628,7 @@ internal static partial class Service
             request = null;
             TrackedToken = default;
             revoked = null;
-            Published = IndexOnly = false;
+            Published = IndexOnly = WorkerIndexChanged = false;
             // On shutdown an explicit waiter observes process exit. A
             // readiness wakeup could otherwise reconnect to a dead pipe.
             if (!stopping) ready.Set();

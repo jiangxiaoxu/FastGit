@@ -61,7 +61,7 @@ public sealed partial class RebuildProgressTests
     [InlineData("overlap", 2, null)]
     [InlineData("zero ID", 1, "invalid records")]
     [InlineData("empty", 1, "no records")]
-    [InlineData("index", 1, "index unavailable")]
+    [InlineData("index", 2, null)]
     [InlineData("cancel", 0, "rebuild ended")]
     public void SupplementsReturnOnlyIndependentChecksToTheIssuingPreview(string change, int clean,
         string? reason) => WithIndex((_, view) =>
@@ -117,11 +117,11 @@ public sealed partial class RebuildProgressTests
                 Assert.False(frame.Stage(missing));
                 if (change == "index")
                     Assert.Null(repo.BorrowProgress(pid, reader with { Handoff = default }));
-                Assert.Equal(change != "index", job.Readable);
+                Assert.True(job.Readable);
                 Assert.False(job.Published);
                 Assert.Null(job.Pid);
                 Assert.Null(repo.WriterHints(view.IndexPath, pid));
-                if (clean == 2)
+                if (clean == 2 && change != "index")
                     Assert.Equal(new byte[] { 3 }, repo.BorrowProgress(pid, reader with { Handoff = default })!.Data);
                 job.Cancel();
             }
@@ -342,7 +342,7 @@ public sealed partial class RebuildProgressTests
     }
 
     [Fact]
-    public void LateReadPreservesTheOriginalObservationWindowAndCannotCrossAnIndexChange() =>
+    public void LateReadPreservesTheOriginalWindowAndCannotBorrowFromAReplacement() =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
@@ -378,7 +378,8 @@ public sealed partial class RebuildProgressTests
             File.Copy(view.IndexPath, view.IndexPath + ".lock");
             File.Move(view.IndexPath + ".lock", view.IndexPath, true);
             Assert.Null(repo.RefreshTracked(pid + 2, stale.Token));
-            Assert.False(repo.Publish(pid + 2, stale.Token, records, []));
+            Assert.True(repo.Publish(pid + 2, stale.Token, records, []));
+            Assert.Equal(1, repo.RebuildState.Clean);
             Assert.Equal(2, refreshed[0]);
         });
 
@@ -881,9 +882,91 @@ public sealed partial class RebuildProgressTests
         }, twoEntries: true);
 
     [Theory]
+    [InlineData("collect")]
+    [InlineData("probe")]
+    [InlineData("progress")]
+    [InlineData("final")]
+    public void AHelperCarriesOnlyIdenticalSlotsAcrossAnIndexUpdate(string first) =>
+        WithIndex((_, view) =>
+        {
+            using var journal = JournalFence.TryOpen(view.Root);
+            if (journal == null) return;
+            int pid = Environment.ProcessId;
+            var owner = Offer(view, out var records) with { Handoff = default };
+            owner.Key[10] = 2;
+            using var job = new Service.Rebuild(Guid.NewGuid().ToString("N"));
+            using var repo = new Repository(view.Root, rebuild: job);
+            Assert.Same(CacheReply.Rebuilding, repo.Begin(pid, owner));
+            job.WatchTrigger(repo, FileIdentity.At(view.Root)!.Value);
+            var (worker, token) = StartBlockedWorker(repo, job, owner);
+            if (first == "probe")
+            {
+                // A pending preview must retain its original change cursor
+                // even when the first replacement is seen on a short probe.
+                Assert.True(repo.Publish(worker, token, records[..20], [], progress: true));
+                repo.ApplyChanges(new(false, false, [new("b", ChangeKind.Modified)]));
+            }
+            var a = Entry("a");
+            a[40] ^= 1;
+            var current = Replace(a);
+            if (first == "collect")
+            {
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    repo.CollectNotifications();
+                    return job.WorkerIndexChanged;
+                }, TimeSpan.FromSeconds(3)));
+            }
+            if (first == "probe")
+            {
+                Assert.Null(repo.BorrowProgress(pid, current));
+                Assert.False(job.Readable);
+            }
+            if (first != "final")
+            {
+                Assert.True(repo.Publish(worker, token, records, [], progress: true));
+                Assert.True(job.WorkerIndexChanged);
+                Assert.True(job.ScanningTracked);
+                Assert.Null(repo.BorrowProgress(pid, owner));
+                CheckMatches();
+                // Returning to the old bytes does not lift the veto.
+                current = Replace(Entry("a"));
+                Assert.True(repo.Publish(worker, token, records, [], progress: true));
+                CheckMatches();
+            }
+            Assert.True(repo.Publish(worker, token, records, []));
+            Assert.True(job.WorkerIndexChanged);
+            Assert.True(job.Published);
+            Assert.False(job.Accepts(worker, view with { Version = current.Version }));
+            CheckMatches();
+            Assert.Null(repo.WriterHints(view.IndexPath, pid));
+            job.Cancel();
+            Assert.Equal(first == "probe" ? "/\0" : "a\0", repo.WriterHints(view.IndexPath, pid)?.Utf8);
+
+            void CheckMatches()
+            {
+                var reply = repo.BorrowProgress(pid, current);
+                if (first == "probe")
+                {
+                    Assert.Equal(0, repo.RebuildState.Clean);
+                    Assert.Null(reply);
+                }
+                else Assert.Equal(new byte[] { 2 }, reply!.Data);
+            }
+
+            CacheRequest Replace(byte[] entry)
+            {
+                var bytes = Create(2, [entry, Entry("b")]);
+                File.WriteAllBytes(view.IndexPath + ".lock", bytes);
+                File.Move(view.IndexPath + ".lock", view.IndexPath, true);
+                return owner with { Version = Metadata(view.IndexPath).WithData(GitIndex.Parse(bytes)) };
+            }
+        }, twoEntries: true);
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ReplacementBeforeTheFirstCheckpointStopsOnlyTheOriginalScan(bool evicted) =>
+    public void StructuralChangeBeforeTheFirstCheckpointStopsOnlyTheOriginalScan(bool evicted) =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
@@ -897,7 +980,7 @@ public sealed partial class RebuildProgressTests
             owner = owner with { Handoff = default };
             Assert.Same(CacheReply.Rebuilding, repo.Begin(Environment.ProcessId, owner));
             var (worker, token) = StartBlockedWorker(repo, job, owner);
-            File.Copy(view.IndexPath, view.IndexPath + ".lock");
+            File.WriteAllBytes(view.IndexPath + ".lock", Create(2, [Entry("a"), Entry("c")]));
             Assert.True(repo.WatchSignals![0].WaitOne(TimeSpan.FromSeconds(3)));
             repo.CollectNotifications();
             Assert.True(job.ScanningTracked);
@@ -921,7 +1004,7 @@ public sealed partial class RebuildProgressTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void AReplacementRetiresTheWorkerTicketWithoutLosingVerifiedMatches(bool supplement, bool evicted) =>
+    public void AStructuralChangeRetiresTheWorkerTicketWithoutLosingVerifiedMatches(bool supplement, bool evicted) =>
         WithIndex((_, view) =>
         {
             using var journal = JournalFence.TryOpen(view.Root);
@@ -947,11 +1030,19 @@ public sealed partial class RebuildProgressTests
             // Losing the ticket before the index check is different from
             // RejectIndex retiring a live ticket during that check.
             if (evicted) Assert.True(Fills(repo).Cancel(worker, token));
-            File.Copy(view.IndexPath, view.IndexPath + ".lock");
+            File.WriteAllBytes(view.IndexPath + ".lock", Create(2, [Entry("a"), Entry("c")]));
             File.Move(view.IndexPath + ".lock", view.IndexPath, true);
             var current = Metadata(view.IndexPath).WithData(GitIndex.Read(view.IndexPath));
             if (supplement) job.Advance(repo);
-            else Assert.Null(repo.BorrowProgress(pid, reader with { Version = current }));
+            else
+            {
+                Assert.Null(repo.BorrowProgress(pid, reader with { Version = current }));
+                if (!evicted)
+                {
+                    Assert.True(job.ScanningTracked);
+                    Assert.False(repo.Publish(worker, token, records, [], progress: true));
+                }
+            }
             Assert.True(Worker(job)!.WaitForExit(3000));
             job.Advance(repo);
             Assert.Equal(evicted ? "ticket invalidated" : "index unavailable", events[^1].RebuildDetail);

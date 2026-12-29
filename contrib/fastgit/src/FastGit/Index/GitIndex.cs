@@ -251,6 +251,25 @@ internal sealed class GitIndex
         return Data.Slice(entry.Offset, length);
     }
 
+    // The delta includes both sides of every rename and every change
+    // in stage count. Reject any movement: a helper still sends its
+    // original slot numbers and its path history is indexed by them.
+    internal byte[]? ChangedSlots(GitIndex next, HashSet<string> changed)
+    {
+        if (HashLength != next.HashLength || Entries.Length != next.Entries.Length) return null;
+        var mask = new byte[(Entries.Length + 7) / 8];
+        int before = 0, after = 0;
+        foreach (string path in changed)
+        {
+            if (FindStages(Entries, path, ref before).Length != 1 ||
+                FindStages(next.Entries, path, ref after).Length != 1 || before != after)
+                return null;
+            int pos = before - 1;
+            mask[pos >> 3] |= (byte)(1 << (pos & 7));
+        }
+        return mask;
+    }
+
     // The two indexes bound this delta and already own the names.
     // Skip stat-only edits even when Git also staged structural changes.
     internal IReadOnlyList<PathChange>? DirectoryChanges(GitIndex next, HashSet<string> changed)

@@ -166,10 +166,14 @@ internal sealed partial class Repository
             // The helper can lose its index before the first readable batch.
             FileIdentity? scanning = rebuild is { ScanningTracked: true } ? version.Id : null;
             coalescedEvents += watch.Collect(scanning, out bool replaced);
-            if (replaced && rebuild != null)
+            if (replaced && rebuild != null && !RevokeIfTicketLost(rebuild))
             {
-                if (!RevokeIfTicketLost(rebuild)) rebuild.RevokeTracked(this, "index unavailable");
-                RejectIndex();
+                // Recheck off the foreground pipe. A stat-only update
+                // need not waste the remaining independent helper checks.
+                if (!ValidateRebuild())
+                    rebuild.RevokeTracked(this, "index unavailable");
+                else if (rebuild.ScanningTracked && tracked is { Count: > 0 })
+                    rebuild.Verified(tracked.Count, final: true);
             }
             warmJournal = true;
             backgroundBatches++;

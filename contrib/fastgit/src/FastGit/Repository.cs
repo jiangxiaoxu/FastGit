@@ -34,9 +34,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         return Convert.ToHexString(primary);
     }
 
-    // Either reader can consume the index notification before the
-    // background collector. Only an actual replacement or lost ticket
-    // cancels the worker. An owner is always free to finish its command.
+    // Either reader can consume the notification before the collector.
+    // Leave the full index comparison off these short probes.
     private bool IndexReplaced() => layout != null && FileIdentity.At(layout.IndexPath) is { } current &&
         current != version.Id;
 
@@ -79,8 +78,8 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
             {
                 if (IndexReplaced())
                 {
-                    job.RevokeTracked(this, "index unavailable");
-                    RejectIndex();
+                    if (job.ScanningTracked) DeferWorkerIndex(job);
+                    else RejectIndex();
                 }
                 return null;
             }
@@ -104,7 +103,7 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
     // has already removed intervening changes from this live snapshot.
     internal byte[]? TakeProgressHints(int pid, Guid token)
     {
-        if (rebuild == null || checkIndex || watch is not { HasJournal: true } ||
+        if (rebuild == null || rebuild.WorkerIndexChanged || checkIndex || watch is not { HasJournal: true } ||
             tracked == null || fills.Pending(pid, token) is not { } ticket ||
             !rebuild.TakeProgressHint(pid, token, version)) return null;
         if (!ticket.Win32Names) RequireGitSpelling(tracked);
@@ -210,6 +209,22 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
         if (tracked.Revocations != revocations) rebuild?.EvidenceChanged(tracked.Count);
         if (applied && tracked.Count > 0) emptyBaseline = false;
         return applied;
+    }
+
+    // Only the journal on the worktree volume can cover both snapshots.
+    // External publications still require their own exact byte check.
+    private bool PublishTracked(TrackedBatch batch, out bool unavailable)
+    {
+        unavailable = true;
+        if (watch is { HasJournal: true } && version.Id.Volume == watch.RootIdentity.Volume)
+        {
+            if (!ReadIndex(layout!, null, out bool existing, batch)) return false;
+            if (!existing) return true; // Already merged before Transition.
+        }
+        else if (checkIndex ? !ReadIndex(layout!, version, out _) : !CurrentIndex(layout!))
+            return false;
+        unavailable = false;
+        return MergeTracked(batch.Ticket, batch.Changes, batch.Data, batch.Revoked, batch.Positive);
     }
 
     public CacheReply? Begin(int pid, CacheRequest request, bool worker = false)
@@ -473,21 +488,16 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 return "watch unavailable";
             RevokeIfTicketLost(job);
             if (!job.StableRoot()) return "root changed";
-            if (pending.Hit && !(checkIndex ? ReadIndex(layout, version, out _) : CurrentIndex(layout)))
-            {
-                if (IndexReplaced()) job.RevokeTracked(this, "index unavailable");
-                return "index unavailable";
-            }
             if (fills.TakePublication(pid, token, false, tracked, out var changes,
                     listings: !pages.IsEmpty) is not { } ticket || job.Expired) return "stale ticket";
 
             int before = tracked.Count;
-            if (data.Length != 0 && !MergeTracked(ticket, changes, data, [], positive: true))
-                return "invalid records";
-            // The trigger may itself write the index before exiting. Its
-            // records belong to the original, digest-checked table. Carry
-            // them forward only through the normal persisted-field remap.
-            if (!ticket.Hit && !ReadIndex(layout, null, out _)) return "index unavailable";
+            if (data.Length == 0)
+            {
+                if (!ReadIndex(layout, null, out _)) return "index unavailable";
+            }
+            else if (!PublishTracked(new(ticket, changes, data, [], true), out bool unavailable))
+                return unavailable ? "index unavailable" : "invalid records";
             if (!job.StableRoot())
             {
                 RevokeObservation();
@@ -590,11 +600,6 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 return false;
             var (changed, delta, _) = changes;
             source = Source(ticket.Kind);
-            if (checkIndex ? !ReadIndex(layout, version, out _) : !CurrentIndex(layout))
-            {
-                reason = "index unavailable";
-                return false;
-            }
             if (ticket.Kind == CacheKind.Tracked)
             {
                 if (worker && (rebuild!.Expired || !rebuild.StableRoot())) return false;
@@ -602,9 +607,14 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                 int before = tracked?.Count ?? 0;
                 // Dense revocations refer to the bitmap returned by Begin.
                 if (tracked == null || statKey != ticket.Key ||
-                    (extra.Length == 0 ? data.Length == 0 && !worker : !ticket.Hit) ||
-                    !MergeTracked(ticket, changes, data, extra, positive: progress))
+                    (extra.Length == 0 ? data.Length == 0 && !worker : !ticket.Hit))
                     return false;
+                if (!PublishTracked(new(ticket, changes, data, extra, progress), out bool unavailable) ||
+                    progress && !fills.Owns(pid, token))
+                {
+                    if (unavailable) reason = "index unavailable";
+                    return false;
+                }
                 if (worker) rebuild!.WorkerApplied(before, tracked.Count, final: !progress,
                     preview: version.Id.Volume == watch!.RootIdentity.Volume);
                 if (progress)
@@ -618,12 +628,18 @@ internal sealed partial class Repository(string root, Action<ActivityEntry>? log
                     preload.Revoked == null) preload.Published = true;
                 // A skipped check may have lost its foreground proof to
                 // an ID collision without leaving a path in the delta.
-                emptyBaseline = worker && !ticket.Hit && tracked.Count == 0 && !changes.HasPaths &&
+                emptyBaseline = worker && !rebuild!.WorkerIndexChanged && !ticket.Hit &&
+                    tracked.Count == 0 && !changes.HasPaths &&
                     timing.ReusedChecks == 0;
                 trackedPublishes++;
             }
             else
             {
+                if (checkIndex ? !ReadIndex(layout, version, out _) : !CurrentIndex(layout))
+                {
+                    reason = "index unavailable";
+                    return false;
+                }
                 reason = "directory data rejected";
                 if (!DirectoryCache.Split(data, out var records, out var pages)) return false;
                 // Merge only complete rule records. Other directory keys

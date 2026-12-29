@@ -291,7 +291,7 @@ public sealed partial class TrackedCheckpointTests
     [InlineData("gap")]
     [InlineData("index")]
     [InlineData("settings")]
-    public void ObsoleteTicketsCannotCheckpointRefreshOrPublish(string reason) =>
+    public void ObsoleteTicketsCannotProbeAndOnlyAReplacementCanRecoverAtPublication(string reason) =>
         WithReaders((repo, owner, data, first, peer) =>
         {
             if (reason == "gap") Lost(Worktree(Watch(repo)!)) = true;
@@ -307,6 +307,7 @@ public sealed partial class TrackedCheckpointTests
             }
             Assert.False(repo.TryCheckpoint(1, first.Token, data));
             Assert.Null(repo.RefreshTracked(2, peer.Token));
-            Assert.False(repo.Publish(1, first.Token, data, []));
+            Assert.Equal(reason == "index", repo.Publish(1, first.Token, data, []));
+            if (reason == "index") Assert.Equal(2, repo.RebuildState.Clean);
         });
 }
