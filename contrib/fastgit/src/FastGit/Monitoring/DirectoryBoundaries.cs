@@ -9,6 +9,8 @@ internal sealed partial class ImportedDirectories
     private const uint Security = 0x800, SecurityClose = Security | Close;
 
     internal GapDetailCode? BoundaryFailure { get; private set; }
+    internal delegate bool BoundaryFollow(IReadOnlySet<UInt128> members,
+        ReadBudget budget, BoundaryReplay extend);
 
     // When the exact walk cannot be reconstructed, bound its effects.
     // The order of two different files' operations is immaterial. Each ID
@@ -26,7 +28,11 @@ internal sealed partial class ImportedDirectories
     internal readonly record struct RootWatch(IReadOnlyList<PathChange> Paths,
         Func<string, bool> Missing,
         IReadOnlyDictionary<(UInt128, bool), DirectoryLocations.Removal>? Known = null,
-        DirectoryLocations.Departure? Move = null, IReadOnlySet<string>? LinkParents = null);
+        DirectoryLocations.Departure? Move = null, IReadOnlySet<string>? LinkParents = null,
+        TrackedCache? Tracked = null, Func<FileWrite, string?>? PriorChild = null);
+
+    private readonly record struct MoveOrigin(UInt128 Child, UInt128 Parent, string Name,
+        UInt128 File = default, string? Leaf = null);
 
     private sealed class BoundaryNode(UInt128 parent, bool directory)
     {
@@ -144,9 +150,8 @@ internal sealed partial class ImportedDirectories
         }
     }
 
-    // A freshly written sibling can leave the watch while a different
-    // subtree is being deleted. Check all uses of its ID, including any
-    // exterior records before it was first seen under the local parent.
+    // Check the whole history of a new file leaving the watch or
+    // moving from a temporary directory to its surviving parent.
     private sealed class BoundaryDeparture(UInt128 origin, UInt128 destination)
     {
         internal readonly UInt128 Destination = destination;
@@ -185,7 +190,8 @@ internal sealed partial class ImportedDirectories
     }
 
     internal BoundaryPlan? RecoverBoundaries(JournalFence journal, string root, FileIdentity identity,
-        HashSet<string> unmatched, List<PathChange> paths, bool deletion, IReadOnlySet<string>? linkParents)
+        HashSet<string> unmatched, List<PathChange> paths, bool deletion, IReadOnlySet<string>? linkParents,
+        TrackedCache? tracked)
     {
         BoundaryFailure = GapDetailCode.BoundaryCapture;
         if (source != journal || batch != journal.Batch || !journal.Watches(root)) return null;
@@ -210,17 +216,20 @@ internal sealed partial class ImportedDirectories
                 (ids, deadline) => source == journal && batch == journal.Batch &&
                     journal.ConfirmLateBatch(start, ids, deadline, watchedRoot, closed),
                 journal.LinksChanged ? new(paths, journal.ResolveLocalLinks, journal.CheckExteriorFile) : null),
-            budget, new(paths, Missing, removedNames, rootMove, linkParents), closed, journal.ConfirmDeparture);
+            budget, new(paths, Missing, removedNames, rootMove, linkParents, tracked, journal.ResolvePriorChild),
+            closed, journal.ConfirmDeparture,
+            (ids, deadline, extend) => source == journal && batch == journal.Batch &&
+                journal.ConfirmLateBatch(start, ids, deadline, extend: extend));
     }
 
     internal BoundaryPlan? CheckBoundaries(HashSet<string> unmatched, bool deletion,
         Func<FileWrite, bool, string?> resolve, LateWriteChecks checks,
         ReadBudget budget = default, RootWatch? watch = null, Dictionary<UInt128, UInt128>? closed = null,
-        Func<UInt128, UInt128, bool>? departed = null)
+        Func<UInt128, UInt128, bool>? departed = null, BoundaryFollow? follow = null)
     {
         BoundaryFailure = GapDetailCode.BoundaryCapture;
         closed?.Clear();
-        var plan = BuildBoundaryPlan(unmatched, deletion, resolve, checks, ref budget, watch, closed, departed);
+        var plan = BuildBoundaryPlan(unmatched, deletion, resolve, checks, ref budget, watch, closed, departed, follow);
         closed?.Clear();
         // The journal read has already completed. A later timeout during
         // physical verification must include its actual, possibly larger budget.
@@ -241,7 +250,8 @@ internal sealed partial class ImportedDirectories
 
     private BoundaryPlan? BuildBoundaryPlan(HashSet<string> unmatched, bool deletion,
         Func<FileWrite, bool, string?> resolve, LateWriteChecks checks, ref ReadBudget budget,
-        RootWatch? watch, Dictionary<UInt128, UInt128>? closed, Func<UInt128, UInt128, bool>? departed)
+        RootWatch? watch, Dictionary<UInt128, UInt128>? closed, Func<UInt128, UInt128, bool>? departed,
+        BoundaryFollow? follow)
     {
         if (!CanVerifyBoundaries || !ReadBudget.CanGrow((long)records.Count * 320)) return null;
         BoundaryFailure = GapDetailCode.BoundaryScope;
@@ -249,6 +259,8 @@ internal sealed partial class ImportedDirectories
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var missing = new HashSet<string>(unmatched, StringComparer.Ordinal);
         UInt128 root = 0;
+        MoveOrigin? departure = watch?.Move is { } knownMove
+            ? new(knownMove.Child, knownMove.Parent, knownMove.Name) : null;
         // Keep matched, independent parents on the normal watch path.
         // A failed deletion match also needs every folded local tree and
         // each branch whose rename might have consumed a removal name.
@@ -257,7 +269,13 @@ internal sealed partial class ImportedDirectories
             if (budget.Expired || !extended) return null;
             if (path == null) continue;
             if (!names.Add(path)) return null;
-            if (path.Length == 0 && watch?.Move?.Parent == id) root = id;
+            if (path.Length == 0)
+            {
+                if (departure == null && !deletion && unlinkParents == null && checks.Watch == null &&
+                    watch is { Tracked.Count: > 0, PriorChild: not null } raw)
+                    departure = TrackedOrigin(id, raw, budget);
+                if (departure?.Parent == id) root = id;
+            }
             if (missing.Remove(path) || id == root) roots.Add(id, path);
         }
         bool exterior = false;
@@ -290,7 +308,7 @@ internal sealed partial class ImportedDirectories
             if (entry.Child == root) return null;
             if (entry.Parent == root)
             {
-                if (watch?.Move is { } move)
+                if (departure is { } move)
                 {
                     // The only top-level edit is one move of a previously
                     // identified directory, possibly within the root.
@@ -509,7 +527,7 @@ internal sealed partial class ImportedDirectories
                 return FailBoundary(GapDetailCode.BoundaryAttributes);
             if (child.Directory && child.Origin == root && child.Moved && entry.Reason == OldName)
                 return FailBoundary(GapDetailCode.BoundaryRoot);
-            if (!child.Directory && entry.Parent != child.Parent && !FileMove(child, entry.Parent))
+            if (!child.Directory && entry.Parent != child.Parent && !FileMove(child, entry.Child, entry.Parent))
                 return null;
             if (!child.Add(entry, allowMove: true,
                 verifiedUnlink: unlinkParents != null && entry.Reason == ClosedLink,
@@ -574,16 +592,28 @@ internal sealed partial class ImportedDirectories
         HashSet<string>? moved = null;
         HashSet<string>? writers = null;
         bool ordinaryWatch = root == 0 && terminals == 0 && checks.Watch == null && watch != null;
+        if (deletion || !ordinaryWatch || moveParents == null || exterior || removed.Count != 0)
+            follow = null;
+        HashSet<UInt128>? unresolved = null;
         if (!deletion || root != 0 || terminals != 0 || checks.Watch != null) closed = null;
         foreach (var (id, node) in nodes)
         {
             if (budget.Expired) return null;
             if (departures != null && departures.TryGetValue(id, out var move))
             {
-                if (!move.Complete || nodes.ContainsKey(node.Parent) || !departed!(move.Destination, id))
-                    return FailBoundary(GapDetailCode.BoundaryExterior);
-                members.Add(id);
-                continue;
+                if (roots.ContainsKey(move.Destination))
+                {
+                    // Reopen a local survivor by its exact name below.
+                    if (!move.Complete || nodes.ContainsKey(move.Destination))
+                        return FailBoundary(GapDetailCode.BoundaryAncestry);
+                }
+                else
+                {
+                    if (!move.Complete || nodes.ContainsKey(node.Parent) || !departed!(move.Destination, id))
+                        return FailBoundary(GapDetailCode.BoundaryExterior);
+                    members.Add(id);
+                    continue;
+                }
             }
             // Unlike a move, a live, independent write need not have
             // closed. Reopen the exact single-link file below, retire its
@@ -623,11 +653,22 @@ internal sealed partial class ImportedDirectories
                     return FailBoundary(GapDetailCode.BoundaryAncestry);
                 members.Add(node.Parent);
             }
-            if (resolve(new(parent, id, node.Parent, true), node.Directory) is not { } name ||
-                !(node.Parent == root ? !name.Contains('/') && RepositoryLayout.OrdinaryPath(name)
+            string? name = resolve(new(parent, id, node.Parent, true), node.Directory);
+            if (name == null)
+            {
+                // A new file can disappear while we reopen a large tree.
+                // Only a later, independently verified deletion can
+                // discharge this obligation. An unfinished move never can.
+                if (follow == null || node.Directory || !node.Born || node.Origin != node.Parent)
+                    return FailBoundary(GapDetailCode.BoundaryLive);
+                (unresolved ??= []).Add(id);
+                continue;
+            }
+            if (!(node.Parent == root ? !name.Contains('/') && RepositoryLayout.OrdinaryPath(name)
                     : DirectoryAncestry.Direct(parent, name)) ||
                 (roots.TryGetValue(id, out var known) ? name != known : !names.Add(name)))
                 return FailBoundary(GapDetailCode.BoundaryLive);
+            if (follow != null && !node.Directory && node.Born) node.LiveName = name;
             // Only this exact ordinary file and physical parent were just
             // verified. A repeated bare close cannot repair an open write.
             if (!node.Directory && node.Last == Close) closed?.Add(id, node.Parent);
@@ -672,10 +713,11 @@ internal sealed partial class ImportedDirectories
                 else if (!Stable(id, moved)) return null;
             }
         }
-        if (root != 0 && !(watch?.Move is { } origin
+        if (root != 0 && !(departure is { } origin
                 ? nodes.TryGetValue(origin.Child, out var departing) && departing.Origin == root &&
                     departing.Directory && departing.Moved && departing.LiveName is { } target &&
-                    MatchRootMove(origin.Name, target, watch!.Value, budget)
+                    MatchRootMove(origin, target, watch!.Value, names, budget) &&
+                    (origin.File == 0 || members.Add(origin.File))
                 : MatchRoot(root, watch!.Value, nodes, names, budget)))
             return FailBoundary(GapDetailCode.BoundaryRoot);
         AddTransientMembers(members);
@@ -696,8 +738,14 @@ internal sealed partial class ImportedDirectories
         else if (links != null && !CheckExteriorLinks(links, null, members, checks, budget))
             return FailBoundary(GapDetailCode.BoundaryExterior);
         BoundaryFailure = GapDetailCode.BoundarySuffix;
-        return !budget.Expired && checks.Confirm(members, budget) && !budget.Expired
-            ? new(changes, unseen, root != 0) : null;
+        if (budget.Expired) return null;
+        var deadline = budget;
+        bool confirmed = follow == null ? checks.Confirm(members, budget) :
+            follow(members, budget, (history, from, through) =>
+                ContinueBoundary(history, from, through, roots, nodes, moved!, members, names,
+                    unresolved, unseen, resolve, checks, deadline));
+        if (unresolved is { Count: > 0 }) return FailBoundary(GapDetailCode.BoundaryLive);
+        return confirmed && !budget.Expired ? new(changes, unseen, root != 0) : null;
 
         bool Known(UInt128 id) => locations.ContainsKey((id, true)) ||
             collapsed?.ContainsKey((id, true)) == true;
@@ -706,7 +754,7 @@ internal sealed partial class ImportedDirectories
             !nodes.ContainsKey(id) && roots.TryGetValue(id, out var path) &&
             !moves.Contains(path) && !Below(path, moves);
 
-        bool FileMove(BoundaryNode file, UInt128 next)
+        bool FileMove(BoundaryNode file, UInt128 id, UInt128 next)
         {
             if (file.Parent == root || next == root) return false;
             bool fromLive = roots.ContainsKey(file.Parent), toLive = roots.ContainsKey(next);
@@ -717,12 +765,18 @@ internal sealed partial class ImportedDirectories
             {
                 UInt128 folder = fromLive ? next : file.Parent;
                 if (fromLive == toLive || fromLive && file.ViaTemporary ||
-                    !file.Born || !roots.ContainsKey(file.Origin) ||
+                    !file.Born ||
                     !removed.Contains(folder) || !nodes.TryGetValue(folder, out var owner) ||
                     !owner.Directory || owner.Parent == root || !roots.ContainsKey(owner.Parent))
                     return false;
-                file.ViaTemporary = true;
                 (createdParents ??= []).TryAdd(folder, 0);
+                // A file born in the disappearing directory can survive
+                // only a single complete move to its own stable parent.
+                if (!roots.ContainsKey(file.Origin))
+                    return stable && checks.Watch == null && file.NewParent && !file.Moved &&
+                        file.Origin == folder && owner.Parent == next &&
+                        (departures ??= []).TryAdd(id, new(folder, next));
+                file.ViaTemporary = true;
                 (transit ??= []).Add(owner.Parent);
             }
             (transit ??= []).Add(file.Origin);
@@ -745,19 +799,60 @@ internal sealed partial class ImportedDirectories
         return true;
     }
 
+    // The first change in a tracked directory can be a top-level rename.
+    // A name from the watch only nominates a candidate. Bind the old and
+    // current spellings to an untouched direct child in MatchRootMove.
+    private MoveOrigin? TrackedOrigin(UInt128 parent, RootWatch watch, ReadBudget budget)
+    {
+        string? old = null;
+        foreach (var item in watch.Paths)
+        {
+            if (budget.Expired) return null;
+            if (item.Kind != ChangeKind.RenamedFrom || item.Path.Contains('/')) continue;
+            old = item.Path;
+            break;
+        }
+        // CanVerifyBoundaries already requires VerifyTerminals for this
+        // exact capture. An independent close must not be our witness.
+        if (old == null || watch.Tracked!.FirstDirectChild(old) is not { } file ||
+            terminals != 0 && terminalHistory?.ExcludesWitness(file.Id, terminals) != true)
+            return null;
+        UInt128 child = 0;
+        ReadOnlySpan<uint> rename = [OldName, NewName, NewName | Close];
+        int step = 0;
+        foreach (var row in records)
+        {
+            if (budget.Expired || row.Child == file.Id || row.Parent == file.Id ||
+                (row.Reason & HardLink) != 0) return null;
+            if ((row.Attributes & FileAttributes.Directory) == 0 && row.Parent != parent) continue;
+            if (step == 0) child = row.Child;
+            if (row.Child != child || row.Parent != parent || row.Attributes != FileAttributes.Directory ||
+                step == rename.Length || row.Reason != rename[step++]) return null;
+        }
+        return step == rename.Length ? new(child, parent, old, file.Id, file.Leaf) : null;
+    }
+
     // At the watch root, retiring the entire parent would discard every
     // tracked sibling. Require the earlier ID's exact old name, an absent
     // source and a notification for the re-opened destination, in order.
-    private static bool MatchRootMove(string old, string target, RootWatch watch, ReadBudget budget)
+    private static bool MatchRootMove(MoveOrigin move, string target, RootWatch watch,
+        HashSet<string> names, ReadBudget budget)
     {
         const StringComparison fold = StringComparison.OrdinalIgnoreCase;
+        string old = move.Name;
         if (!RepositoryLayout.OrdinaryPath(old) || old.Contains('/') || old.Equals(target, fold))
             return false;
+        string? prior = move.File == 0 ? null : old + "/" + move.Leaf;
+        string? current = move.File == 0 ? null : target + "/" + move.Leaf;
+        if (current != null && (!names.Add(current) || names.Contains(prior!))) return false;
         ChangeKind? expected = null;
         bool arrived = false;
         foreach (var (name, kind) in watch.Paths)
         {
             if (budget.Expired) return false;
+            if (current != null && (AtOrBelow(name, prior!) || AtOrBelow(name, current) ||
+                name.Length > target.Length && AtOrBelow(name, target) &&
+                (!arrived || !name.StartsWith(target, StringComparison.Ordinal)))) return false;
             if (name.Equals(old, fold))
             {
                 if (name != old || expected != null) return false;
@@ -777,7 +872,12 @@ internal sealed partial class ImportedDirectories
             }
             else if (!name.Contains('/') && kind != ChangeKind.Modified) return false;
         }
-        return arrived && !budget.Expired && watch.Missing(old);
+        return arrived && !budget.Expired && watch.Missing(old) &&
+            (move.File == 0 || !budget.Expired &&
+                watch.PriorChild!(new(target, move.File, move.Child, true)) == current);
+
+        static bool AtOrBelow(string name, string path) =>
+            name.StartsWith(path, fold) && (name.Length == path.Length || name[path.Length] == '/');
     }
 
     // Removing the empty path would discard every tracked sibling. Bind

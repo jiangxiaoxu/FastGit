@@ -120,8 +120,11 @@ internal sealed unsafe partial class JournalFence
         return file.IsInvalid && Marshal.GetLastPInvokeError() == 87;
     }
 
+    internal delegate bool BoundaryReplay(HistoryReader history, long from, long through);
+
     internal bool ConfirmLateBatch(Watermark start, IReadOnlySet<UInt128> members, ReadBudget budget,
-        FileIdentity? watchedRoot = null, IReadOnlyDictionary<UInt128, UInt128>? closed = null)
+        FileIdentity? watchedRoot = null, IReadOnlyDictionary<UInt128, UInt128>? closed = null,
+        BoundaryReplay? extend = null)
     {
         if (_cursor is not { } end || FileIdentity.At(_root) is not { } root ||
             _layout?.InputAnchors(root.Volume) is not { } anchors) return false;
@@ -130,13 +133,20 @@ internal sealed unsafe partial class JournalFence
         if (watchedRoot != null && (root != watchedRoot || !members.Contains(root.Id) ||
             !anchors.Remove(root.Id))) return false;
         if (members.Overlaps(anchors)) return false;
+        // A continuation can add children to the set. Check all anchors
+        // again before taking a fresh watermark.
+        bool Recheck(HistoryReader history, long from, long through) =>
+            extend!(history, from, through) && !members.Overlaps(anchors) &&
+            FileIdentity.At(_root) == root && _layout.InputAnchors(root.Volume) is { } current &&
+            current.SetEquals(anchors);
         byte[]? buffer = null;
         try
         {
             return CheckRotationSuffix(start, end, budget, members,
                 position => ReadPage(_volume, start.Journal, position,
                     (buffer ??= ArrayPool<byte>.Shared.Rent(PageSize)).AsSpan(0, PageSize),
-                    out int size) ? buffer.AsMemory(0, size) : default, () => Query(_volume), closed);
+                    out int size) ? buffer.AsMemory(0, size) : default, () => Query(_volume), closed,
+                    extend == null ? null : Recheck);
         }
         finally
         {
@@ -144,34 +154,69 @@ internal sealed unsafe partial class JournalFence
         }
     }
 
-    // A suffix can veto an ID or parent resolution, never complete a
-    // missing move. Keep the live cursor at the end of the original read.
+    // Never complete an unfinished move from the suffix. A fully scoped
+    // boundary can independently verify a later batch once. The live
+    // cursor stays at the end of the original read in either case.
     internal static bool CheckRotationSuffix(Watermark start, Watermark end,
         ReadBudget budget, IReadOnlySet<UInt128> members,
         Func<long, ReadOnlyMemory<byte>> read, Func<Watermark?> query,
-        IReadOnlyDictionary<UInt128, UInt128>? closed = null)
+        IReadOnlyDictionary<UInt128, UInt128>? closed = null, BoundaryReplay? extend = null)
     {
         budget.Extend(busy: true);
         if (start.Next < 0 || start.Next >= end.Next || !end.Covers(start) ||
             budget.Expired || query() is not { } mark || !mark.Covers(end) ||
             mark.First > start.Next) return false;
         if (mark.Next == end.Next) return !budget.Expired;
-        const uint unsafeChange = 0x800 | 0x3000 | 0x10000 | 0x100000;
-        long position = end.Next;
-        return mark.Next - position <= budget.BeginHistory() &&
-            new HistoryReader(budget, read).Replay(ref position, mark.Next,
-                (_, child, parent, reason, source, attributes) =>
-                    child != 0 && parent != 0 && child != parent && reason != 0 &&
-                    source == 0 &&
-                    // A boundary proof may see another read handle close
-                    // on the same verified file. Never exempt its siblings
-                    // or a close carrying any accumulated change.
-                    (!members.Contains(child) && !members.Contains(parent) ||
-                     reason == 0x80000000 && attributes == FileAttributes.Archive &&
-                     closed != null && closed.TryGetValue(child, out var owner) && owner == parent) &&
-                    ((attributes & FileAttributes.Directory) == 0 ||
-                     (reason & unsafeChange) == 0), int.MaxValue) &&
-            query() is { } final && final.Covers(mark) &&
+        int limit = budget.BeginHistory();
+        if (mark.Next - end.Next > limit) return false;
+        long position = end.Next, cached = -1;
+        ReadOnlyMemory<byte> page = default;
+        var reader = new HistoryReader(budget, extend == null ? read : Read);
+        bool conflict = false;
+        if (!reader.Replay(ref position, mark.Next, Accept, int.MaxValue))
+        {
+            // Recheck the entire interval for earlier uses of new IDs.
+            // Both reads share the original byte and time limits.
+            if (!conflict || extend == null || budget.Expired ||
+                !extend(reader, end.Next, mark.Next) || budget.Expired ||
+                query() is not { } after || !after.Covers(mark) || after.First > start.Next ||
+                after.Next - end.Next > limit) return false;
+            if (after.Next == mark.Next) return !budget.Expired;
+            position = mark.Next;
+            mark = after;
+            closed = null;
+            if (!reader.Replay(ref position, mark.Next, Accept, int.MaxValue)) return false;
+        }
+        return query() is { } final && final.Covers(mark) &&
             final.First <= start.Next && !budget.Expired;
+
+        // The volume reader borrows one buffer. A conflict on the first
+        // page can replay that same page without another device call.
+        ReadOnlyMemory<byte> Read(long at)
+        {
+            if (at != cached)
+            {
+                page = read(at);
+                cached = at;
+            }
+            return page;
+        }
+
+        bool Accept(long _, UInt128 child, UInt128 parent, uint reason, uint source, FileAttributes attributes)
+        {
+            if (!SafeSuffixRecord(child, parent, reason, source, attributes)) return false;
+            if (!members.Contains(child) && !members.Contains(parent)) return true;
+            // A repeated read handle close must match the identical file.
+            if (reason == 0x80000000 && attributes == FileAttributes.Archive &&
+                closed != null && closed.TryGetValue(child, out var owner) && owner == parent)
+                return true;
+            conflict = true;
+            return false;
+        }
     }
+
+    internal static bool SafeSuffixRecord(UInt128 child, UInt128 parent, uint reason, uint source,
+        FileAttributes attributes) =>
+        child != 0 && parent != 0 && child != parent && reason != 0 && source == 0 &&
+        ((attributes & FileAttributes.Directory) == 0 || (reason & (0x800 | 0x3000 | 0x10000 | 0x100000)) == 0);
 }

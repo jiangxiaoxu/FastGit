@@ -270,7 +270,7 @@ public sealed partial class JournalFenceTests
         Assert.True(closes.Confirm(id => id == Id(10)));
         var batch = new ImportedDirectories();
         var parent = new ParentId(Id(20), true);
-        batch.RecordTerminal();
+        batch.RecordTerminal(closes);
         var expected = new HashSet<UInt128> { parent.Value };
         for (uint id = 30; id < 42; id++)
         {
@@ -295,7 +295,7 @@ public sealed partial class JournalFenceTests
         plan.Apply(paths, id => Assert.True(expected.Remove(id)));
         Assert.Empty(expected);
         Assert.Equal(12, paths.Count);
-        batch.RecordTerminal();
+        batch.RecordTerminal(closes);
         Assert.Null(Check(true));
         Assert.Equal(GapDetailCode.LateWriteCapture, batch.LateWriteFailure);
     }

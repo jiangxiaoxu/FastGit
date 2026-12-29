@@ -21,6 +21,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     private readonly string _root;
     private readonly RepositoryLayout? _layout;
     private string? volumeFormat;
+    private readonly Watermark opened;
     private Watermark? _cursor;
     internal long? BatchFirst { get; private set; }
     internal long? BatchEnd { get; private set; }
@@ -502,6 +503,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
     {
         _volume = volume;
         _root = root;
+        opened = cursor;
         _cursor = cursor;
         _layout = layout;
     }
@@ -1255,7 +1257,6 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 observeFile?.Invoke(child.Value);
             if (id.Value == 0)
             {
-                source?.capture?.RecordTerminal();
                 // Keep all earlier writes and link changes. Only the
                 // final close can be explained by a separate history read.
                 if (source == null || !extended || reason != 0x80000200 ||
@@ -1272,6 +1273,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     error = PageError.MissingParent;
                     return false;
                 }
+                source.capture?.RecordTerminal(source.deferred);
                 source.snapshots?.Observe(0, child.Value, reason, attrs, 0);
                 data = data[size..];
                 continue;
@@ -1436,7 +1438,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal string? ResolveChild(FileWrite write, bool directory) =>
         ResolveChild(write, directory, _root);
 
-    private string? ResolveChild(FileWrite write, bool directory, string root)
+    // Enumeration certificates do not include a link count. Require the
+    // current single name to predate the whole continuous observation.
+    internal string? ResolvePriorChild(FileWrite write) =>
+        _cursor is { } end && end.Journal == opened.Journal && end.Next >= opened.Next
+            ? ResolveChild(write, false, _root, opened.Next) : null;
+
+    private string? ResolveChild(FileWrite write, bool directory, string root, long? before = null)
     {
         if (write.Parent == null || write.ParentId == 0 ||
             write.Child == 0 || write.Child == write.ParentId) return null;
@@ -1456,6 +1464,8 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (file.IsInvalid || !directory &&
                 FileIdentity.Inspect(file) != FileIdentity.Links.Single)
                 return null;
+            if (before is { } limit && (FileUsn(file, write.Child, write.ParentId) is not { } usn ||
+                usn <= 0 || usn >= limit)) return null;
             var full = path[..ReadPath(file, path)];
             if (full.Length <= length + 1 || full[length] != '\\' ||
                 !full[..length].SequenceEqual(expected)) return null;

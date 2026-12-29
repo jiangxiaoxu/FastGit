@@ -53,6 +53,18 @@ internal sealed class TrackedCache
         paths != null && paths.TryGetValue(path.AsMemory(), out int pos) &&
         pos >= 0 && !Win32Only(pos) && index.Entries[pos].Path == path ? ids[pos] : 0;
 
+    // Only nominate the first slot of an existing, unambiguous directory
+    // range. A root rename still needs a physical single-link check.
+    internal (UInt128 Id, string Leaf)? FirstDirectChild(string directory)
+    {
+        if (paths == null || !paths.TryGetValue(directory.AsMemory(), out int first) ||
+            first >= 0 || first == Ambiguous) return null;
+        var path = index.Entries[~first].Path;
+        var id = VerifiedId(path);
+        return id != 0 && DirectoryAncestry.Direct(directory, path)
+            ? (id, path[(directory.Length + 1)..]) : null;
+    }
+
     private sealed class PathComparer : IEqualityComparer<ReadOnlyMemory<char>>
     {
         public bool Equals(ReadOnlyMemory<char> x, ReadOnlyMemory<char> y) =>

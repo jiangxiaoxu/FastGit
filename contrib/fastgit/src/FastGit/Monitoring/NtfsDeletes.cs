@@ -391,7 +391,10 @@ internal sealed unsafe partial class JournalFence
             ? NtfsDeletes.FileState.Verified : NtfsDeletes.FileState.Invalid;
     }
 
-    private static bool HasFileUsn(SafeFileHandle file, UInt128 child, UInt128 parent, long usn)
+    private static bool HasFileUsn(SafeFileHandle file, UInt128 child, UInt128 parent, long usn) =>
+        FileUsn(file, child, parent) == usn;
+
+    private static long? FileUsn(SafeFileHandle file, UInt128 child, UInt128 parent)
     {
         const uint readFileUsn = 0x900eb;
         Span<byte> request = stackalloc byte[4];
@@ -404,8 +407,8 @@ internal sealed unsafe partial class JournalFence
                 size <= data.Length && ReadInt32LittleEndian(data) == size &&
                 ReadUInt32LittleEndian(data[4..]) == 3 &&
                 ReadUInt128LittleEndian(data[8..]) == child &&
-                ReadUInt128LittleEndian(data[24..]) == parent &&
-                ReadInt64LittleEndian(data[40..]) == usn;
+                ReadUInt128LittleEndian(data[24..]) == parent ?
+                ReadInt64LittleEndian(data[40..]) : null;
     }
 
     internal static bool IsNtfsDeletePath(string root, ReadOnlySpan<char> path)

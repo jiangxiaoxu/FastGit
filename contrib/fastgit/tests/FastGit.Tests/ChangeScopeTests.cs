@@ -57,7 +57,7 @@ public sealed partial class JournalFenceTests
             Assert.True(closes.Replay(page, ref at, Usn(rows.Count),
                 collectRemoved: true, moveStart: Usn(first)));
             if (i < first) continue;
-            if (parent == 0) batch.RecordTerminal();
+            if (parent == 0) batch.RecordTerminal(closes);
             else
             {
                 if (child == 22 && reason == LinkClose) parent = firstOwner ?? parent;

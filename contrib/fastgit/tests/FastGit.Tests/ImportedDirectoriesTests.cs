@@ -151,7 +151,9 @@ public sealed class ImportedDirectoriesTests
         incomplete.RejectIncompleteJournal();
         Assert.False(Matches(incomplete));
         var terminal = Import();
-        terminal.RecordTerminal();
+        var deletes = new DeferredDeletes();
+        Assert.True(deletes.Add(42, 100));
+        terminal.RecordTerminal(deletes);
         Assert.False(Matches(terminal));
         var sourced = Import();
         sourced.Record(Leaf, 5, 0x80000002, 0, source: 1);

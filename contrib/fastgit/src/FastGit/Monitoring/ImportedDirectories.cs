@@ -27,6 +27,7 @@ internal sealed partial class ImportedDirectories
     private ReadBudget readBudget;
     private long batch;
     private int lateCloses, terminals;
+    private DeferredDeletes? terminalHistory;
     private bool rejected, invalidJournal;
     private int verifiedRecords = -1;
     private Dictionary<UInt128, string>? unlinkParents;
@@ -40,6 +41,7 @@ internal sealed partial class ImportedDirectories
         LateWriteFailure = null;
         BoundaryFailure = null;
         lateCloses = terminals = 0;
+        terminalHistory = null;
         rejected = invalidJournal = false;
         verifiedRecords = -1;
         lateTerminalRecords = -1;
@@ -57,8 +59,10 @@ internal sealed partial class ImportedDirectories
     // The ordinary import and replacement proofs need every record.
     // Only a physical move proof may use a separate, complete history
     // for the parentless closes omitted from records.
-    internal void RecordTerminal()
+    internal void RecordTerminal(DeferredDeletes history)
     {
+        if (terminals == 0) terminalHistory = history;
+        else if (terminalHistory != history) invalidJournal = true;
         terminals++;
         verifiedRecords = -1;
     }
@@ -68,7 +72,7 @@ internal sealed partial class ImportedDirectories
     {
         verifiedRecords = -1;
         unlinkParents = null;
-        if (invalidJournal || terminals != deletes.Count) return false;
+        if (invalidJournal || terminalHistory != deletes || terminals != deletes.Count) return false;
         if (rejected)
         {
             // A folded exterior tree excludes ordinary imports. Keep it

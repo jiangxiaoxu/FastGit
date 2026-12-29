@@ -452,7 +452,7 @@ internal sealed class Observation : IDisposable
             (edits.ScopedDeletes == null || edits.UnsafeDirectory) &&
             (edits.UnmatchedTree != null || deleted != null || journal is { LinksChanged: false }) &&
             imports?.RecoverBoundaries(journal!, layout.Root, RootIdentity, parents, paths,
-                deleted != null || edits.UnmatchedTree != null, edits.LinkParents) is { } boundary)
+                deleted != null || edits.UnmatchedTree != null, edits.LinkParents, tracked) is { } boundary)
         {
             boundary.Apply(paths, ObserveFile);
             // Never lend a history-derived name to the watch proof.

@@ -25,7 +25,7 @@ public sealed partial class JournalFenceTests
         foreach (uint reason in new uint[] { 0x1000, 0x2000, 0x80002000 })
             Replay(3, 2, reason, true);
         Replay(42, 0, DeleteClose, false);
-        batch.RecordTerminal();
+        batch.RecordTerminal(closes);
         batch.Locate(new(2, true), "stable");
         BoundaryPlan? Check() => batch.CheckBoundaries([], true, BoundaryName, BoundaryChecks,
             watch: new([], _ => false));

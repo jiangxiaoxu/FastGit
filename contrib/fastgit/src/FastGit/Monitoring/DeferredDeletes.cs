@@ -249,6 +249,12 @@ internal sealed partial class DeferredDeletes
     // terminal close. Nothing else in this drain can belong to those IDs.
     internal bool IndependentCloses(long start) => verifiedMoves && OnlyTerminals(start);
 
+    // After IndependentCloses, check the ID omitted from the move records
+    // against the original batch, including its verified physical parents.
+    internal bool ExcludesWitness(UInt128 id, int count) =>
+        verifiedMoves && ScopedParents == null && files.Count == count &&
+        !files.ContainsKey(id) && !parents.Contains(id);
+
     internal bool OnlyTerminals(long start) =>
         DirectOnly &&
         files.Values.All(file => file.Unlink < start && start <= file.Terminal);

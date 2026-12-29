@@ -6,6 +6,37 @@ namespace FastGit;
 
 public sealed partial class JournalFenceTests
 {
+    [Fact]
+    public void DirectoryBoundaryRequiresOneMoveFromANewDirectoryToItsStableParent()
+    {
+        BoundaryRecord[] rows =
+        [
+            new(2, 6, 0x100, Dir), new(2, 6, 0x80000100, Dir),
+            new(6, 7, 0x100), new(6, 7, 0x102), new(6, 7, 0x80000102),
+            new(6, 7, 0x1000), new(2, 7, 0x2000), new(2, 7, 0x80002000),
+            new(2, 6, DeleteClose, Dir)
+        ];
+        static BoundaryPlan? Check(BoundaryRecord[] entries) =>
+            ReplacementBatch(entries).CheckBoundaries([], true, BoundaryName, BoundaryChecks);
+        var batch = ReplacementBatch(rows);
+        var checks = BoundaryChecks with
+        {
+            Gone = id => id == 6 || id == 12 || id == 13,
+            Confirm = (ids, _) => ids.SetEquals([2, 6, 7, 12, 13])
+        };
+        var plan = Assert.NotNull(batch.CheckBoundaries([], true, BoundaryName, checks));
+        Assert.Equal(new PathChange("dest", ChangeKind.Removed), Assert.Single(plan.Scopes));
+        for (int i = 0; i < rows.Length; i++)
+            Assert.Null(Check([.. rows[..i], .. rows[(i + 1)..]]));
+        Assert.Null(Check([.. rows[..6], new(1, 7, 0x2000), new(1, 7, 0x80002000), rows[^1]]));
+        Assert.Null(Check([new(4, 7, 0x80000002), .. rows]));
+        Assert.Null(Check([.. rows, new(2, 7, DeleteClose)]));
+        Assert.Null(Check([new(1, 2, 0x100, Dir), new(1, 2, 0x80000100, Dir), .. rows]));
+        Assert.Null(batch.CheckBoundaries([], true, (_, _) => null, checks));
+        Assert.Null(batch.CheckBoundaries([], true, BoundaryName, checks with { Gone = id => id != 6 }));
+        Assert.Null(batch.CheckBoundaries([], true, BoundaryName, checks with { Confirm = (_, _) => false }));
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(64)]
