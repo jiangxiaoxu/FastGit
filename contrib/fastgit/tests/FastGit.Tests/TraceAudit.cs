@@ -29,6 +29,7 @@ public sealed class TraceAudit
     public long? TrackedRefreshAttempts { get; private set; }
     public long? TrackedRefreshes { get; private set; }
     public long? TrackedArmed { get; private set; }
+    public long? TrackedReverseWorkers { get; private set; }
     public int LiteralDiffFiles { get; private set; }
     public int LiteralPreloads { get; private set; }
     public long? TrackedRecheckPaths { get; private set; }
@@ -42,6 +43,9 @@ public sealed class TraceAudit
     public int LimitedScans { get; private set; }
     public int PrefetchPlans { get; private set; }
     public long PrefetchOmitted { get; private set; }
+    public long? PrefetchInitial { get; private set; }
+    public long? PrefetchOverlapUs { get; private set; }
+    public long? PrefetchTailUs { get; private set; }
     public int PrefetchWalks { get; private set; }
     public long PrefetchAttempted { get; private set; }
     public long Prefetched { get; private set; }
@@ -109,6 +113,7 @@ public sealed class TraceAudit
         public PrefetchPass? Pass;
         public long Planned;
         public bool MissingPlan, Shallow;
+        public long? Initial, OverlapUs, TailUs;
         public long? Attempted, Prefetched, Unused, PrefetchScopes, PrefetchScoped;
         public WatchReport? Prefetch, Listings;
     }
@@ -130,9 +135,9 @@ public sealed class TraceAudit
     {
         public int Repo, Probes;
         public bool? FsCache;
-        public bool Entered, Workers, Armed, Checked, Refreshed;
+        public bool Entered, Armed, Checked, Refreshed;
         public long Pending, Checkpoint;
-        public long? Late, Granted;
+        public long? Late, Granted, Workers;
     }
 
     private sealed record Literals(int Repo, int Depth, long? Count)
@@ -153,7 +158,7 @@ public sealed class TraceAudit
         public long Hits, Checked, Full, Reused;
         public long? LateHits, RecheckPaths, RecheckLstat;
         public long? CheckpointEntries, CheckpointsReady, TrackedRefreshAttempts, TrackedRefreshes;
-        public long? TrackedArmed, TrackedLookupsReused;
+        public long? TrackedArmed, TrackedReverseWorkers, TrackedLookupsReused;
         public long? ListingTickets, CheckpointListings;
         public Literals? Literal;
         public string? DiffThread;
@@ -162,6 +167,7 @@ public sealed class TraceAudit
         public long SupplementEntries;
         public int PreloadRoutes, FsCacheRoutes, StalledRoutes, ScanBudgets, LimitedScans, PrefetchPlans;
         public long PrefetchOmitted;
+        public long? PrefetchInitial, PrefetchOverlapUs, PrefetchTailUs;
         public int PrefetchWalks, PrefetchReadFirst, PrefetchAcceptFirst, PrefetchBorrowFirst;
         public long PrefetchAttempted, Prefetched, PrefetchUnused, PrefetchCovered, PrefetchSkipped;
         public long PrefetchAccepted, PrefetchExpired, PrefetchScopes, PrefetchInvalidated, PrefetchSubscopes;
@@ -366,7 +372,7 @@ public sealed class TraceAudit
             {
                 if (!sample.Preloads.Remove(scope, out var preload) || !preload.Entered)
                     sample.Partial = true;
-                else if (!preload.Checked && (preload.Workers || preload.FsCache != null))
+                else if (!preload.Checked && (preload.Workers != null || preload.FsCache != null))
                     sample.ShallowLimit = Math.Min(sample.ShallowLimit, depth);
             }
         }
@@ -425,6 +431,7 @@ public sealed class TraceAudit
             or "tracked/route_fscache_us" or "tracked/route_fscache"
             or "tracked/hits" or "tracked/checked" or "tracked/supplement" or "tracked/late_hits"
             or "tracked/checkpoint_entries" or "tracked/checkpoint_ready" or "tracked/refresh" or "tracked/armed" or "tracked/workers"
+            or "tracked/reverse_workers"
             or "pathspec/preload_literals" or "pathspec/diff_literals" or "directory/tracked_lookups_reused"
             or "tracked/recheck_paths" or "tracked/recheck_lstat"
             or "tracked/handoff" or "tracked/handoff_listings" or "tracked/handoff_listing_bytes"
@@ -434,6 +441,7 @@ public sealed class TraceAudit
             or "directory/listings_scopes" or "directory/listings_changed"
             or "directory/listings_scoped_used" or "directory/listings_prefetch_retry"
             or "directory/prefetch_candidates" or "directory/prefetch_previous_permille"
+            or "directory/prefetch_initial" or "directory/prefetch_overlap_us" or "directory/prefetch_tail_us"
             or "directory/prefetch_planned" or "directory/prefetch_workers" or "directory/prefetch_attempted"
             or "directory/prefetched" or "directory/reused" or "directory/checks")) return;
         bool invalidRepo = watch ? item.TryGetProperty("repo", out _) : field switch
@@ -499,6 +507,20 @@ public sealed class TraceAudit
 
     private void FinishWalk(Sample sample, Walk walk)
     {
+        if (walk.Initial is long initial)
+        {
+            if (walk.OverlapUs == null || walk.TailUs == null ||
+                walk.Prefetched == null || walk.Attempted == null)
+                sample.Partial = true;
+            else
+            {
+                Check(initial <= walk.Prefetched && walk.Prefetched <= walk.Attempted,
+                    "Invalid progressive prefetch counts");
+                sample.PrefetchInitial = SumOptional(sample.PrefetchInitial, initial);
+                sample.PrefetchOverlapUs = SumOptional(sample.PrefetchOverlapUs, walk.OverlapUs);
+                sample.PrefetchTailUs = SumOptional(sample.PrefetchTailUs, walk.TailUs);
+            }
+        }
         if (walk.ListingTicket)
         {
             if (walk.Opens == null || (walk.CheckpointListings != null &&
@@ -720,7 +742,7 @@ public sealed class TraceAudit
                 break;
             case "tracked/workers":
                 if (!sample.Preloads.TryGetValue((thread, depth), out var workers) ||
-                    !workers.Entered || workers.Checked || workers.Workers ||
+                    !workers.Entered || workers.Checked || workers.Workers != null ||
                     (workers.Repo != 0 && workers.Repo != repo))
                 {
                     sample.Partial = true;
@@ -728,7 +750,19 @@ public sealed class TraceAudit
                 }
                 Check(n > 0 && (workers.Granted == null || n == workers.Granted), "Invalid preload worker count");
                 workers.Repo = repo;
-                workers.Workers = true;
+                workers.Workers = n;
+                break;
+            case "tracked/reverse_workers":
+                if (!sample.Preloads.TryGetValue((thread, depth), out var follower) ||
+                    !follower.Armed || follower.Checked || follower.Repo != repo ||
+                    follower.Workers is not long count)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                Check(n <= count, "Reversed ranges exceed preload workers");
+                sample.TrackedReverseWorkers = SumOptional(sample.TrackedReverseWorkers, n);
+                sample.Pairs[thread] = new(repo, depth, "tracked/fscache", n);
                 break;
             case "tracked/armed" when !sample.Preloads.ContainsKey((thread, depth)):
                 // After applying the initial bitmap, a small direct queue
@@ -757,7 +791,7 @@ public sealed class TraceAudit
             case "tracked/late_hits":
                 if (!sample.Preloads.TryGetValue((thread, depth), out var active) ||
                     !active.Entered || active.Checked || active.Late != null || active.Repo != repo ||
-                    (field != "tracked/late_hits" && (!active.Workers || active.Armed)))
+                    (field != "tracked/late_hits" && (active.Workers == null || active.Armed)))
                 {
                     sample.Partial = true;
                     break;
@@ -906,6 +940,13 @@ public sealed class TraceAudit
                 walk.ListingTicket = true;
                 break;
             case "directory/listings_checkpoint":
+                // A pipeline can still lend a completed batch while Git walks
+                // the tree, after leaving the preparation region.
+                if (walk is { ListingTicket: true, Initial: not null, OverlapUs: null, Attempted: null })
+                {
+                    walk.CheckpointListings = SumOptional(walk.CheckpointListings, n);
+                    break;
+                }
                 if (!sample.Walks.TryGetValue((thread, depth - 1), out var listing) ||
                     !listing.ListingTicket || listing.Pass is not { Planned: not null, Workers: null })
                 {
@@ -1000,6 +1041,31 @@ public sealed class TraceAudit
                         break;
                 }
                 break;
+            case "directory/prefetch_initial":
+                if (walk == null || walk.Repo != repo || walk.Pass != null ||
+                    walk.Initial != null || walk.Attempted != null || walk.Prefetched != null ||
+                    (walk.Planned == 0 && !walk.Shallow))
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                // A checkpoint can precede acceptance, but cannot include
+                // pages beyond the coordinator's published watermark.
+                Check(n > 0 && (walk.CheckpointListings ?? 0) <= n, "Invalid initial prefetch count");
+                walk.Initial = n;
+                break;
+            case "directory/prefetch_overlap_us":
+                if (walk is not { Initial: not null, OverlapUs: null, Attempted: null } || walk.Repo != repo)
+                {
+                    sample.Partial = true;
+                    break;
+                }
+                walk.OverlapUs = n;
+                sample.Pairs[thread] = new(repo, depth, "directory/prefetch_tail_us", n);
+                break;
+            case "directory/prefetch_tail_us" when prior != null && walk != null:
+                walk.TailUs = n;
+                break;
             case "directory/prefetch_attempted":
                 // Before retry support, the single pass reported attempts
                 // inside directory-prefetch, after the worker count.
@@ -1024,7 +1090,8 @@ public sealed class TraceAudit
                 if (walk == null && sample.Walks.TryGetValue((thread, depth - 1), out var old) &&
                     old.Pass is { Planned: null } && old.Repo == repo)
                     walk = old;
-                if (walk == null || walk.Repo != repo || walk.Prefetched != null)
+                if (walk == null || walk.Repo != repo || walk.Prefetched != null ||
+                    (walk.Initial != null && walk.Attempted == null))
                 {
                     sample.Partial = true;
                     break;
@@ -1155,6 +1222,7 @@ public sealed class TraceAudit
         TrackedRefreshAttempts = SumOptional(TrackedRefreshAttempts, sample.TrackedRefreshAttempts);
         TrackedRefreshes = SumOptional(TrackedRefreshes, sample.TrackedRefreshes);
         TrackedArmed = SumOptional(TrackedArmed, sample.TrackedArmed);
+        TrackedReverseWorkers = SumOptional(TrackedReverseWorkers, sample.TrackedReverseWorkers);
         ListingTickets = SumOptional(ListingTickets, sample.ListingTickets);
         CheckpointListings = SumOptional(CheckpointListings, sample.CheckpointListings);
         TrackedLookupsReused = SumOptional(TrackedLookupsReused, sample.TrackedLookupsReused);
@@ -1177,6 +1245,9 @@ public sealed class TraceAudit
         LimitedScans += sample.LimitedScans;
         PrefetchPlans += sample.PrefetchPlans;
         PrefetchOmitted += sample.PrefetchOmitted;
+        PrefetchInitial = SumOptional(PrefetchInitial, sample.PrefetchInitial);
+        PrefetchOverlapUs = SumOptional(PrefetchOverlapUs, sample.PrefetchOverlapUs);
+        PrefetchTailUs = SumOptional(PrefetchTailUs, sample.PrefetchTailUs);
         PrefetchWalks += sample.PrefetchWalks;
         PrefetchAttempted += sample.PrefetchAttempted;
         Prefetched += sample.Prefetched;

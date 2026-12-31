@@ -578,6 +578,16 @@ public sealed class TraceAuditTests
         Assert.Equal(7, audit.TrackedChecked);
         Assert.Equal(4, audit.CheckpointEntries);
         Assert.Equal(4, audit.SupplementEntries);
+        Assert.Null(audit.TrackedReverseWorkers);
+        string reverse = Data("tracked/reverse_workers", 1, 2);
+        var mixed = Read(workers, refresh, armed, reverse, fs, late);
+        Assert.Equal(0, mixed.ExitCode);
+        Assert.Equal(1, mixed.TrackedReverseWorkers);
+        Assert.Equal(0, Read(workers, armed, Data("tracked/reverse_workers", 0, 2), fs).TrackedReverseWorkers);
+        Assert.Equal(1, Read(workers, armed, Data("tracked/reverse_workers", 3, 2), fs).ExitCode);
+        Assert.Equal(2, Read(workers, reverse, fs).ExitCode);
+        Assert.Equal(2, Read(workers, armed, reverse, reverse, fs).ExitCode);
+        Assert.Equal(2, Read(workers, armed, reverse, byName).ExitCode);
         Assert.Equal(0, Read(workers, refresh, armed, late, byName).ExitCode);
         Assert.Equal(0, Read(workers, refresh, armed, fs, late).ExitCode);
         Assert.Equal(0, Read(workers, armed, fs, byName).ExitCode);
@@ -715,6 +725,50 @@ public sealed class TraceAuditTests
             Data("directory/prefetch_workers", workers, 3),
             Region("region_leave", "fastgit", "directory-prefetch", nesting: 2)
         ];
+    }
+
+    [Fact]
+    public void PrefetchMayDeliverListingsDuringTheWalkUntilTheFinalBatch()
+    {
+        string initial = Data("directory/prefetch_initial", 128, 2);
+        string checkpoint = Data("directory/listings_checkpoint", 100, 2, repo: null);
+        string overlap = Data("directory/prefetch_overlap_us", 4200, 2);
+        string tail = Data("directory/prefetch_tail_us", 0, 2);
+        string[] start = [
+            .. Start(), Data("rebuild_bypass", 1), Region("region_enter"),
+            Data("directory/listings_ticket", 1, 2, repo: null)
+        ];
+        string[] end = [
+            Data("directory/reused", 0, 2, repo: null), Data("directory/checks", 0, 2, repo: null),
+            Data("directory/listings_reused", 0, 2, repo: null), Region("region_leave"), Exit()
+        ];
+        string[] pass = Prefetch(4096);
+        string attempted = Data("directory/prefetch_attempted", 300, 2);
+        string done = Data("directory/prefetched", 200, 2);
+        TraceAudit Read(params string[] events) => TraceAudit.Read([
+            .. start, .. pass, .. events, attempted, done, .. end
+        ]);
+        var audit = Read(initial, checkpoint, checkpoint, overlap, tail);
+        Assert.Equal(0, audit.ExitCode);
+        Assert.Equal(128, audit.PrefetchInitial);
+        Assert.Equal(4200, audit.PrefetchOverlapUs);
+        Assert.Equal(0, audit.PrefetchTailUs);
+        Assert.Equal(200, audit.CheckpointListings);
+        Assert.Null(Read().PrefetchOverlapUs);
+        Assert.Equal(1, Read(Data("directory/prefetch_initial", 0, 2), overlap, tail).ExitCode);
+        Assert.Equal(1, TraceAudit.Read([.. start, .. pass[..^2],
+            Data("directory/listings_checkpoint", 129, 3, repo: null), .. pass[^2..],
+            initial, overlap, tail, attempted, done, .. end]).ExitCode);
+        Assert.Equal(2, TraceAudit.Read([.. start, .. pass,
+            initial, done, checkpoint, overlap, tail, attempted, .. end]).ExitCode);
+        Assert.Equal(1, Read(Data("directory/prefetch_initial", 201, 2), overlap, tail).ExitCode);
+        Assert.Equal(1, Read(initial, checkpoint, checkpoint, checkpoint, overlap, tail).ExitCode);
+        Assert.Equal(2, Read(initial, tail).ExitCode);
+        Assert.Equal(2, Read(overlap, tail).ExitCode);
+        Assert.Equal(2, Read(initial, overlap).ExitCode);
+        Assert.Equal(2, Read(initial, overlap, tail, checkpoint).ExitCode);
+        Assert.Equal(2, Read(initial, initial, overlap, tail).ExitCode);
+        Assert.Equal(2, Read(initial, Data("directory/prefetch_overlap_us", 1, 2, repo: 2), tail).ExitCode);
     }
 
     [Fact]
