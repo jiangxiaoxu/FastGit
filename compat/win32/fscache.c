@@ -958,10 +958,19 @@ int fscache_listing_only(const struct fscache *cache)
 	return cache && cache->standalone;
 }
 
+int fscache_can_overlap(const struct fscache *cache)
+{
+	/* The worktree watch checked the actual volume even without a ticket.
+	 * Limit overlap to the measured ReFS tracked-name verification path. */
+	return fscache_listing_only(cache) && cache->watch.refs_volume;
+}
+
 struct fscache_batch {
 	struct fscache local;
 	struct fsentry **lists;
 	size_t count, attempted, skipped;
+	/* Only the foreground thread updates these two cursors. */
+	size_t processed, accepted;
 };
 
 enum prefetch_stage {
@@ -1322,8 +1331,6 @@ unsigned int fscache_invalidated_scopes(const struct fscache_watch *watch)
 	return invalidated;
 }
 
-#define PREFETCH_PUBLISH_SIZE 4096u
-
 static void publish_prefetch(struct fscache_progress *progress, size_t count)
 {
 	/* The batch pointer, list array and completed entries are immutable
@@ -1333,23 +1340,13 @@ static void publish_prefetch(struct fscache_progress *progress, size_t count)
 		SetEvent(progress->event);
 }
 
-struct fscache_batch *fscache_prefetch(struct fscache *cache,
-				      const struct fscache_path *paths, size_t nr,
-				      struct fscache_progress *progress)
+static void prefetch_run(struct fscache *cache, struct fscache_batch *batch,
+			 const struct fscache_path *paths, size_t nr, size_t budget,
+			 struct fscache_progress *progress)
 {
-	struct fscache_batch *batch;
 	struct heap_fsentry key;
 	enum fscache_validity state = FSCACHE_CURRENT;
-	size_t budget = max(8 * 1024 * 1024, st_mult(nr, 2048));
 
-	CALLOC_ARRAY(batch, 1);
-	batch->local.standalone = cache->standalone;
-	mem_pool_init(&batch->local.mem_pool, 0);
-	ALLOC_ARRAY(batch->lists, nr);
-	if (!cache->standalone)
-		progress = NULL;
-	if (progress)
-		progress->batch = batch;
 	for (size_t i = 0; i < nr; i++) {
 		struct fsentry *list;
 		int missing;
@@ -1382,11 +1379,39 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 			list->prefetch_scope = paths[i].scope;
 			list->prefetch_used = 0;
 			batch->lists[batch->count++] = list;
-			if (progress && !(batch->count % PREFETCH_PUBLISH_SIZE))
+			if (progress && !(batch->count % FSCACHE_PREFETCH_BLOCK))
 				publish_prefetch(progress, batch->count);
 		}
 	}
-	if (progress && batch->count % PREFETCH_PUBLISH_SIZE)
+}
+
+struct fscache_batch *fscache_prefetch(struct fscache *cache,
+				      const struct fscache_path *paths, size_t nr,
+				      struct fscache_progress *progress)
+{
+	struct fscache_batch *batch;
+	size_t budget = max(8 * 1024 * 1024, st_mult(nr, 2048));
+
+	CALLOC_ARRAY(batch, 1);
+	batch->local.standalone = cache->standalone;
+	mem_pool_init(&batch->local.mem_pool, 0);
+	ALLOC_ARRAY(batch->lists, nr);
+	if (!cache->standalone)
+		progress = NULL;
+	if (progress)
+		progress->batch = batch;
+	/* A striped pass still has one fixed list array and one pool per
+	 * worker. Never move either while the walk can see a prefix. */
+	while (nr) {
+		size_t run = progress && progress->stride ? min(nr, FSCACHE_PREFETCH_BLOCK) : nr;
+
+		prefetch_run(cache, batch, paths, run, budget, progress);
+		nr -= run;
+		if (!nr || batch->local.mem_pool.pool_alloc >= budget)
+			break;
+		paths += progress->stride;
+	}
+	if (progress && batch->count % FSCACHE_PREFETCH_BLOCK)
 		publish_prefetch(progress, batch->count);
 	return batch;
 }
@@ -1413,33 +1438,56 @@ static int prefetch_current(struct fscache_watch *watch, struct prefetch_filter 
 		 fscache_page_disjoint(watch, filter->scope, list->dirent.d_name, list->len));
 }
 
-/* Only the joining thread changes the destination or owns the watch. */
-size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
-			      size_t *attempted)
+/* Accept exactly the immutable prefix visited for the checkpoint. More
+ * lists may already be ready, but those belong to the next handoff. */
+static size_t accept_prefix(struct fscache *cache, struct fscache_batch *batch, size_t end)
 {
-	size_t count = batch->count, accepted = 0;
+	size_t count = end - batch->processed, accepted = 0, populated = 0;
 	struct prefetch_filter filter = { .stopped = watch_stopped(&cache->watch.tree) };
 
-	*attempted += batch->attempted;
+	cache->prefetch_done += count;
 	cache->prefetch_remaining += count;
-	/* Leave rejected pages out of the map. An entirely invalidated
-	 * worker can release its pool before Git starts the native walk. */
-	for (size_t i = 0; i < count; i++) {
-		struct fsentry *list = batch->lists[i];
+	while (batch->processed < end) {
+		struct fsentry *list = batch->lists[batch->processed++];
 
 		if (!prefetch_current(&cache->watch, &filter, list))
 			continue;
 		hashmap_add(&cache->prefetched, &list->ent);
 		accepted++;
+		populated += !!list->next;
 	}
-	cache->prefetch_skipped += batch->skipped;
+	batch->accepted += accepted;
 	cache->prefetch_accepted += accepted;
-	/* All workers finished before the first acceptance. */
+	/* With overlapping phases, report the earliest rejection stage in
+	 * the pipeline even when a later borrow failed first in wall time. */
+	if (count > accepted && cache->prefetch_stage != PREFETCH_READ)
+		cache->prefetch_stage = PREFETCH_ACCEPT;
+	return populated;
+}
+
+/* Private lists omit dot and dot-dot. Count only newly accepted pages
+ * containing children, without inspecting the filesystem a second time. */
+size_t fscache_accept_ready(struct fscache *cache, struct fscache_progress *progress)
+{
+	if (progress->consumed && progress->batch->processed < progress->consumed)
+		return accept_prefix(cache, progress->batch, progress->consumed);
+	return 0;
+}
+
+/* Join before reading any worker counters or taking ownership of its pool.
+ * An invalid tail cannot discard storage loaned by an earlier prefix. */
+size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
+			      size_t *attempted)
+{
+	size_t count = batch->count;
+
+	*attempted += batch->attempted;
+	if (batch->processed < count)
+		accept_prefix(cache, batch, count);
+	cache->prefetch_skipped += batch->skipped;
 	if (batch->skipped)
 		cache->prefetch_stage = PREFETCH_READ;
-	else if (count > accepted && !cache->prefetch_stage)
-		cache->prefetch_stage = PREFETCH_ACCEPT;
-	if (accepted)
+	if (batch->accepted)
 		mem_pool_combine(&cache->mem_pool, &batch->local.mem_pool);
 	else if (batch->local.mem_pool.mp_block)
 		mem_pool_discard(&batch->local.mem_pool, 0);
@@ -1448,8 +1496,8 @@ size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batc
 	return count;
 }
 
-/* The last worker has joined. Save this pass's I/O cost before Git
- * consumes any lists. Ignore incomplete samples and sub-ms batches. */
+/* The last worker has joined. Some pages may already have been used.
+ * Ignore incomplete samples and sub-ms batches. */
 void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
 			      const struct fscache_path *paths, size_t nr,
 			      size_t attempted, uint64_t elapsed_ns)
@@ -1463,7 +1511,6 @@ void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t b
 	cache->prefetch_volume = volume;
 	cache->prefetch_bucket = bucket;
 	cache->prefetch_attempted = attempted;
-	cache->prefetch_done = cache->prefetch_remaining;
 }
 
 LONG fscache_close_watch(struct fscache_watch *watch)
@@ -1533,8 +1580,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
 		expired += source->prefetch_expired;
 		rechecked += source->watch.rechecked;
 		probes += source->watch.child_probes;
-		/* Both passes finish before Git borrows the first listing. */
-		if (source->prefetch_stage && (!stage || stage == PREFETCH_BORROW))
+		if (source->prefetch_stage && (!stage || source->prefetch_stage < stage))
 			stage = source->prefetch_stage;
 		scoped_used += source->scoped_used;
 		missing_excludes += source->missing_excludes;
@@ -1546,7 +1592,7 @@ size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,
 		if (reason > 0)
 			error = reason;
 		source->scoped_used = source->missing_excludes = 0;
-		source->prefetch_remaining = 0;
+		source->prefetch_remaining = source->prefetch_done = 0;
 		source->prefetch_covered = source->prefetch_skipped = 0;
 		source->prefetch_accepted = source->prefetch_expired = 0;
 		source->prefetch_stage = 0;
@@ -2339,10 +2385,14 @@ void fscache_visit_prefetch(struct fscache *cache, struct fscache_progress *prog
 	/* Events may coalesce. Recheck the watch for each published block,
 	 * never reading the worker's mutable count, pool or unfinished lists. */
 	ready = __atomic_load_n(&progress->ready, __ATOMIC_ACQUIRE);
+	if (!visit) {
+		progress->consumed = ready;
+		return;
+	}
 	while (progress->consumed < ready) {
 		struct prefetch_filter filter = { .stopped = watch_stopped(&cache->watch.tree) };
 		size_t end = progress->consumed +
-			min(ready - progress->consumed, PREFETCH_PUBLISH_SIZE);
+			min(ready - progress->consumed, FSCACHE_PREFETCH_BLOCK);
 
 		while (progress->consumed < end) {
 			struct fsentry *list = progress->batch->lists[progress->consumed++];

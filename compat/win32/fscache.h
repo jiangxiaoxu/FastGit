@@ -115,10 +115,11 @@ struct fscache_batch;
 struct fscache_progress {
 	HANDLE event;
 	struct fscache_batch *batch;
-	size_t ready, consumed;
+	size_t ready, consumed, stride;
 };
 
 struct fastgit_fill;
+#define FSCACHE_PREFETCH_BLOCK 4096u
 #define FSCACHE_PREFETCH_PER_WORKER 256u
 #define FSCACHE_PREFETCH_MIN (2 * FSCACHE_PREFETCH_PER_WORKER)
 int fscache_copy_listing(DIR *dir, const char *path, size_t len,
@@ -128,6 +129,7 @@ struct fscache *fscache_begin_prefetch(struct index_state *istate, int standalon
 				       struct fscache_path *paths, size_t nr,
 				       struct fscache_roots *roots);
 int fscache_listing_only(const struct fscache *cache);
+int fscache_can_overlap(const struct fscache *cache);
 void fscache_measure_prefetch(struct fscache *cache, uint64_t volume, uint32_t bucket,
 			      const struct fscache_path *paths, size_t nr,
 			      size_t attempted, uint64_t elapsed_ns);
@@ -140,6 +142,7 @@ struct fscache_batch *fscache_prefetch(struct fscache *cache,
 				      struct fscache_progress *progress);
 void fscache_visit_prefetch(struct fscache *cache, struct fscache_progress *progress,
 			    int (*visit)(DIR *, const char *, size_t, void *), void *data);
+size_t fscache_accept_ready(struct fscache *cache, struct fscache_progress *progress);
 size_t fscache_accept_prefetch(struct fscache *cache, struct fscache_batch *batch,
 			      size_t *attempted);
 size_t fscache_end_prefetch(struct fscache *cache, struct fscache *retry,

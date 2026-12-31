@@ -380,6 +380,7 @@ struct dir_struct {
 #ifdef WITH_FASTGIT
 		struct fastgit_directory *fastgit;
 		struct fscache *fastgit_listing_prefetch;
+		struct fastgit_pipeline *fastgit_pipeline;
 		unsigned int fastgit_query;
 		unsigned int fastgit_folding;
 		int fastgit_reopened;
