@@ -56,6 +56,8 @@ $journalDetails = 'journal cursor unavailable','journal query failed','journal c
 $gapDetails = 'directory casing','root deletion','mixed deletion','mixed parent count','mixed candidate','mixed origin',
 	'mixed capture','mixed overlap','mixed staged','mixed sibling','mixed suffix','incomplete deletion','unmatched deletion',
 	'unverified ignored root','relist unavailable','NTFS unlink unavailable','transient unsupported ID','transient mixed edits',
+	'transient missing link close','transient link change','transient directory move','transient unsafe directory',
+	'transient capture','transient boundary',
 	'transient directory limit','transient deletion unconfirmed','transient input unavailable','transient history mismatch',
 	'transient history window','transient time limit','transient suffix changed','late link history','late link parent',
 	'late link identity','late link notifications','late write capture','late write history','late write identity',

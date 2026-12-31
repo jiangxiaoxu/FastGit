@@ -100,6 +100,71 @@ public sealed partial class TransientDirectoryTests
     }
 
     [Fact]
+    public void ALinkCloseDuringParentLookupStillRequiresTheEntireExteriorLifetime()
+    {
+        Assert.True(Replay(Batch, split: 5));
+        Assert.True(Replay(Batch, split: 6));
+        Assert.False(Replay(Batch[1..], split: 5));
+        Assert.False(Replay([.. Batch[..4], .. Batch[5..]], split: 5));
+        Assert.False(Replay([.. Batch[..5], Batch[^1]], split: 5));
+        Assert.False(Replay([.. Batch[..6], Batch[^1] with { Parent = Outer + 1 }], split: 6));
+        Assert.False(Replay(Batch, split: 6, outside: false));
+        Assert.False(Replay(Batch, split: 6, expire: true));
+        Assert.False(Replay(Batch, split: 6, suffix: new(8, Folder, 1)));
+        Assert.False(Replay(Batch, split: 6, suffix: new(8, 9, 1), truncated: true));
+
+        static bool Replay(Entry[] history, int split, bool outside = true,
+            bool expire = false, Entry? suffix = null, bool truncated = false)
+        {
+            var clock = new Clock();
+            var budget = new ReadBudget(clock, largeRead: true);
+            var batch = new ParentBatch(stackalloc ParentId[3]);
+            long position = Usn(0);
+            try
+            {
+                Assert.True(budget.TryBeginPage());
+                Assert.True(batch.Append(Page(0, history.AsSpan(0, split)), ref position, ref budget, out _));
+                var failed = batch.Items[1];
+                Assert.Equal(Folder, failed.Value);
+                Assert.Equal(TransientMissingLinkClose, TransientBlocker(failed));
+                clock.Now = 11;
+                Assert.True(batch.TryFollowDeletion(failed, ref budget));
+                Assert.False(batch.CanResolve);
+                Assert.True(budget.TryBeginPage());
+                Assert.True(batch.Append(Page(split, history.AsSpan(split)), ref position, ref budget, out _));
+                Assert.True(batch.CanResolve);
+                Assert.Equal(Folder, batch.RequiredReplay);
+                Assert.False(batch.TryFollowDeletion(batch.Items[0], ref budget));
+                Assert.True(batch.Items[^1].LinkChanged || batch.Items[0].LinkChanged);
+                var id = batch.Items[1];
+                Assert.True(batch.CanReplayLink([id], 87));
+                Assert.False(batch.CanReplayLink([id], 0));
+                Assert.False(batch.CanReplayLink([id], 5));
+                Assert.False(batch.CanReplayLink(null, 87));
+                Assert.False(batch.CanReplayLink([id, Pair(2)], 87));
+                Assert.False(batch.CanReplayLink([id with { DeletedSubtree = true }], 87));
+                Assert.False(batch.CanReplayLink([id with { LinkChanged = true }], 87));
+                Assert.True(budget.ShortDeadline);
+
+                int queries = 0, end = history.Length;
+                var latest = Mark(end + (suffix == null ? 0 : 1));
+                return VerifyTransientDirectories([id], Mark(0), Mark(end), budget, [],
+                    pos => pos == Usn(0) ? Page(0, history.AsSpan(0, split)) :
+                        pos == Usn(split) ? Page(split, history.AsSpan(split)) :
+                        Page(end, [suffix!.Value]),
+                    parent =>
+                    {
+                        if (expire) clock.Now = 12;
+                        return outside && parent == Outer;
+                    }, null, () => ++queries == 2 && truncated
+                        ? latest with { First = Usn(1) } : latest,
+                    out _, out _);
+            }
+            finally { batch.Dispose(); }
+        }
+    }
+
+    [Fact]
     public void OnlyACompleteLifetimeCanProveAnExteriorDirectory()
     {
         Assert.True(Accepts(Batch, perPage: 2));

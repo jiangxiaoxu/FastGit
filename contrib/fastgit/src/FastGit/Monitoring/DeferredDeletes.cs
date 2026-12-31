@@ -22,7 +22,9 @@ internal struct RefsWrites
     private Form closed;
     private bool sparse, otherOrder;
     internal readonly bool Started => pending != 0 || closed != Form.None;
+    internal readonly bool CreatingWithData => closed == Form.None && pending == (Create | Extend);
     internal readonly bool IsClosed => pending == 0 && closed is not (Form.None or Form.Secured);
+    internal readonly bool EmptyCreation => IsClosed && closed == Form.Empty;
     internal bool HasData { readonly get; private set; }
     internal readonly bool Direct => IsClosed && closed == Form.Direct;
     internal readonly bool CanBeIndex => IsClosed && closed is Form.Direct or Form.Index;
@@ -134,10 +136,16 @@ internal sealed partial class DeferredDeletes
     private const uint Create = 0x100, Delete = 0x200, Security = 0x800;
     private const uint OldName = 0x1000, NewName = 0x2000, Reparse = 0x100000;
     private const uint Link = 0x10000, Close = 0x80000000;
+    private const uint Creating = Create | 2, CreatingOld = Creating | OldName, CreatingNew = Creating | NewName;
+    private const uint StreamChange = 0x200000, StreamExtend = StreamChange | 0x20;
 
     private sealed class History(long terminal, long from = 0)
     {
-        private enum Stage : byte { Writing, Old, New, Renamed, Unlinked, Deleted }
+        private enum Stage : byte
+        {
+            Writing, Old, New, Renamed, Unlinked, Deleted,
+            Stream, ExtendedStream, ClosedStream, ExtendedFile, ClosedFile
+        }
 
         internal long Terminal = terminal;
         internal readonly long From = from;
@@ -151,6 +159,7 @@ internal sealed partial class DeferredDeletes
         internal bool Complete => Observed || stage == Stage.Deleted;
         internal bool AwaitingClose => stage == Stage.Unlinked;
         internal bool Renamed => stage == Stage.Renamed;
+        internal bool RenamedOnCreate { get; private set; }
         internal bool RenamedBeforeUnlink { get; private set; }
         internal bool Empty => writes.IsClosed && !writes.HasData;
         internal bool CanBeIndex => writes.CanBeIndex;
@@ -162,7 +171,7 @@ internal sealed partial class DeferredDeletes
         {
             writes = default;
             stage = Stage.Writing;
-            Observed = VerifiedUnlink = RenamedBeforeUnlink = false;
+            Observed = VerifiedUnlink = RenamedBeforeUnlink = RenamedOnCreate = false;
             Born = Placed = Unlink = 0;
             Parent = 0;
         }
@@ -175,7 +184,10 @@ internal sealed partial class DeferredDeletes
             if (usn > Terminal || parent == 0) return false;
             if (reason == (Link | Close))
                 return attributes is FileAttributes.Archive or FileAttributes.Normal;
-            if (reason is OldName or NewName || reason == (NewName | Close))
+            if (reason is OldName or NewName or CreatingOld or CreatingNew ||
+                reason == (NewName | Close) || reason == (CreatingNew | Close))
+                return attributes == FileAttributes.Archive;
+            if (reason is StreamChange or StreamExtend || reason == (StreamExtend | Close))
                 return attributes == FileAttributes.Archive;
             return RefsWrites.CouldContinue(reason, attributes);
         }
@@ -198,8 +210,9 @@ internal sealed partial class DeferredDeletes
             if (parent == 0 || parent != Parent || usn >= Terminal) return false;
             if (reason == (Link | Close))
             {
-                if (stage is not (Stage.Writing or Stage.Renamed) ||
-                    !writes.IsClosed || !writes.HasData || attributes != writes.Attributes)
+                if (attributes != writes.Attributes || (RenamedOnCreate ? !Renamed :
+                    stage is not (Stage.Writing or Stage.Renamed or Stage.ClosedFile) ||
+                    !writes.IsClosed || !writes.HasData))
                     return false;
                 RenamedBeforeUnlink = Renamed;
                 stage = Stage.Unlinked;
@@ -207,21 +220,55 @@ internal sealed partial class DeferredDeletes
                 return true;
             }
 
-            if (stage == Stage.Writing && reason != OldName)
+            // An empty file can receive a named stream before its data.
+            // Only the subsequent ordinary write supplies data evidence.
+            // Do not extend the write grammar for indexes or transfers.
+            if (reason == StreamChange || stage >= Stage.Stream)
+            {
+                if (attributes != FileAttributes.Archive) return false;
+                const uint extend = 2;
+                if (stage == Stage.Writing && reason == StreamChange && writes.EmptyCreation)
+                    stage = Stage.Stream;
+                else if (stage == Stage.Stream && reason == StreamExtend)
+                    stage = Stage.ExtendedStream;
+                else if (stage == Stage.ExtendedStream && reason == (StreamExtend | Close))
+                    stage = Stage.ClosedStream;
+                else if (stage == Stage.ClosedStream && reason == extend && writes.Accept(reason, attributes))
+                    stage = Stage.ExtendedFile;
+                else if (stage == Stage.ExtendedFile && reason == (extend | Close) && writes.Accept(reason, attributes))
+                    stage = Stage.ClosedFile;
+                else return false;
+            }
+            else if (stage == Stage.Writing && reason is not (OldName or CreatingOld))
             {
                 if (!writes.Accept(reason, attributes, special: true)) return false;
             }
             else
             {
-                // All three rename records must have the original parent.
-                // Only a single in-place rename after a direct write fits.
-                if (!writes.Direct || attributes != FileAttributes.Archive) return false;
-                if (stage == Stage.Writing && reason == OldName) stage = Stage.Old;
-                else if (stage == Stage.Old && reason == NewName) stage = Stage.New;
-                else if (stage == Stage.New && reason == (NewName | Close)) stage = Stage.Renamed;
+                // A rename before the creating handle closes retains both
+                // CREATE and EXTEND. Never turn this into a direct write.
+                if (stage == Stage.Writing && reason == CreatingOld && writes.CreatingWithData)
+                    RenamedOnCreate = true;
+                if (!RenamedOnCreate && !writes.Direct || attributes != FileAttributes.Archive)
+                    return false;
+                uint carried = RenamedOnCreate ? Creating : 0;
+                if (stage == Stage.Writing && reason == (carried | OldName)) stage = Stage.Old;
+                else if (stage == Stage.Old && reason == (carried | NewName)) stage = Stage.New;
+                else if (stage == Stage.New && reason == (carried | NewName | Close)) stage = Stage.Renamed;
                 else return false;
             }
             Placed = usn;
+            return true;
+        }
+
+        // A sibling has the same creation and rename but loses its only
+        // name directly. It cannot borrow a target's LINK or final close.
+        internal bool RecordSibling(long usn, UInt128 parent, uint reason, FileAttributes attributes)
+        {
+            if (parent != Parent || reason == (Link | Close)) return false;
+            if (reason != (Delete | Close)) return Record(usn, parent, reason, attributes);
+            if (!RenamedOnCreate || !Renamed || attributes != FileAttributes.Archive) return false;
+            stage = Stage.Deleted;
             return true;
         }
     }
@@ -239,6 +286,7 @@ internal sealed partial class DeferredDeletes
     internal bool MissingStart { get; private set; }
     internal bool CheckRemoved => removed != null;
     internal bool CheckMoves => movedDirectories != null;
+    internal bool ExteriorOnly { get; private set; }
     internal GapDetailCode? RejectDetail { get; private set; }
     internal HashSet<string>? ScopedParents { get; private set; }
     internal bool DirectOnly => files.Count != 0 && removed == null &&
@@ -300,7 +348,10 @@ internal sealed partial class DeferredDeletes
         parents.Clear();
         ScopedParents = null;
         MissingStart = false;
+        ExteriorOnly = false;
         removed = null;
+        renameCandidates = null;
+        missedCandidates = false;
         movedDirectories = null;
         verifiedMoves = false;
         RejectDetail = null;
@@ -538,6 +589,11 @@ internal sealed partial class DeferredDeletes
                 if (closing != null && closing.files.TryGetValue(child, out var terminal))
                     file.Terminal = terminal.Terminal;
                 if (ReadUInt32LittleEndian(page[60..]) != 0) return false;
+                // Streams and open-handle renames need a fresh replay
+                // through an actual terminal, never a prefix or live link.
+                if (((reason & StreamChange) != 0 || reason is CreatingOld or CreatingNew ||
+                    reason == (CreatingNew | Close)) &&
+                    (!collectRemoved || file.Terminal == long.MaxValue)) return false;
                 if (!file.Started && reason != Create)
                 {
                     MissingStart = file.CouldContinue(usn, parent, reason, attrs);
@@ -552,6 +608,11 @@ internal sealed partial class DeferredDeletes
                         RejectDetail = GapDetailCode.DeleteHistoryEmptyUnlink;
                     return false;
                 }
+                if (reason == StreamChange)
+                {
+                    if (CheckRemoved || CheckMoves) return false;
+                    ExteriorOnly = true;
+                }
                 if (file.Terminal == long.MaxValue)
                 {
                     file.PrefixBytes += size;
@@ -559,6 +620,9 @@ internal sealed partial class DeferredDeletes
                 }
                 parents.Add(file.Parent);
             }
+            else if (collectRemoved && reason == CreatingOld && attrs == FileAttributes.Archive &&
+                ReadUInt32LittleEndian(page[60..]) == 0)
+                RememberRename(child, parent);
             // A directory or one of its ancestors could have moved out
             // of the worktree. A boundary proof also covers older cached
             // children, so it needs moves before the first file's birth
@@ -572,7 +636,7 @@ internal sealed partial class DeferredDeletes
                 if (collectRemoved && knownParent && reason == (Delete | Close) &&
                     attrs == FileAttributes.Directory && parent != 0 && parent != child &&
                     ReadUInt32LittleEndian(page[60..]) == 0 &&
-                    (removed ??= []).TryAdd(child, new(parent)))
+                    !ExteriorOnly && (removed ??= []).TryAdd(child, new(parent)))
                     parents.Add(parent);
                 // A complete history can defer an unrelated directory
                 // rename until all live parents have been resolved. A
@@ -582,6 +646,7 @@ internal sealed partial class DeferredDeletes
                     parent != child && ReadUInt32LittleEndian(page[60..]) == 0 &&
                     (reason is OldName or NewName || reason == (NewName | Close)))
                 {
+                    if (ExteriorOnly) return false;
                     movedDirectories ??= [];
                     if (!JournalFence.ReadBudget.CanGrow((movedDirectories.Count + 1L) * 64))
                         return false;
@@ -609,7 +674,8 @@ internal sealed partial class DeferredDeletes
     {
         verifiedMoves = false;
         if (files.Count == 0 || removed != null ||
-            !files.Values.All(file => file.Complete) || !parents.All(resolve)) return false;
+            !files.Values.All(file => file.Complete && !file.RenamedOnCreate) ||
+            !parents.All(resolve)) return false;
         if (movedDirectories == null) return true;
         // Every parent needs its canonical path from OpenFileById.
         // A metadata proof alone cannot exclude an ancestor move.
@@ -676,6 +742,7 @@ internal sealed partial class DeferredDeletes
     internal bool KnownMetadata(FileIdentity parent, InitialUnlinks? initial,
         JournalFence.Watermark end, IndexUnlinks? observed = null, FileIdentity? current = null)
     {
+        if (ExteriorOnly) return false;
         bool found = false;
         foreach (var (id, file) in files)
         {
@@ -697,11 +764,11 @@ internal sealed unsafe partial class JournalFence
     // cursor can be newer than both creation and unlink. Reuse complete
     // history if available, otherwise widen a bounded journal read.
     private bool ConfirmDeletes(DeferredDeletes deletes, long start,
-        Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
+        Watermark end, byte[] buffer, ref ReadBudget budget, DeferredDeletes? pending,
         bool allowScoped, bool requireMoveHistory, bool largeRead, out bool probeRetry)
     {
         var read = new DeleteRead(deletes.Count, pending?.Count ?? 0, start, end);
-        bool verified = VerifyDeletes(deletes, start, end, buffer, budget,
+        bool verified = VerifyDeletes(deletes, start, end, buffer, ref budget,
             pending, allowScoped, requireMoveHistory, largeRead, read, out probeRetry);
         if (GapDetail == GapDetailCode.DeleteHistoryTimeLimit) read.Stage = "timeout";
         LastDeletes = read.Result;
@@ -711,13 +778,16 @@ internal sealed unsafe partial class JournalFence
     }
 
     private bool VerifyDeletes(DeferredDeletes deletes, long start,
-        Watermark end, byte[] buffer, ReadBudget budget, DeferredDeletes? pending,
+        Watermark end, byte[] buffer, ref ReadBudget drain, DeferredDeletes? pending,
         bool allowScoped, bool requireMoveHistory, bool largeRead, DeleteRead read, out bool probeRetry)
     {
         probeRetry = false;
         GapDetail = GapDetailCode.DeleteHistoryIncomplete;
         if (VolumeFormat != "ReFS") return false;
-        int maxHistory = budget.BeginHistory();
+        int maxHistory = drain.BeginHistory();
+        // Local functions capture this copy. Commit its new deadline
+        // only if the final read actually reaches an earlier page.
+        var budget = drain;
         var local = allowScoped ? deletes : null;
         List<(string Location, FileIdentity Id)>? batch = deletes.Count > 1 ? [] : null;
         bool witnessed = false;
@@ -743,7 +813,8 @@ internal sealed unsafe partial class JournalFence
         {
             if (i == distances.Length - 1)
             {
-                int estimate = budget.EstimateDeleteHistory(read.Bytes, began, deletes.First - end.First);
+                int estimate = budget.EstimateDeleteHistory(read.Bytes, began,
+                    deletes.First - end.First, end.Next - deletes.First);
                 if (estimate <= maxHistory) break;
                 distances[i] = maxHistory = estimate;
             }
@@ -751,6 +822,7 @@ internal sealed unsafe partial class JournalFence
             // Only retry a missing birth if the next read reaches farther.
             long first = deletes.ReplayStart(start, end, distances[i]);
             if (first == previous) continue;
+            if (i == distances.Length - 1) drain = budget;
             previous = first;
             read.Begin(first);
             read.Stage = "replay";
@@ -830,7 +902,7 @@ internal sealed unsafe partial class JournalFence
                 batch ??= [];
             }
             if (!deletes.Confirm(ConfirmParent, batch, deletes.CheckMoves ? Identify : null) ||
-                !CheckBatch(local)) return false;
+                !CheckBatch(deletes.ExteriorOnly ? null : local)) return false;
 
             // The name returned by OpenFileById must still be covered
             // by the history, including ancestor renames. Check records
@@ -866,6 +938,7 @@ internal sealed unsafe partial class JournalFence
         bool ConfirmParent(UInt128 id)
         {
             if (!InBudget()) return false;
+            if (deletes.ExteriorOnly) return ResolveDeleteParent(id, batch);
             if (witnessed)
             {
                 var directory = new FileIdentity(indexObservations!.Volume, id);

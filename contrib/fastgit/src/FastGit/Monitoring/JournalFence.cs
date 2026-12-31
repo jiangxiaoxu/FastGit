@@ -189,13 +189,14 @@ internal sealed unsafe partial class JournalFence : IDisposable
             MaxReadMs - LargeReadMs, Math.Max(
                 Math.Max(0, worktreeChanges - InlineParents) / 8,
                 Math.Min(journalBytes / PageSize, cleanEntries / 128)));
-        private readonly int parentMs = largeRead
+        private readonly int cleanMs = largeRead
             ? Math.Min(MaxReadMs - LargeReadMs, cleanEntries / 128) : 0;
         private bool planned;
         private int pages, limitMs;
 
         internal int Records;
         internal readonly int LimitMs => limitMs;
+        internal readonly bool ShortDeadline => limitMs == ProbeMs;
         internal readonly TimeSpan Elapsed => clock.GetElapsedTime(started);
         public readonly int ReplayPages => Math.Max(BasePages, pages);
         public readonly bool Extended => limitMs != 0;
@@ -225,7 +226,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
             if (planned) return;
             planned = true;
             const int perMs = 4;
-            if (limitMs < LargeReadMs || limitMs >= LargeReadMs + parentMs ||
+            if (limitMs < LargeReadMs || limitMs >= LargeReadMs + cleanMs ||
                 parents.Length / perMs <= limitMs - LargeReadMs) return;
             int lookups = 0;
             if (locations.OutsideCount == 0 && writes == null)
@@ -236,10 +237,10 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     if (i % InlineParents == 0 && Expired) return;
                     ref readonly var id = ref parents[i];
                     if (writes?.Matches(id) == true || locations.IsOutside(id, promote: false)) continue;
-                    if (++lookups >= parentMs * perMs) break;
+                    if (++lookups >= cleanMs * perMs) break;
                 }
             if (!Expired)
-                limitMs = Math.Max(limitMs, LargeReadMs + Math.Min(lookups / perMs, parentMs));
+                limitMs = Math.Max(limitMs, LargeReadMs + Math.Min(lookups / perMs, cleanMs));
         }
 
         // An imported tree may have one notification for hundreds of
@@ -266,19 +267,34 @@ internal sealed unsafe partial class JournalFence : IDisposable
             return limitMs >= LargeReadMs ? MaxHistoryBytes : MaxHistoryBytes / 2;
         }
 
-        // One last lookback can fit on a fast volume. Estimate it from
-        // the bytes actually returned so far and the same running clock,
-        // leaving the cost of the initial drain for parent/suffix checks.
-        internal readonly int EstimateDeleteHistory(long bytes, TimeSpan began, long available)
+        // Estimate one last replay only after the 16 MiB read missed a
+        // birth. Price the retained prefix and the tail from the first
+        // close at the observed rate. Keep the original start, clean-set
+        // ceiling and the cost of the initial drain for parent/suffix checks.
+        internal int EstimateDeleteHistory(long bytes, TimeSpan began, long available, long tail)
         {
             if (!largeRead || limitMs < LargeReadMs || available <= MaxHistoryBytes ||
                 bytes <= 0) return 0;
             var now = Elapsed;
             long spent = (now - began).Ticks;
-            long left = (TimeSpan.FromMilliseconds(limitMs) - now - began).Ticks;
-            if (spent <= 0 || left <= 0) return 0;
-            return (int)Math.Min(Math.Min(available, int.MaxValue - 1024 * 1024),
-                (double)bytes * left / spent);
+            if (spent <= 0 || now >= TimeSpan.FromMilliseconds(limitMs)) return 0;
+            long span = Math.Min(available, int.MaxValue - 1024 * 1024);
+            var reserved = now + began;
+            double rate = (double)bytes / spent;
+            double distance = rate * (TimeSpan.FromMilliseconds(limitMs) - reserved).Ticks;
+            if (distance < span + (double)tail && limitMs < LargeReadMs + cleanMs)
+            {
+                double replayMs = (span + (double)tail) / rate / TimeSpan.TicksPerMillisecond;
+                int deadline = (int)Math.Min(LargeReadMs + cleanMs,
+                    Math.Ceiling(Math.Max(LargeReadMs, reserved.TotalMilliseconds) + replayMs));
+                double prefix = rate * (TimeSpan.FromMilliseconds(deadline) - reserved).Ticks - tail;
+                if (prefix >= MaxHistoryBytes + 1)
+                {
+                    limitMs = deadline;
+                    distance = Math.Max(distance, prefix);
+                }
+            }
+            return (int)Math.Clamp(distance, 0, span);
         }
 
         // The deadline bounds ordinary growth. For larger arrays, leave
@@ -395,24 +411,28 @@ internal sealed unsafe partial class JournalFence : IDisposable
     // A cleanup can remove a directory and then its parent between
     // successive lookups. Follow at most two such races. Once an ID
     // closes, seeing it again in either role invalidates the proof.
-    internal sealed class DeletionRace(ParentId id)
+    internal sealed class DeletionRace(ParentId id, bool shortDeadline)
     {
         private (UInt128, bool) current = (id.Value, id.Extended);
         private (UInt128, bool)? previous;
         private bool closed, conflict;
+        private readonly bool allowLink = shortDeadline && !id.DeletedSubtree &&
+            TransientBlocker(id) == GapDetailCode.TransientMissingLinkClose;
 
         internal bool Complete => closed && !conflict;
+        internal UInt128 RequiredReplay { get; private set; }
 
         internal bool TryNext(ParentId next)
         {
-            if (!Complete || previous != null) return false;
+            if (!Complete || previous != null || RequiredReplay != 0) return false;
             previous = current;
             current = (next.Value, next.Extended);
             closed = false;
             return true;
         }
 
-        internal void Observe(ParentId parent, ParentId child, bool directoryDeleted)
+        internal void Observe(ParentId parent, ParentId child, bool directoryDeleted,
+            bool directoryLinkClosed)
         {
             var parentId = (parent.Value, parent.Extended);
             var childId = (child.Value, child.Extended);
@@ -422,6 +442,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
             else if (current == childId)
             {
                 if (directoryDeleted) closed = true;
+                else if (directoryLinkClosed && allowLink && previous == null)
+                {
+                    // This is a hint to replay, never a deletion. The ID
+                    // must still be in the batch and fail another open.
+                    RequiredReplay = child.Value;
+                    closed = true;
+                }
                 else conflict = true;
             }
         }
@@ -444,13 +471,19 @@ internal sealed unsafe partial class JournalFence : IDisposable
         // Only an explicit directory deletion can remove the failed ID
         // from this batch. A later successful open is not sufficient.
         public readonly bool CanResolve => race == null || race.Complete;
+        internal readonly UInt128 RequiredReplay => race?.RequiredReplay ?? 0;
+
+        internal readonly bool CanReplayLink(List<ParentId>? missing, int openError) =>
+            CanResolve && RequiredReplay != 0 && openError == 87 &&
+            missing is [var id] && id.Key == (RequiredReplay, true) &&
+            !id.DeletedSubtree && TransientBlocker(id) == null;
 
         public bool TryFollowDeletion(ParentId id, ref ReadBudget budget)
         {
-            if (FindId(Items, id, positions) < 0) return false;
-            if (race == null) race = new(id);
-            else if (!race.TryNext(id)) return false;
+            int index = FindId(Items, id, positions);
+            if (index < 0 || race != null && !race.TryNext(id)) return false;
             budget.Extend();
+            race ??= new(storage[index], budget.ShortDeadline);
             return true;
         }
 
@@ -749,7 +782,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 var resolution = budget.Elapsed;
                 budget.PlanParents(parents.Items, locations, writes);
                 int previousHits = progress.OutsideHits;
-                var result = Resolve(parents.Items, buffer, ref budget, ref progress, changed,
+                var result = Resolve(in parents, buffer, ref budget, ref progress, changed,
                     start, consumed, out int matchedWrites, out int transient,
                     out var ntfs,
                     out var uncertain, out var candidate, out var vanished,
@@ -759,17 +792,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 {
                     if (indexObservations?.Advance(start, consumed) == false)
                         indexObservations = null;
-                    var importBudget = budget;
                     if (deferred != null)
                     {
                         progress.Stage = ReadStage.History;
-                        // ConfirmDeletes receives a copy. Include its
-                        // deadline in this read's metrics only.
-                        if (VolumeFormat == "ReFS") budget.Extend(busy: true);
                         bool allowScoped = candidate == null && transient == 0 &&
                             (!files.UnsafeDirectory ||
                                 capture != null && (!LinksChanged || files.LinkParents != null));
-                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, budget, pending,
+                        if (!ConfirmDeletes(deferred, start.Next, consumed, buffer, ref budget, pending,
                             allowScoped, allowScoped && files.UnsafeDirectory && LinksChanged,
                             largeRead, out bool probeRetry))
                             return probeRetry && !largeRead ? DrainResult.Deferred : Lost(GapReason.MissingParent);
@@ -829,7 +858,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                     deleted = candidate;
                     edits = files;
                     directories.UnionWith(changed);
-                    capture?.Complete(this, importBudget, start, locations);
+                    capture?.Complete(this, budget, start, locations);
                     OutsideParentHits += progress.OutsideHits - previousHits;
                     MatchedWriteParents += matchedWrites;
                     TransientDirectories += transient;
@@ -878,7 +907,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
         }
     }
 
-    private DrainResult Resolve(ReadOnlySpan<ParentId> parents, byte[] buffer,
+    private DrainResult Resolve(scoped in ParentBatch parents, byte[] buffer,
         ref ReadBudget budget, ref ReadProgress progress, List<string> changed,
         Watermark start, Watermark end, out int matchedWrites, out int transient,
         out NtfsDeletes.Recovery ntfs,
@@ -898,9 +927,23 @@ internal sealed unsafe partial class JournalFence : IDisposable
         vanished = null;
         files = default;
         var path = MemoryMarshal.Cast<byte, char>(buffer.AsSpan(0, PageSize));
-        foreach (ParentId id in parents)
+        UInt128 required = parents.RequiredReplay;
+        if (required != 0 && deferred != null) return Unconfirmed();
+        foreach (ParentId id in parents.Items)
         {
             if (budget.Expired) return Lost(GapReason.TimeLimit);
+            if (required != 0 && id.Extended && id.Value == required)
+            {
+                // Never substitute a cached location or a watch match for
+                // the failed lookup. Reject a conflicting reopen now so
+                // that a later timeout cannot turn it into a deferred probe.
+                progress.Lookups++;
+                using var retry = OpenById(id.Value, true);
+                int error = retry.IsInvalid ? Marshal.GetLastPInvokeError() : 0;
+                (missing ??= []).Add(id);
+                if (!parents.CanReplayLink(missing, error)) return Unconfirmed();
+                continue;
+            }
             if (writes?.Matches(id) == true)
             {
                 // The watch covers this edit and ParsePage already
@@ -943,6 +986,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 }
                 if (error == invalidParameter)
                 {
+                    if (required != 0) return Unconfirmed();
                     GapDetail = TransientBlocker(id);
                     if (GapDetail == null)
                     {
@@ -1023,10 +1067,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
             }
             else files.DataWrite = files.RuleWrite = null;
         }
+        if (required != 0 && missing == null) return Unconfirmed();
         if (missing != null)
         {
             progress.Stage = ReadStage.History;
-            var scope = new TransientScope(ConfirmedGone);
+            var scope = required == 0 ? new TransientScope(ConfirmedGone) : null;
             if (!ConfirmTransientDirectories(missing, start, end, buffer, budget,
                 scope, out var failed))
             {
@@ -1034,13 +1079,13 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 return Lost(GapReason.ParentOpenFailed, 87);
             }
             transient = missing.Count;
-            if (scope.Parents.Count == 0) capture = null;
+            if (scope == null || scope.Parents.Count == 0) capture = null;
             else
             {
                 if (capture == null || deferred != null || !capture.PrepareTransients(scope, budget))
                 {
                     GapDetail = budget.Expired ? GapDetailCode.TransientTimeLimit :
-                        GapDetailCode.TransientMixedEdits;
+                        GapDetailCode.TransientCapture;
                     return Lost(GapReason.ParentOpenFailed, 87);
                 }
                 // The complete capture has no other LINK or directory
@@ -1049,7 +1094,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
                 LinksChanged = false;
                 files.LinkParents = null;
                 files.UnsafeDirectory = false;
-                files.UnmatchedTree = GapDetailCode.TransientMixedEdits;
+                files.UnmatchedTree = GapDetailCode.TransientBoundary;
             }
         }
         if (files.UnmatchedTree != null)
@@ -1070,6 +1115,9 @@ internal sealed unsafe partial class JournalFence : IDisposable
         if (budget.Expired) return Lost(GapReason.TimeLimit);
         if (unlinkTarget != 0) pendingNtfs = ntfs.Pending;
         return DrainResult.Complete;
+
+        static DrainResult Unconfirmed() => DrainResult.Lost(GapReason.ParentOpenFailed,
+            GapDetailCode.TransientDeletionUnconfirmed, 87);
     }
 
     private DeletedTree? ConfirmRootDeletion(ParentId id, ReadBudget budget)
@@ -1086,11 +1134,12 @@ internal sealed unsafe partial class JournalFence : IDisposable
     internal static GapDetailCode? TransientBlocker(ParentId id)
     {
         if (!id.Extended) return GapDetailCode.TransientUnsupportedId;
-        // Only spend a replay on an observed terminal directory event.
-        // Aggregate file counts cannot prove or disprove separate lifetimes.
-        if (!id.TransientEnd || id.LinkChanged || id.UnsafeDirectory)
-            return GapDetailCode.TransientMixedEdits;
-        return null;
+        // Report edits that veto replay even if a terminal event arrives
+        // later. Aggregate file counts cannot identify separate lifetimes.
+        if (id.DirectoryMove) return GapDetailCode.TransientDirectoryMove;
+        if (id.LinkChanged) return GapDetailCode.TransientLinkChange;
+        if (id.UnsafeDirectory) return GapDetailCode.TransientUnsafeDirectory;
+        return id.TransientEnd ? null : GapDetailCode.TransientMissingLinkClose;
     }
 
     private static Watermark? Query(SafeFileHandle volume)
@@ -1243,8 +1292,11 @@ internal sealed unsafe partial class JournalFence : IDisposable
             const uint closedDelete = 0x80000200;
             const FileAttributes special = FileAttributes.ReparsePoint | FileAttributes.Device;
             bool removed = reason == closedDelete && (attrs & special) == 0;
-            race?.Observe(id, child, directory && removed);
-            const uint dataWrite = 0x7, basic = 0x8000, hardLink = 0x10000;
+            const uint dataWrite = 0x7, basic = 0x8000, hardLink = 0x10000, close = 0x80000000;
+            bool directoryLinkClosed = reason == (hardLink | close) && attrs == FileAttributes.Directory;
+            race?.Observe(id, child, directory && removed,
+                directoryLinkClosed && extended && !invalid && id.Value != 0 &&
+                child.Value != 0 && child.Value != id.Value && ReadUInt32LittleEndian(data[60..]) == 0);
             // A link outside the worktree may share a tracked file.
             // Test before collapsing deleted parents or scoping paths.
             if (source != null && (reason & hardLink) != 0)
@@ -1326,7 +1378,6 @@ internal sealed unsafe partial class JournalFence : IDisposable
             // HARD_LINK_CHANGE, not the final FILE_DELETE | CLOSE.
             // A timestamp restored after writing a rule is still a rule
             // change. Never extend the ordinary data-only proof to it.
-            const uint close = 0x80000000;
             bool same = reason != 0 && current.SameFile(child.Value, attrs);
             bool pureWrite = same && (reason & ~(dataWrite | close)) == 0 &&
                 (first ? (reason & dataWrite) != 0 : current.DataWrite);
@@ -1355,7 +1406,7 @@ internal sealed unsafe partial class JournalFence : IDisposable
 
             // A folder can vanish after LINK | CLOSE without a directory
             // delete. This is only a hint to replay, never evidence by itself.
-            if (reason == (hardLink | close) && attrs == FileAttributes.Directory)
+            if (directoryLinkClosed)
             {
                 int ended = FindId(parents[..count], child, positions);
                 if (ended >= 0) parents[ended] = parents[ended] with { TransientEnd = true };

@@ -9,7 +9,7 @@ internal sealed unsafe partial class JournalFence
     // Never deliver replayed events to the active observers.
     private bool ConfirmTransientDirectories(IReadOnlyList<ParentId> candidates,
         Watermark start, Watermark end, byte[] buffer, ReadBudget budget,
-        TransientScope scope, out ParentId failed)
+        TransientScope? scope, out ParentId failed)
     {
         failed = candidates[0];
         GapDetail = GapDetailCode.TransientInputUnavailable;
@@ -32,7 +32,8 @@ internal sealed unsafe partial class JournalFence
             position => ReadPage(_volume, start.Journal, position,
                 buffer.AsSpan(0, PageSize), out int size)
                 ? buffer.AsMemory(0, size) : default,
-            CheckParent, moves => CheckTransientMoves(moves, anchors, root.Volume, budget),
+            CheckParent, scope == null ? null :
+                moves => CheckTransientMoves(moves, anchors, root.Volume, budget),
             () => Query(_volume), out failed, out var detail, scope);
         // The physical lookup can identify a protected parent or Git metadata.
         GapDetail ??= detail;

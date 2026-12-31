@@ -20,6 +20,18 @@ public sealed class RemovedParentTests
         new(Leaf, 0, 0x80000200)
     ];
 
+    private static Entry[] RenameOnCreate(UInt128 child, UInt128 parent) =>
+    [
+        new(child, parent, 0x100), new(child, parent, 0x102),
+        new(child, parent, 0x1102), new(child, parent, 0x2102), new(child, parent, 0x80002102)
+    ];
+
+    private static readonly UInt128 Sibling = Leaf + 1;
+    private static readonly Entry[] Renamed =
+        [.. Timestamped[..2], .. RenameOnCreate(Leaf, Parent), .. Timestamped[6..]];
+    private static readonly Entry[] NamedSibling =
+        [.. RenameOnCreate(Sibling, Parent), new(Sibling, Parent, 0x80000200)];
+
     private static byte[] Page(int start, ReadOnlySpan<Entry> records)
     {
         byte[] buffer = new byte[8 + records.Length * Size];
@@ -183,7 +195,8 @@ public sealed class RemovedParentTests
     {
         foreach (Entry[] records in new Entry[][]
         {
-            Timestamped,
+            Timestamped, Renamed,
+            [.. Renamed[..2], .. NamedSibling, .. Renamed[2..]],
             [.. Timestamped[..4], new(Leaf, Parent, 0x103), new(Leaf, Parent, 0x80000103),
                 .. Timestamped[6..]],
             [.. Timestamped[..4], new(Leaf, Parent, 0x80000102), .. Timestamped[6..]],
@@ -204,6 +217,59 @@ public sealed class RemovedParentTests
                 Entry[] Replace(Entry e) => [.. records[..i], e, .. records[(i + 1)..]];
             }
         }
+    }
+
+    [Fact]
+    public void RenamingOnCreateCannotProveALiveParentOrSeedAPrefix()
+    {
+        Entry[] file = [.. RenameOnCreate(Leaf, Parent), Timestamped[6], Timestamped[8]];
+        int terminal = (file.Length - 1) * Size;
+        Assert.Null(new DeferredDeletes.Prefix().Remember(Page(0, file[..^1]),
+            0, terminal, false, true, null));
+        var closes = new DeferredDeletes();
+        Assert.True(closes.Add(Leaf, terminal));
+        long at = 0;
+        Assert.False(closes.Replay(Page(0, file), ref at, file.Length * Size,
+            collectRemoved: true) && closes.Confirm(_ => true));
+        Assert.False(closes.DirectOnly);
+        Assert.False(closes.TryScope(@"E:\Repo", @"E:\Repo\Code", 1));
+        Assert.Null(closes.IndexReplacement(Parent));
+    }
+
+    [Fact]
+    public void EveryRenameOnCreateNeedsItsOwnRemovedParentAndMatchingBatch()
+    {
+        UInt128 folder = Sibling + 1, child = folder + 1;
+        Entry[] second = [.. RenameOnCreate(child, folder), new(child, folder, 0x80010000),
+            new(child, 0, 0x80000200)];
+        Entry[] nested = [new(folder, Parent, 0x100, 0x10), new(folder, Parent, 0x80000100, 0x10),
+            .. second, new(folder, Parent, 0x80000200, 0x10)];
+        Assert.True(Accepts([.. Renamed[..2], .. nested, .. Renamed[2..]]));
+        Assert.False(Accepts([.. Renamed, .. second], outside: _ => true));
+        Assert.False(Accepts([.. Renamed[..2], .. nested, .. Timestamped[2..]]));
+        Assert.False(Accepts([.. Timestamped[..2], .. NamedSibling, .. Timestamped[2..]]));
+
+        // Sharing a disappearing ancestor is insufficient for a named sibling.
+        Assert.True(Accepts([.. Renamed[..2], .. nested, Renamed[^2]]));
+        Assert.False(Accepts([.. Renamed[..2], .. NamedSibling, .. nested, Renamed[^2]]));
+        Assert.True(Accepts([new(7, 8, 0x1102), .. Timestamped]));
+    }
+
+    [Fact]
+    public void RenameIdentitiesMustBeExclusiveFromLookbackThroughSuffix()
+    {
+        Entry[] rows = [.. Renamed[..2], .. NamedSibling, .. Renamed[2..]];
+        Assert.False(Accepts(rows, outside: _ => false));
+        foreach (var id in new[] { Outer, Parent, Leaf, Sibling })
+            Assert.False(Accepts(rows, anchors: [id]));
+        foreach (var id in new[] { Leaf, Sibling })
+        foreach (var conflict in new Entry[] { new(id, 8, 1), new(7, id, 1) })
+        {
+            Assert.False(Accepts([conflict, .. rows], start: rows.Length));
+            Assert.False(Accepts(rows, suffix: [conflict]));
+        }
+        Assert.False(Accepts([.. Renamed[..2], .. NamedSibling[..^1],
+            new(Sibling, Parent, 0x80010000), NamedSibling[^1], .. Renamed[2..]]));
     }
 
     [Fact]

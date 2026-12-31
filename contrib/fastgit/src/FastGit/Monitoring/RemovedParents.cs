@@ -6,12 +6,31 @@ internal sealed partial class DeferredDeletes
     {
         internal UInt128 Parent = parent;
         internal int Step;
+        internal bool HasRenamedFile;
     }
 
     // During the file replay, every removed parent adds its own parent
     // to the search. Directory deletions proceed from the leaves up, so
     // one pass discovers every edge, even across pages and shared paths.
     private Dictionary<UInt128, DirectoryHistory>? removed;
+
+    // A sibling can be renamed before the first target in that directory.
+    // Discover IDs on the first pass so the second can catch earlier uses.
+    private Dictionary<UInt128, History>? renameCandidates;
+    private bool missedCandidates;
+
+    private void RememberRename(UInt128 child, UInt128 parent)
+    {
+        if (missedCandidates || child == 0 || parent == 0 || child == parent) return;
+        renameCandidates ??= [];
+        if (!JournalFence.ReadBudget.CanGrow((renameCandidates.Count + 1L) * 256))
+        {
+            renameCandidates = null;
+            missedCandidates = true;
+            return;
+        }
+        renameCandidates.TryAdd(child, new(long.MaxValue) { Parent = parent });
+    }
 
     // Check all lifetimes in a second pass, with the complete forest in
     // hand. A file may have a surviving parent of its own, or share one
@@ -28,6 +47,28 @@ internal sealed partial class DeferredDeletes
             files.Values.Any(file => !file.Complete) || anchors.Overlaps(files.Keys) ||
             anchors.Overlaps(parents)) return false;
 
+        Dictionary<UInt128, History>? siblings = null;
+        if (files.Values.Any(file => file.RenamedOnCreate))
+        {
+            if (missedCandidates) return false;
+            foreach (var file in files.Values)
+            {
+                if (!file.RenamedOnCreate || !directories.TryGetValue(file.Parent, out var direct))
+                    return false;
+                direct.HasRenamedFile = true;
+            }
+            if (renameCandidates != null)
+            {
+                siblings = renameCandidates;
+                foreach (var (id, sibling) in siblings)
+                {
+                    if (!directories.TryGetValue(sibling.Parent, out var direct) || !direct.HasRenamedFile)
+                        siblings.Remove(id);
+                    else if (parents.Contains(id) || anchors.Contains(id)) return false;
+                }
+            }
+        }
+
         parents.ExceptWith(directories.Keys);
         if (parents.Count == 0) return false;
         foreach (var id in parents) directories.Add(id, new(0));
@@ -36,6 +77,7 @@ internal sealed partial class DeferredDeletes
         var reader = new JournalFence.HistoryReader(budget, read);
         long position = first;
         if (!Replay(end.Next, out timedOut)) return false;
+        if (siblings != null && siblings.Values.Any(file => !file.Complete)) return false;
         foreach (var (id, directory) in directories)
             if (directory.Step != (parents.Contains(id) ? 2 : 3)) return false;
         if (!InTime(out timedOut) || !outside(parents)) return false;
@@ -73,6 +115,16 @@ internal sealed partial class DeferredDeletes
             bool folder = (attributes & FileAttributes.Directory) != 0;
             bool file = files.ContainsKey(child);
             if (file && suffix || files.ContainsKey(parent)) return false;
+            if (siblings != null)
+            {
+                if (siblings.ContainsKey(parent)) return false;
+                if (siblings.TryGetValue(child, out var sibling))
+                {
+                    if (suffix || source != 0 || !sibling.RecordSibling(usn, parent, reason, attributes))
+                        return false;
+                    file = true;
+                }
+            }
             if (directories.TryGetValue(parent, out var directory))
             {
                 // An exterior survivor may predate the read. Once used as

@@ -535,6 +535,9 @@ internal sealed class ActivityEntry(string kind, string command,
         "incomplete deletion" or "unmatched deletion" or "unverified ignored root" or
         "relist unavailable" or "NTFS unlink unavailable" or
         "transient unsupported ID" or "transient mixed edits" or
+        "transient missing link close" or "transient link change" or
+        "transient directory move" or "transient unsafe directory" or
+        "transient capture" or "transient boundary" or
         "transient directory limit" or "transient deletion unconfirmed" or
         "transient input unavailable" or "transient history mismatch" or
         "transient history window" or "transient time limit" or

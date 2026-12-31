@@ -41,6 +41,17 @@ public sealed class DeferredDeletesTests
         .. History[^2..]
     ];
 
+    private static readonly Entry[] NamedStream =
+    [
+        .. Reopened[..2],
+        new(Child, Parent, 0x200000),
+        new(Child, Parent, 0x200020),
+        new(Child, Parent, 0x80200020),
+        new(Child, Parent, 2),
+        new(Child, Parent, 0x80000002),
+        .. History[^2..]
+    ];
+
     private static readonly Entry[] Copied =
     [
         .. History[..2],
@@ -288,14 +299,104 @@ public sealed class DeferredDeletesTests
         var probe = new JournalFence.ReadBudget(clock);
         Assert.Equal(MaxHistory, budget.BeginHistory());
         probe.BeginHistory();
-        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, long.MaxValue));
+        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, long.MaxValue, 0));
         clock.Now = 10;
         const int retained = 2 * MaxHistory;
-        Assert.Equal(retained, budget.EstimateDeleteHistory(MaxHistory, default, retained));
-        Assert.Equal(0, probe.EstimateDeleteHistory(MaxHistory, default, retained));
-        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, MaxHistory));
+        Assert.Equal(retained, budget.EstimateDeleteHistory(MaxHistory, default, retained, Size));
+        Assert.Equal(0, probe.EstimateDeleteHistory(MaxHistory, default, retained, Size));
+        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, MaxHistory, Size));
         clock.Now = budget.LimitMs;
-        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, retained));
+        Assert.Equal(0, budget.EstimateDeleteHistory(MaxHistory, default, retained, Size));
+    }
+
+    [Theory]
+    [InlineData(0, 40, 8)]
+    [InlineData(29 * 128 - 1, 40, 8)]
+    [InlineData(29 * 128, 69, 33)]
+    [InlineData(521952, 104, 60)]
+    public void FinalReplayPricesTheRetainedPrefixAndTailWithinTheCleanSet(
+        int clean, int deadline, int halfMiB)
+    {
+        const int mib = 1024 * 1024;
+        var clock = new Clock();
+        var budget = new JournalFence.ReadBudget(clock, largeRead: true, cleanEntries: clean);
+        Assert.Equal(MaxHistory, budget.BeginHistory());
+        // 4 ms for the active drain, then 12 MiB in 24 ms. At 68 ms
+        // the remaining 18 MiB would just repeat the previous 16 MiB
+        // prefix and the 2 MiB tail, so keep the original deadline.
+        clock.Now = 28;
+        var began = TimeSpan.FromMilliseconds(4);
+        int distance = budget.EstimateDeleteHistory(12 * mib, began, 30 * mib, 2 * mib);
+        Assert.Equal(halfMiB * (mib / 2), distance);
+        Assert.Equal(deadline, budget.LimitMs);
+        clock.Now = deadline;
+        Assert.True(budget.Expired);
+        Assert.Equal(0, budget.EstimateDeleteHistory(12 * mib, began, 30 * mib, 2 * mib));
+    }
+
+    [Fact]
+    public void ADelayedCloseCannotRenewARaceOrOutrunTheForegroundCeiling()
+    {
+        var clock = new Clock();
+        var race = new JournalFence.ReadBudget(clock, largeRead: true, cleanEntries: int.MaxValue);
+        var busy = race;
+        race.Extend();
+        race.BeginHistory();
+        busy.BeginHistory();
+        clock.Now = 10;
+        Assert.Equal(0, race.EstimateDeleteHistory(MaxHistory, default, long.MaxValue, 0));
+        Assert.Equal(12, race.LimitMs);
+        Assert.Equal(99 * MaxHistory, busy.EstimateDeleteHistory(MaxHistory, default, long.MaxValue, 0));
+        Assert.Equal(1000, busy.LimitMs);
+        clock.Now = 1000;
+        Assert.True(busy.Expired);
+    }
+
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("no-create")]
+    [InlineData("moved")]
+    [InlineData("suffix")]
+    public void ALongerReplayStillChecksEveryClosingIdAndItsParent(string variant)
+    {
+        const int far = 300000; // 24 MB between creation and the first of three final closes.
+        var end = Mark(far + 3);
+        var deletes = new DeferredDeletes();
+        Entry[] prefix = [], closes = [];
+        for (uint i = 0; i < 3; i++)
+        {
+            UInt128 offset = (UInt128)i << 64;
+            Assert.True(deletes.Add(Child + offset, Usn(far + (int)i)));
+            int from = i == 1 && variant == "no-create" ? 1 : 0;
+            prefix = [.. prefix, .. Direct[from..^1].Select(
+                row => row with { Child = Child + offset, Parent = Parent + offset })];
+            closes = [.. closes, Direct[^1] with { Child = Child + offset }];
+        }
+        UInt128 second = (UInt128)1 << 64;
+        if (variant == "moved")
+            prefix = [.. prefix, new(Parent + second, 9, 0x1000, Attributes: 0x10)];
+        long start = Usn(far);
+        long at = deletes.ReplayStart(start, end, MaxHistory);
+        Assert.False(deletes.Replay(Page(far, closes), ref at, end.Next, collectRemoved: true));
+        Assert.True(deletes.MissingStart);
+        deletes.Rewind();
+        var clock = new Clock();
+        var budget = new JournalFence.ReadBudget(clock, largeRead: true, cleanEntries: 521952);
+        budget.BeginHistory();
+        clock.Now = 27;
+        int window = budget.EstimateDeleteHistory(13851440, default, start - end.First, end.Next - start);
+        at = deletes.ReplayStart(start, end, window);
+        Assert.Equal(end.First, at);
+        Assert.True(DeferredDeletes.WithinHistory(at, start, end.Next, window));
+        bool verified = deletes.Replay(Page(0, prefix), ref at, end.Next, collectRemoved: true) &&
+            deletes.Replay(Page(far, closes), ref at, end.Next, collectRemoved: true) &&
+            deletes.Confirm(_ => true) &&
+            (variant != "suffix" || deletes.Replay(Page(far + 3, new Entry(Child + second, Parent, 1)),
+                ref at, end.Next + Size));
+        Assert.Equal(variant == "complete", verified);
+        Assert.Equal(variant == "no-create", deletes.MissingStart);
+        Assert.Equal(variant == "moved" ? DeleteHistoryParentChanged : (GapDetailCode?)null,
+            deletes.RejectDetail);
     }
 
     [Fact]
@@ -1236,12 +1337,12 @@ public sealed class DeferredDeletesTests
         int? end = null) => ConfirmPage(Page(0, records),
         terminal ?? records.Length - 1, end ?? records.Length);
 
-    private static bool ConfirmPage(byte[] page, int terminal, int end)
+    private static bool ConfirmPage(byte[] page, int terminal, int end, bool collectRemoved = false)
     {
         var deletes = new DeferredDeletes();
         Assert.True(deletes.Add(Child, Usn(terminal)));
         long position = Usn(0);
-        return deletes.Replay(page, ref position, Usn(end)) &&
+        return deletes.Replay(page, ref position, Usn(end), collectRemoved: collectRemoved) &&
             deletes.Confirm(_ => true);
     }
 
@@ -1304,8 +1405,119 @@ public sealed class DeferredDeletesTests
             }
     }
 
-    private static void RejectChanges(Entry[] records)
+    [Fact]
+    public void NamedStreamNeedsAnExactEmptyCreationAndSeparateDataWrite()
     {
+        var rows = NamedStream;
+        Assert.True(Full(rows));
+        RejectChanges(rows, collectRemoved: true);
+        Assert.True(Full([.. rows[..2], .. rows[5..]])); // Ordinary reopen.
+        Assert.False(Full([.. rows[..5], .. rows[^2..]]));
+        Assert.False(Full([.. rows[..5], .. Reopened[2..]]));
+        Assert.False(Full([.. Direct[..3], .. rows[2..]]));
+        Assert.False(Full([.. rows[..2], new(Child, Parent, 0x8000),
+            new(Child, Parent, 0x80008000), .. rows[2..]]));
+        Assert.False(Full([.. rows[..5], .. rows[2..]]));
+        Assert.False(Full([.. rows[..7], .. rows[5..]]));
+        Assert.False(Full([.. rows[..7], .. History[3..]]));
+        Assert.False(Accepts(rows));
+        Assert.Null(RememberPrefix(rows[..^1]));
+        var pending = new DeferredDeletes();
+        Assert.True(pending.Add(Child, long.MaxValue));
+        long at = Usn(0);
+        Assert.False(pending.Replay(Page(0, rows[..^1]), ref at, Usn(8), collectRemoved: true));
+
+        static bool Full(Entry[] records) =>
+            ConfirmPage(Page(0, records), records.Length - 1, records.Length, collectRemoved: true);
+    }
+
+    [Fact]
+    public void NamedStreamExcludesMovesAndRemovedParentsOnEitherSideOfTheStream()
+    {
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(9)));
+        foreach (var change in new Entry[] { new(7, 8, 0x1000, Attributes: 0x10),
+            new(Parent, 7, 0x80000200, Attributes: 0x10) })
+            foreach (int i in new[] { 2, 8 })
+            {
+                close.Rewind();
+                long at = Usn(0);
+                var page = Page(0, [.. NamedStream[..i], change, .. NamedStream[i..]]);
+                Assert.False(close.Replay(page, ref at, Usn(10), collectRemoved: true));
+            }
+    }
+
+    [Fact]
+    public void NamedStreamCanWidenAcrossPagesButCannotCoverASuffixChange()
+    {
+        var close = new DeferredDeletes();
+        Assert.True(close.Add(Child, Usn(8)));
+        for (int i = 2; i <= 4; i++)
+        {
+            close.Rewind();
+            long start = Usn(i);
+            Assert.False(close.Replay(Page(i, NamedStream[i]), ref start, Usn(9), collectRemoved: true));
+            Assert.True(close.MissingStart);
+        }
+        var stream = NamedStream[2];
+        foreach (var invalid in new[] { stream with { Source = 1 }, stream with { Parent = 0 },
+            stream with { Attributes = 0x80 }, stream with { Reason = 0x80200000 } })
+        {
+            close.Rewind();
+            long start = Usn(2);
+            Assert.False(close.Replay(Page(2, invalid), ref start, Usn(9), collectRemoved: true));
+            Assert.False(close.MissingStart);
+        }
+        foreach (var change in new Entry[] { History[0], new(8, Child, 1),
+            new(Parent, 7, 0x80000200, Attributes: 0x10), new(7, 8, 0x1000, Attributes: 0x10) })
+        {
+            close.Rewind();
+            long at = Usn(0);
+            for (int i = 0; i < NamedStream.Length; i++)
+                Assert.True(close.Replay(Page(i, NamedStream[i]), ref at, Usn(9), collectRemoved: true));
+            Assert.True(close.Confirm(id => id == Parent));
+            Assert.False(close.Replay(Page(9, change), ref at, Usn(10)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NamedStreamRequiresEveryParentInTheGroupToBeExterior(bool sameParent)
+    {
+        UInt128 other = Child + ((UInt128)1 << 64);
+        var directory = sameParent ? GitDir : CommonDir;
+        var second = Direct[..^1].Select(e => e with { Child = other, Parent = directory.Id });
+        Entry[] births = [.. NamedStream[..^1], .. second];
+        var initial = Assert.IsType<InitialUnlinks>(Capture(births, common: CommonDir));
+        var close = new DeferredDeletes();
+        int terminal = births.Length;
+        Assert.True(close.Add(Child, Usn(terminal)));
+        Assert.True(close.Add(other, Usn(terminal + 1)));
+        var end = Mark(terminal + 2);
+        long at = Usn(0);
+        Assert.True(close.Replay(Page(0, births), ref at, end.Next, collectRemoved: true));
+        Assert.True(close.Replay(Page(terminal, History[^1], History[^1] with { Child = other }),
+            ref at, end.Next, collectRemoved: true));
+        Assert.False(close.Confirm(id => id != Parent));
+        Assert.False(close.Confirm(id => id != directory.Id));
+        HashSet<UInt128> parents = [Parent, directory.Id];
+        Assert.True(close.Confirm(parents.Remove));
+        Assert.Empty(parents);
+        Assert.True(close.ExteriorOnly);
+        Assert.False(close.DirectOnly);
+        Assert.False(close.TryScope(@"E:\Repo", @"E:\Repo\Code", sameParent ? 1 : 2));
+        Assert.False(close.KnownMetadata(GitDir, initial, end));
+        Assert.False(close.KnownMetadata(directory, initial, end));
+        close.Rewind();
+        Assert.False(close.ExteriorOnly);
+    }
+
+    private static void RejectChanges(Entry[] records, bool collectRemoved = false)
+    {
+        bool Accepts(Entry[] rows) =>
+            ConfirmPage(Page(0, rows), rows.Length - 1, rows.Length, collectRemoved);
+
         Assert.False(Accepts([records[0] with { Parent = 0 }, .. records[1..]]));
         for (int i = 0; i < records.Length; i++)
         {

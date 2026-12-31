@@ -40,21 +40,39 @@ public sealed partial class JournalFenceTests
         Append(3, 2, 0x80000200);
         Append(4, 2, 0x80000200);
         Assert.True(parents[0].Ambiguous);
-        Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(parents[0]));
+        Assert.Equal(GapDetailCode.TransientMissingLinkClose, TransientBlocker(parents[0]));
         Append(2, 1, 0x80010000);
-        Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(parents[0]));
+        Assert.Equal(GapDetailCode.TransientMissingLinkClose, TransientBlocker(parents[0]));
         Append(2, 1, 0x80010000, directory: true);
         var id = parents[0];
         Assert.Null(TransientBlocker(id));
         // A folded child still needs a complete independent replay.
         Assert.Null(TransientBlocker(id with { DeletedSubtree = true }));
         Assert.Equal(GapDetailCode.TransientUnsupportedId, TransientBlocker(id with { Extended = false }));
-        foreach (var mixed in new[]
-        {
-            id with { LinkChanged = true }, id with { DeletedSubtree = true, TransientEnd = false },
-            id with { UnsafeDirectory = true }
-        })
-            Assert.Equal(GapDetailCode.TransientMixedEdits, TransientBlocker(mixed));
+        Assert.Equal(GapDetailCode.TransientMissingLinkClose,
+            TransientBlocker(id with { DeletedSubtree = true, TransientEnd = false }));
+    }
+
+    [Theory]
+    [InlineData(0x10000u, false, "transient link change")]
+    [InlineData(0x80010000u, true, "transient link change")]
+    [InlineData(0x1000u, true, "transient directory move")]
+    [InlineData(0x80002000u, true, "transient directory move")]
+    [InlineData(0x800u, true, "transient unsafe directory")]
+    [InlineData(0x100000u, true, "transient unsafe directory")]
+    public void TransientBlockersPersistAcrossADirectoryLinkClose(
+        uint reason, bool directory, string expected)
+    {
+        ParentId[] parents = new ParentId[2];
+        int count = 0;
+        long position = 100;
+        Assert.True(ParsePage(ChildPage(position, 3, 3, 2, reason, directory),
+            ref position, parents, ref count, out _));
+        Assert.Equal(expected, TransientBlocker(parents[0])?.Text());
+        Assert.True(ParsePage(ChildPage(position, 3, 2, 1, 0x80010000, true),
+            ref position, parents, ref count, out _));
+        Assert.True(parents[0].TransientEnd);
+        Assert.Equal(expected, TransientBlocker(parents[0])?.Text());
     }
 
     [Fact]
@@ -721,6 +739,98 @@ public sealed partial class JournalFenceTests
                 }
                 Assert.True(batch.Append(conflict, ref position, ref budget,
                     out _));
+                Assert.False(batch.CanResolve);
+            }
+            finally { batch.Dispose(); }
+        }
+    }
+
+    [Fact]
+    public void OnlyAPreciseFirstDirectoryLinkCloseCanRequireReplay()
+    {
+        Assert.True(Eligible());
+        Assert.False(Eligible(version: 2));
+        Assert.False(Eligible(minor: 1));
+        Assert.False(Eligible(source: 1));
+        Assert.False(Eligible(attributes: 0x20));
+        Assert.False(Eligible(attributes: 0x410));
+        Assert.False(Eligible(reason: 0x10000));
+        Assert.False(Eligible(otherId: true));
+        Assert.False(Eligible(second: true));
+        Assert.False(Eligible(busy: true));
+        Assert.False(Eligible(unsafeEdit: true));
+        Assert.False(Eligible(folded: true));
+        Assert.False(Eligible(expired: true));
+
+        static bool Eligible(ushort version = 3, ushort minor = 0, uint source = 0,
+            uint attributes = 0x10, uint reason = 0x80010000, bool otherId = false,
+            bool second = false, bool busy = false, bool unsafeEdit = false,
+            bool folded = false, bool expired = false)
+        {
+            var batch = new ParentBatch(stackalloc ParentId[3]);
+            var clock = new TestClock();
+            var budget = new ReadBudget(clock, largeRead: true);
+            try
+            {
+                long position = 100;
+                var first = ChildPage(position, version, 9, 7, unsafeEdit ? 0x10000u : 0x80000200u, false);
+                Assert.True(batch.Append(first, ref position, ref budget, out _));
+                if (second || folded)
+                {
+                    if (second) Assert.True(batch.TryFollowDeletion(batch.Items[0], ref budget));
+                    Assert.True(batch.Append(DeletePage(position, version, 7, 8), ref position, ref budget, out _));
+                }
+                if (busy) budget.Extend(busy: true);
+                Assert.True(batch.TryFollowDeletion(batch.Items[0], ref budget));
+                UInt128 child = batch.Items[0].Value;
+                if (otherId) child += (UInt128)1 << 96;
+                byte[] tail = ChildPage(position, version, child, 10, reason, true);
+                var data = tail.AsSpan(8);
+                WriteUInt16LittleEndian(data[6..], minor);
+                WriteUInt32LittleEndian(data[(version == 3 ? 60 : 44)..], source);
+                WriteUInt32LittleEndian(data[(version == 3 ? 68 : 52)..], attributes);
+                if (expired) clock.Milliseconds = 12;
+                bool parsed = batch.Append(tail, ref position, ref budget, out var error);
+                if (expired) Assert.Equal(PageError.TimeLimit, error);
+                else Assert.True(parsed);
+                return parsed && batch.CanResolve && batch.RequiredReplay != 0;
+            }
+            finally { batch.Dispose(); }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AFailedParentCannotReappearAfterTheLinkClose(bool samePage)
+    {
+        foreach (var conflict in new[]
+        {
+            ChildPage(300, 3, 7, 8, 0x100, true),
+            ChildPage(300, 3, 9, 7, 1, false),
+            DeletePage(300, 3, 7, 8)
+        })
+        {
+            var batch = new ParentBatch(new ParentId[2]);
+            var budget = new ReadBudget(new TestClock());
+            try
+            {
+                long position = 100;
+                Assert.True(batch.Append(ChildPage(position, 3, 9, 7, 0x80000200, false),
+                    ref position, ref budget, out _));
+                Assert.True(batch.TryFollowDeletion(batch.Items[0], ref budget));
+                var close = ChildPage(position, 3, 7, 8, 0x80010000, true);
+                if (samePage)
+                {
+                    WriteInt64LittleEndian(close, 400);
+                    Assert.True(batch.Append([.. close, .. conflict.AsSpan(8)], ref position, ref budget, out _));
+                }
+                else
+                {
+                    Assert.True(batch.Append(close, ref position, ref budget, out _));
+                    Assert.True(batch.CanResolve);
+                    Assert.True(batch.Append(conflict, ref position, ref budget, out _));
+                }
                 Assert.False(batch.CanResolve);
             }
             finally { batch.Dispose(); }

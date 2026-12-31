@@ -454,8 +454,16 @@ try {
 {"version":"0.5.36","kind":"invalidate","command":"watch","gapDetail":"journal overrun","deleteStage":"memory","usnStart":0,"usnFirst":3,"usnEnd":8,"usnCursorAgeMs":25,"queuedWorktreePaths":2,"queuedIndexPaths":1}
 {"version":"0.5.36","kind":"gap","command":"watch","gapDetail":"Journal overrun","usnStart":0,"usnFirst":3,"usnEnd":8}
 '@ | Set-Content -LiteralPath $raw
+	$transient = 'transient mixed edits','transient missing link close','transient link change',
+		'transient directory move','transient unsafe directory','transient capture','transient boundary'
+	$transient | ForEach-Object {
+		@{ version = '0.5.43'; kind = 'gap'; command = 'watch'; gapDetail = $_; usnCursorAgeMs = 0 } | ConvertTo-Json -Compress
+	} | Add-Content -LiteralPath $raw
 	$json = & $measure -Path $raw
-	$old, $g = ($json | ConvertFrom-Json).groups
+	$old, $g, $recent = ($json | ConvertFrom-Json).groups
+	if (Compare-Object $transient $recent.monitoring.gapDetail -CaseSensitive) {
+		throw 'Missing or unrecognized transient directory details.'
+	}
 	$overrun = $g.monitoring | Where-Object gapDetail -EQ 'journal overrun'
 	$other = $g.monitoring | Where-Object gapDetail -NE 'journal overrun'
 	$mixed = $other | Where-Object gapDetail -EQ 'mixed sibling'
