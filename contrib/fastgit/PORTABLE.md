@@ -140,7 +140,7 @@ target release. Adjust the version and compare the checksum with the
 one on that release before continuing.
 
 ```powershell
-$setup = (Resolve-Path '.\FastGit-0.5.42-Git-2.56.1.2-64-bit.exe').Path
+$setup = (Resolve-Path '.\FastGit-0.5.43-Git-2.56.1.2-64-bit.exe').Path
 Get-FileHash -LiteralPath $setup -Algorithm SHA256
 ```
 
