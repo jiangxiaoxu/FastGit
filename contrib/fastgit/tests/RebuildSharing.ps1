@@ -87,7 +87,7 @@ function Read-Tree([string]$Step, [string[]]$Command, [switch]$LiteralSubset) {
 		if (!$line.Contains('"fastgit"')) { continue }
 		$event = $line | ConvertFrom-Json
 		if ($event.sid -cne $sid -or $event.event -cne 'data' -or $event.category -cne 'fastgit' -or
-			$event.key -cnotmatch '^(rebuild_partial|tracked/(armed|hits|late_hits|checked|supplement|fscache|by_name|by_parent))$') { continue }
+			$event.key -cnotmatch '^(rebuild_partial|tracked/(armed|hits|late_hits|checked|supplement|fscache|workers|reverse_workers|by_name|by_parent))$') { continue }
 		if ($fields.ContainsKey($event.key) -or [long]$event.value -lt 0) { throw "Invalid reader data for $Step. $line" }
 		$fields[$event.key] = [long]$event.value
 	}
@@ -99,6 +99,8 @@ function Read-Tree([string]$Step, [string[]]$Command, [switch]$LiteralSubset) {
 		Checked = $fields['tracked/checked']
 		Supplement = $fields['tracked/supplement']
 		FSCache = $fields['tracked/fscache']
+		Workers = $fields['tracked/workers']
+		ReverseWorkers = $fields['tracked/reverse_workers']
 		ByName = $fields['tracked/by_name']
 		ByParent = $fields['tracked/by_parent']
 		Output = [Text.Encoding]::UTF8.GetString($actual.Stdout)
@@ -118,37 +120,46 @@ function Test-Readers {
 	[File]::SetLastWriteTimeUtc($file, $old)
 	$scoped = Read-Tree scoped ($diff + 'tree')
 	if ($scoped.Partial -ne 1 -or $scoped.Hits -lt 1 -or $scoped.Checked -lt 2 -or
-		$scoped.Hits + $scoped.Checked -ne $count -or $null -ne $scoped.Supplement -or $scoped.Output) {
+		$scoped.Hits + $scoped.Checked -ne $present -or $null -ne $scoped.Supplement -or $scoped.Output) {
 		throw "Unexpected scoped result. $scoped"
 	}
 	# Only the previously dirty file and the hard link. Neither has a proof.
 	Read-Tree subset (@('--literal-pathspecs') + $diff + @('tree/1', 'tree/2')) -LiteralSubset
 	$donor = Read-Tree donor $diff
 	if ($donor.Partial -ne 1 -or $donor.Armed -ne 1 -or $donor.Hits -ne $scoped.Hits -or $donor.Supplement -lt 1 -or
-		$donor.Hits + $donor.Checked -ne $count -or $donor.Supplement -ne $donor.Checked - 1 -or $donor.Output) {
+		$donor.Hits + $donor.Checked -ne $count -or $donor.Supplement -ne $donor.Checked - $missing - 1 -or
+		$donor.Output -cne $deleted) {
 		throw "Expected newly verified entries only. $donor"
 	}
-	# The sole remaining miss has a second name outside the worktree.
+	# The sole remaining file on disk without a proof has a second name.
 	# A warm directory walk also checks its first hit. Neither may be
 	# submitted as fresh evidence, even when both are unchanged.
 	$warm = Read-Tree warm @('-c', 'core.fscache=true', '--no-optional-locks', 'status', '--porcelain=v2', '-z', '-uall')
-	if ($warm.Partial -ne 1 -or $warm.Armed -ne 1 -or $warm.FSCache -ne 2 -or $warm.Checked -ne 2 -or
-		[long]$warm.ByName + [long]$warm.ByParent -gt $warm.Checked -or
-		$warm.Hits -ne $count - 2 -or $warm.Supplement -ne 0) {
-		throw "Expected one parent and one hard link. Hits=$($warm.Hits) checked=$($warm.Checked) FSCache=$($warm.FSCache) supplement=$($warm.Supplement)"
+	if ($warm.Partial -ne 1 -or $warm.Armed -ne 1 -or $warm.FSCache -ne $missing + 2 -or $warm.Checked -ne $missing + 2 -or
+		[long]$warm.ByName + [long]$warm.ByParent -gt 2 -or
+		$warm.Hits -ne $present - 2 -or $warm.Supplement -ne 0) {
+		throw "Expected missing entries, one parent and one hard link. Hits=$($warm.Hits) checked=$($warm.Checked) FSCache=$($warm.FSCache) supplement=$($warm.Supplement)"
 	}
 	# The FSCache lookup still runs. A spare worker may check its ID by
 	# name, but the second link prevents that check from becoming proof.
 	$next = Read-Tree next (@('-c', 'core.fscache=true') + $diff)
-	if ($next.Partial -ne 1 -or $next.Armed -ne 1 -or $next.Hits -ne $count - 1 -or $next.Checked -ne 1 -or
-		$next.FSCache -ne 1 -or ($null -ne $next.ByName -and $next.ByName -ne 1) -or
-		[long]$next.ByName + [long]$next.ByParent -gt 1 -or $next.Supplement -ne 0 -or $next.Output) {
-		throw "Expected only the hard link to need FSCache verification. $next"
+	if ($next.Partial -ne 1 -or $next.Armed -ne 1 -or $next.Hits -ne $present - 1 -or $next.Checked -ne $missing + 1 -or
+		$next.FSCache -ne $missing + 1 -or ($null -ne $next.ByName -and $next.ByName -ne 1) -or
+		[long]$next.ByName + [long]$next.ByParent -gt 1 -or $next.Supplement -ne 0 -or $next.Output -cne $deleted) {
+		throw "Expected only missing entries and the hard link to need FSCache verification. $next"
+	}
+	# A later directory walk keeps its original warmup order. Without
+	# that walk only the second worker may reverse, since the first 512
+	# slots include two spellings of the same folded parent.
+	if ($warm.LateHits -or $next.LateHits -or $warm.Workers -notin 1, 2 -or $next.Workers -notin 1, 2 -or
+		($warm.Workers -eq 2 -and $warm.ReverseWorkers -ne 0) -or
+		($next.Workers -eq 2 -and $next.ReverseWorkers -ne 1)) {
+		throw "Unexpected preload order after initial hits. Reversed warm=$($warm.ReverseWorkers)/$($warm.Workers) tracked=$($next.ReverseWorkers)/$($next.Workers)"
 	}
 	[File]::WriteAllText($file, 'modified after sharing')
 	$changed = Read-Tree changed $diff
-	if ($changed.Partial -ne 1 -or $changed.Armed -ne 1 -or $changed.Checked -ne 2 -or $changed.Hits -ne $count - 2 -or
-		$changed.Supplement -ne 0 -or $changed.Output -cne "tree/1`0") {
+	if ($changed.Partial -ne 1 -or $changed.Armed -ne 1 -or $changed.Checked -ne $missing + 2 -or $changed.Hits -ne $present - 2 -or
+		$changed.Supplement -ne 0 -or $changed.Output -cne $dirty) {
 		throw "Expected the contributed entry to be revoked. $changed"
 	}
 	# Removing a different entry shifts the positions in the live index.
@@ -162,7 +173,7 @@ function Test-Readers {
 	foreach ($mode in 'fscache', 'direct') {
 		$argsForRead = @('-c', "core.fscache=$($mode -eq 'fscache')") + $diff
 		$replaced = Read-Tree "replaced-$mode" $argsForRead
-		if ($replaced.Output -cne "tree/1`0" -or $replaced.Hits -or $replaced.LateHits -or
+		if ($replaced.Output -cne $dirty -or $replaced.Hits -or $replaced.LateHits -or
 			($replaced.Partial -and ($replaced.Partial -ne 1 -or $replaced.Armed -ne 0 -or
 				$replaced.Hits -ne 0 -or $replaced.Checked -ne $count - 1 -or $replaced.Supplement -ne 0)) -or
 			(!$replaced.Partial -and ($null -ne $replaced.Supplement -or $null -ne $replaced.Armed))) {
@@ -187,7 +198,9 @@ $repo = "$sandbox/main"
 $index = "$repo/.git/index"
 $file = "$repo/tree/1"
 $old = [DateTime]::UnixEpoch.AddYears(50)
-$count = 1024
+$present = 24
+$missing = 1000
+$count = $present + $missing
 $diff = '--no-optional-locks', 'diff-files', '--name-only', '-z', '--'
 try {
 	[void][Directory]::CreateDirectory("$repo/tree")
@@ -196,11 +209,24 @@ try {
 		'[core]', 'fscache = false', 'ignoreCase = true', 'preloadIndex = true', 'fsmonitor = false',
 		'untrackedCache = false', 'autocrlf = false', '[gc]', 'auto = 0', '[maintenance]', 'auto = false'
 	))
-	for ($i = 0; $i -lt $count; $i++) {
+	for ($i = 0; $i -lt $present; $i++) {
 		[File]::WriteAllText("$repo/tree/$i", 'original')
 		[File]::SetLastWriteTimeUtc("$repo/tree/$i", $old)
 	}
 	$null = Invoke-Program $Git @('add', '--', 'tree')
+	# Keep at least 1,000 checks pending after Begin, even when every
+	# eligible file was shared. Index-only names work on either filesystem.
+	$oid = [Text.Encoding]::UTF8.GetString((Invoke-Program $Git @('rev-parse', ':tree/0')).Stdout).Trim()
+	$names = @(
+		'missing/A/x'
+		'missing/a/y'
+		for ($i = 2; $i -lt $missing; $i++) { "missing/b/$($i.ToString('D3'))" }
+	)
+	$deleted = ($names -join "`0") + "`0"
+	$dirty = $deleted + "tree/1`0"
+	$records = foreach ($name in $names) { "100644 $oid`t$name`0" }
+	$null = Invoke-Program $Git @('-c', 'core.ignoreCase=false', 'update-index', '--add', '-z', '--index-info') `
+		-StdinBytes ([Text.Encoding]::UTF8.GetBytes(($records -join '')))
 	$null = New-Item -ItemType HardLink -Path "$sandbox/alias" -Target "$repo/tree/2"
 	[File]::WriteAllText($file, 'initially dirty')
 	$initial = [File]::ReadAllBytes($index)
@@ -270,8 +296,8 @@ try {
 	$done = Get-Stats -Wait
 	Assert-Index 'Recovery'
 	if ($done.pid -ne $seed.pid -or $done.rebuildsCompleted -ne $seed.rebuildsCompleted + 1 -or
-		$done.indexEntries -ne $count - 1 -or $done.cleanEntries -ne $count - 3 -or
-		$recovery.Partial -or $recovery.Output -cne "tree/1`0") {
+		$done.indexEntries -ne $count - 1 -or $done.cleanEntries -ne $present - 3 -or
+		$recovery.Partial -or $recovery.Output -cne $dirty) {
 		throw "Unexpected recovery after cancellation. $($done | ConvertTo-Json -Compress)"
 	}
 	$null = Invoke-Program $Exe @('self', 'stop')
@@ -289,7 +315,7 @@ try {
 		$jobs[0].foregroundVerified -lt $added + $progress.Ready -or
 		$jobs[0].foregroundVerified -gt $added + $progress.Entries -or
 		$jobs[0].handoffEntries -gt $progress.Handoff -or
-		$jobs[0].handoffEntries + $jobs[0].foregroundVerified -ne $count - 1 -or
+		$jobs[0].handoffEntries + $jobs[0].foregroundVerified -ne $present - 1 -or
 		$jobs[0].foregroundRejectReason -ne 'no records') {
 		throw "Expected one new contribution and three empty ones after $progress. $($jobs | ConvertTo-Json -Compress)"
 	}

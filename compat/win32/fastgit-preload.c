@@ -53,7 +53,7 @@ struct preload_exchange {
 	 * share only a progress counter and an arrival count. */
 	const uint32_t *signal;
 	uint32_t *shared;
-	unsigned int workers, reverse, stride;
+	unsigned int workers, reverse, reverse_workers, stride;
 	unsigned int completed, verified, next_probe, next_offer, probes, observed, own;
 	struct tracked_refresh replies[8];
 	const struct tracked_refresh *latest;
@@ -829,9 +829,11 @@ unsigned int fastgit_preload_boundary(struct fastgit_listing *scan, unsigned int
 		range->nr = count;
 		return step;
 	}
+	/* Only a trigger lends unfinished ranges. A supplement can walk
+	 * backwards, so its scan count need not describe a prefix. */
 	if (!spare_checks(scan))
 		verified_prefix(exchange, range, done, step);
-	else if (!scan->passive)
+	else if (!scan->view.supplement)
 		__atomic_store_n(&range->scanned, done, __ATOMIC_RELEASE);
 	completed = __atomic_add_fetch(&exchange->completed, step, __ATOMIC_RELAXED);
 	if (completed >= __atomic_load_n(&exchange->next_probe, __ATOMIC_RELAXED) &&
@@ -1205,9 +1207,11 @@ int fastgit_reverse_preload(const struct fastgit_listing *scan, unsigned int off
 	const char *previous = "";
 	int reverse = 1;
 
-	/* Only cold, non-publishing full-tree readers start at the far
-	 * end. Leave the owner's earliest proofs for last. */
-	if (!scan->passive || !scan->route.exchange)
+	/* Leave early proofs for last on passive or tracked-only reads.
+	 * A contributing reader with a walk still needs a listing per
+	 * parent, so keep its warmup in the original index order. */
+	if (!scan->view.supplement || !scan->route.exchange ||
+	    (scan->warm_fscache && !scan->passive))
 		return 0;
 	for (unsigned int i = offset; reverse && i < offset + count; i++) {
 		const char *name = scan->index->cache[i]->name, *p = name;
@@ -1225,6 +1229,8 @@ int fastgit_reverse_preload(const struct fastgit_listing *scan, unsigned int off
 		previous = name;
 	}
 	kh_release_preload_parents(&parents);
+	if (reverse)
+		__atomic_add_fetch(&scan->route.exchange->reverse_workers, 1, __ATOMIC_RELAXED);
 	return reverse;
 }
 
@@ -1251,8 +1257,8 @@ static unsigned int progress_preload(struct fastgit_listing *scan, unsigned int 
 
 	if (!TryAcquireSRWLockExclusive(&scan->progress_lock))
 		return start;
-	/* Only the first nonempty range gets an extra frame. Other threads
-	 * keep their entire first range for the regular checkpoint. */
+	/* Only the first nonempty cold 1K prefix gets an early frame.
+	 * Other threads retain theirs for the next report. */
 	if (!scan->progress_failed && !(early && scan->progress_sent)) {
 		if (end - start > MAX_PROGRESS)
 			start = end - MAX_PROGRESS;
@@ -1280,8 +1286,8 @@ void fastgit_end_rebuild_batch(struct fastgit_listing *scan, struct fastgit_rebu
 		ReleaseSRWLockExclusive(&scan->background_io);
 }
 
-/* Workers retain their disjoint ranges, local FSCache and publication
- * cadence. Limit only their I/O, never the reader or the progress pipe.
+/* Workers retain their disjoint ranges and local FSCache. Limit only
+ * their I/O, never the reader or the progress pipe.
  * Size each batch by observed throughput: grow while several batches
  * fit in one system clock tick, shrink when a batch spans a tick. */
 unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
@@ -1309,6 +1315,15 @@ unsigned int fastgit_rebuild_batch(struct fastgit_listing *scan,
 
 			batch->reported = progress_preload(scan, batch->reported, pos, early);
 			batch->until_report = early ? step - EARLY_PROGRESS : step;
+		} else if (batch->limited && !batch->tried_short_report &&
+			   scan->nr >= MIN_PROGRESS && batch->until_report >= step / 8 &&
+			   pos - batch->reported >= max(step / 8, 32 * batch->size)) {
+			/* After yielding, a reader may finish before the next
+			 * regular boundary. Try once per worker after about 32
+			 * I/O batches. Leave at least an eighth of a step for
+			 * the regular report, distinct from the cold 1K prefix. */
+			batch->tried_short_report = 1;
+			batch->reported = progress_preload(scan, batch->reported, pos, 0);
 		}
 	}
 	if (scan->parallel_rebuild) {
@@ -1481,6 +1496,12 @@ void fastgit_finish_preload_worker(struct fastgit_listing *scan, unsigned int of
 		__atomic_store_n(&exchange->ranges[rank].scanned, count, __ATOMIC_RELEASE);
 	if (__atomic_add_fetch(&scan->finished_workers, 1, __ATOMIC_RELEASE) == workers)
 		return;
+	/* A walk still needs one listing per parent. When some ranges
+	 * have many more parents, faster followers can spend the entire
+	 * tail verifying the same IDs by name. Budget one refresh stride
+	 * per range (at least one batch) for that optional pass only. */
+	if (exchange && scan->view.supplement && scan->warm_fscache)
+		count = max(range_step(count), DIV_ROUND_UP(count, 8));
 	while (count && __atomic_load_n(&scan->finished_workers, __ATOMIC_ACQUIRE) < workers) {
 		struct preload_range *range = NULL;
 		unsigned int first = 0, nr = count, done = 0;
@@ -1691,6 +1712,9 @@ void fastgit_end_preload(struct fastgit_listing *scan, unsigned int nr_lstat,
 		trace2_data_intmax("fastgit", scan->index->repo, "tracked/armed",
 				   __atomic_load_n(scan->view.gate, __ATOMIC_ACQUIRE) == 1);
 	if (scan->use_fscache) {
+		if (scan->view.supplement && scan->route.exchange)
+			trace2_data_intmax("fastgit", scan->index->repo, "tracked/reverse_workers",
+					   scan->route.exchange->reverse_workers);
 		if (spare_checks(scan)) {
 			preloaded.native_entries = scan->index->cache;
 		} else if (!scan->view.hit || fastgit_rebuild_key) {

@@ -18,7 +18,7 @@ struct fastgit_lookup {
 struct fastgit_rebuild_batch {
 	unsigned int size, reported, until_report;
 	DWORD started;
-	int limited;
+	int limited, tried_short_report;
 };
 
 HANDLE fastgit_foreground_scan(uint64_t volume);
