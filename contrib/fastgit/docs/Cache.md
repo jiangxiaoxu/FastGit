@@ -299,12 +299,19 @@ matches can still mean a [slower last reader](validation/0.5.41.md#两个读者�
 
 ### Helper checkpoints
 
-Starting the helper preserves verified matches. During cold preload
-each thread sends completed ranges every 16K–128K entries. From 16K
-entries with no initial bitmap, threads may race to send one extra
-nonempty frame after their first 1,024 positions. Keep normal alignment.
-If another thread is sending, retry including the previous range up to
-128K. Send positive matches via `fastgit_cache_progress_v1` in
+Starting the helper preserves verified matches. Each thread reports
+completed queue ranges every 16K–128K positions. With at least 16K
+positions and no initial bitmap, threads can race to send one early
+nonempty frame after their first 1,024 positions.
+
+While yielding to a foreground reader, a parallel helper can also try
+one extra checkpoint per worker. Release the I/O gate first. Require
+at least one eighth of a regular interval both since the last report
+and before the next boundary, and at least 32 current I/O batches of
+accumulated work. A busy sender costs the attempt but leaves the
+unsent range for the next regular checkpoint. Keep those boundaries
+aligned. Report original index positions even for a compacted queue.
+Send positive matches via `fastgit_cache_progress_v1` in
 `RebuildProgress` frames up to 4 MiB. Recheck helper PID, ticket,
 monitoring and index. Batches neither authorize directory handoff nor
 increment `trackedPublishes`.

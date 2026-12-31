@@ -153,8 +153,10 @@ can also leave a stale file size in the listing.
 | --- | --- |
 | [`CheckIgnore`](../tests/CheckIgnore.ps1) | Compare NUL-delimited `check-ignore --stdin` output, including a directory prefix, every conflict stage and the last reply before a submodule error. [Index lookup measurements](validation/0.5.42.md#批量查询忽略规则) include process startup. |
 | `PortableTrackedLinks` | Keep a writer open on an external hard link. Cover long paths where only the parent can be enumerated. On ReFS trace the first read after writing and removing an alias, before a direct lookup refreshes the listing. Check for a monitoring gap. |
-| `RebuildSharing` | With a live USN journal on NTFS or ReFS, hold the trigger, mix scoped and unscoped readers, then introduce changes and switch indexes. |
+| `RebuildSharing` | With a live USN journal on NTFS or ReFS, hold the trigger and mix scoped and unscoped readers. Check that a worker keeps forward order for conflicting directory spellings, then introduce changes and replace the index. |
 | `DirectoryFallback` | With a live USN journal on NTFS or ReFS and at least two processors, compare unscoped status during a rebuild with stock Git. |
+| [`DirectoryPathspec`](../tests/DirectoryPathspec.ps1) | Compare writable multi-root status with stock Git at exactly half the index and one entry above it. Check globs, overlapping ranges, case-only moves and the fallback without a ticket. |
+| [`DirectoryPipeline`](../tests/DirectoryPipeline.ps1) | On ReFS with at least two processors, compare empty and populated leaves. Hold a rule read after the first handoff. Change alternating branches and check both invalidated pages and the remaining loans. Compare the visible paths and index with stock Git. |
 | `ScopedDirectoryWatch` | On NTFS with at least two processors, write and rename within a large branch. |
 | `HeldDirectoryListings` | On ReFS with at least two processors, remove an open file's name, then its parent with both handles still open. Check a fresh ignore-rule lookup and a concurrent rule change when Git cannot use a shared listing. |
 | `AdaptiveScans` | On NTFS with at least two processors, check prefetch reduction and recovery when an excluded branch becomes visible. |

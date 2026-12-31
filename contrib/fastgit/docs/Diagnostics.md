@@ -94,6 +94,7 @@ Trace keys below belong to `fastgit` unless another category is named.
 | `rebuild_partial=1` | `RebuildPartials` includes readers with no initial bitmap. Check hits for actual reuse. |
 | `tracked/checkpoint_entries`, `tracked/checkpoint_ready` | `CheckpointEntries` totals matches offered early. `CheckpointsReady` counts confirmed gains. The final transfer can repeat earlier offers. |
 | `tracked/refresh`, `tracked/armed` | `TrackedRefreshAttempts` includes failures and probes skipped before opening the pipe. `TrackedRefreshes` counts bitmap replies. `TrackedArmed` counts preloads whose observation window remained open at the end. Publication still requires validation. |
+| `tracked/reverse_workers` | `TrackedReverseWorkers` counts worker ranges scanned backwards by FSCache readers joining a rebuild. Compare with `tracked/workers` in the same preload. Zero means all ranges stayed in forward order, for example to warm a walk after initial hits or to avoid a case collision. A missing counter does not establish the direction. |
 | `tracked/supplement` | `SupplementBatches` includes zeroes. `SupplementEntries` totals positive records staged before validation. The audit checks against the same partial read's checks and frame size. |
 | `tracked/handoff`, `tracked/handoff_listings`, `tracked/handoff_listing_bytes` | `StagedEntries`, `StagedListings` and `StagedListingBytes` describe the trigger's transfer before validation. Use the [final rebuild row](#follow-a-rebuild) for accepted gains. |
 
@@ -314,6 +315,20 @@ For the walk's own predictions, compare `prefetchCandidates` with
 Final totals include retries. `prefetchUsed` equals `prefetched` minus
 `prefetchUnused` (`directory/prefetched` minus `directory/prefetch_unused`).
 
+On a walk that begins before prefetch finishes, `directory/prefetch_initial`
+counts completed reads at the start of the walk, including pages that can
+still fail validation. `directory/prefetch_overlap_us` measures the time
+that workers and the walk overlapped. `directory/prefetch_tail_us` measures
+remaining enumeration time at the final join, excluding checkpoint and
+pool cleanup. Both values can be zero. Later handoffs and any wait at
+the end count toward directory hooks.
+The audit totals these counters as `PrefetchInitial`, `PrefetchOverlapUs`
+and `PrefetchTailUs`. They are absent on synchronous walks. Do not add
+overlap to the traversal time.
+
+When stages overlap, report the earliest affected stage in the order
+below, even if a later stage observed the change first.
+
 | First loss in `prefetchStage` | `directory/prefetch_stage` | Evidence across both passes |
 | --- | --- | --- |
 | No observed loss | 0 | Check counts even if a watch changed. |
@@ -378,8 +393,11 @@ count. Nested times already contribute to their parents.
   that same rule check. They remain part of `directory/listings_rechecked`.
   Git's `read_directory/opendir`
   includes these checks.
-- `directory/broad_literal_min` bounds index entries from below under
-  a qualifying top-level directory. `directory/prefetch_missing_exclude`
+- `directory/broad_literal_min` and `directory/broad_glob_min` give a
+  lower bound on the union of index ranges used for scheduling. They
+  report a strict majority threshold. Actual matches and visited
+  directories depend on the subsequent walk. An exact hit may skip it.
+- `directory/prefetch_missing_exclude`
   counts uses establishing a missing `.gitignore`. `directory/prefetch_excluded`
   counts predictions omitted when every root was excluded.
 

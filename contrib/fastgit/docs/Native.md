@@ -66,18 +66,26 @@ Whole-tree parallel readers with `core.ignoreCase=true` can exchange
 verified matches for up to 33,554,432 physical index entries. Outside
 a [rebuild](Cache.md#background-rebuilds) require
 FSCache, worktree-relative lookups and at least 16,384 pending checks.
-The second direct reader can reverse each worker range. During a rebuild,
-each reader has its own gate. The trigger scans forward, later direct
-readers start at the other end, and FSCache readers with no initial hits
-can reverse unless directory prefixes could collide in FSCache's
-case-insensitive lookup. Keep ambiguous ranges in Git's forward order.
+The second direct reader can reverse each worker range. During a rebuild
+each reader has its own gate. The trigger scans forward and later direct
+readers start at the other end. A later FSCache reader can reverse a
+worker range if it has no initial hits or has no directory walk to warm.
+With initial hits and a walk, keep Git's forward order. Each parent
+still needs a listing. Also keep forward order for any range whose
+directory prefixes could collide in FSCache's case-insensitive lookup.
 
 A later FSCache reader joining a rebuild with no initial hits can borrow
 matches without collecting IDs for the service or verifying by name.
 Release an armed slot with an empty final frame. The trigger and readers
 with hits can use spare workers. With a peer, a spare trigger thread can
-verify another thread's scanned prefix. Only one verifier may claim each
-range. Stop when the last scanner finishes.
+verify another thread's scanned prefix. A contributing FSCache follower
+waits for its own worker to finish scanning and merge the directory cache
+before verifying that range in index order. If the follower needs the
+directory listings for a later walk, limit its optional name checks
+to the first eighth of each range, rounded up to at least one batch.
+This keeps fast workers from competing with a long tail of directory
+reads. Only a verified prefix can be offered from that range. Each
+range has at most one verifier. Stop when the last scanner finishes.
 
 Set `stride` to one eighth of the direct queue or full FSCache index,
 rounded up to at least 64 positions.
@@ -227,7 +235,7 @@ index for full `status` needing a walk (including an empty UNTR root after
 a locked mode switch), broad scoped reads and `ls-files` listings. Matching
 globs can qualify even with no files selected by preload. Disable speculation
 for a common directory prefix or narrow pattern list. Apply Git's early
-pruning for one wildcard. Cap full status, ReFS and rebuild bypasses at
+pruning to each constrained prediction. Cap full status, ReFS and rebuild bypasses at
 four workers, other walks at 16 subject to CPU and candidate count.
 
 - A cold, unscoped read-only `status -uall` on ReFS with a directory
@@ -248,10 +256,18 @@ four workers, other walks at 16 subject to CPU and candidate count.
   At 512 predictions request four monitored FSCache workers within
   the shared volume budget. Git handles empty leaves and later rule pruning.
   Time preparation separately even when scheduled after root checks.
-- Root `git --no-optional-locks status --ignored=matching` with one or two
-  plain top-level names can share and prefetch at 1,000+ entries if one
-  directory holds over half. Check the middle entry, slash-delimited prefix
-  bounds and exact spelling on disk. Git still applies the pathspec.
+- For a root walk without UNTR, `status -uall` and `status --ignored=matching`
+  can estimate the combined scope of up to 64 pathspec items, including
+  on writable queries. Require at least 1,000 index entries. Binary-search
+  the expanded index for literal top-level names followed by a slash,
+  or the fixed bytes before the first wildcard. Ignore ranges whose
+  fixed prefix already contains a slash. Count nested or duplicate ranges
+  once. If their union covers more than half the index, check the exact
+  spelling of contributing literal roots on disk before scheduling reads.
+  An item with no fixed prefix already passes every early pruning check.
+  Case-insensitive or exclusion patterns keep the previous broad-query
+  rule. Git still decides which paths match. A writable fallback can
+  prefetch locally but cannot publish without a ticket.
 - For plain `ls-files` without pathspec, skip a pass if command-line excludes
   cover every predicted root within 64 groups and 8,192 group-pattern pairs.
   With pathspec retain adaptive sampling. Measure initial and retry passes
@@ -263,6 +279,28 @@ four workers, other walks at 16 subject to CPU and candidate count.
 - Exclude verified listings from the first pass. If they expire during it,
   retry once with fresh watches for at least 512 affected predictions.
   Later invalidations fall back to ordinary reads.
+
+### Overlapping directory reads with traversal
+
+On ReFS, a single pass with at least 8,192 predicted directories per
+granted worker can hand off names before all workers finish. Keep partial
+listing hits, retries, sampled plans, sparse indexes, UNTR and the
+ordinary stat cache on the synchronous path. Keep the same worker
+grant and memory budget. Distribute adjacent blocks of 4,096 predictions
+among the workers.
+
+Each worker publishes a completed prefix of a fixed array. Only the
+coordinator updates the foreground map. For a listings ticket, it first
+offers a checkpoint, then checks the same prefix against the watches.
+Consider starting the walk once half the predictions have produced
+pages, rounded down. Require at least half the initial pages to pass
+acceptance and contain entries. With mostly empty pages, Git can catch
+up with the workers and enumerate the same directories again. Finish
+synchronously if either threshold is missed.
+During traversal, check for newly completed pages every 64 opens without
+waiting. Recheck coverage at use and let Git open missing or expired pages.
+Join all workers before releasing the paths, watches and ticket. Preserve
+any pool whose earlier pages were accepted, even if the entire tail expired.
 
 ### Checking a page before use
 

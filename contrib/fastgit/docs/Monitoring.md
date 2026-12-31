@@ -241,9 +241,15 @@ link change.
   requires unfiltered replay and identity and deletion checks.
 - Active reads and lookback share a deadline. Only lookback consumes
   the history window. A probe missing the start can defer if the same
-  journal retains earlier records. A full read can extend its final
-  lookup using measured throughput, remaining time and retention,
-  reserving time for parent and suffix checks. A gap still forces reset.
+  journal retains earlier records. After 512 KiB, 4 MiB and 16 MiB,
+  a full ReFS read still missing a creation can try one earlier prefix.
+  Estimate the cost of replaying the retained history through the last
+  record using the measured bytes and elapsed time. Reserve the initial
+  drain cost for parent and suffix checks. The new estimate can raise
+  the deadline to at most 40 ms plus 1 ms per 128 verified entries,
+  capped at one second from the original start. Never renew an expired
+  read or extend a 12 ms probe. Recheck all IDs together. A conflict,
+  lost coverage or incomplete history still forces a reset.
 
 ### Combine independent lifetimes
 
@@ -262,10 +268,36 @@ ancestors, unexplained aliases and uncertain boundaries. `RemovedParents.cs`
 traces every removed exterior child to a verified parent. Recheck all IDs
 in the suffix before combining revocations.
 
+An open file can be renamed before its first close. ReFS then carries
+the creation and data extension flags through both rename records and
+the close. Accept that sequence only when every target has this history
+in one parent, loses its link and closes without a parent. Each direct
+parent must itself have a complete deletion history leading to a
+verified exterior ancestor. This proof cannot cover a surviving parent,
+an index replacement or a saved prefix.
+
+A sibling in the same removed parent can have the same rename sequence
+and an ordinary deletion with a parent. Collect possible sibling IDs on
+the first pass. On the existing second pass verify every use from the
+start of the lookback, including uses before the target appeared. Require
+the whole sequence in that parent and a single ordinary deletion. Reject
+overlapping identities, uses as a parent and any later reuse in the
+suffix. If the candidate table cannot grow, decline this proof without
+changing the checks for ordinary deletions.
+
 `RefsWrites` tracks completed rewrites by ID. A security change on the
 creating handle followed by a separate reset to normal attributes needs
 complete exterior history. Exterior rewrites cannot establish index
 replacement or worktree placement.
+
+An empty file can gain a named stream before the first ordinary data
+write. `DeferredDeletes.cs` accepts this sequence only on fresh replay
+through the actual final deletion. Require an empty creation and close,
+stream change, named extension and close, ordinary extension and close,
+then unlink and the parentless deletion. The named stream cannot prove
+ordinary data. Require a stable exterior parent for every file in the
+batch. Reject directory moves and removals, saved prefixes, worktree
+placement and index replacement shortcuts for that batch.
 
 For a temporary directory ending in `LINK | CLOSE`, `TransientDirectory.cs`
 replays each lifetime, including explicit nested directory deletion.
@@ -276,6 +308,18 @@ worktree and inputs or both inside. Locally, `TransientScope.cs` checks
 both boundaries, retains notifications and invalidates both subtrees.
 For a new enclosing directory renamed outside, check its parent and all
 rename parents against worktree and input ancestors.
+
+When opening a directory by ID returns error 87, `gapDetail` distinguishes
+a missing `LINK | CLOSE` from a link change, directory move or other
+unsafe edit. A later failure can identify incomplete capture or a failed
+boundary check. On the first retry only, a V3.0 directory `LINK | CLOSE`
+for that exact ID can request a replay under the original 12 ms deadline.
+Keep the ID in the parent table and require a second error 87 without
+using cached locations. The sole missing directory needs a complete
+lifetime outside the worktree and its inputs, with no transfer, nested
+deletion or directory move. Reject any later use of the ID as parent
+or child. Keep link invalidations and both watches. Only an explicit
+directory deletion can still lead to a second retry.
 
 On NTFS, `LfsSnapshots.cs` identifies shared `lfs/tmp` files by USN history.
 `NtfsDeletes.cs` verifies the unlink destination independently. See
